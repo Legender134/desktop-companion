@@ -30,3 +30,7 @@ The first A and B generations were rejected because the lowered upper lids read 
 - Final A: reduce vertical eye opening only 7–8 percent; keep the irises fully readable, pupils centered, gaze alert, and upper lids non-drooping; retain the 6 percent pupil and 35 percent catchlight reductions; remove all pink cheek patches.
 - Final B: reduce vertical eye opening only 8 percent; keep the irises fully readable, pupils centered, gaze alert, and upper lids non-drooping; retain the 8 percent pupil and 40 percent catchlight reductions; permit only the planned 4 percent lower-jaw and visible-neck extension; remove all pink cheek patches.
 - Final C: the first generated candidate was retained without a retry.
+
+## Final selection
+
+The user selected **Variant B — anime cold** as the official character master on 2026-08-11. Its chroma and transparent assets are promoted to the stable `liyingning-character-master-v2.png` paths for all subsequent action work.
