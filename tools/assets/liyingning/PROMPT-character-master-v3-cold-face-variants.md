@@ -22,3 +22,11 @@ Apply the shared prompt. Lower the vertical eye opening by about 12 percent whil
 ## Variant C — conservative
 
 Apply the shared prompt. Lower the vertical eye opening by about 7 percent while keeping the outer corners rounded and level. Keep pupil size nearly unchanged and reduce catchlight area by about 25 percent. Remove visible cheek blush and make the mouth corners level. Preserve the jaw, neck, head silhouette, body, and costume exactly.
+
+## Accepted retry record
+
+The first A and B generations were rejected because the lowered upper lids read as sleepy and the cheeks retained too much warmth. The accepted A and B assets were regenerated independently from the same `v2` source, not edited from the rejected outputs.
+
+- Final A: reduce vertical eye opening only 7–8 percent; keep the irises fully readable, pupils centered, gaze alert, and upper lids non-drooping; retain the 6 percent pupil and 35 percent catchlight reductions; remove all pink cheek patches.
+- Final B: reduce vertical eye opening only 8 percent; keep the irises fully readable, pupils centered, gaze alert, and upper lids non-drooping; retain the 8 percent pupil and 40 percent catchlight reductions; permit only the planned 4 percent lower-jaw and visible-neck extension; remove all pink cheek patches.
+- Final C: the first generated candidate was retained without a retry.
