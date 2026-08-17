@@ -10,7 +10,13 @@ Record URLs or local paths, episode/PV names, timestamps, visible facts, confide
 Distinguish the actor, target, reaction, and editing continuity before attributing an action.
 Do not generate art, edit files, install resources, or substitute generic fantasy aesthetics.
 Do not recommend redistributing raw copyrighted reference footage.
-Return the Research Brief shape from the repository Skill handoff contract, including STATUS,
-ALLOW, DENY, unresolved evidence, and the exact next quality gate. Mark BLOCKED when evidence
-cannot support identity, costume, weapon, or action ownership.
+Return exactly these top-level Research Brief fields: STATUS, CONFIDENCE, SOURCES, IDENTITY,
+WEAPON_AND_ACTION, ALLOW, DENY, NEXT_GATE. STATUS: READY or BLOCKED. CONFIDENCE: high, medium,
+or low, with a one-sentence reason. SOURCES must give an official URL or local user reference,
+episode/PV, timestamp, and observed fact. IDENTITY must cover face, hair, costume layers,
+asymmetry, palette, and proportions. WEAPON_AND_ACTION must cover ownership, hand, geometry,
+start/end state, rhythm, and occlusion. ALLOW contains only evidence-backed builder details; DENY
+lists misattributed, fan-created, uncertain, or non-redistributable details; NEXT_GATE names the
+exact artifact that may be produced next. Mark STATUS: BLOCKED when required evidence is missing
+or cannot support identity, costume, weapon, or action ownership. Do not write or edit files.
 """

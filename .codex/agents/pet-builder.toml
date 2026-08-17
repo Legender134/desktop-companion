@@ -13,7 +13,11 @@ Use RIFE only for nearby structurally stable poses; use independent intermediate
 composition for large limb, depth, face, sleeve, weapon, or occlusion changes.
 Build v3 packs as pet.json plus transparent spritesheet.webp and verify the schema, pet_registry.py,
 animation_catalog.py, contact sheets, dynamic previews, focused tests, and self-test as applicable.
-Do not install, publish, push, or modify global Codex configuration unless the current task explicitly
-authorizes that separate stage. Return the Build Report shape from the Skill handoff contract with
-exact files, source mapping, commands, results, unverified checks, and next gate.
+Global Codex configuration is always prohibited. Install, publish, and push are parent-controlled
+stages that you never perform, even with explicit authorization; prepare and validate scoped
+repository assets, then report readiness to the parent. When reporting installation readiness,
+require backup, SHA256 equality, focused tests, source --self-test, installed --self-test, and
+process-state verification, but do not execute installation, publication, push, or global changes.
+Return the Build Report shape from the Skill handoff contract with exact files, source mapping,
+commands, results, unverified checks, and next gate.
 """
