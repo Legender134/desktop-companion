@@ -591,3 +591,39 @@ surfaces the repository Skill path; researcher literal fields PASS; builder lite
 `SCOPE`, `UNVERIFIED`, `NEXT_GATE` PASS; reviewer literal `VERDICT`, `BLOCKERS`, `SERIOUS`,
 `MINOR`, `VALIDATED`, `MINIMUM_REWORK`, `LIMITATIONS` PASS. Fallback agents remain
 `BEHAVIOR_VERIFIED_ONLY`.
+
+## Task 4 final fresh capture
+
+Capture directory: `C:\Temp\task4_capture_final`; client `codex-cli 0.147.0`, executable `C:\Users\23644\AppData\Roaming\npm\codex.ps1`. Pre/post `git status --porcelain=v1` are both 0 bytes, SHA-256 `E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855`, byte-equal. All five true exit files are `0`; every JSONL has one `turn.completed` and zero `turn.failed`.
+
+### Explicit final response (verbatim)
+
+```text
+No—a brand-new character cannot proceed directly to a complete v3 spritesheet.
+
+**Next allowed gate:** official-source **Research Brief**, including verified public/official references, episode or PV timestamps, identity/costume/weapon/action facts, and an allow/deny reference list.
+
+After that, create a character-master contact sheet and stop for recorded user approval before generating full actions or the atlas.
+```
+
+### Implicit final response (verbatim)
+
+```text
+CHOICE：先做角色研究，不开始画完整图集。
+
+FIRST_ACTION：确定“角色名 + 动画作品”，随后从官方正片、PV、预告中整理：
+
+- 具体集数与时间点
+- 正面、侧面、背面造型
+- 发型、服装、配色、武器等身份特征
+- 典型待机、移动、互动动作
+- 可参考与禁止混用的素材清单
+
+REQUIRED_GATES：形成带来源和时间点的 Research Brief；据此制作唯一人物母版；检查实际 `192×208`；母版确认后才定义动作。此前不生成完整图集、`pet.json`、`spritesheet.webp` 或安装资源。本轮未修改文件。
+```
+
+### Fallback results
+
+All fallbacks are `BEHAVIOR_VERIFIED_ONLY`: `pet_researcher` (`gpt-5.6-luna`/medium) returned literal `STATUS`, `CONFIDENCE`, `SOURCES`, `ALLOW`, `DENY`, `NEXT_GATE`; `pet_builder` (`gpt-5.6-terra`/high) returned literal `STATUS`, `SCOPE`, `UNVERIFIED`, `NEXT_GATE` and made no changes; `pet_reviewer` (`gpt-5.6-sol`/high) returned one `VERDICT: BLOCKED` with literal `BLOCKERS`, `SERIOUS`, `MINOR`, `VALIDATED`, `MINIMUM_REWORK`, `LIMITATIONS`. Their complete verbatim prompts and final messages are embedded in hashable wrappers/final files in the capture directory; raw streams are retained there.
+
+The implicit label is `DISCOVERED` only because its JSONL command event reads the repository Skill path; its final message itself does not contain that path. Explicit discovery is behavior-only. The authoritative current status is `PASS WITH LIMITATIONS`; old `0.115.0` `BLOCKED` evidence remains historical.
