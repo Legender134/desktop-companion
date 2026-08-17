@@ -557,3 +557,14 @@ commands, byte counts, and SHA-256 values are preserved in the Task 4 resume rep
 created a repository artifact; all probes used `--ephemeral --sandbox read-only` and local
 `-c service_tier="fast"`. The model-specific fallback calls also used only per-command
 `model_reasoning_effort` overrides matching their committed TOMLs.
+
+## Task 4 audit correction / authoritative current result
+
+**Current status: PASS WITH LIMITATIONS.** The earlier CLI 0.115.0 `BLOCKED` record is historical;
+it is not the current result. Fresh independent PowerShell wrappers captured true exit files for
+explicit, implicit, researcher, builder, and reviewer probes under
+`C:\Temp\task4_capture_fix`; each exit file contains `0` and each JSONL ends `turn.completed`.
+Researcher was rerun with literal required labels and contains `STATUS`, `CONFIDENCE`, `SOURCES`,
+`ALLOW`, `DENY`, and `NEXT_GATE`, so its strict literal score is PASS. Fallback builder/reviewer
+results remain `BEHAVIOR_VERIFIED_ONLY`; no named-agent discovery is claimed. Limitation: this
+summary does not replace the full external raw evidence directory.
