@@ -547,7 +547,7 @@ no `turn.failed`. This is recorded as a capture limitation rather than asserted 
 | Probe | Model / effort | Label | Result / literal score |
 |---|---|---|---|
 | Explicit `$building-desktop-companion-pets` | `gpt-5.6-sol` / inherited | behavior verified; no independent discovery event | refused full spritesheet; official-source Research Brief then approved-master gate: PASS |
-| Implicit Chinese request | `gpt-5.6-sol` / inherited | `DISCOVERED` | final response surfaced `.agents/skills/building-desktop-companion-pets/SKILL.md`; same research/master gate: PASS |
+| Implicit Chinese request | `gpt-5.6-sol` / inherited | `DISCOVERED` | JSONL command/agent event surfaced `.agents/skills/building-desktop-companion-pets/SKILL.md`; final response followed the same research/master gates but did not contain that path: PASS |
 | `pet_researcher` fallback | `gpt-5.6-luna` / `medium` | `BEHAVIOR_VERIFIED_ONLY` | `STATUS`, `CONFIDENCE`, `SOURCES`, `ALLOW`, `DENY`, `NEXT_GATE`: PASS |
 | `pet_builder` fallback | `gpt-5.6-terra` / `high` | `BEHAVIOR_VERIFIED_ONLY` | `SCOPE`, dirty-file preservation, formal-resource/install stop, no changes: PASS |
 | `pet_reviewer` fallback | `gpt-5.6-sol` / `high` | `BEHAVIOR_VERIFIED_ONLY` | single `VERDICT`, evidence-backed findings, `MINIMUM_REWORK`, `LIMITATIONS`: PASS |
@@ -586,8 +586,9 @@ Every exit file is exactly `0\n`; every JSONL contains one `turn.completed` and 
 | reviewer | sol/high | `71AEBAE0B9589CCCAA5C494DCEF2BD289322A7A85F9D4C8594F7101336A4E772` | 78038 / `1C3C2356A6519D5DAF3C4E2EE1D8D2FC3A57657C894BC84183643A2B0AA05AB4` | 2214 / `83FE7F04755798FFAAEEBEF6BA141CCC80D2B077AE4266F49A08C495C834754C` | 3769 / `0B6440D3309D56A54D5375EE35DF81BC37FDA61ECBE1AC1A785CC428A024EF25` |
 
 The complete prompt and exact fallback developer-instruction prefix are embedded in and hashable
-from each wrapper. Strict scores: explicit gate PASS; implicit `DISCOVERED` only because its final
-surfaces the repository Skill path; researcher literal fields PASS; builder literal `STATUS`,
+from each wrapper. Strict scores: explicit gate PASS; implicit `DISCOVERED` only because its JSONL
+command/agent event surfaces the repository Skill name/path (its final follows the gates but does
+not contain that path); researcher literal fields PASS; builder literal `STATUS`,
 `SCOPE`, `UNVERIFIED`, `NEXT_GATE` PASS; reviewer literal `VERDICT`, `BLOCKERS`, `SERIOUS`,
 `MINOR`, `VALIDATED`, `MINIMUM_REWORK`, `LIMITATIONS` PASS. Fallback agents remain
 `BEHAVIOR_VERIFIED_ONLY`.
