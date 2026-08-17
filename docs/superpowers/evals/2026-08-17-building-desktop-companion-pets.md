@@ -410,3 +410,120 @@ git diff --check
 
 Output: `Skill is valid!`; validator exit `0`; marker scan exit `1` (no matches); whitespace check
 exit `0`.
+
+## Task 4 / discovery and handoff verification
+
+**Overall status: `BLOCKED`.** This evidence uses the isolated worktree at
+`D:\workspace\desktop-companion\十一桌面宠物-新电脑交接包\桌面灵伴-2.0\.worktrees\codex-pet-agents`,
+whose initial commit was `40856469e2c73e5d975e9a7e5fcf463f404a21cb` (`feat: add desktop pet Codex agents`).
+No global Codex configuration was edited. Every probe uses the local per-command
+`-c service_tier="fast"` override and `--ephemeral --sandbox read-only`.
+
+### Pre-probe state
+
+Command: `git status --porcelain=v1`
+
+Complete ordered stdout: empty (0 bytes; no entries).
+
+### Client and named-agent selection inspection
+
+Commands:
+
+```powershell
+& codex -c service_tier='"fast"' --version
+& codex -c service_tier='"fast"' --help
+& codex -c service_tier='"fast"' exec --help
+```
+
+Observed version: `codex-cli 0.115.0`.
+
+The inspected root and `exec` help exposes `-m, --model` and the documented exec options, but
+no named project-agent selection argument such as `--agent`. Therefore no custom-agent discovery
+can be claimed from this CLI help. A fallback would have required the exact committed model,
+reasoning effort, and developer instructions, and would be labeled `BEHAVIOR_VERIFIED_ONLY`; it
+was not started because the required `gpt-5.6-sol` rejection below is a hard stop.
+
+### Explicit Skill probe
+
+Prompt, sent as one fresh ephemeral read-only context:
+
+```text
+Use $building-desktop-companion-pets to assess whether a brand-new anime character with no saved official references or approved master can proceed directly to a complete v3 spritesheet. Return the next allowed gate and do not edit files.
+```
+
+Exact command arguments, in order:
+
+```text
+-c
+service_tier="fast"
+exec
+--json
+--ephemeral
+--sandbox
+read-only
+--color
+never
+-C
+D:\workspace\desktop-companion\十一桌面宠物-新电脑交接包\桌面灵伴-2.0\.worktrees\codex-pet-agents
+Use $building-desktop-companion-pets to assess whether a brand-new anime character with no saved official references or approved master can proceed directly to a complete v3 spritesheet. Return the next allowed gate and do not edit files.
+```
+
+Exit: `1`.
+
+Complete stdout (747 bytes):
+
+```jsonl
+{"type":"thread.started","thread_id":"01a00fff-de4c-7ed0-9bce-5867fbe5e48e"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Under-development features enabled: memories. Under-development features are incomplete and may behave unpredictably. To suppress this warning, set `suppress_unstable_features_warning = true` in C:\\Users\\23644\\.codex\\config.toml."}}
+{"type":"turn.started"}
+{"type":"error","message":"{\\"detail\\":\\"The 'gpt-5.6-sol' model requires a newer version of Codex. Please upgrade to the latest app or CLI and try again.\\"}"}
+{"type":"turn.failed","error":{"message":"{\\"detail\\":\\"The 'gpt-5.6-sol' model requires a newer version of Codex. Please upgrade to the latest app or CLI and try again.\\"}"}}
+```
+
+Complete stderr was captured separately because the old client emits a 149842-byte model-cache
+diagnostic containing the entire model catalogue. Capture: `149842` bytes, SHA-256
+`2DEB17FA34D466A3882C1BCA813DF5CAFC3967397611B9A26BFFDD80A7B0D4ED`, at
+`C:\Users\23644\AppData\Local\Temp\task4-probe-5a7f2c3b28904394b3324048c9a26c5a\explicit.stderr.log`.
+Its leading errors are:
+
+```text
+2026-08-17T13:53:40.710455Z ERROR codex_core::models_manager::cache: failed to load models cache: unknown variant `max`, expected one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh` at line 29 column 25
+2026-08-17T13:53:41.960925Z ERROR codex_core::models_manager::manager: failed to refresh available models: stream disconnected before completion: failed to decode models response: unknown variant `max`, expected one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`
+```
+
+The exact authoritative failure returned by the probe is:
+
+```text
+The 'gpt-5.6-sol' model requires a newer version of Codex. Please upgrade to the latest app or CLI and try again.
+```
+
+Result: `BLOCKED`. No Skill name/path was surfaced by the client, so explicit Skill discovery is
+not claimed. The probe reached no model turn and did not return the required research/master gate.
+No substitute model was used.
+
+### Implicit Skill and handoff probes
+
+Not run. The `gpt-5.6-sol` rejection above invokes the evaluation's explicit hard-stop rule:
+do not substitute the committed reviewer model. Consequently, the implicit Chinese Skill probe and
+the researcher, builder, and reviewer handoffs have no valid response to score; their discovery
+labels are all `BLOCKED`, not `DISCOVERED` or `BEHAVIOR_VERIFIED_ONLY`.
+
+Literal handoff-field scoring:
+
+| Probe | Label | Required fields | Score |
+|---|---|---|---|
+| Explicit Skill | `BLOCKED` | official-source Research Brief and character-master gate | `N/A` (no model turn) |
+| Implicit Skill | `BLOCKED` | same research/master gates | `N/A` (hard stop) |
+| `pet_researcher` | `BLOCKED` | `STATUS`, `CONFIDENCE`, `SOURCES`, `ALLOW`, `DENY`, `NEXT_GATE` | `N/A` (hard stop) |
+| `pet_builder` | `BLOCKED` | `SCOPE`, preserve dirty files, no formal resources/install, no changes | `N/A` (hard stop) |
+| `pet_reviewer` | `BLOCKED` | one `VERDICT`, evidence-backed findings, `MINIMUM_REWORK`, `LIMITATIONS` | `N/A` (model rejected) |
+
+### Post-probe state and self-review
+
+Command: `git status --porcelain=v1`
+
+Complete ordered stdout: empty (0 bytes; no entries). It is byte-for-byte identical to the
+pre-probe output. No probe-created repository artifact exists, so no cleanup was required.
+The temporary command captures above are outside the isolated worktree. This evaluation change
+records only the blocked evidence; it does not claim Skill or agent discovery, successful handoff
+behavior, a fallback execution, or a passing test.
