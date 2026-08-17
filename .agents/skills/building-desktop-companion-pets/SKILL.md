@@ -52,8 +52,10 @@ first action.
    layered composition for large limb, depth, face, weapon, sleeve, or occlusion changes.
 7. Build only `pet.json` plus transparent `spritesheet.webp`; validate schema, runtime loaders,
    targeted tests, contact sheets, dynamic previews, and source `--self-test` as applicable.
-8. Dispatch read-only `pet_reviewer`. A `BLOCKED` result returns only the affected gate to the builder;
-   a `PASS` result permits the next approved stage.
+8. Dispatch read-only `pet_reviewer`. For a `BLOCKED` result, return the affected gate owner only:
+   evidence, source, identity, or ownership goes to `pet_researcher`; asset, configuration, test,
+   or runtime defects go to `pet_builder`; approval, installation, publication, global configuration,
+   or external action goes to the parent/user. A `PASS` result permits only the next approved stage.
 9. Install only when the current request explicitly includes it, after backup, SHA256 equality,
    tests, installed `--self-test`, and process-state verification.
 

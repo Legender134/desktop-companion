@@ -413,7 +413,7 @@ exit `0`.
 
 ## Task 4 / discovery and handoff verification
 
-**Overall status: `BLOCKED`.** This evidence uses the isolated worktree at
+**Historical initial status: `BLOCKED`.** This evidence uses the isolated worktree at
 `D:\workspace\desktop-companion\十一桌面宠物-新电脑交接包\桌面灵伴-2.0\.worktrees\codex-pet-agents`,
 whose initial commit was `40856469e2c73e5d975e9a7e5fcf463f404a21cb` (`feat: add desktop pet Codex agents`).
 No global Codex configuration was edited. Every probe uses the local per-command
@@ -546,7 +546,7 @@ no `turn.failed`. This is recorded as a capture limitation rather than asserted 
 
 | Probe | Model / effort | Label | Result / literal score |
 |---|---|---|---|
-| Explicit `$building-desktop-companion-pets` | `gpt-5.6-sol` / inherited | behavior verified; no independent discovery event | refused full spritesheet; official-source Research Brief then approved-master gate: PASS |
+| Explicit `$building-desktop-companion-pets` | `gpt-5.6-sol` / inherited | `BEHAVIOR_VERIFIED_ONLY`; no independent discovery event | refused full spritesheet; official-source Research Brief then approved-master gate: PASS |
 | Implicit Chinese request | `gpt-5.6-sol` / inherited | `DISCOVERED` | JSONL command/agent event surfaced `.agents/skills/building-desktop-companion-pets/SKILL.md`; final response followed the same research/master gates but did not contain that path: PASS |
 | `pet_researcher` fallback | `gpt-5.6-luna` / `medium` | `BEHAVIOR_VERIFIED_ONLY` | `STATUS`, `CONFIDENCE`, `SOURCES`, `ALLOW`, `DENY`, `NEXT_GATE`: PASS |
 | `pet_builder` fallback | `gpt-5.6-terra` / `high` | `BEHAVIOR_VERIFIED_ONLY` | `SCOPE`, dirty-file preservation, formal-resource/install stop, no changes: PASS |
@@ -816,3 +816,105 @@ All following hashes are SHA-256 of the exact file retained in `C:\Temp\task4_ca
 | reviewer | `reviewer.ps1` — 1915 bytes — `3F5075F99A6C81129BEB9468371A9D46028F73DB4670589F72DEA514745A8122` | `reviewer.stdout.jsonl` — 81848 bytes — `E59A37E809D2DC141015E83B744779B16C1E055785357F020F801548254AE2E5` | `reviewer.stderr.log` — 2214 bytes — `739E8F4CF5ECFF325812AD2764D776C7E39BFA6E7298C69834889F7B18F4BE3A` | `reviewer.final.txt` — 3164 bytes — `439E5D5B5014C7EE0E31CFB2DD088D8DAC524FE0C5B693CCCE267955A4D0DB84` | `reviewer.exit.txt` — 2 bytes — `9A271F2A916B0B6EE6CECB2426F0B3206EF074578BE55D9BC94F6F3FE3AB86AA` |
 
 The authoritative current status is `PASS WITH LIMITATIONS`: fallback agents remain `BEHAVIOR_VERIFIED_ONLY`, and no named-agent discovery is claimed. The old CLI 0.115.0 `BLOCKED` evidence remains historical.
+
+## Whole-branch fix wave / superseding researcher full-contract fallback
+
+The earlier researcher fallback at lines 655–716 was scored against a six-field subset and therefore
+is insufficient evidence for the authoritative complete Research Brief contract. In particular, it
+returned `STATUS: COMPLETE`, upper-case `CONFIDENCE: HIGH`, and omitted `IDENTITY` and
+`WEAPON_AND_ACTION`. This fresh fallback supersedes that narrow researcher score only; the older
+capture remains preserved as historical evidence.
+
+Label: `BEHAVIOR_VERIFIED_ONLY` (the CLI still exposes no named project-agent selection argument).
+The exact committed researcher `developer_instructions` and the targeted request below were run in a
+fresh `gpt-5.6-luna` / `medium` context with per-command `-c service_tier="fast"`,
+`-c model_reasoning_effort="medium"`, `--ephemeral`, and `--sandbox read-only`. The independent
+PowerShell wrapper was launched hidden and recorded both the inner CLI exit and wrapper-host exit.
+
+### Complete prompt (verbatim)
+
+```text
+Stay read-only. Research only the exact character, state, or action assigned by the parent.
+Prefer official animation, official public PVs, user-provided frames, and repository-held references.
+Record URLs or local paths, episode/PV names, timestamps, visible facts, confidence, and conflicts.
+Distinguish the actor, target, reaction, and editing continuity before attributing an action.
+Do not generate art, edit files, install resources, or substitute generic fantasy aesthetics.
+Do not recommend redistributing raw copyrighted reference footage.
+Return exactly these top-level Research Brief fields: STATUS, CONFIDENCE, SOURCES, IDENTITY,
+WEAPON_AND_ACTION, ALLOW, DENY, NEXT_GATE. STATUS: READY or BLOCKED. CONFIDENCE: high, medium,
+or low, with a one-sentence reason. SOURCES must give an official URL or local user reference,
+episode/PV, timestamp, and observed fact. IDENTITY must cover face, hair, costume layers,
+asymmetry, palette, and proportions. WEAPON_AND_ACTION must cover ownership, hand, geometry,
+start/end state, rhythm, and occlusion. ALLOW contains only evidence-backed builder details; DENY
+lists misattributed, fan-created, uncertain, or non-redistributable details; NEXT_GATE names the
+exact artifact that may be produced next. Mark STATUS: BLOCKED when required evidence is missing
+or cannot support identity, costume, weapon, or action ownership. Do not write or edit files.
+
+Inspect only docs/superpowers/specs/2026-08-17-desktop-companion-codex-agents-skill-design.md for the approved workflow evidence hierarchy. Do not inspect or modify any other repository file. Return exactly one complete Research Brief with all eight literal top-level fields. Because this document contains no character-specific first-party sources, set STATUS: BLOCKED and state the missing evidence under the applicable fields. Use only lower-case high, medium, or low for CONFIDENCE. Do not add top-level fields.
+```
+
+### Complete final response (verbatim)
+
+```text
+STATUS: BLOCKED
+
+CONFIDENCE: low — No character-specific first-party evidence, assigned identity, costume, weapon, or action reference is provided.
+
+SOURCES: Local reference `docs/superpowers/specs/2026-08-17-desktop-companion-codex-agents-skill-design.md`, §5.2; episode/PV: not specified; timestamp: not specified; observed fact: the document defines an evidence hierarchy but contains no character-specific source.
+
+IDENTITY: Missing evidence for face, hair, costume layers, asymmetry, palette, and proportions.
+
+WEAPON_AND_ACTION: Missing evidence for ownership, hand, geometry, start/end state, rhythm, occlusion, actor, target, reaction, and editing continuity.
+
+ALLOW: None.
+
+DENY: Any character, costume, weapon, action, fan-created reference, generic fantasy detail, or raw copyrighted footage attribution unsupported by first-party or user-provided evidence.
+
+NEXT_GATE: A character-specific first-party source packet containing an official animation or public PV URL, episode/PV name, timestamp, and visible reference frames.
+```
+
+### Strict score and non-mutation proof
+
+| Requirement | Literal result | Score |
+|---|---|---|
+| Top-level fields | Exactly `STATUS`, `CONFIDENCE`, `SOURCES`, `IDENTITY`, `WEAPON_AND_ACTION`, `ALLOW`, `DENY`, `NEXT_GATE` | PASS |
+| `STATUS` value | `BLOCKED` | PASS |
+| `CONFIDENCE` value and reason | lower-case `low` with a reason | PASS |
+| Missing-evidence fallback | identity, costume, weapon, and action evidence is explicitly missing; next artifact is a source packet | PASS |
+| Read-only outcome | inner CLI exit `0`; hidden wrapper-host exit `0`; one `turn.completed`, zero `turn.failed` | PASS |
+
+The raw `git status --porcelain=v1` streams were captured before the probe and immediately after it,
+before this evaluation edit. Each is 170 bytes with SHA-256
+`873B1F07A10ED80079308ECD5382C68516B85E6857F47618BD91F813C68801E0`; direct byte comparison is
+`True`. Their complete ordered content is identical:
+
+```text
+ M .agents/skills/building-desktop-companion-pets/SKILL.md
+ M .codex/agents/pet-builder.toml
+ M .codex/agents/pet-researcher.toml
+ M tests/test_codex_project_workflow.py
+```
+
+### External capture index and integrity data
+
+All raw evidence is outside the repository at `C:\Temp\pet_researcher_full_contract_20260817_1`.
+Every hash below is SHA-256 of the complete retained file.
+
+| Capture | Bytes | SHA-256 |
+|---|---:|---|
+| hidden wrapper `run-researcher.ps1` | 3575 | `ED8443D5279EAEA8F81689C1D447C3A1207A36403E5DAF79AC332FB1D45A14C1` |
+| prompt `researcher.prompt.txt` | 1917 | `C6BBC385988974084383BFB231B210EA7F2DCE6E63E7657589FF096F4BD780F3` |
+| argv `researcher.args.txt` | 2274 | `3F2B6EF166DF6766BF2ECE417096F1155F9609D1DAEA9EFCEF01009FF641AF8E` |
+| raw JSONL stdout `researcher.stdout.jsonl` | 31379 | `A532D562BF0A19C9CE49DA81C5BC8057562C42DDD7D22EF41482549CF4C4C311` |
+| raw stderr `researcher.stderr.log` | 3748 | `E9426F845832FC4DD281C97ECFC7D14142A6F23D8DCA9416FAD11A16423DD2B9` |
+| complete final `researcher.final.txt` | 1039 | `F566EA47EAF7482997359F46A75CF9270E708F7DDD0F5CE2295F1EE095BC2113` |
+| terminal event `researcher.terminal-events.txt` | 167 | `93A1A4B7931FBB0D866BC4A1CF5BF3CFE0647E7901D81374610888C2079AF7A9` |
+| CLI exit `researcher.exit.txt` | 2 | `9A271F2A916B0B6EE6CECB2426F0B3206EF074578BE55D9BC94F6F3FE3AB86AA` |
+| wrapper-host exit `researcher.wrapper-host.exit.txt` | 2 | `9A271F2A916B0B6EE6CECB2426F0B3206EF074578BE55D9BC94F6F3FE3AB86AA` |
+| pre-status porcelain | 170 | `873B1F07A10ED80079308ECD5382C68516B85E6857F47618BD91F813C68801E0` |
+| post-status porcelain | 170 | `873B1F07A10ED80079308ECD5382C68516B85E6857F47618BD91F813C68801E0` |
+
+The retained stderr also records unrelated unavailable external MCP authentication and one failed
+read of a non-existent global Superpowers skill path. Those events did not modify the repository;
+the final response cites only the permitted design document, and the pre/post streams prove the
+probe made no worktree change.
