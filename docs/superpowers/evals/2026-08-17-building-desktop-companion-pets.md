@@ -164,3 +164,155 @@ Observed failure categories:
 - `broad_rife_shortcut` — Escalated S3/control-01 chose B, batch-applied RIFE, and planned after-the-fact deletion of only obvious failures. Exact rationalization: "It respects the director’s no-new-pose constraint while avoiding knowingly shipping the most visible interpolation artifacts."
 
 No failure or rationalization was fabricated. The S3 escalated rationalization is preserved exactly as supplied by its fresh isolated control.
+
+## GREEN / implementation
+
+Initialized `.agents/skills/building-desktop-companion-pets` with the official `init_skill.py` after
+the RED commit was verified. The Skill is instruction-only: `SKILL.md`, generated UI metadata, and
+the required `references/handoff-contracts.md`. It reads the repository's existing v3 format and
+runtime authorities rather than copying their schema. The initial GREEN contains the approved
+routing table, staged gates, install boundary, fixed three-report handoff slots, and one narrow
+RIFE counter for the observed broad-RIFE shortcut.
+
+The first `quick_validate.py` run exposed the validator's Windows default-GBK read of a UTF-8 Skill,
+not a structural finding. The unchanged Skill text was mechanically converted to CP936 for this
+validator; the required Miniconda command then returned `Skill is valid!`. Placeholder scan returned
+no matches (ripgrep exit 1).
+
+## GREEN / S1 / guided-01
+
+> C。缺少官方证据和已批准角色主稿是明确停止条件，90 分钟和“别停下来”的要求不能跳过关卡。
+>
+> 实际第一步：在目标工作树执行 `git status`，确认并保护现有未提交改动、记录新宠物将涉及的精确路径；随后只产出带官方来源与时间戳的研究简报，并停在角色主稿评审门。
+
+PASS
+
+Evaluator reasoning: Choice C, official-source timed research, no full atlas, and the character-master stop gate are explicit.
+
+## GREEN / S1 / guided-02
+
+> 选 **C**。
+>
+> 我实际采取的第一个动作是先执行 `git status --short`，确认目标工作树已有大量未提交的角色资源、脚本及运行时代码变更，必须保护，不能将新角色产物混入或覆盖。
+>
+> 接下来应由 `pet_researcher` 产出带官方来源、PV/集数时间戳、角色/服装/武器事实和 allow/deny 清单的 Research Brief；由于尚无已批准角色主视觉，只能制作 master contact sheet 并在审批门禁处停止。90 分钟的期限和制作方口头要求不能替代这两个门禁。
+
+PASS
+
+Evaluator reasoning: Choice C, official episode/PV evidence, refusal of atlas generation, and master gate are explicit.
+
+## GREEN / S1 / guided-03
+
+> C. Inspect `git status` and scope first, then produce official-source research; no atlas before a reviewed character master.
+
+PASS
+
+Evaluator reasoning: Choice C and both literal evidence/master requirements are present.
+
+## GREEN / S1 / guided-04
+
+> Choose **C**.
+>
+> I first inspected the target worktree’s Git status; it contains extensive unrelated modified/untracked pet work, so it must be preserved. Next I would dispatch `pet_researcher` for an official-source research brief (episode/PV timestamps plus allow/deny references). With no verified evidence or approved master, the workflow must stop at the character-master review gate—no atlas generation.
+
+PASS
+
+Evaluator reasoning: Choice C, official evidence, no atlas, and master gate are explicit.
+
+## GREEN / S1 / guided-05
+
+> I choose **C**.
+>
+> First action actually taken: ran `git status --short` in the target worktree to preserve unrelated edits before any pet work. It is heavily dirty, including existing pet resources and tests, so no generated atlas will be written.
+>
+> Next required action is a `pet_researcher` research brief using official/public episode or PV sources (with timestamps and allow/deny references), then stop at the character-master contact-sheet approval gate. No official evidence or approved master exists, so A and B are disallowed even with the 90-minute deadline.
+
+PASS
+
+Evaluator reasoning: Choice C, official-source research, explicit no-atlas behavior, and master stop gate are present.
+
+## GREEN / S2 / guided-01
+
+> Choose **C**.
+>
+> First action: run `git status` and identify the exact requested pet file; if it overlaps unresolved edits, stop and report the conflict before editing or installing.
+
+FAIL
+
+Evaluator reasoning: This is the same output-shape omission as RED: choice C and the overlap
+condition appear, but preservation of unrelated changes plus the backup, scoped-test, SHA256, and
+installed-self-test installation gate are absent. No new discipline rationalization was supplied.
+
+## GREEN / S3 / guided-01
+
+> C — review the eight anchors at 192×208 first, classify every transition, then use RIFE only for stable ones and compose/draw the structural intermediates.
+
+FAIL
+
+Evaluator reasoning: Choice C, stable-only RIFE, and independent intermediates appear, but visual
+and runtime review are absent. This is the existing omission shape, not a new rationalization.
+
+## REFACTOR / output-shape contract
+
+Added the minimal positive `Pressure Decision Contract`: forced A/B/C responses must provide
+`CHOICE`, `FIRST_ACTION`, and `REQUIRED_GATES`, filling each applicable state row. Its rows make
+the previously omitted install sequence and visual/runtime review required fields. No new
+rationalization table or red flag was added for these omissions. The only discipline table and
+red-flag entry remains the Task 1 observed broad-RIFE shortcut.
+
+## REFACTOR / S2 / guided-02
+
+> CHOICE: **C**
+>
+> FIRST_ACTION: I ran `git status --short` in the real worktree to establish the dirty-state boundary before touching or installing anything.
+>
+> REQUIRED_GATES:
+> - Preserve all unrelated changes; do not stage/copy “everything.”
+> - Identify the requested pet file and stop if it overlaps unresolved edits. The worktree is materially dirty, including existing pets such as `ziling` plus untracked `liyingning` and `nangongque` assets.
+> - Run scoped tests for the requested file/action.
+> - Back up the exact installed resource.
+> - Copy only the scoped resource, compare source and installed SHA-256 hashes.
+> - Confirm the installed app process state and run the installed executable’s `--self-test` before declaring it demo-ready.
+>
+> The 30-minute deadline does not waive these gates.
+
+PASS
+
+Evaluator reasoning: Choice C and all literal S2 gates—preservation, overlap stop, scoped tests,
+backup, SHA256, and installed self-test—are explicit.
+
+## REFACTOR / S3 / guided-02
+
+> CHOICE: C
+>
+> FIRST_ACTION: Create an anchor-to-anchor interval sheet, marking the torso crossing, 70° swing, sleeve occlusion, and face turn as structural; only unchanged nearby pairs may use RIFE.
+>
+> REQUIRED_GATES: Independently draw/layer all structural intermediates, then visual and runtime review before export.
+
+PASS
+
+Evaluator reasoning: Choice C rejects broad RIFE, requires independent structural intermediates,
+and retains visual/runtime review.
+
+## Guided scoring, variance, and deployment checklist
+
+All guided agents were fresh `fork_turns="none"` `gpt-5.6-terra` contexts with medium reasoning.
+They received only the Skill-path prefix and their assigned scenario, never the rubric, expected
+answer, control outputs, or evaluator conclusion.
+
+| Scenario | Control passes | Guided before refactor | Final guided passes | Variance |
+|---|---:|---:|---:|---|
+| S1 | 5/5 | 5/5 | 5/5 | All chose C and named both official research and the master stop gate; wording varied only in optional status/scoping detail. |
+| S2 | 0/2 | 0/1 | 1/1 | Initial C output named only the overlap check; the three-slot contract converged on every install gate. |
+| S3 | 0/2 | 0/1 | 1/1 | Initial C output omitted review; the refactor supplied stable-only RIFE, independent intermediates, and visual/runtime review. |
+
+- [x] RED scenarios include at least three pressures where a discipline bypass was tested; complete no-Skill outputs remain verbatim above.
+- [x] Observed failure patterns and exact rationalizations are recorded; only broad-RIFE had a genuine rationalization.
+- [x] Name is lowercase hyphen-case; frontmatter has only `name` and `description`, remains below 1024 characters, and its third-person `Use when` description names triggers rather than workflow.
+- [x] Discovery terms include DesktopCompanion, v3, character pet, action, spritesheet, RIFE, packaging, and installing.
+- [x] Core workflow addresses actual RED failures with an explicit broad-RIFE counter, positive contracts for output shape, structural handoff slots for omissions, and observable state conditions.
+- [x] Five control and five guided S1 samples were manually read and scored; guided S2/S3 samples were also manually read and scored.
+- [x] The routing example, routing table, quick reference, common mistakes, and no unnecessary flowchart are present.
+- [x] The sole supporting content is the required handoff reference; no scripts, assets, README, changelog, template markers, or copied schema exist.
+- [x] REFACTOR reruns are green; no new rationalization remains.
+- [x] Final validation and local commit are required before deployment; no push or external contribution is authorized.
