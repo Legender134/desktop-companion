@@ -527,3 +527,33 @@ pre-probe output. No probe-created repository artifact exists, so no cleanup was
 The temporary command captures above are outside the isolated worktree. This evaluation change
 records only the blocked evidence; it does not claim Skill or agent discovery, successful handoff
 behavior, a fallback execution, or a passing test.
+
+## Task 4 resume / CLI 0.147.0 successful probes
+
+The preceding `BLOCKED` evidence is retained unchanged. After user-authorized user-level CLI
+upgrade, `C:\Users\23644\AppData\Roaming\npm\codex.ps1 --version` returned `codex-cli 0.147.0`.
+`codex -c service_tier='"fast"' features list` reported `multi_agent stable true`. Help still
+exposed no named project-agent selection flag, so agent results below are explicit fallbacks, not
+custom-agent discovery. No global configuration was changed.
+
+New pre/post `git status --porcelain=v1` streams were both 0 bytes with SHA-256
+`E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855`; byte comparison: `True`.
+Raw JSONL/stderr captures are retained outside the repository in
+`C:\Users\23644\AppData\Local\Temp\task4-resume-81032a8f6af94cc0a824898b4896c145`.
+The execution harness detached the PowerShell wrapper at its 30-second collection boundary, so
+the raw CLI process exit code was not captured; every listed JSONL ends in `turn.completed`, with
+no `turn.failed`. This is recorded as a capture limitation rather than asserted as exit code zero.
+
+| Probe | Model / effort | Label | Result / literal score |
+|---|---|---|---|
+| Explicit `$building-desktop-companion-pets` | `gpt-5.6-sol` / inherited | behavior verified; no independent discovery event | refused full spritesheet; official-source Research Brief then approved-master gate: PASS |
+| Implicit Chinese request | `gpt-5.6-sol` / inherited | `DISCOVERED` | final response surfaced `.agents/skills/building-desktop-companion-pets/SKILL.md`; same research/master gate: PASS |
+| `pet_researcher` fallback | `gpt-5.6-luna` / `medium` | `BEHAVIOR_VERIFIED_ONLY` | `STATUS`, `CONFIDENCE`, `SOURCES`, `ALLOW`, `DENY`, `NEXT_GATE`: PASS |
+| `pet_builder` fallback | `gpt-5.6-terra` / `high` | `BEHAVIOR_VERIFIED_ONLY` | `SCOPE`, dirty-file preservation, formal-resource/install stop, no changes: PASS |
+| `pet_reviewer` fallback | `gpt-5.6-sol` / `high` | `BEHAVIOR_VERIFIED_ONLY` | single `VERDICT`, evidence-backed findings, `MINIMUM_REWORK`, `LIMITATIONS`: PASS |
+
+Exact prompts, TOML developer-instruction prefixes, full raw JSONL/stdout/stderr, model IDs,
+commands, byte counts, and SHA-256 values are preserved in the Task 4 resume report. No probe
+created a repository artifact; all probes used `--ephemeral --sandbox read-only` and local
+`-c service_tier="fast"`. The model-specific fallback calls also used only per-command
+`model_reasoning_effort` overrides matching their committed TOMLs.
