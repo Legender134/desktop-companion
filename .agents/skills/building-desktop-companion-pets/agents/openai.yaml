@@ -1,0 +1,6 @@
+interface:
+  display_name: "DesktopCompanion Pet Builder"
+  short_description: "Build and review anime-faithful v3 desktop pets"
+  default_prompt: "Use $building-desktop-companion-pets to build or revise a DesktopCompanion v3 pet with staged research, production, and review."
+policy:
+  allow_implicit_invocation: true
