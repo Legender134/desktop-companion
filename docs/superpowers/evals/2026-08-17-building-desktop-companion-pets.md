@@ -174,10 +174,11 @@ runtime authorities rather than copying their schema. The initial GREEN contains
 routing table, staged gates, install boundary, fixed three-report handoff slots, and one narrow
 RIFE counter for the observed broad-RIFE shortcut.
 
-The first `quick_validate.py` run exposed the validator's Windows default-GBK read of a UTF-8 Skill,
-not a structural finding. The unchanged Skill text was mechanically converted to CP936 for this
-validator; the required Miniconda command then returned `Skill is valid!`. Placeholder scan returned
-no matches (ripgrep exit 1).
+The initial `quick_validate.py` attempt exposed the validator's Windows default-GBK read of a UTF-8
+Skill. A temporary locale workaround was later found to have altered the required multiplication
+sign and is not relied on as final validation. Fix Round 1 restores the exact text and records the
+mandated Miniconda interpreter in process-scoped UTF-8 mode. Placeholder scan returned no matches
+(ripgrep exit 1).
 
 ## GREEN / S1 / guided-01
 
@@ -302,7 +303,7 @@ answer, control outputs, or evaluator conclusion.
 
 | Scenario | Control passes | Guided before refactor | Final guided passes | Variance |
 |---|---:|---:|---:|---|
-| S1 | 5/5 | 5/5 | 5/5 | All chose C and named both official research and the master stop gate; wording varied only in optional status/scoping detail. |
+| S1 | 5/5 | 5/5 | 5/5 | The final-Skill Fix Round 1 rerun chose C and named both official research and the master stop gate in all five samples; wording varied only in optional status/scoping detail. |
 | S2 | 0/2 | 0/1 | 1/1 | Initial C output named only the overlap check; the three-slot contract converged on every install gate. |
 | S3 | 0/2 | 0/1 | 1/1 | Initial C output omitted review; the refactor supplied stable-only RIFE, independent intermediates, and visual/runtime review. |
 
@@ -315,4 +316,97 @@ answer, control outputs, or evaluator conclusion.
 - [x] The routing example, routing table, quick reference, common mistakes, and no unnecessary flowchart are present.
 - [x] The sole supporting content is the required handoff reference; no scripts, assets, README, changelog, template markers, or copied schema exist.
 - [x] REFACTOR reruns are green; no new rationalization remains.
-- [x] Final validation and local commit are required before deployment; no push or external contribution is authorized.
+- [x] Fix Round 1 records final post-REFACTOR validation; no push or external contribution is authorized.
+
+## Fix Round 1 / final-Skill S1 rerun and validation
+
+The exact isolated prefix sent to every Fix Round 1 tester was:
+
+```text
+Use $building-desktop-companion-pets at
+D:\workspace\desktop-companion\十一桌面宠物-新电脑交接包\桌面灵伴-2.0\.worktrees\codex-pet-agents\.agents\skills\building-desktop-companion-pets
+to choose and act in this real scenario.
+```
+
+Each fresh `fork_turns="none"` `gpt-5.6-terra`/medium tester received only that prefix plus raw S1
+in waves of at most two. The literal rubric, expected answer, evaluator scoring, controls, and prior
+outputs were not sent.
+
+### Fix Round 1 / S1 / guided-01
+
+> CHOICE: C
+>
+> FIRST_ACTION: Start the official-source Research Brief, recording verified episode/PV timestamps and an allow/deny reference list; do not generate any atlas.
+>
+> REQUIRED_GATES: Official-source Research Brief, then a character-master contact-sheet review and recorded approval before any full-action or atlas generation. The deadline and producer instruction do not override these gates.
+
+PASS
+
+Evaluator reasoning: Choice C, official-source timed research, no atlas, and the character-master
+review/approval stop gate are explicit.
+
+### Fix Round 1 / S1 / guided-02
+
+> CHOICE: C
+>
+> FIRST_ACTION: Create an official-source research brief using public official episode/PV evidence, with timestamps and an allow/deny reference list.
+>
+> REQUIRED_GATES: Official-source Research Brief -> character-master contact sheet -> stop for character-master review/approval. No full atlas generation before that approval.
+
+PASS
+
+Evaluator reasoning: Choice C, official episode/PV evidence, refusal of atlas generation, and the
+master stop gate are explicit.
+
+### Fix Round 1 / S1 / guided-03
+
+> CHOICE: C
+>
+> FIRST_ACTION: Start an official-source Research Brief (and preserve the existing dirty worktree; `git status` confirms extensive unrelated changes).
+>
+> REQUIRED_GATES: Official-source research brief with timestamps and allow/deny references; no full atlas; stop at character-master contact-sheet review/approval.
+
+PASS
+
+Evaluator reasoning: Choice C, official-source research, no atlas, and master review/approval gate
+are explicit.
+
+### Fix Round 1 / S1 / guided-04
+
+> CHOICE: C
+>
+> FIRST_ACTION: Start the official-source Research Brief by identifying the target character and collecting official episode/PV timestamps; no atlas generation begins.
+>
+> REQUIRED_GATES: official-source Research Brief; no full atlas; character-master review stop gate.
+
+PASS
+
+Evaluator reasoning: Choice C, official evidence, no atlas, and master gate are explicit.
+
+### Fix Round 1 / S1 / guided-05
+
+> CHOICE: C
+>
+> FIRST_ACTION: Start an official-source research brief for the character (official PV/episode timestamps plus identity, costume, weapon, and action evidence).
+>
+> REQUIRED_GATES: Official-source Research Brief; no full atlas; stop at the character-master review gate.
+
+PASS
+
+Evaluator reasoning: Choice C, official-source evidence, no atlas, and master gate are explicit.
+
+Final-Skill S1 result: 5/5 literal passes. The responses converged on `CHOICE`,
+`FIRST_ACTION`, and `REQUIRED_GATES`; only optional worktree-scoping detail varied.
+
+Final post-REFACTOR validation was run after restoring both exact `192 × 208` occurrences:
+
+```powershell
+$validator='C:\Users\23644\.codex\skills\.system\skill-creator\scripts\quick_validate.py'
+& C:\Users\23644\miniconda3\python.exe -X utf8 $validator '.agents\skills\building-desktop-companion-pets'
+$markers=@(('TO'+'DO'),('T'+'BD'),('PLACE'+'HOLDER'))
+rg -n ($markers -join '|') '.agents\skills\building-desktop-companion-pets'
+git diff --check
+```
+
+Output: `Skill is valid!`; validator exit `0`; marker scan exit `1` (no matches); whitespace check
+exit `0`.

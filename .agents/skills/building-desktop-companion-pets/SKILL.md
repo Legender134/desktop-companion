@@ -46,7 +46,7 @@ first action.
    contact sheet; do not generate full actions or formal resources.
 4. Define the action contract: IDs, roles, direction, timing, start/end state, root/footline, weapon
    grip, occlusion, autoplay/menu/state semantics, and acceptance checks.
-5. Dispatch `pet_builder` for key poses first. Generate at actual `192 x 208` scale and review identity,
+5. Dispatch `pet_builder` for key poses first. Generate at actual `192 × 208` scale and review identity,
    anatomy, asymmetry, weapon relationships, transparency, and light/dark readability.
 6. Use RIFE only between nearby structurally stable poses. Use independent intermediate poses or
    layered composition for large limb, depth, face, weapon, sleeve, or occlusion changes.
@@ -82,7 +82,7 @@ produce independent intermediates or layered composition before review.
 | Artifact | Minimum evidence |
 |---|---|
 | Research | sources, timestamps, identity/costume/weapon/action facts, allow/deny list |
-| Master | large comparison plus actual `192 x 208` light/dark/checker review |
+| Master | large comparison plus actual `192 × 208` light/dark/checker review |
 | Action | key poses, timing/role contract, root/footline/grip/occlusion checks |
 | Pack | `pet.json`, transparent WebP, contact sheet, dynamic preview, runtime tests |
 | Install | backup path, source/installed SHA256, installed `--self-test` |
