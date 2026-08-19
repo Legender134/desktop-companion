@@ -8,7 +8,7 @@ import shutil
 import sys
 
 import pytest
-from PySide6.QtCore import QObject, QPoint, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QImage
 
 import shiyi_desktop_pet.app as app_module
@@ -27,8 +27,27 @@ from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.geometry import Point, Rect, Size
 from shiyi_desktop_pet.logging_setup import configure_logging, install_exception_hook
 from shiyi_desktop_pet.menu_controller import MenuCommand
-from shiyi_desktop_pet.models import ActionId, AnimationSpec
-from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.models import (
+    ActionId,
+    ActionRole,
+    AnimationSpec,
+    PetActionDefinition,
+    PetActionLayerDefinition,
+    PetAtlasDefinition,
+    PetAutoplayDefinition,
+    PetCooldownGroupDefinition,
+    PetFormDefinition,
+    PetSequenceDefinition,
+    PetSequenceStep,
+    PetStateActionChoice,
+    PetTransformationDefinition,
+    RenderedFrame,
+)
+from shiyi_desktop_pet.pet_registry import (
+    PetDefinition,
+    PetRegistry,
+    PetRegistrySnapshot,
+)
 from shiyi_desktop_pet.pet_window import PetWindow
 from shiyi_desktop_pet.resource_locator import resource_root
 from shiyi_desktop_pet.settings import AppSettings
@@ -155,6 +174,36 @@ class _SignalBox(QObject):
 
 def _catalog():
     return AnimationCatalog.load_default()
+
+
+def _wide_effect_frames(frames):
+    rendered = []
+    for index, frame in enumerate(frames):
+        body_width = frame.body_rect.width()
+        body_image = QImage(frame.body_image.size(), QImage.Format.Format_RGBA8888)
+        body_image.fill(QColor(60, 120, 200, 255))
+        image = QImage(
+            body_width * 3,
+            frame.image.height(),
+            QImage.Format.Format_RGBA8888,
+        )
+        image.fill(QColor(180, 80, 220, 255))
+        body_rect = QRect(
+            body_width,
+            frame.body_rect.y(),
+            frame.body_rect.width(),
+            frame.body_rect.height(),
+        )
+        rendered.append(
+            RenderedFrame(
+                image=image,
+                body_image=body_image,
+                body_rect=body_rect,
+                anchor=frame.anchor + QPoint(body_width, 0),
+                identity=("wide-effect", index, frame.identity),
+            )
+        )
+    return tuple(rendered)
 
 
 def _dynamic_catalog():
@@ -377,6 +426,210 @@ def _controller(
     return controller, store, startup, hooks, trays
 
 
+class _StaticPetRegistry:
+    def __init__(self, *pets):
+        self._snapshot = PetRegistrySnapshot(tuple(pets), ())
+        self.user_root = None
+
+    def refresh(self):
+        return self._snapshot
+
+
+def _v4_definition(tmp_path: Path) -> PetDefinition:
+    atlas_path = tmp_path / "runtime.webp"
+    atlas = QImage(64 * 8, 12 * 8, QImage.Format.Format_RGBA8888)
+    atlas.fill(QColor(80, 120, 200, 255))
+    for y in range(8):
+        for x in range(8, 16):
+            atlas.setPixelColor(x, y, QColor(220, 60, 80, 255))
+    atlas.setPixelColor(atlas.width() - 1, atlas.height() - 1, QColor(0, 0, 0, 0))
+    assert atlas.save(str(atlas_path), "WEBP")
+    atlas_definition = PetAtlasDefinition("runtime", atlas_path, 8, 8)
+
+    def action(
+        key,
+        row,
+        frame_count=1,
+        *,
+        loops=1,
+        role=ActionRole.INTERACTION,
+        direction=0,
+        optional_effect=False,
+        inline_effect=False,
+    ):
+        layers = [
+            PetActionLayerDefinition(
+                "runtime", row, 0, 4, 8, hit_test=True
+            )
+        ]
+        if optional_effect:
+            layers.append(
+                PetActionLayerDefinition(
+                    "runtime",
+                    row,
+                    1,
+                    4,
+                    8,
+                    offset_x=12,
+                    optional_in_simplified=True,
+                )
+            )
+        if inline_effect:
+            layers.append(
+                PetActionLayerDefinition(
+                    "runtime",
+                    row,
+                    1,
+                    4,
+                    8,
+                    opacity_percent=50,
+                )
+            )
+        return PetActionDefinition(
+            key,
+            key,
+            key,
+            0,
+            spec=AnimationSpec(row, frame_count, 100, loops),
+            role=role,
+            direction=direction,
+            layers=tuple(layers),
+        )
+
+    actions = (
+        action(
+            "humanIdle",
+            0,
+            loops=None,
+            role=ActionRole.IDLE,
+            inline_effect=True,
+        ),
+        action("humanRight", 1, loops=None, role=ActionRole.MOVE, direction=1),
+        action("humanLeft", 2, loops=None, role=ActionRole.MOVE, direction=-1),
+        action("humanGaze", 3, 64, loops=None, role=ActionRole.GAZE),
+        action("foxIdle", 4, loops=None, role=ActionRole.IDLE),
+        action("foxRight", 5, loops=None, role=ActionRole.MOVE, direction=1),
+        action("foxLeft", 6, loops=None, role=ActionRole.MOVE, direction=-1),
+        action("changeEnter", 7, 2),
+        action("foxResident", 8),
+        action("changeExit", 9, 2),
+        action("spell", 10, optional_effect=True),
+        action("qualitySpell", 10, 2, optional_effect=True),
+        action("finalPose", 11),
+    )
+    forms = (
+        PetFormDefinition(
+            "human",
+            "Human",
+            "humanIdle",
+            "humanRight",
+            "humanLeft",
+            "humanGaze",
+            "humanIdle",
+            ("spell",),
+        ),
+        PetFormDefinition(
+            "whiteFox",
+            "White fox",
+            "foxIdle",
+            "foxRight",
+            "foxLeft",
+            None,
+            "foxIdle",
+            ("foxResident",),
+        ),
+        PetFormDefinition(
+            "fullHuman",
+            "Full human",
+            "humanIdle",
+            "humanRight",
+            "humanLeft",
+            "humanGaze",
+            "humanIdle",
+            ("spell",),
+        ),
+    )
+    autoplay = PetAutoplayDefinition("rare", 1, 500, 500, ("magic",))
+    transformation = PetTransformationDefinition(
+        "whiteFoxChange",
+        "White fox",
+        "human",
+        "whiteFox",
+        "changeEnter",
+        (PetStateActionChoice("foxResident", 1),),
+        "changeExit",
+        300,
+        300,
+        True,
+        autoplay,
+    )
+    full_human_transformation = PetTransformationDefinition(
+        "fullHumanChange",
+        "Full human",
+        "human",
+        "fullHuman",
+        "changeEnter",
+        (PetStateActionChoice("foxResident", 1),),
+        "changeExit",
+        300,
+        300,
+        True,
+        autoplay,
+    )
+    sequence = PetSequenceDefinition(
+        "ritual",
+        "Ritual",
+        True,
+        (
+            PetSequenceStep("spell", 2, 50, "whiteFox", True),
+            PetSequenceStep("finalPose", 1, 30, "human", True),
+        ),
+        autoplay,
+    )
+    leave_as_fox = PetSequenceDefinition(
+        "leaveAsFox",
+        "Leave as fox",
+        False,
+        (PetSequenceStep("finalPose", 1, 0, "whiteFox", True),),
+    )
+    return PetDefinition(
+        "runtime-v4",
+        "Runtime v4",
+        "",
+        tmp_path / "pet.json",
+        atlas_path,
+        False,
+        (0, 0),
+        actions,
+        sprite_version=4,
+        atlases=(atlas_definition,),
+        forms=forms,
+        default_form="human",
+        transformations=(transformation, full_human_transformation),
+        cooldown_groups=(PetCooldownGroupDefinition("magic", 1_000),),
+        sequences=(sequence, leave_as_fox),
+        icon_atlas="runtime",
+    )
+
+
+def _v4_controller(qapp, tmp_path, *, settings=None):
+    definition = _v4_definition(tmp_path)
+    legacy = PetRegistry(resource_root() / "pets", None).refresh().by_id("shiyi")
+    assert legacy is not None
+    return _controller(
+        qapp,
+        settings=settings
+        or replace(
+            AppSettings(),
+            pet_id=definition.pet_id,
+            gaze_enabled=False,
+            wander_enabled=False,
+        ),
+        pet_registry=_StaticPetRegistry(definition, legacy),
+        catalog_factory=None,
+    )
+
+
 def test_digit_and_random_action_mapping():
     assert resolve_digit_action(4, Random(0)) is ActionId.WAVE
     assert resolve_digit_action(0, Random(0)) in {
@@ -495,6 +748,168 @@ def test_hover_snapshot_is_immutable_and_alpha_aware():
     assert not replace(snapshot, cursor_x=100).hit_test()
     with pytest.raises(Exception):
         snapshot.visible = False
+
+
+@pytest.mark.parametrize("scale", (1.25, 1.5))
+@pytest.mark.parametrize("edge", ("left", "top"))
+def test_hover_snapshot_rejects_fractional_points_before_scaled_body_edges(
+    scale, edge
+):
+    snapshot = HoverSnapshot(
+        alpha=bytes([255, 255, 255, 255]),
+        width=2,
+        height=2,
+        bytes_per_line=2,
+        scale=scale,
+        window_x=10.0,
+        window_y=20.0,
+        visible=True,
+        cursor_x=10.0,
+        cursor_y=20.0,
+    )
+    outside = (
+        replace(snapshot, cursor_x=snapshot.window_x - 0.25)
+        if edge == "left"
+        else replace(snapshot, cursor_y=snapshot.window_y - 0.25)
+    )
+    inside = (
+        replace(snapshot, cursor_x=snapshot.window_x)
+        if edge == "left"
+        else replace(snapshot, cursor_y=snapshot.window_y)
+    )
+
+    assert not outside.hit_test()
+    assert inside.hit_test()
+    assert replace(
+        snapshot,
+        cursor_x=snapshot.window_x + snapshot.width * scale - 0.01,
+        cursor_y=snapshot.window_y + snapshot.height * scale - 0.01,
+    ).hit_test()
+    assert not replace(
+        snapshot, cursor_x=snapshot.window_x + snapshot.width * scale
+    ).hit_test()
+    assert not replace(
+        snapshot, cursor_y=snapshot.window_y + snapshot.height * scale
+    ).hit_test()
+
+
+def test_rendered_gaze_half_step_matches_legacy_nearest_frame_identity(qapp):
+    controller, _, _, _, _ = _controller(qapp)
+    try:
+        legacy = controller.catalog.nearest_look_frame(33.75)
+
+        rendered = controller._nearest_rendered_look_frame(33.75)
+
+        assert rendered.identity[-3:] == (
+            legacy.row,
+            legacy.column,
+            legacy.variant,
+        )
+        assert rendered.body_image == legacy.image
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.parametrize("scale_percent", (100, 125, 150))
+def test_wide_effect_movement_clamping_gaze_and_hover_use_body_geometry(
+    qapp, monkeypatch, scale_percent
+):
+    controller, _, _, _, _ = _controller(
+        qapp,
+        settings=replace(
+            AppSettings(),
+            scale_percent=scale_percent,
+            wander_enabled=False,
+            gaze_mode="always",
+        ),
+    )
+    try:
+        original_rendered_frames = controller.catalog.rendered_frames
+        wide_run_frames = _wide_effect_frames(
+            original_rendered_frames(ActionId.RUN_RIGHT)
+        )
+        monkeypatch.setattr(
+            controller.catalog,
+            "rendered_frames",
+            lambda action, effects_quality="full": (
+                wide_run_frames
+                if action is ActionId.RUN_RIGHT
+                else original_rendered_frames(action, effects_quality)
+            ),
+        )
+        area = controller._current_screen_area()
+        pet = controller.window.pet_size()
+        edge = QPointF(
+            area.x + area.width - pet.width(),
+            area.y + area.height - pet.height(),
+        )
+        controller.window.move_pet(edge)
+        scale = scale_percent / 100.0
+        current = controller.window.current_frame
+        anchor_before = controller.window.mapToGlobal(
+            QPoint(round(current.anchor.x() * scale), round(current.anchor.y() * scale))
+        )
+
+        controller.trigger_action(ActionId.RUN_RIGHT)
+        controller.timeline.started_ms = 0
+        controller._advance_manual(100)
+
+        controller.window.show()
+        body = controller.window.body_global_rect()
+        current = controller.window.current_frame
+        anchor_after = controller.window.mapToGlobal(
+            QPoint(round(current.anchor.x() * scale), round(current.anchor.y() * scale))
+        )
+        assert anchor_after == anchor_before
+        assert body.left() >= area.x
+        assert body.top() >= area.y
+        assert body.right() <= area.x + area.width
+        assert body.bottom() <= area.y + area.height
+        assert controller.window.width() == round(192 * 3 * scale)
+
+        opaque = next(
+            QPoint(x, y)
+            for y in range(current.body_image.height())
+            for x in range(current.body_image.width())
+            if current.body_image.pixelColor(x, y).alpha() > 0
+        )
+        body_cursor = QPoint(
+            round(body.x() + (opaque.x() + 0.5) * scale),
+            round(body.y() + (opaque.y() + 0.5) * scale),
+        )
+        controller._refresh_hover_snapshot(body_cursor)
+        assert controller.hover_snapshot.hit_test()
+        effect_cursor = QPoint(
+            round(
+                body.x()
+                - current.body_rect.width() * scale
+                + (opaque.x() + 0.5) * scale
+            ),
+            body_cursor.y(),
+        )
+        controller._refresh_hover_snapshot(effect_cursor)
+        assert not controller.hover_snapshot.hit_test()
+
+        controller.behavior.manual_finished()
+        gaze_cursor = QPoint(round(body.center().x() + 100), round(body.center().y()))
+        captured = []
+
+        class FixedCursor:
+            @staticmethod
+            def pos():
+                return gaze_cursor
+
+        monkeypatch.setattr(app_module, "QCursor", FixedCursor)
+        monkeypatch.setattr(
+            app_module,
+            "cursor_angle",
+            lambda dx, dy, dead_zone: captured.append((dx, dy, dead_zone)) or 0.0,
+        )
+        controller._gaze_tick()
+        assert captured[0][0] == pytest.approx(gaze_cursor.x() - body.center().x())
+        assert captured[0][1] == pytest.approx(gaze_cursor.y() - body.center().y())
+    finally:
+        controller.shutdown()
 
 
 def test_hook_start_failure_keeps_pet_running_and_disables_session_shortcut(qapp):
@@ -755,7 +1170,10 @@ def test_remaining_menu_commands_hook_digit_and_activation(qapp):
     controller.start(startup=True)
 
     controller.dispatch_menu(MenuCommand("look", 90.0))
-    assert controller.window.current_frame.row == 9
+    assert (
+        controller.window.current_frame.body_image
+        == controller.catalog.look_frame(90.0).image
+    )
     controller.dispatch_menu(MenuCommand("toggle", False, "hover_digits_enabled"))
     assert not hooks[0].enabled
     controller.dispatch_menu(MenuCommand("toggle", False, "always_on_top"))
@@ -1803,3 +2221,789 @@ def test_self_test_cli_writes_one_json_object(qapp):
     )
     assert result == 0
     assert json.loads("".join(chunks))["ok"] is True
+
+
+def test_v4_manual_transformation_runs_enter_resident_exit_and_restores_form(
+    qapp, tmp_path
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    try:
+        assert controller.multiform is not None
+        assert controller.v4_autoplay is not None
+
+        controller.trigger_transformation("whiteFoxChange")
+        assert controller.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE
+        assert controller.current_action == "changeEnter"
+
+        now[0] = 200
+        controller._advance_manual(now[0])
+        assert controller._current_form() == "whiteFox"
+        assert controller.current_action == "foxResident"
+        assert controller.catalog.idle_action_for(controller._current_form()) == "foxIdle"
+        assert controller.catalog.movement_actions_for(
+            controller._current_form(), 1
+        )[0].action_id == "foxRight"
+
+        now[0] = 300
+        controller._advance_manual(now[0])
+        assert controller.current_action == "changeExit"
+
+        now[0] = 500
+        controller._advance_manual(now[0])
+        assert controller._current_form() == "human"
+        assert controller.current_action == "humanIdle"
+        assert controller.behavior.mode is BehaviorMode.IDLE
+    finally:
+        controller.shutdown()
+
+
+def test_v4_menu_definitions_refresh_after_switching_to_legacy(qapp, tmp_path):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+
+    def labels(menu):
+        result = []
+        for action in menu.actions():
+            result.append(action.text())
+            if action.menu() is not None:
+                result.extend(labels(action.menu()))
+        return result
+
+    try:
+        controller.body_menu.aboutToShow.emit()
+        v4_labels = labels(controller.body_menu)
+        assert "变身" in v4_labels
+        assert "White fox" in v4_labels
+        assert "Full human" in v4_labels
+        assert "Ritual" in v4_labels
+        assert "Leave as fox" not in v4_labels
+
+        controller.dispatch_menu(MenuCommand("pet", "shiyi"))
+        controller.body_menu.aboutToShow.emit()
+        legacy_labels = labels(controller.body_menu)
+        assert "变身" not in legacy_labels
+        assert "Ritual" not in legacy_labels
+        assert "动作展示" in legacy_labels
+    finally:
+        controller.shutdown()
+
+
+def test_v4_menu_commands_use_manual_runtime_apis_and_keep_kinds_distinct(
+    qapp, tmp_path, monkeypatch
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        controller,
+        "trigger_transformation",
+        lambda key, manual=True: calls.append(("transformation", key, manual)),
+    )
+    monkeypatch.setattr(
+        controller,
+        "trigger_sequence",
+        lambda key, manual=True: calls.append(("sequence", key, manual)),
+    )
+    try:
+        controller.dispatch_menu(MenuCommand("transformation", "shared"))
+        controller.dispatch_menu(MenuCommand("sequence", "shared"))
+
+        assert calls == [
+            ("transformation", "shared", True),
+            ("sequence", "shared", True),
+        ]
+    finally:
+        controller.shutdown()
+
+
+def test_v4_restore_menu_exits_idle_non_default_form_without_teleporting(
+    qapp, tmp_path
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    try:
+        controller.trigger_sequence("leaveAsFox")
+        now[0] = 100
+        controller._advance_manual(now[0])
+        assert controller._current_form() == "whiteFox"
+        assert controller.multiform.busy is False
+
+        controller.dispatch_menu(MenuCommand("restore_form"))
+
+        assert controller.current_action == "changeExit"
+        assert controller._current_form() == "whiteFox"
+        now[0] = 300
+        controller._advance_manual(now[0])
+        assert controller._current_form() == "human"
+    finally:
+        controller.shutdown()
+
+
+def test_effects_quality_switch_saves_redraws_same_timeline_frame_and_preserves_body(
+    qapp, tmp_path
+):
+    controller, store, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    try:
+        controller.trigger_action("qualitySpell")
+        now[0] = 150
+        controller._render_current_frame()
+        before = controller.window.current_frame
+        assert before.identity[2:4] == ("full", 1)
+        anchor_before = controller.window.mapToGlobal(before.anchor)
+        body_before = controller.window.body_global_rect()
+        controller._alpha_cache[("stale-quality",)] = (b"stale", 1)
+
+        controller.dispatch_menu(MenuCommand("effects_quality", "simplified"))
+
+        after = controller.window.current_frame
+        assert controller.settings.effects_quality == "simplified"
+        assert store.saved[-1].effects_quality == "simplified"
+        assert after.identity[2:4] == ("simplified", 1)
+        assert controller.window.mapToGlobal(after.anchor) == anchor_before
+        assert controller.window.body_global_rect() == body_before
+        assert ("stale-quality",) not in controller._alpha_cache
+    finally:
+        controller.shutdown()
+
+
+def test_effects_quality_switch_is_safe_for_legacy_catalog(qapp):
+    controller, store, *_ = _controller(qapp)
+    try:
+        controller.dispatch_menu(MenuCommand("effects_quality", "simplified"))
+
+        assert controller.settings.effects_quality == "simplified"
+        assert store.saved[-1].effects_quality == "simplified"
+        assert controller.window.current_frame.identity[2] == "simplified"
+    finally:
+        controller.shutdown()
+
+
+def test_effects_quality_switch_does_not_interrupt_wander_or_change_frame_index(
+    qapp, tmp_path
+):
+    settings = replace(
+        AppSettings(),
+        pet_id="runtime-v4",
+        wander_enabled=True,
+        gaze_enabled=False,
+    )
+    controller, *_ = _v4_controller(qapp, tmp_path, settings=settings)
+    now = [150]
+    controller._now_ms = lambda: now[0]
+    target = Point(
+        float(controller.window.x() + 100),
+        float(controller.window.y()),
+    )
+    try:
+        controller._wander_target = target
+        controller._wander_direction = 1
+        controller._wander_action = "qualitySpell"
+        controller.timeline.start("qualitySpell", 0)
+        controller._show_frame(
+            controller.catalog.rendered_frames("qualitySpell", "full")[1]
+        )
+
+        controller.dispatch_menu(MenuCommand("effects_quality", "simplified"))
+
+        assert controller._wander_target == target
+        assert controller._wander_action == "qualitySpell"
+        assert controller.window.current_frame.identity[1:4] == (
+            "qualitySpell",
+            "simplified",
+            1,
+        )
+    finally:
+        controller.shutdown()
+
+
+def test_effects_quality_switch_redraws_fixed_v4_gaze_with_selected_quality(
+    qapp, tmp_path
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    try:
+        controller.dispatch_menu(MenuCommand("look", 0.0))
+        assert controller.window.current_frame.identity[1:4] == (
+            "humanGaze",
+            "full",
+            0,
+        )
+
+        controller.dispatch_menu(MenuCommand("effects_quality", "simplified"))
+
+        assert controller.window.current_frame.identity[1:4] == (
+            "humanGaze",
+            "simplified",
+            0,
+        )
+    finally:
+        controller.shutdown()
+
+
+def test_effects_quality_public_menu_keeps_scripted_action_above_saved_fixed_look(
+    qapp, tmp_path
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    try:
+        controller.trigger_sequence("ritual")
+        assert controller.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE
+        controller._animation_tick()
+        assert controller.window.current_frame.identity[1] == "spell"
+        controller.dispatch_menu(MenuCommand("look", 0.0))
+        assert controller._fixed_look_degrees == 0.0
+        assert controller.window.current_frame.identity[1] == "spell"
+
+        controller.dispatch_menu(MenuCommand("effects_quality", "simplified"))
+
+        assert controller.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE
+        assert controller.window.current_frame.identity[1:4] == (
+            "spell",
+            "simplified",
+            0,
+        )
+    finally:
+        controller.shutdown()
+
+
+def test_empty_definition_v4_still_exposes_effects_quality_menu(qapp, tmp_path):
+    definition = _v4_definition(tmp_path)
+    definition = replace(
+        definition,
+        forms=(definition.forms[0],),
+        transformations=(),
+        sequences=(),
+        cooldown_groups=(),
+    )
+    legacy = PetRegistry(resource_root() / "pets", None).refresh().by_id("shiyi")
+    assert legacy is not None
+    controller, *_ = _controller(
+        qapp,
+        settings=replace(AppSettings(), pet_id=definition.pet_id),
+        pet_registry=_StaticPetRegistry(definition, legacy),
+        catalog_factory=None,
+    )
+
+    try:
+        controller.body_menu.aboutToShow.emit()
+        labels = [action.text() for action in controller.body_menu.actions()]
+        assert "特效质量" in labels
+        assert "变身" not in labels
+    finally:
+        controller.shutdown()
+
+
+def test_v4_sequence_repeats_complete_actions_then_holds_before_next_step(
+    qapp, tmp_path
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    try:
+        controller.trigger_sequence("ritual")
+        assert controller.current_action == "spell"
+
+        now[0] = 100
+        controller._advance_manual(now[0])
+        assert controller.current_action == "spell"
+        assert controller.timeline.started_ms == 100
+
+        now[0] = 200
+        controller._advance_manual(now[0])
+        assert controller.current_action == "spell"
+        assert controller._current_form() == "human"
+
+        now[0] = 249
+        controller._advance_manual(now[0])
+        assert controller.current_action == "spell"
+        now[0] = 250
+        controller._advance_manual(now[0])
+        assert controller.current_action == "finalPose"
+        assert controller._current_form() == "whiteFox"
+
+        now[0] = 350
+        controller._advance_manual(now[0])
+        assert controller.current_action == "finalPose"
+        now[0] = 379
+        controller._advance_manual(now[0])
+        assert controller.current_action == "finalPose"
+        now[0] = 380
+        controller._advance_manual(now[0])
+        assert controller._current_form() == "human"
+        assert controller.current_action == "humanIdle"
+    finally:
+        controller.shutdown()
+
+
+def test_v4_non_default_form_suspends_gaze_and_restores_it_after_exit(
+    qapp, tmp_path, monkeypatch
+):
+    controller, *_ = _v4_controller(
+        qapp,
+        tmp_path,
+        settings=replace(
+            AppSettings(),
+            pet_id="runtime-v4",
+            gaze_enabled=True,
+            gaze_mode="always",
+            wander_enabled=False,
+        ),
+    )
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    cursor = QPoint(500, 300)
+
+    class FixedCursor:
+        @staticmethod
+        def pos():
+            return cursor
+
+    monkeypatch.setattr(app_module, "QCursor", FixedCursor)
+    try:
+        controller.trigger_transformation("whiteFoxChange")
+        now[0] = 200
+        controller._advance_manual(now[0])
+        controller._gaze_tick()
+        controller._render_base(now[0])
+        assert controller.settings.gaze_enabled
+        assert controller.window.current_frame.identity[1] != "humanGaze"
+
+        now[0] = 300
+        controller._advance_manual(now[0])
+        now[0] = 500
+        controller._advance_manual(now[0])
+        controller._gaze_tick()
+        controller._render_base(now[0])
+        assert controller.settings.gaze_enabled
+        assert controller.window.current_frame.identity[1] == "humanGaze"
+        assert len(controller.catalog.look_degrees) == 64
+    finally:
+        controller.shutdown()
+
+
+def test_v4_fixed_gaze_does_not_freeze_scripted_sequence(qapp, tmp_path):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    try:
+        controller.trigger_sequence("ritual")
+        controller._fixed_look_degrees = 0.0
+
+        now[0] = 100
+        controller._animation_tick()
+
+        assert controller.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE
+        assert controller.current_action == "spell"
+        assert controller.timeline.started_ms == 100
+        assert controller.window.current_frame.identity[1] == "spell"
+    finally:
+        controller.shutdown()
+
+
+def test_v4_fixed_gaze_does_not_render_default_form_gaze_in_gazeless_form(
+    qapp, tmp_path
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    try:
+        controller.trigger_sequence("leaveAsFox")
+        now[0] = 100
+        controller._advance_manual(now[0])
+        assert controller._current_form() == "whiteFox"
+        controller._fixed_look_degrees = 0.0
+
+        controller._animation_tick()
+
+        assert controller.window.current_frame.identity[1] == "foxIdle"
+    finally:
+        controller.shutdown()
+
+
+def test_v4_look_menu_saves_fixed_gaze_without_overwriting_scripted_frame(
+    qapp, tmp_path
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    try:
+        controller.trigger_sequence("ritual")
+        controller._advance_manual(0)
+        assert controller.window.current_frame.identity[1] == "spell"
+
+        controller.dispatch_menu(MenuCommand("look", 0.0))
+
+        assert controller._fixed_look_degrees == 0.0
+        assert controller.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE
+        assert controller.window.current_frame.identity[1] == "spell"
+        now[0] = 100
+        controller._animation_tick()
+        assert controller.timeline.started_ms == 100
+    finally:
+        controller.shutdown()
+
+
+def test_v4_look_menu_keeps_gazeless_form_base_instead_of_default_gaze(
+    qapp, tmp_path
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    try:
+        controller.trigger_sequence("leaveAsFox")
+        now[0] = 100
+        controller._advance_manual(now[0])
+        assert controller._current_form() == "whiteFox"
+        assert controller.window.current_frame.identity[1] == "foxIdle"
+
+        controller.dispatch_menu(MenuCommand("look", 0.0))
+
+        assert controller._fixed_look_degrees == 0.0
+        assert controller._current_form() == "whiteFox"
+        assert controller.window.current_frame.identity[1] == "foxIdle"
+    finally:
+        controller.shutdown()
+
+
+def test_v4_autoplay_consumes_deadline_only_after_accepted_offer(
+    qapp, tmp_path, monkeypatch
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [100]
+    controller._now_ms = lambda: now[0]
+    scheduler = controller.v4_autoplay
+    assert scheduler is not None
+    scheduler.deadlines["rare"] = 100
+    candidate = next(item for item in scheduler.candidates if item.kind == "transformation")
+    monkeypatch.setattr(scheduler, "choose_due", lambda *args, **kwargs: candidate)
+    original_request = controller.multiform.request_transformation
+    monkeypatch.setattr(controller.multiform, "request_transformation", lambda *args, **kwargs: None)
+
+    controller._autonomous_timeout()
+    assert scheduler.deadlines["rare"] == 100
+
+    monkeypatch.setattr(controller.multiform, "request_transformation", original_request)
+    controller._autonomous_timeout()
+    assert scheduler.deadlines["rare"] == 600
+    assert scheduler.cooldown_deadlines["magic"] == 1_100
+    controller.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("animation_speed", "first_end_ms", "second_end_ms", "hold_end_ms"),
+    (
+        ("slow", 125, 250, 312),
+        ("normal", 100, 200, 250),
+        ("fast", 75, 150, 188),
+    ),
+)
+def test_v4_safe_stop_waits_for_speed_scaled_repeats_and_step_hold(
+    qapp,
+    tmp_path,
+    animation_speed,
+    first_end_ms,
+    second_end_ms,
+    hold_end_ms,
+):
+    controller, *_ = _v4_controller(
+        qapp,
+        tmp_path,
+        settings=replace(
+            AppSettings(),
+            pet_id="runtime-v4",
+            animation_speed=animation_speed,
+            gaze_enabled=False,
+            wander_enabled=False,
+        ),
+    )
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    try:
+        controller.trigger_sequence("ritual")
+        now[0] = first_end_ms - 1
+        controller._advance_manual(now[0])
+        assert controller._runtime_repeat_remaining == 2
+
+        now[0] = first_end_ms
+        controller._advance_manual(now[0])
+        assert controller._runtime_repeat_remaining == 1
+        controller.multiform.request_stop()
+
+        now[0] = second_end_ms - 1
+        controller._advance_manual(now[0])
+        assert controller.current_action == "spell"
+
+        now[0] = second_end_ms
+        controller._advance_manual(now[0])
+        assert controller.current_action == "spell"
+        assert controller._runtime_hold_until_ms == hold_end_ms
+
+        now[0] = hold_end_ms - 1
+        controller._advance_manual(now[0])
+        assert controller.current_action == "spell"
+
+        now[0] = hold_end_ms
+        controller._advance_manual(now[0])
+        assert not controller.multiform.busy
+        assert controller._current_form() == "human"
+        assert controller.current_action == "humanIdle"
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.parametrize(
+    "phase",
+    ("enter", "resident", "exit", "sequence-first", "sequence-second"),
+)
+@pytest.mark.parametrize("interrupt", ("drag", "pet-switch", "shutdown"))
+def test_v4_hard_cleanup_is_idempotent_at_every_runtime_boundary(
+    qapp, tmp_path, phase, interrupt
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    if phase.startswith("sequence"):
+        controller.trigger_sequence("ritual")
+        controller._advance_manual(0)
+        if phase == "sequence-second":
+            now[0] = 100
+            controller._advance_manual(now[0])
+            now[0] = 200
+            controller._advance_manual(now[0])
+            now[0] = 250
+            controller._advance_manual(now[0])
+    else:
+        controller.trigger_transformation("whiteFoxChange")
+        controller._advance_manual(0)
+        if phase in {"resident", "exit"}:
+            now[0] = 200
+            controller._advance_manual(now[0])
+        if phase == "exit":
+            now[0] = 300
+            controller._advance_manual(now[0])
+
+    runtime = controller.multiform
+    assert runtime is not None and runtime.busy
+    if interrupt == "drag":
+        controller._begin_drag()
+        assert controller.behavior.mode is BehaviorMode.DRAGGING
+        assert not controller.autonomous_timer.isActive()
+        assert not controller.wander_timer.isActive()
+    elif interrupt == "pet-switch":
+        controller._switch_pet("shiyi", force=True)
+        assert controller.multiform is None
+        assert controller.v4_autoplay is None
+    else:
+        controller.shutdown()
+        assert not controller.animation_timer.isActive()
+        assert not controller.gaze_timer.isActive()
+        assert not controller.wander_timer.isActive()
+        assert not controller.autonomous_timer.isActive()
+
+    assert not runtime.busy
+    assert runtime.current_form == "human"
+    assert not runtime._sequence_steps
+    frame = controller.window.current_frame
+    assert frame.image.size() == frame.body_image.size()
+    assert frame.body_rect == QRect(0, 0, frame.body_image.width(), frame.body_image.height())
+    controller._hard_cancel_v4()
+    controller._hard_cancel_v4()
+    controller.shutdown()
+
+
+def test_v4_cleanup_strips_non_optional_effect_inside_body_bounds(qapp, tmp_path):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    try:
+        layered_idle = controller.catalog.rendered_frames("humanIdle", "full")[0]
+        assert layered_idle.image.size() == layered_idle.body_image.size()
+        assert layered_idle.body_rect == QRect(
+            0, 0, layered_idle.body_image.width(), layered_idle.body_image.height()
+        )
+        assert layered_idle.image != layered_idle.body_image
+
+        controller.trigger_sequence("ritual")
+        controller._hard_cancel_v4()
+
+        cleaned = controller.window.current_frame
+        assert cleaned.image == cleaned.body_image
+    finally:
+        controller.shutdown()
+
+
+def test_legacy_catalogs_do_not_construct_v4_runtime(qapp):
+    v2, *_ = _controller(qapp)
+    v3, *_ = _controller(qapp, catalog_factory=_state_catalog)
+    try:
+        assert v2.multiform is None and v2.v4_autoplay is None
+        assert v3.multiform is None and v3.v4_autoplay is None
+        v3.trigger_action("rooftopEnter")
+        assert v3.active_state is not None
+    finally:
+        v2.shutdown()
+        v3.shutdown()
+
+
+def test_v4_wander_selection_uses_only_current_form_movement(qapp, tmp_path):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    try:
+        controller.trigger_sequence("ritual")
+        now[0] = 100
+        controller._advance_manual(now[0])
+        now[0] = 200
+        controller._advance_manual(now[0])
+        now[0] = 250
+        controller._advance_manual(now[0])
+        assert controller._current_form() == "whiteFox"
+
+        assert controller._choose_wander_action(1, 100) == "foxRight"
+    finally:
+        controller.shutdown()
+
+
+def test_v4_random_interaction_fallback_uses_current_form_pool(qapp, tmp_path):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    controller.multiform._current_form = "whiteFox"
+    try:
+        assert controller._choose_random_action() == "foxResident"
+    finally:
+        controller.shutdown()
+
+
+def test_v4_manual_start_records_cooldown_once_without_consuming_bucket(
+    qapp, tmp_path, monkeypatch
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    controller._now_ms = lambda: 100
+    scheduler = controller.v4_autoplay
+    calls = []
+    original_record_started = scheduler.record_started
+
+    def record_started(candidate, now_ms, *, automatic=False):
+        calls.append((candidate.kind, candidate.key, automatic))
+        original_record_started(candidate, now_ms, automatic=automatic)
+
+    monkeypatch.setattr(scheduler, "record_started", record_started)
+    try:
+        scheduler.deadlines["rare"] = 500
+
+        assert controller.trigger_sequence("ritual", manual=True)
+
+        assert calls == [("sequence", "ritual", False)]
+        assert scheduler.deadlines["rare"] == 500
+        assert scheduler.cooldown_deadlines["magic"] == 1_100
+    finally:
+        controller.shutdown()
+
+
+def test_v4_non_default_switch_records_pending_manual_only_when_enter_starts(
+    qapp, tmp_path, monkeypatch
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    scheduler = controller.v4_autoplay
+    calls = []
+    original_record_started = scheduler.record_started
+
+    def record_started(candidate, now_ms, *, automatic=False):
+        calls.append((candidate.kind, candidate.key, automatic))
+        original_record_started(candidate, now_ms, automatic=automatic)
+
+    monkeypatch.setattr(scheduler, "record_started", record_started)
+    try:
+        controller.trigger_sequence("leaveAsFox")
+        now[0] = 100
+        controller._advance_manual(now[0])
+        assert controller._current_form() == "whiteFox"
+
+        assert controller.trigger_transformation("fullHumanChange")
+        assert calls == []
+
+        now[0] = 300
+        controller._advance_manual(now[0])
+        assert calls == [("transformation", "fullHumanChange", False)]
+    finally:
+        controller.shutdown()
+
+
+def test_v4_busy_manual_overwrite_records_only_last_pending_candidate(
+    qapp, tmp_path, monkeypatch
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    now = [0]
+    controller._now_ms = lambda: now[0]
+    scheduler = controller.v4_autoplay
+    calls = []
+    original_record_started = scheduler.record_started
+
+    def record_started(candidate, now_ms, *, automatic=False):
+        calls.append((candidate.kind, candidate.key, automatic))
+        original_record_started(candidate, now_ms, automatic=automatic)
+
+    monkeypatch.setattr(scheduler, "record_started", record_started)
+    try:
+        controller.trigger_transformation("whiteFoxChange")
+        calls.clear()
+        now[0] = 200
+        controller._advance_manual(now[0])
+
+        assert not controller.trigger_transformation("fullHumanChange")
+        assert not controller.trigger_sequence("ritual")
+        now[0] = 300
+        controller._advance_manual(now[0])
+        now[0] = 500
+        controller._advance_manual(now[0])
+
+        assert calls == [("sequence", "ritual", False)]
+    finally:
+        controller.shutdown()
+
+
+def test_v4_autonomous_timer_uses_earlier_bucket_and_retains_due_while_busy(
+    qapp, tmp_path
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    controller._now_ms = lambda: 0
+    scheduler = controller.v4_autoplay
+    try:
+        controller._autonomous_not_before_ms = 2_000
+        scheduler.deadlines["rare"] = 500
+        controller._schedule_autonomous()
+        assert controller.autonomous_timer.interval() == 500
+
+        controller.trigger_sequence("ritual")
+        scheduler.deadlines["rare"] = 0
+        controller._schedule_autonomous()
+        assert not controller.autonomous_timer.isActive()
+        assert scheduler.deadlines["rare"] == 0
+
+        controller._hard_cancel_v4()
+        controller._schedule_autonomous()
+        assert controller.autonomous_timer.interval() == 1
+        assert scheduler.deadlines["rare"] == 0
+    finally:
+        controller.shutdown()
+
+
+def test_v4_due_bucket_blocked_by_cooldown_defers_without_hot_polling(
+    qapp, tmp_path
+):
+    controller, *_ = _v4_controller(qapp, tmp_path)
+    controller._now_ms = lambda: 100
+    scheduler = controller.v4_autoplay
+    try:
+        controller._autonomous_not_before_ms = 5_000
+        scheduler.deadlines["rare"] = 100
+        scheduler.cooldown_deadlines["magic"] = 1_000
+
+        controller._autonomous_timeout()
+
+        assert scheduler.deadlines["rare"] == 1_100
+        assert controller.autonomous_timer.interval() == 1_000
+    finally:
+        controller.shutdown()
