@@ -13,11 +13,12 @@ from .pet_registry import is_valid_pet_id
 from .product import DEFAULT_PET_ID
 
 
-CURRENT_SCHEMA_VERSION = 6
+CURRENT_SCHEMA_VERSION = 7
 VALID_SCALES = frozenset({75, 100, 125, 150})
 VALID_SPEEDS = frozenset({"slow", "normal", "fast"})
 VALID_WANDER_INTENSITIES = frozenset({"quiet", "standard", "active"})
 VALID_GAZE_MODES = frozenset({"active", "always"})
+VALID_EFFECTS_QUALITIES = frozenset({"full", "simplified"})
 
 
 class Logger(Protocol):
@@ -39,6 +40,7 @@ class AppSettings:
     scale_percent: int = 100
     animation_speed: str = "normal"
     movement_speed: str = "normal"
+    effects_quality: str = "full"
     screen_name: str = ""
     relative_x: float = 0.85
     relative_y: float = 0.75
@@ -91,7 +93,7 @@ class SettingsStore:
         defaults = AppSettings()
         section = parser["settings"]
         values = asdict(defaults)
-        pet_id = section.get("pet_id", defaults.pet_id).strip().lower()
+        pet_id = section.get("pet_id", defaults.pet_id).strip()
         values["pet_id"] = pet_id if is_valid_pet_id(pet_id) else defaults.pet_id
         values["wander_enabled"] = self._read_bool(section, "wander_enabled", defaults.wander_enabled)
         wander_intensity = section.get(
@@ -128,6 +130,14 @@ class SettingsStore:
         movement_speed = section.get("movement_speed", defaults.movement_speed).lower()
         values["movement_speed"] = (
             movement_speed if movement_speed in VALID_SPEEDS else defaults.movement_speed
+        )
+        effects_quality = section.get(
+            "effects_quality", defaults.effects_quality
+        ).lower()
+        values["effects_quality"] = (
+            effects_quality
+            if effects_quality in VALID_EFFECTS_QUALITIES
+            else defaults.effects_quality
         )
         values["screen_name"] = section.get("screen_name", defaults.screen_name)
         values["relative_x"] = self._clamp(
@@ -212,6 +222,11 @@ class SettingsStore:
                 if settings.movement_speed.lower() in VALID_SPEEDS
                 else AppSettings.movement_speed
             ),
+            effects_quality=(
+                settings.effects_quality.lower()
+                if settings.effects_quality.lower() in VALID_EFFECTS_QUALITIES
+                else AppSettings.effects_quality
+            ),
             screen_name=str(settings.screen_name),
             relative_x=SettingsStore._clamp(float(settings.relative_x), AppSettings.relative_x),
             relative_y=SettingsStore._clamp(float(settings.relative_y), AppSettings.relative_y),
@@ -219,5 +234,5 @@ class SettingsStore:
 
     @staticmethod
     def _normalize_pet_id(value: object) -> str:
-        normalized = value.strip().lower() if isinstance(value, str) else ""
+        normalized = value.strip() if isinstance(value, str) else ""
         return normalized if is_valid_pet_id(normalized) else AppSettings.pet_id
