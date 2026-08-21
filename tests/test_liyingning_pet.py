@@ -183,3 +183,13 @@ def test_liyingning_runtime_qa_defaults_cover_the_rebuilt_pack():
     assert tuple(runtime_qa.ACTION_LABELS) == ACTION_ORDER
     assert runtime_qa.ACTION_LABELS["salute"] == "Empty-hand salute"
     assert runtime_qa.ACTION_LABELS["drawSaber"] == "Draw ice saber"
+
+
+def test_liyingning_runtime_qa_self_test_reports_only_the_target_pack(capsys):
+    from tools import run_liyingning_runtime_qa as runtime_qa
+
+    assert runtime_qa.main(["--self-test"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True
+    assert report["pets"] == ["liyingning"]
+    assert report["atlas"] == {"width": 2304, "height": 1040, "frames": 46}

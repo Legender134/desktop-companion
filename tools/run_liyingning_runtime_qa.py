@@ -10,7 +10,11 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
-from shiyi_desktop_pet.app import DesktopPetApplication, _configured_action_duration_ms
+from shiyi_desktop_pet.app import (
+    DesktopPetApplication,
+    _configured_action_duration_ms,
+    run_self_test,
+)
 from shiyi_desktop_pet.settings import AppSettings, SettingsStore
 from shiyi_desktop_pet.startup import StartupManager
 
@@ -38,12 +42,13 @@ class _MemoryRunKey:
         return None
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("actions", nargs="*", default=list(DEFAULT_ACTIONS))
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--samples", type=int, default=12)
-    return parser.parse_args()
+    parser.add_argument("--self-test", action="store_true")
+    return parser.parse_args(argv)
 
 
 def write_contact_sheet(
@@ -83,8 +88,12 @@ def write_contact_sheet(
     sheet.save(output / f"runtime-contact-sheet-{suffix}.jpg", quality=94)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        report = run_self_test(lambda: AnimationCatalog.load_pet("liyingning"))
+        print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
+        return 0
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     settings_store = SettingsStore(output / "settings.ini")
