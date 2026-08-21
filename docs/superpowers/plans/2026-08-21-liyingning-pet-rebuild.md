@@ -50,7 +50,7 @@
 
 **Interfaces:**
 - Consumes: the approved design spec and official Episode 187 observations at approximately 12:15-13:42.
-- Produces: `contract.json` with `sourcePriority`, `identity`, `weaponStates`, `actions`, and `selectedLegacyAssets` keys; later builders read this file for policy assertions.
+- Produces: `contract.json` with `sourcePriority`, `identity`, `weaponStates`, `actions`, and `candidateLegacyAssets` keys; later builders read this file for policy assertions.
 
 - [ ] **Step 1: Write the contract test**
 
@@ -72,7 +72,7 @@ def test_ep187_contract_uses_final_episode_states():
     assert data["weaponStates"]["salute"] == "sheathed_hands_empty"
     assert data["weaponStates"]["drawSaber"] == "legacy_preview_unsheathed_revalidated"
     assert data["actions"] == ["idle", "moveRight", "moveLeft", "salute", "drawSaber"]
-    assert data["selectedLegacyAssets"] == ["liyingning-weapon-reference-v7.png"]
+    assert data["candidateLegacyAssets"] == ["liyingning-weapon-reference-v7.png"]
 ```
 
 - [ ] **Step 2: Run the test and verify the missing contract fails**
