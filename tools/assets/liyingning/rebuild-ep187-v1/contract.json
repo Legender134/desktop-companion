@@ -47,8 +47,8 @@
     "salute",
     "drawSaber"
   ],
-  "candidateLegacyAssets": [
+  "candidateLegacyAssets": [],
+  "selectedLegacyAssets": [
     "liyingning-weapon-reference-v7.png"
-  ],
-  "selectedLegacyAssets": []
+  ]
 }
