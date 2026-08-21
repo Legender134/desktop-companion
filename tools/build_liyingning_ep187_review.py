@@ -13,9 +13,33 @@ ASSET_DIR = ROOT / "tools" / "assets" / "liyingning" / "rebuild-ep187-v1"
 MASTER = ASSET_DIR / "transparent" / "liyingning-ep187-master-v1.png"
 OUTPUT_DIR = ROOT / "work" / "liyingning-ep187-preview"
 MASTER_REVIEW = OUTPUT_DIR / "master-review-v1.jpg"
+CORE_REVIEW = OUTPUT_DIR / "core-keyposes-v1.jpg"
 BOARD_SIZE = (1600, 600)
 CELL_SIZE = (320, 300)
 RUNTIME_SIZE = (192, 208)
+CORE_CELL_SIZE = (280, 240)
+CORE_GROUPS = {
+    "IDLE": ("idle-open", "idle-blink"),
+    "MOVE RIGHT": (
+        "move-right-contact",
+        "move-right-pass",
+        "move-right-high",
+        "move-right-push",
+    ),
+    "MOVE LEFT": (
+        "move-left-contact",
+        "move-left-pass",
+        "move-left-high",
+        "move-left-push",
+    ),
+    "EMPTY-HAND SALUTE": (
+        "salute-ready",
+        "salute-join",
+        "salute-bow",
+        "salute-hold",
+        "salute-recover",
+    ),
+}
 
 
 def _checkerboard(size: tuple[int, int], tile: int = 20) -> Image.Image:
@@ -135,11 +159,78 @@ def build_master_review() -> Path:
     return MASTER_REVIEW
 
 
+def _load_pose(slug: str) -> Image.Image:
+    path = ASSET_DIR / "transparent" / f"liyingning-ep187-{slug}-v1.png"
+    if not path.is_file():
+        raise FileNotFoundError(f"missing core pose: {path}")
+    with Image.open(path) as source:
+        image = source.convert("RGBA")
+    return image.crop(_alpha_bbox(image))
+
+
+def _core_source_cell(pose: Image.Image, title: str) -> Image.Image:
+    cell = _checkerboard(CORE_CELL_SIZE, tile=14)
+    fitted = _fit(pose, (250, 204))
+    cell.alpha_composite(fitted, ((cell.width - fitted.width) // 2, 30))
+    _label(cell, title)
+    return cell
+
+
+def _core_runtime_cell(pose: Image.Image, title: str) -> Image.Image:
+    cell = Image.new("RGBA", CORE_CELL_SIZE, (24, 28, 38, 255))
+    runtime = Image.new("RGBA", RUNTIME_SIZE, (0, 0, 0, 0))
+    fitted = _fit(pose, (184, 200))
+    runtime.alpha_composite(
+        fitted,
+        ((runtime.width - fitted.width) // 2, runtime.height - fitted.height - 4),
+    )
+    x = (cell.width - runtime.width) // 2
+    y = 30
+    cell.alpha_composite(runtime, (x, y))
+    ImageDraw.Draw(cell).rectangle(
+        (x, y, x + runtime.width - 1, y + runtime.height - 1),
+        outline=(59, 130, 246, 255),
+        width=1,
+    )
+    _label(cell, title)
+    return cell
+
+
+def build_core_review() -> Path:
+    contract = load_contract()
+    if contract["weaponStates"]["salute"] != "sheathed_hands_empty":
+        raise ValueError("core review requires the Episode 187 empty-hand salute")
+
+    board = Image.new("RGBA", (1400, 1920), (18, 21, 28, 255))
+    for group_index, (group, slugs) in enumerate(CORE_GROUPS.items()):
+        source_y = group_index * CORE_CELL_SIZE[1] * 2
+        runtime_y = source_y + CORE_CELL_SIZE[1]
+        for column, slug in enumerate(slugs):
+            pose = _load_pose(slug)
+            x = column * CORE_CELL_SIZE[0]
+            board.alpha_composite(
+                _core_source_cell(pose, f"{group} / {slug} / SOURCE"),
+                (x, source_y),
+            )
+            board.alpha_composite(
+                _core_runtime_cell(pose, f"{group} / {slug} / 192x208"),
+                (x, runtime_y),
+            )
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    board.convert("RGB").save(CORE_REVIEW, quality=95, subsampling=0)
+    return CORE_REVIEW
+
+
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "master"
-    if mode != "master":
+    if mode == "master":
+        output = build_master_review()
+    elif mode == "core":
+        output = build_core_review()
+    else:
         raise SystemExit(f"unsupported review mode: {mode}")
-    print(build_master_review())
+    print(output)
 
 
 if __name__ == "__main__":
