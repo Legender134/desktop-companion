@@ -29,6 +29,7 @@
 - `tools/assets/liyingning/rebuild-ep187-v1/PROMPT-character-master.md`: reproducible master-art prompt and negative constraints.
 - `tools/assets/liyingning/rebuild-ep187-v1/chroma/`: generated magenta-background master and action key poses.
 - `tools/assets/liyingning/rebuild-ep187-v1/transparent/`: chroma-removed canonical build inputs.
+- `tools/liyingning_ep187_contract.py`: validates and exposes the machine contract to builders and tests.
 - `tools/build_liyingning_ep187_review.py`: fixed review/contact-sheet builder for master and action poses.
 - `tools/build_liyingning_pet.py`: canonical deterministic atlas and manifest builder, changed to Episode 187 sources.
 - `tools/run_liyingning_runtime_qa.py`: existing runtime preview/self-test harness, reused without widening scope unless a test exposes an incompatibility.
@@ -45,26 +46,29 @@
 **Files:**
 - Create: `tools/assets/liyingning/rebuild-ep187-v1/evidence-ledger.md`
 - Create: `tools/assets/liyingning/rebuild-ep187-v1/contract.json`
+- Create: `tools/liyingning_ep187_contract.py`
 - Create: `tests/test_liyingning_ep187_contract.py`
 - Modify: `tools/assets/liyingning/README.md`
 
 **Interfaces:**
 - Consumes: the approved design spec and official Episode 187 observations at approximately 12:15-13:42.
-- Produces: `contract.json` with `sourcePriority`, `identity`, `weaponStates`, `actions`, and `candidateLegacyAssets` keys; later builders read this file for policy assertions.
+- Produces: `contract.json` plus `load_contract(path: Path = CONTRACT_PATH) -> dict[str, object]`; later builders consume the validated result instead of reading JSON directly.
 
 - [ ] **Step 1: Write the contract test**
 
 ```python
-import json
 from pathlib import Path
 
+import pytest
+
+from tools.liyingning_ep187_contract import load_contract
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = ROOT / "tools/assets/liyingning/rebuild-ep187-v1/contract.json"
 
 
 def test_ep187_contract_uses_final_episode_states():
-    data = json.loads(CONTRACT.read_text(encoding="utf-8"))
+    data = load_contract(CONTRACT)
     assert data["sourcePriority"][0]["kind"] == "official_episode"
     assert data["sourcePriority"][0]["episode"] == 187
     assert data["identity"]["expression"] == "cold_composed"
@@ -73,6 +77,15 @@ def test_ep187_contract_uses_final_episode_states():
     assert data["weaponStates"]["drawSaber"] == "legacy_preview_unsheathed_revalidated"
     assert data["actions"] == ["idle", "moveRight", "moveLeft", "salute", "drawSaber"]
     assert data["candidateLegacyAssets"] == ["liyingning-weapon-reference-v7.png"]
+
+
+def test_ep187_contract_rejects_unsheathed_default(tmp_path: Path):
+    invalid = tmp_path / "contract.json"
+    invalid.write_text(CONTRACT.read_text(encoding="utf-8").replace(
+        '"sheathed_horizontal_rear_right"', '"unsheathed_resident"'
+    ), encoding="utf-8")
+    with pytest.raises(ValueError, match="default weapon state"):
+        load_contract(invalid)
 ```
 
 - [ ] **Step 2: Run the test and verify the missing contract fails**
@@ -83,7 +96,7 @@ Expected: FAIL with `FileNotFoundError` for `rebuild-ep187-v1/contract.json`.
 
 - [ ] **Step 3: Add the evidence ledger and exact JSON contract**
 
-The ledger must record the official URLs, timestamps, observations, allowed use, uncertainty, status, and selection state. The JSON must encode the values asserted above plus the clothing blocks `off_white_left_sleeve`, `teal_right_sleeve`, `brown_chest_armor`, and `yellow_front_sash`.
+The ledger must record the official URLs, timestamps, observations, allowed use, uncertainty, status, and selection state. The JSON must encode the values asserted above plus the clothing blocks `off_white_left_sleeve`, `teal_right_sleeve`, `brown_chest_armor`, and `yellow_front_sash`. `load_contract()` must reject any default state other than `sheathed_horizontal_rear_right`, any salute state other than `sheathed_hands_empty`, or any action list missing the v3 core roles.
 
 - [ ] **Step 4: Update the source README**
 
@@ -98,7 +111,7 @@ Expected: PASS.
 - [ ] **Step 6: Commit the contract**
 
 ```powershell
-git add -- tools/assets/liyingning/rebuild-ep187-v1/evidence-ledger.md tools/assets/liyingning/rebuild-ep187-v1/contract.json tools/assets/liyingning/README.md tests/test_liyingning_ep187_contract.py
+git add -- tools/assets/liyingning/rebuild-ep187-v1/evidence-ledger.md tools/assets/liyingning/rebuild-ep187-v1/contract.json tools/liyingning_ep187_contract.py tools/assets/liyingning/README.md tests/test_liyingning_ep187_contract.py
 git commit -m "docs: freeze Li Yingning episode 187 contract"
 ```
 
