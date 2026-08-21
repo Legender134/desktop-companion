@@ -8,6 +8,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "tools/build_liyingning_ep187_review.py"
 OUTPUT = ROOT / "work/liyingning-ep187-preview/master-review-v1.jpg"
+CORE_OUTPUT = ROOT / "work/liyingning-ep187-preview/core-keyposes-v1.jpg"
 CHROMA = (
     ROOT
     / "tools/assets/liyingning/rebuild-ep187-v1/chroma/liyingning-ep187-master-v1.png"
@@ -58,3 +59,16 @@ def test_ep187_master_review_has_identity_and_scale_panels():
     assert result.returncode == 0, result.stderr
     with Image.open(OUTPUT) as image:
         assert image.size == (1600, 600)
+
+
+def test_ep187_core_review_has_source_and_runtime_rows():
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "core"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    with Image.open(CORE_OUTPUT) as image:
+        assert image.size == (1400, 1920)
