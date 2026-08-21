@@ -174,3 +174,12 @@ def test_liyingning_builder_reproduces_packaged_atlas_pixels():
 
     assert rebuilt.size == packaged.size
     assert _visible_hash(rebuilt) == _visible_hash(packaged)
+
+
+def test_liyingning_runtime_qa_defaults_cover_the_rebuilt_pack():
+    from tools import run_liyingning_runtime_qa as runtime_qa
+
+    assert runtime_qa.DEFAULT_ACTIONS == ACTION_ORDER
+    assert tuple(runtime_qa.ACTION_LABELS) == ACTION_ORDER
+    assert runtime_qa.ACTION_LABELS["salute"] == "Empty-hand salute"
+    assert runtime_qa.ACTION_LABELS["drawSaber"] == "Draw ice saber"
