@@ -10,6 +10,8 @@ SCRIPT = ROOT / "tools/build_liyingning_ep187_review.py"
 OUTPUT = ROOT / "work/liyingning-ep187-preview/master-review-v1.jpg"
 CORE_OUTPUT = ROOT / "work/liyingning-ep187-preview/core-keyposes-v1.jpg"
 DRAW_OUTPUT = ROOT / "work/liyingning-ep187-preview/draw-saber-keyposes-v1.jpg"
+FINAL_JPG = ROOT / "work/liyingning-ep187-preview/final-review-v1.jpg"
+FINAL_WEBP = ROOT / "work/liyingning-ep187-preview/final-review-v1.webp"
 CHROMA = (
     ROOT
     / "tools/assets/liyingning/rebuild-ep187-v1/chroma/liyingning-ep187-master-v1.png"
@@ -86,3 +88,18 @@ def test_ep187_draw_saber_review_has_source_and_runtime_rows():
     assert result.returncode == 0, result.stderr
     with Image.open(DRAW_OUTPUT) as image:
         assert image.size == (1680, 480)
+
+
+def test_ep187_final_review_renders_the_published_five_action_pack():
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "final"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    with Image.open(FINAL_JPG) as image:
+        assert image.size == (1800, 1100)
+    with Image.open(FINAL_WEBP) as image:
+        assert image.size == (1800, 1100)

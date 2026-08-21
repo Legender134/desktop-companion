@@ -15,6 +15,9 @@ OUTPUT_DIR = ROOT / "work" / "liyingning-ep187-preview"
 MASTER_REVIEW = OUTPUT_DIR / "master-review-v1.jpg"
 CORE_REVIEW = OUTPUT_DIR / "core-keyposes-v1.jpg"
 DRAW_SABER_REVIEW = OUTPUT_DIR / "draw-saber-keyposes-v1.jpg"
+FINAL_REVIEW_JPG = OUTPUT_DIR / "final-review-v1.jpg"
+FINAL_REVIEW_WEBP = OUTPUT_DIR / "final-review-v1.webp"
+PACK_DIR = ROOT / "src" / "shiyi_desktop_pet" / "resources" / "pets" / "liyingning"
 BOARD_SIZE = (1600, 600)
 CELL_SIZE = (320, 300)
 RUNTIME_SIZE = (192, 208)
@@ -42,6 +45,13 @@ CORE_GROUPS = {
     ),
 }
 DRAW_SABER_PHASES = ("ready", "grip", "draw", "clear", "display", "return")
+FINAL_ACTIONS = (
+    ("idle", "IDLE / SHEATHED", 8),
+    ("moveRight", "WALK RIGHT / SHEATHED", 8),
+    ("moveLeft", "WALK LEFT / SHEATHED", 8),
+    ("salute", "EMPTY-HAND SALUTE", 10),
+    ("drawSaber", "DRAW ICE SABER", 12),
+)
 
 
 def _checkerboard(size: tuple[int, int], tile: int = 20) -> Image.Image:
@@ -247,6 +257,75 @@ def build_draw_saber_review() -> Path:
     return DRAW_SABER_REVIEW
 
 
+def build_final_review() -> Path:
+    contract = load_contract()
+    if tuple(contract["actions"]) != tuple(action for action, _, _ in FINAL_ACTIONS):
+        raise ValueError("final review requires the approved five-action contract")
+
+    manifest_path = PACK_DIR / "pet.json"
+    atlas_path = PACK_DIR / "spritesheet.webp"
+    if not manifest_path.is_file() or not atlas_path.is_file():
+        raise FileNotFoundError("final review requires the published Li Yingning pack")
+
+    import json
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if tuple(manifest["actions"]) != tuple(action for action, _, _ in FINAL_ACTIONS):
+        raise ValueError("published manifest does not match the final action order")
+    with Image.open(atlas_path) as source:
+        atlas = source.convert("RGBA")
+    if atlas.size != (2304, 1040):
+        raise ValueError(f"unexpected published atlas size: {atlas.size}")
+
+    board = Image.new("RGBA", (1800, 1100), (18, 21, 28, 255))
+    draw = ImageDraw.Draw(board)
+    font = ImageFont.load_default()
+    start_x = 132
+    dark_x = start_x + 4 * RUNTIME_SIZE[0] + 20
+    for row, (action, label, expected_count) in enumerate(FINAL_ACTIONS):
+        spec = manifest["actions"][action]
+        if spec["row"] != row or spec["frameCount"] != expected_count:
+            raise ValueError(f"published action geometry drifted: {action}")
+        top = row * 220
+        draw.text((10, top + 101), label, fill=(238, 241, 247, 255), font=font)
+        indexes = [
+            round((expected_count - 1) * sample / 3)
+            for sample in range(4)
+        ]
+        for sample, column in enumerate(indexes):
+            frame = atlas.crop(
+                (
+                    column * RUNTIME_SIZE[0],
+                    row * RUNTIME_SIZE[1],
+                    (column + 1) * RUNTIME_SIZE[0],
+                    (row + 1) * RUNTIME_SIZE[1],
+                )
+            )
+            for base_x, background in (
+                (start_x, (245, 246, 248, 255)),
+                (dark_x, (26, 31, 39, 255)),
+            ):
+                x = base_x + sample * RUNTIME_SIZE[0]
+                panel = Image.new("RGBA", RUNTIME_SIZE, background)
+                panel.alpha_composite(frame)
+                board.alpha_composite(panel, (x, top + 6))
+                draw.rectangle(
+                    (
+                        x,
+                        top + 6,
+                        x + RUNTIME_SIZE[0] - 1,
+                        top + 6 + RUNTIME_SIZE[1] - 1,
+                    ),
+                    outline=(92, 105, 119, 255),
+                    width=1,
+                )
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    board.convert("RGB").save(FINAL_REVIEW_JPG, quality=96, subsampling=0)
+    board.save(FINAL_REVIEW_WEBP, "WEBP", lossless=True, method=6)
+    return FINAL_REVIEW_JPG
+
+
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "master"
     if mode == "master":
@@ -255,6 +334,8 @@ def main() -> None:
         output = build_core_review()
     elif mode == "draw-saber":
         output = build_draw_saber_review()
+    elif mode == "final":
+        output = build_final_review()
     else:
         raise SystemExit(f"unsupported review mode: {mode}")
     print(output)
