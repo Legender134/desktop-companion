@@ -27,9 +27,8 @@ def test_ep187_contract_uses_final_episode_states():
         "salute",
         "drawSaber",
     ]
-    assert data["candidateLegacyAssets"] == [
-        "liyingning-weapon-reference-v7.png"
-    ]
+    assert data["candidateLegacyAssets"] == []
+    assert data["selectedLegacyAssets"] == ["liyingning-weapon-reference-v7.png"]
 
 
 def test_ep187_contract_rejects_unsheathed_default(tmp_path: Path):

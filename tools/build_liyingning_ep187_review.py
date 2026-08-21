@@ -14,6 +14,7 @@ MASTER = ASSET_DIR / "transparent" / "liyingning-ep187-master-v1.png"
 OUTPUT_DIR = ROOT / "work" / "liyingning-ep187-preview"
 MASTER_REVIEW = OUTPUT_DIR / "master-review-v1.jpg"
 CORE_REVIEW = OUTPUT_DIR / "core-keyposes-v1.jpg"
+DRAW_SABER_REVIEW = OUTPUT_DIR / "draw-saber-keyposes-v1.jpg"
 BOARD_SIZE = (1600, 600)
 CELL_SIZE = (320, 300)
 RUNTIME_SIZE = (192, 208)
@@ -40,6 +41,7 @@ CORE_GROUPS = {
         "salute-recover",
     ),
 }
+DRAW_SABER_PHASES = ("ready", "grip", "draw", "clear", "display", "return")
 
 
 def _checkerboard(size: tuple[int, int], tile: int = 20) -> Image.Image:
@@ -222,12 +224,37 @@ def build_core_review() -> Path:
     return CORE_REVIEW
 
 
+def build_draw_saber_review() -> Path:
+    contract = load_contract()
+    if contract["selectedLegacyAssets"] != ["liyingning-weapon-reference-v7.png"]:
+        raise ValueError("draw-saber review requires the selected v7 saber template")
+
+    board = Image.new("RGBA", (1680, 480), (18, 21, 28, 255))
+    for column, phase in enumerate(DRAW_SABER_PHASES):
+        pose = _load_pose(f"draw-saber-{phase}")
+        x = column * CORE_CELL_SIZE[0]
+        board.alpha_composite(
+            _core_source_cell(pose, f"DRAW SABER / {phase} / SOURCE"),
+            (x, 0),
+        )
+        board.alpha_composite(
+            _core_runtime_cell(pose, f"DRAW SABER / {phase} / 192x208"),
+            (x, CORE_CELL_SIZE[1]),
+        )
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    board.convert("RGB").save(DRAW_SABER_REVIEW, quality=95, subsampling=0)
+    return DRAW_SABER_REVIEW
+
+
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "master"
     if mode == "master":
         output = build_master_review()
     elif mode == "core":
         output = build_core_review()
+    elif mode == "draw-saber":
+        output = build_draw_saber_review()
     else:
         raise SystemExit(f"unsupported review mode: {mode}")
     print(output)

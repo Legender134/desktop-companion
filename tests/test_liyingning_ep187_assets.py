@@ -5,6 +5,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "tools/assets/liyingning/rebuild-ep187-v1/transparent"
+WEAPON = ASSETS / "liyingning-weapon-reference-v7.png"
 
 
 def test_core_keyposes_are_transparent_full_body_images():
@@ -19,6 +20,10 @@ def test_core_keyposes_are_transparent_full_body_images():
         *{
             f"liyingning-ep187-salute-{phase}-v1.png"
             for phase in ("ready", "join", "bow", "hold", "recover")
+        },
+        *{
+            f"liyingning-ep187-draw-saber-{phase}-v1.png"
+            for phase in ("ready", "grip", "draw", "clear", "display", "return")
         },
     }
 
@@ -52,3 +57,20 @@ def test_core_keyposes_are_transparent_full_body_images():
             if pixel_alpha >= 32 and red >= 180 and blue >= 150 and green <= 70
         )
         assert magenta_pixels <= 12
+
+
+def test_selected_saber_template_has_full_handle_and_blade_profile():
+    with Image.open(WEAPON) as source:
+        weapon = source.convert("RGBA")
+    alpha = weapon.getchannel("A")
+    bbox = alpha.getbbox()
+    assert bbox is not None
+    profile = weapon.crop(bbox)
+    profile_alpha = profile.getchannel("A")
+    assert profile.height >= profile.width * 6
+    assert profile_alpha.crop(
+        (0, 0, profile.width, profile.height // 3)
+    ).getbbox() is not None
+    assert profile_alpha.crop(
+        (0, profile.height * 2 // 3, profile.width, profile.height)
+    ).getbbox() is not None
