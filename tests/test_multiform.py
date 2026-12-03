@@ -562,3 +562,41 @@ def test_busy_manual_overwrite_reports_only_the_last_pending_start():
     assert start_command.started_kind == "sequence"
     assert start_command.started_key == "spell"
     assert start_command.started_manual is True
+
+
+
+def test_multiform_hold_form_keeps_transformed_form_without_auto_exit():
+    controller = _controller()
+
+    enter = controller.request_transformation(
+        "whiteFoxChange", manual=True, now_ms=0, hold_form=True
+    )
+    assert enter is not None and enter.action == "whiteFoxEnter"
+
+    settled = controller.action_finished(1_000)
+    assert settled.kind is RuntimeCommandKind.SET_FORM
+    assert settled.form == "whiteFox"
+    assert settled.action is None
+    assert controller.current_form == "whiteFox"
+    assert controller.busy is False
+
+
+def test_multiform_set_hold_form_mid_resident_skips_auto_exit():
+    controller = _controller()
+
+    enter = controller.request_transformation(
+        "whiteFoxChange", manual=True, now_ms=0, hold_form=False
+    )
+    assert enter is not None and enter.action == "whiteFoxEnter"
+
+    resident = controller.action_finished(1_000)
+    assert resident.kind is RuntimeCommandKind.SET_FORM
+    assert resident.form == "whiteFox"
+    assert resident.action is not None
+
+    controller.set_hold_form(True)
+    finished = controller.action_finished(2_000)
+    assert finished.kind is RuntimeCommandKind.FINISH
+    assert finished.form is None
+    assert controller.current_form == "whiteFox"
+    assert controller.busy is False

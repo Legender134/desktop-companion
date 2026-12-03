@@ -1,0 +1,133 @@
+"""Shared manifest and asset-file checks for data-only pet packs."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+
+
+_PERSISTED_PET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_PACK_KEY = re.compile(r"^[a-z][A-Za-z0-9]{0,63}$")
+_ACTION_KEY = re.compile(r"^[a-z][A-Za-z0-9-]{0,63}$")
+_ATLAS_PATH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.webp$")
+_ACTION_AUDIO_PATH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:wav|ogg|mp3)$")
+_MANIFEST_NAME = "pet.json"
+_MAX_MANIFEST_BYTES = 256 * 1024
+_MAX_ATLASES = 24
+_MAX_ATLAS_BYTES = 512 * 1024 * 1024
+_MAX_DECODED_PIXELS = 1_200_000_000
+_MAX_ATLAS_DIMENSION = 16_383
+_MAX_ATLAS_PIXELS = 128_000_000
+_MAX_AUDIO_BYTES = 8 * 1024 * 1024
+
+
+def is_valid_pet_id(value: object) -> bool:
+    # Existing settings may store IDs from earlier pack formats.
+    return isinstance(value, str) and _PERSISTED_PET_ID.fullmatch(value) is not None
+
+
+def _read_manifest(directory: Path) -> tuple[Path, dict[str, object]]:
+    if directory.is_symlink() or (
+        hasattr(directory, "is_junction") and directory.is_junction()
+    ):
+        raise ValueError("pet directory cannot be a link or junction")
+
+    manifest_path = directory / _MANIFEST_NAME
+    if not manifest_path.is_file():
+        raise ValueError("pet.json is missing")
+    if manifest_path.is_symlink():
+        raise ValueError("pet.json cannot be a link")
+    if manifest_path.stat().st_size > _MAX_MANIFEST_BYTES:
+        raise ValueError("pet.json is too large (maximum 256 KiB)")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("pet.json must contain an object")
+    return manifest_path, manifest
+
+
+def _parse_manifest_identity(
+    manifest: dict[str, object], directory: Path
+) -> tuple[str, str, str]:
+    pet_id = manifest.get("id")
+    if not isinstance(pet_id, str) or _PACK_KEY.fullmatch(pet_id) is None:
+        raise ValueError("invalid pet id")
+    if directory.name != pet_id:
+        raise ValueError("pet id must match its directory name")
+
+    display_name = manifest.get("displayName")
+    if not isinstance(display_name, str) or not display_name.strip():
+        raise ValueError("displayName is required")
+    display_name = display_name.strip()
+    if len(display_name) > 80 or any(
+        ord(character) < 32 or 127 <= ord(character) <= 159
+        for character in display_name
+    ):
+        raise ValueError("displayName must be 1 through 80 characters without controls")
+
+    description = manifest.get("description", "")
+    if not isinstance(description, str) or len(description) > 500:
+        raise ValueError("description must be text with at most 500 characters")
+    if any(ord(character) < 32 or ord(character) == 127 for character in description):
+        raise ValueError("description contains control characters")
+    return pet_id, display_name, description
+
+
+def _parse_action_audio(
+    action_key: str,
+    raw_entry: dict[str, object],
+    directory: Path | None,
+) -> tuple[Path | None, float, bool]:
+    audio_value = raw_entry.get("audio")
+    if audio_value is None:
+        if "audioVolume" in raw_entry or "audioLoop" in raw_entry:
+            raise ValueError(
+                f"actions.{action_key} audioVolume and audioLoop require audio"
+            )
+        return None, 0.75, False
+    if (
+        not isinstance(audio_value, str)
+        or _ACTION_AUDIO_PATH.fullmatch(audio_value) is None
+        or Path(audio_value).name != audio_value
+    ):
+        raise ValueError(
+            f"actions.{action_key}.audio must be a bare .wav, .ogg, or .mp3 filename"
+        )
+    if directory is None:
+        raise ValueError(f"actions.{action_key}.audio requires a pet directory")
+    audio_path = directory / audio_value
+    if not audio_path.is_file():
+        raise ValueError(f"actions.{action_key}.audio file is missing")
+    if audio_path.is_symlink():
+        raise ValueError(f"actions.{action_key}.audio file cannot be a link")
+    size = audio_path.stat().st_size
+    if size <= 0 or size > _MAX_AUDIO_BYTES:
+        raise ValueError(
+            f"actions.{action_key}.audio file must be 1 byte through 8 MiB"
+        )
+    volume = raw_entry.get("audioVolume", 0.75)
+    if not _is_number_between(volume, 0.0, 1.0):
+        raise ValueError(
+            f"actions.{action_key}.audioVolume must be a number from 0 to 1"
+        )
+    loop = raw_entry.get("audioLoop", False)
+    if not isinstance(loop, bool):
+        raise ValueError(f"actions.{action_key}.audioLoop must be boolean")
+    return audio_path, float(volume), loop
+
+
+def _is_int_between(value: object, lower: int, upper: int) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and lower <= value <= upper
+    )
+
+
+def _is_number_between(value: object, lower: float, upper: float) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and lower <= value <= upper
+    )

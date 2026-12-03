@@ -1,0 +1,538 @@
+"""Tests for optional per-action audio validation, playback, and menu toggle."""
+
+from __future__ import annotations
+
+import json
+import struct
+import wave
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from PySide6.QtCore import QCoreApplication, QEvent, QObject
+from PySide6.QtGui import QImage
+from PySide6.QtMultimedia import QSoundEffect
+from shiboken6 import isValid
+
+import shiyi_desktop_pet.audio_player as audio_module
+from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.animation_player import AnimationTimeline
+from shiyi_desktop_pet.app import DesktopPetApplication
+from shiyi_desktop_pet.audio_player import ActionAudioPlayer
+from shiyi_desktop_pet.menu_controller import MenuCommand, MenuController
+from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.playback_coordinator import _configured_action_duration_ms
+from shiyi_desktop_pet.resource_locator import resource_root
+from shiyi_desktop_pet.settings import AppSettings, SettingsStore
+
+from app_support import FakeHook, FakeStartup, FakeTray, MemorySettingsStore, _StaticPetRegistry, _controller
+
+
+def _write_tiny_wav(path: Path, frames: int = 800) -> None:
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(struct.pack("<" + "h" * frames, *([0] * frames)))
+
+
+def _write_tiny_webp(path: Path, w: int = 32, h: int = 32) -> None:
+    img = QImage(w, h, QImage.Format.Format_ARGB32)
+    img.fill(0x00000000)
+    for y in range(4, h - 4):
+        for x in range(4, w - 4):
+            img.setPixel(x, y, 0xFF4488AA)
+    assert img.save(str(path), "WEBP")
+
+
+def _make_audio_pack(root: Path, audio_entry: dict[str, object]) -> Path:
+    pack = root / "audiopet"
+    pack.mkdir(parents=True, exist_ok=True)
+    _write_tiny_webp(pack / "spritesheet.webp", 64, 64)
+    _write_tiny_wav(pack / "audio_greet.wav")
+    manifest = {
+        "id": "audiopet",
+        "displayName": "测试音宠",
+        "spriteVersionNumber": 4,
+        "defaultForm": "default",
+        "iconFrame": {"atlas": "character", "row": 0, "column": 0},
+        "atlases": {
+            "character": {
+                "path": "spritesheet.webp",
+                "cellWidth": 32,
+                "cellHeight": 32,
+            }
+        },
+        "actions": {
+            "idle": {
+                "label": "待机",
+                "role": "idle",
+                "frameCount": 2,
+                "frameMs": 120,
+                "loop": True,
+                "layers": [
+                    {
+                        "atlas": "character",
+                        "row": 0,
+                        "startColumn": 0,
+                        "anchorX": 16,
+                        "anchorY": 30,
+                        "hitTest": True,
+                    }
+                ],
+            },
+            "moveRight": {
+                "label": "右移",
+                "role": "move",
+                "direction": "right",
+                "frameCount": 2,
+                "frameMs": 120,
+                "loop": True,
+                "layers": [
+                    {
+                        "atlas": "character",
+                        "row": 0,
+                        "startColumn": 0,
+                        "anchorX": 16,
+                        "anchorY": 30,
+                        "hitTest": True,
+                    }
+                ],
+            },
+            "moveLeft": {
+                "label": "左移",
+                "role": "move",
+                "direction": "left",
+                "frameCount": 2,
+                "frameMs": 120,
+                "loop": True,
+                "layers": [
+                    {
+                        "atlas": "character",
+                        "row": 0,
+                        "startColumn": 0,
+                        "anchorX": 16,
+                        "anchorY": 30,
+                        "hitTest": True,
+                    }
+                ],
+            },
+            "greet": {
+                "label": "招呼",
+                "role": "interaction",
+                "frameCount": 2,
+                "frameMs": 120,
+                "loop": False,
+                "layers": [
+                    {
+                        "atlas": "character",
+                        "row": 0,
+                        "startColumn": 0,
+                        "anchorX": 16,
+                        "anchorY": 30,
+                        "hitTest": True,
+                    }
+                ],
+                **audio_entry,
+            },
+        },
+        "forms": {
+            "default": {
+                "label": "默认",
+                "idleAction": "idle",
+                "moveRightAction": "moveRight",
+                "moveLeftAction": "moveLeft",
+                "representativeAction": "idle",
+                "interactionActions": ["greet"],
+            }
+        },
+    }
+    (pack / "pet.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return pack
+
+
+def test_action_audio_loads_and_sets_has_audio(tmp_path: Path):
+    bundled = tmp_path / "bundled"
+    bundled.mkdir()
+    user = tmp_path / "user"
+    _make_audio_pack(
+        user,
+        {"audio": "audio_greet.wav", "audioVolume": 0.85, "audioLoop": False},
+    )
+    reg = PetRegistry(bundled_root=bundled, user_root=user)
+    snap = reg.refresh()
+    assert not snap.issues
+    pet = snap.by_id("audiopet")
+    assert pet is not None
+    catalog = AnimationCatalog.load_definition(pet)
+    assert catalog.has_audio is True
+    greet = catalog.definition("greet")
+    assert greet.audio_path == user / "audiopet" / "audio_greet.wav"
+    assert greet.audio_volume == 0.85
+    assert greet.audio_loop is False
+    assert catalog.definition("idle").audio_path is None
+
+
+def test_action_audio_rejects_path_traversal_and_missing_files(tmp_path: Path):
+    bundled = tmp_path / "bundled"
+    bundled.mkdir()
+    user = tmp_path / "user"
+    _make_audio_pack(user, {"audio": "../outside.wav"})
+    snap = PetRegistry(bundled_root=bundled, user_root=user).refresh()
+    assert snap.by_id("audiopet") is None
+    assert snap.issues and "bare .wav, .ogg, or .mp3" in snap.issues[0].message
+
+    _make_audio_pack(user, {"audio": "missing.wav"})
+    snap2 = PetRegistry(bundled_root=bundled, user_root=user).refresh()
+    assert snap2.by_id("audiopet") is None
+    assert snap2.issues and "missing" in snap2.issues[0].message
+
+
+def test_settings_persists_sound_enabled(tmp_path: Path):
+    store = SettingsStore(tmp_path / "settings.ini")
+    assert store.load().sound_enabled is True
+    store.save(AppSettings(sound_enabled=False))
+    assert store.load().sound_enabled is False
+
+
+def test_menu_shows_sound_toggle_only_when_sound_available():
+    dispatched: list[MenuCommand] = []
+    silent_menu = MenuController(
+        lambda: AppSettings(),
+        lambda: False,
+        dispatched.append,
+        sound_available_supplier=lambda: False,
+    )
+    assert "动作音效" not in silent_menu.flattened_labels()
+
+    audio_menu = MenuController(
+        lambda: AppSettings(),
+        lambda: False,
+        dispatched.append,
+        sound_available_supplier=lambda: True,
+    )
+    assert "动作音效" in audio_menu.flattened_labels()
+
+
+def test_timeline_on_start_callback_and_audio_player_safe_noop(tmp_path: Path):
+    started: list[object] = []
+    timeline = AnimationTimeline(on_start=started.append)
+    timeline.start("blowTea", 100)
+    timeline.start("idle", 500)
+    assert started == ["blowTea", "idle"]
+
+    wav = tmp_path / "test.wav"
+    _write_tiny_wav(wav)
+    player = ActionAudioPlayer(enabled=True)
+    player.play(wav, volume=0.8)
+    player.set_enabled(False)
+    assert player.enabled is False
+    player.stop()
+
+
+def test_clear_cache_detaches_and_deletes_every_preloaded_songyu_effect(qapp, monkeypatch):
+    parent = QObject()
+    monkeypatch.setattr(ActionAudioPlayer, "_detect_backend", staticmethod(lambda: True))
+    player = ActionAudioPlayer(parent)
+    clips = sorted((resource_root() / "pets/songyu").glob("audio_*.wav"))
+    assert len(clips) == 10
+    for _ in range(3):
+        for path in clips:
+            player.preload(path)
+        effects = parent.findChildren(QSoundEffect)
+        assert len(effects) == len(clips)
+        player.clear_cache()
+        assert parent.findChildren(QSoundEffect) == []
+        assert not player._wav_effects and player._active_wav is None
+        for effect in effects:
+            QCoreApplication.sendPostedEvents(effect, QEvent.Type.DeferredDelete)
+            assert not isValid(effect)
+
+
+@pytest.fixture
+def recording_effect(monkeypatch):
+    class RecordingEffect(QObject):
+        Loop = QSoundEffect.Loop
+        instances = []
+        fail_source = None
+
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.instances.append(self)
+            self.playing = False
+
+        def setSource(self, url):
+            self.source = Path(url.toLocalFile())
+            if self.source == self.fail_source:
+                raise RuntimeError("could not set audio source")
+
+        def setVolume(self, volume):
+            pass
+
+        def setLoopCount(self, count):
+            pass
+
+        def play(self):
+            self.playing = True
+
+        def stop(self):
+            self.playing = False
+
+    monkeypatch.setattr(audio_module, "QSoundEffect", RecordingEffect)
+    monkeypatch.setattr(ActionAudioPlayer, "_detect_backend", staticmethod(lambda: True))
+    return RecordingEffect
+
+
+def _assert_effect_deleted(effect):
+    QCoreApplication.sendPostedEvents(effect, QEvent.Type.DeferredDelete)
+    assert not isValid(effect)
+
+
+def test_failed_cache_preparation_deletes_all_staged_children_and_keeps_playing(
+    qapp, tmp_path, recording_effect
+):
+    old, staged, broken = (tmp_path / name for name in ("old.wav", "staged.wav", "broken.wav"))
+    for clip in (old, staged, broken):
+        _write_tiny_wav(clip)
+    parent = QObject()
+    player = ActionAudioPlayer(parent)
+    player.play(old, loop=True)
+    previous = player._active_wav
+    recording_effect.fail_source = broken
+
+    with pytest.raises(RuntimeError, match="could not set audio source"):
+        player.prepare_wav_cache((staged, broken))
+
+    assert player._active_wav is previous and previous.playing
+    assert player._wav_effects == {old: previous}
+    assert parent.findChildren(recording_effect) == [previous]
+    for effect in recording_effect.instances[1:]:
+        _assert_effect_deleted(effect)
+
+
+def test_discard_and_install_prepared_cache_have_independent_lifetimes(qapp, tmp_path, recording_effect):
+    old, new = tmp_path / "old.wav", tmp_path / "new.wav"
+    _write_tiny_wav(old)
+    _write_tiny_wav(new)
+    parent = QObject()
+    player = ActionAudioPlayer(parent)
+    player.play(old, loop=True)
+    previous = player._active_wav
+
+    staged = player.prepare_wav_cache((new, new))
+    candidate = staged[new]
+    assert len(staged) == 1
+    assert player._active_wav is previous and previous.playing
+    player.discard_wav_cache(staged)
+    _assert_effect_deleted(candidate)
+    assert not staged and previous.playing
+    assert parent.findChildren(recording_effect) == [previous]
+
+    staged = player.prepare_wav_cache((new,))
+    player.install_wav_cache(staged)
+    assert player._wav_effects == staged
+    assert player._active_wav is None and not previous.playing
+    _assert_effect_deleted(previous)
+    assert parent.findChildren(recording_effect) == [staged[new]]
+
+
+@pytest.mark.parametrize(("enabled", "backend"), ((False, True), (True, False)))
+def test_optional_audio_skips_synchronous_warming_when_unavailable(
+    tmp_path, recording_effect, monkeypatch, enabled, backend
+):
+    monkeypatch.setattr(ActionAudioPlayer, "_detect_backend", staticmethod(lambda: backend))
+    player = ActionAudioPlayer(enabled=enabled)
+    assert player.prepare_wav_cache((tmp_path / "unavailable.wav",)) == {}
+    assert not recording_effect.instances
+
+
+@pytest.mark.parametrize("failure", ("audio", "window", "tray", "settings"))
+def test_pet_menu_failure_discards_staged_audio_and_continues_old_clip(
+    qapp, tmp_path, monkeypatch, recording_effect, failure
+):
+    old_root, new_root = tmp_path / "old", tmp_path / "new"
+    old_pack = _make_audio_pack(old_root, {"audio": "audio_greet.wav", "audioLoop": True})
+    new_pack = _make_audio_pack(new_root, {"audio": "audio_greet.wav"})
+    old = PetRegistry(old_root, None).refresh().pets[0]
+    target = replace(PetRegistry(new_root, None).refresh().pets[0], pet_id="new_audio", display_name="New Audio")
+    parent = QObject()
+    player = ActionAudioPlayer(parent)
+    store = MemorySettingsStore(AppSettings(pet_id=old.pet_id))
+    app = DesktopPetApplication(
+        qapp,
+        settings_store=store,
+        startup_manager=FakeStartup(),
+        pet_registry=_StaticPetRegistry(old, target),
+        hook_factory=FakeHook,
+        tray_factory=FakeTray,
+        audio_player=player,
+    )
+    try:
+        app.start(startup=True)
+        assert app._audio_warmup.isActive()
+        app.trigger_action("greet")
+        original_frame = app.window.current_frame
+        original_catalog = app.catalog
+        original_sound = player._active_wav
+        assert original_sound.playing
+
+        def fail(*args, **kwargs):
+            raise RuntimeError(f"fault during {failure}")
+
+        with monkeypatch.context() as patch:
+            if failure == "audio":
+                patch.setattr(recording_effect, "fail_source", new_pack / "audio_greet.wav")
+            elif failure == "window":
+                set_catalog = app.window.set_catalog
+
+                def fail_new_catalog(catalog):
+                    set_catalog(catalog)
+                    if catalog is not original_catalog:
+                        fail()
+
+                patch.setattr(app.window, "set_catalog", fail_new_catalog)
+            elif failure == "tray":
+                set_icon = app.tray.set_companion_icon
+
+                def fail_new_icon(image, name):
+                    set_icon(image, name)
+                    if name == target.display_name:
+                        fail()
+
+                patch.setattr(app.tray, "set_companion_icon", fail_new_icon)
+            else:
+                patch.setattr(store, "save", fail)
+
+            with pytest.raises(RuntimeError, match="audio source" if failure == "audio" else f"fault during {failure}"):
+                app.dispatch_menu(MenuCommand("pet", target.pet_id))
+
+        assert app.catalog is app.window._catalog is original_catalog
+        assert app.window.current_frame is original_frame
+        assert app.timeline.action == "greet"
+        assert app.settings.pet_id == old.pet_id
+        assert not store.saved
+        assert player._active_wav is original_sound and original_sound.playing
+        assert player._wav_effects == {old_pack / "audio_greet.wav": original_sound}
+        assert parent.findChildren(recording_effect) == [original_sound]
+        for effect in recording_effect.instances[1:]:
+            _assert_effect_deleted(effect)
+        assert app._audio_warmup.isActive()
+        preloaded = []
+        monkeypatch.setattr(player, "preload", preloaded.append)
+        app._audio_warmup.timeout.emit()
+        assert preloaded == [old_pack / "audio_greet.wav"]
+    finally:
+        app.shutdown()
+
+
+def test_successful_pet_switch_cancels_previous_audio_warmup(qapp, tmp_path, recording_effect):
+    old_root, new_root = tmp_path / "old", tmp_path / "new"
+    _make_audio_pack(old_root, {"audio": "audio_greet.wav"})
+    new_pack = _make_audio_pack(new_root, {"audio": "audio_greet.wav"})
+    old = PetRegistry(old_root, None).refresh().pets[0]
+    new = replace(PetRegistry(new_root, None).refresh().pets[0], pet_id="new_audio")
+    controller, *_ = _controller(
+        qapp, settings=AppSettings(pet_id=old.pet_id), pet_registry=_StaticPetRegistry(old, new)
+    )
+    try:
+        controller.start()
+        assert controller._audio_warmup.isActive()
+        assert not recording_effect.instances
+
+        controller.dispatch_menu(MenuCommand("pet", new.pet_id))
+        assert controller.catalog.pet_id == new.pet_id
+        assert not controller._audio_warmup.isActive()
+        controller._audio_warmup.timeout.emit()
+        sources = [effect.source for effect in recording_effect.instances]
+        assert sources == [new_pack / "audio_greet.wav"]
+    finally:
+        controller.shutdown()
+
+
+def test_bundled_songyu_sequences_and_transformations_route_action_audio(
+    qapp, qtbot, monkeypatch, recording_effect
+):
+    backend_checks = []
+
+    def detect_backend():
+        backend_checks.append(True)
+        return True
+
+    monkeypatch.setattr(ActionAudioPlayer, "_detect_backend", staticmethod(detect_backend))
+    controller, *_ = _controller(
+        qapp, settings=AppSettings(pet_id="songyu", gaze_enabled=False, sound_enabled=True)
+    )
+    clock = [0]
+    controller._now_ms = lambda: clock[0]
+
+    def finish(action, clip=None):
+        assert controller.current_action == action
+        active = controller._audio_player._active_wav
+        if clip is None:
+            assert active is None
+        else:
+            assert active.source.name == f"audio_{clip}.wav"
+            assert active.playing
+        clock[0] += _configured_action_duration_ms(controller.catalog.spec(action))
+        controller._advance_manual(clock[0])
+
+    controller.start()
+    try:
+        assert controller.window.isVisible() and controller._audio_warmup.isActive()
+        assert not backend_checks and not recording_effect.instances
+        assert "动作音效" in controller.menu_controller.flattened_labels()
+        assert not controller.catalog.supports_gaze
+
+        controller.dispatch_menu(MenuCommand("sequence", "flightSortie"))
+        for action in ("takeoffRight", "flightCruiseRight", "flightCruiseRight", "landRight"):
+            finish(action)
+        assert controller.current_action == "idle"
+
+        controller.dispatch_menu(MenuCommand("sequence", "bellFlightSortie"))
+        first_playing = controller._audio_player._active_wav
+        assert first_playing is not None and first_playing.playing
+        assert backend_checks == [True]
+        assert recording_effect.instances == [first_playing]
+
+        first_queued = next(controller._catalog_audio_paths(controller.catalog))
+        controller._audio_warmup.timeout.emit()
+        assert len(recording_effect.instances) == 1 + (first_queued != first_playing.source)
+
+        qtbot.waitUntil(lambda: not controller._audio_warmup.isActive())
+        sources = {effect.source for effect in recording_effect.instances}
+        assert len(recording_effect.instances) == len(sources) == 10
+        assert controller._audio_player._active_wav is first_playing
+        finish("summonBell", "summonBell")
+        for action in ("bellTakeoffRight", "bellFlightCruiseRight", "bellFlightCruiseRight", "bellLandRight"):
+            finish(action)
+        finish("dismissBell", "dismissBell")
+        assert controller.current_action == "idle"
+
+        controller.dispatch_menu(MenuCommand("sequence", "dunguangDash"))
+        finish("burstRight", "burstRight")
+        assert controller.current_action == "idle"
+
+        controller.dispatch_menu(MenuCommand("transformation", "enterBell"))
+        finish("summonBell", "summonBell")
+        assert controller.multiform.current_form == "bell"
+        assert controller.catalog.representative_action_for("bell") == "bellWave"
+        controller.dispatch_menu(MenuCommand("restore_form"))
+        finish("bellWave", "bellWave")
+        finish("dismissBell", "dismissBell")
+        assert controller.multiform.current_form == "default"
+
+        controller.dispatch_menu(MenuCommand("transformation", "enterGuzheng"))
+        finish("summonGuzheng", "summonGuzheng")
+        assert controller.multiform.current_form == "guzheng"
+        assert controller.current_action == "guzhengPlay"
+        playing = controller._audio_player._active_wav
+        assert playing.source.name == "audio_guzhengPlay.wav" and playing.playing
+        controller.dispatch_menu(MenuCommand("toggle", False, "sound_enabled"))
+        assert not playing.playing
+        assert controller.current_action == "guzhengPlay"
+        controller.dispatch_menu(MenuCommand("restore_form"))
+        finish("guzhengPlay")
+        finish("dismissGuzheng")
+        assert controller.multiform.current_form == "default"
+    finally:
+        controller.shutdown()

@@ -1,0 +1,540 @@
+"""The persistent, body-anchored quick controls opened by a right press."""
+
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal, QTimer
+from PySide6.QtGui import QPainter
+from PySide6.QtWidgets import (
+    QAbstractButton, QApplication, QGridLayout, QScrollArea, QScroller, QSizePolicy, QWidget,
+)
+
+from ..menu_controller import MenuCommand
+from ..models import ActionRole
+from .icons import icon
+from .placement import place_popover_near_pet, work_area_for
+from .state import FORM_SWITCH_MODES, SCALES
+from .theme import reduced_motion, stylesheet
+from .widgets import (
+    ElidedLabel, FlowLayout, GlassPanel, PetChoiceButton, Portrait, SegmentedPill, SpiritPillButton,
+    WhisperBar, column, draw_action_note, label, row, rule,
+)
+
+
+class BurstAudioButton(SpiritPillButton):
+    def __init__(self, theme, callback):
+        super().__init__("遁光音", callback, name="burst_audio", role="subtle", theme=theme,
+                         detail="同时切换当前形态向左和向右的遁光音效。")
+        self.setFixedSize(64, 22)
+        self.setStyleSheet("font-size: 11px; text-align: left; padding-left: 5px;")
+        self.set_audio_state(muted=False, sound_enabled=True)
+
+    def set_audio_state(self, *, muted, sound_enabled):
+        if muted:
+            self.hint = "遁光音 · 左右已静音（点击恢复音效）"
+        elif sound_enabled:
+            self.hint = "遁光音 · 左右可播放音效（点击同时静音）"
+        else:
+            self.hint = "全局声音已关（点顶栏恢复）· 遁光音预设为开启"
+        self.setAccessibleName(self.hint)
+        self.setToolTip(self.hint)
+        unchanged = (muted, sound_enabled) == (self._audio_muted, self._sound_enabled)
+        super().set_audio_state(muted=muted, sound_enabled=sound_enabled)
+        if not unchanged and (self.underMouse() or self.hasFocus()):
+            self._emit_hint()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        draw_action_note(painter, QRectF(self.width()-24, 0, 22, self.height()), self.theme,
+                         muted=self._audio_muted, sound_enabled=self._sound_enabled)
+
+
+class PetQuickPopover(GlassPanel):
+    dismissed = Signal()
+    preferred_width = 338
+
+    def __init__(self, manager, *, tuning=None):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint)
+        self.manager = manager
+        self.state = manager.state
+        self.tuning = tuning
+        self._audio_pills = []
+        self._burst_audio = None
+        self._burst_ids = ()
+        self._sound_button = None
+        self._sound_flash = QTimer(self)
+        self._sound_flash.setSingleShot(True)
+        self._sound_flash.setInterval(180)
+        self._sound_flash.timeout.connect(self._clear_sound_flash)
+        if tuning is not None:
+            tuning.petOverridesChanged.connect(self._overrides_changed)
+            tuning.settingsChanged.connect(self._sync_audio)
+        self.setObjectName("quickPopover")
+        self.setWindowTitle("灵犀浮窗")
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._expanded_actions = False
+        self._all_forms = False
+        self._pet = None
+        self._first_release = False
+        self._point = QPoint()
+        self._body = QRect()
+        self._last_hint = ("灵犀低语", "指向控件可查看作用与参数。")
+        self._layout = column(self, self.shadow_margin + 12, 5)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        if not reduced_motion():
+            QScroller.grabGesture(self.scroll.viewport(), QScroller.ScrollerGestureType.TouchGesture)
+        self._layout.addWidget(self.scroll, 1)
+        self._layout.addWidget(rule())
+        self.whisper = None
+
+    def open_at(self, body: QRect, point: QPoint):
+        self._body, self._point = QRect(body), QPoint(point)
+        self._first_release = True
+        self.refresh()
+        QApplication.instance().installEventFilter(self)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus(Qt.FocusReason.PopupFocusReason)
+
+    def reanchor(self, body):
+        offset = self._point - self._body.topLeft()
+        x = min(1., max(0., offset.x() / max(1, self._body.width())))
+        y = min(1., max(0., offset.y() / max(1, self._body.height())))
+        self._body = QRect(body)
+        self._point = body.topLeft() + QPoint(round(x*body.width()), round(y*body.height()))
+        self._resize_to_contents()
+
+    def _button(self, text, command=None, *, callback=None, **kwargs):
+        if callback is None:
+            callback = lambda: self.manager.run(command)
+        if command is not None:
+            key = command.value if command.kind == "action" else command.target or command.value
+            full = self._descriptions.get((command.kind, key))
+            if full:
+                detail = kwargs.get("detail", "") if command.kind == "action" else ""
+                kwargs["detail"] = (detail + "\n" + full).strip()
+        def activate():
+            self._disarm_quit()
+            callback()
+
+        return SpiritPillButton(text, activate, theme=self.theme, **kwargs)
+
+    def _toggle(self, text, key, **kwargs):
+        enabled = getattr(self.state.settings, key)
+        return self._button(text, self.state.toggle_command(key), checked=enabled, **kwargs)
+
+    def refresh(self):
+        state = self.state
+        self._descriptions = state.command_help()
+        if self._pet != state.pet_id:
+            self._pet, self._expanded_actions = state.pet_id, False
+            self._all_forms = False
+            self._last_hint = ("灵犀低语", "指向控件可查看作用与参数。")
+        focus = self.focusWidget()
+        focus_name = focus.objectName() if focus else ""
+        previous_scroll = self.scroll.verticalScrollBar().value()
+        theme = state.theme()
+        if theme != getattr(self, "theme", None):
+            self.set_theme(theme)
+            self.setStyleSheet(stylesheet(theme) + f"""
+                QPushButton {{ padding: 3px 5px; }}
+                QPushButton[actionPill="true"] {{ border-radius: 7px; }}
+                QPushButton[role="quiet"] {{ padding: 3px; }}
+                QPushButton[role="subtle"] {{ color: {theme.muted}; background: {theme.elevated}; }}
+                QPushButton[role="subtle"]:hover,
+                QPushButton[role="subtle"]:checked {{ color: {theme.accent}; background: {theme.tint}; }}
+                QLabel[role="heading"] {{ font-size: 16px; }}
+                QLabel#formBadge {{ padding: 1px 5px; }}
+            """)
+        content = QWidget()
+        layout = column(content, 0, 5)
+        self._audio_pills.clear()
+        self._burst_audio = None
+        self._burst_ids = ()
+        self._sound_button = None
+        self._header(layout)
+        self._forms(layout)
+        self._sequences(layout)
+        self._actions(layout)
+        self._controls(layout)
+        self._pets(layout)
+        if self.whisper is not None:
+            self.whisper.quit_button.disarm()
+            self._layout.removeWidget(self.whisper)
+            self.whisper.hide()
+            self.whisper.deleteLater()
+        self.whisper = WhisperBar(theme, state.settings.menu_details_enabled,
+                                  self._toggle_details, pet_name=state.catalog.display_name,
+                                  quit_app=lambda: self.manager.run(MenuCommand("quit")))
+        self.whisper.quit_button.hinted.connect(self._hint)
+        self.whisper.set_hint(*self._last_hint)
+        if self.whisper.expanded:
+            self.whisper.technical.setMinimumHeight(self.fontMetrics().lineSpacing()*2)
+        self._layout.addWidget(self.whisper)
+        self.whisper.show()
+        previous = self.scroll.takeWidget()
+        if previous:
+            previous.hide()
+            previous.deleteLater()
+        self.scroll.setWidget(content)
+        for button in content.findChildren(SpiritPillButton):
+            button.hinted.connect(self._hint)
+        self._sync_audio()
+        self._resize_to_contents()
+        self.scroll.verticalScrollBar().setValue(previous_scroll)
+        if focus_name:
+            current = self.whisper.findChild(SpiritPillButton, focus_name) or content.findChild(SpiritPillButton, focus_name)
+            if current:
+                current.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _toggle_details(self):
+        self._disarm_quit()
+        self.manager.run(self.state.toggle_command("menu_details_enabled"))
+
+    def _disarm_quit(self):
+        if self.whisper is not None:
+            self.whisper.quit_button.disarm()
+
+    def _hint(self, summary, detail):
+        self._last_hint = summary, detail
+        self.whisper.set_hint(summary, detail)
+        if self.whisper.expanded:
+            self._resize_to_contents()
+
+    def set_status(self, message):
+        if message:
+            self.whisper.set_hint(message, message)
+        else:
+            self.whisper.set_hint(*self._last_hint)
+
+    def _resize_to_contents(self):
+        areas = [s.availableGeometry() for s in QApplication.screens()]
+        if not areas:
+            return
+        area = work_area_for(self._body, self._point, areas)
+        width = max(1, min(self.preferred_width, area.width()-12))
+        margin = self._layout.contentsMargins().left()
+        usable = max(1, width-2*margin)
+        content = self.scroll.widget()
+        content.ensurePolished()
+        content.layout().activate()
+        height = content.layout().heightForWidth(usable)
+        if height < 0:
+            height = content.sizeHint().height()
+        footer = max(self.whisper.heightForWidth(usable), self.whisper.sizeHint().height())
+        rect = place_popover_near_pet(self._body, self._point, QSize(width, height + footer + 2*margin + 13), areas)
+        self.setGeometry(rect)
+
+    def _header(self, layout):
+        s, t = self.state, self.theme
+        top = row(gap=4)
+        layout.addLayout(top)
+        top.addWidget(Portrait(s.preview(s.pet_id), s.catalog.display_name, t, 40))
+        identity = column(gap=2)
+        identity.addWidget(ElidedLabel(s.catalog.display_name, "heading"))
+        badge = ElidedLabel(s.form_label, "tag")
+        badge.setObjectName("formBadge")
+        identity.addWidget(badge, 0, Qt.AlignmentFlag.AlignLeft)
+        top.addLayout(identity, 1)
+        tools = []
+        if s.catalog.has_audio:
+            self._sound_button = self._toggle("", "sound_enabled", name="sound", role="quiet",
+                                              symbol="volume" if s.settings.sound_enabled else "mute",
+                                              hint="切换动作音效", detail="只影响灵伴自己的动作录音。")
+            tools.append(self._sound_button)
+        tools.extend((
+            self._toggle("", "always_on_top", name="pin", role="quiet", symbol="pin",
+                         hint="切换始终置顶", detail="让灵伴显示在普通窗口上方。"),
+            self._button("", MenuCommand("center"), name="center", role="quiet", symbol="center",
+                         hint="回到屏幕中央", detail="将灵伴移到鼠标所在显示器的工作区中央。"),
+            self._button("主控台", callback=self.manager.open_hub, name="hub", role="quiet", symbol="hub",
+                         hint="打开灵伴主控台", detail="浏览灵伴、选择动作和调整行为。"),
+        ))
+        for b in tools:
+            b.setFixedSize(62 if b.objectName() == "hub" else 23, 27)
+            b.setAccessibleName(b.hint)
+            top.addWidget(b)
+        if s.app.multiform.exit_requested:
+            layout.addWidget(label("正在退出当前形态…", "caption"))
+        elif not s.has_multiple_forms and s.app.multiform.engaged:
+            layout.addWidget(self._button("结束演出", MenuCommand("restore_form"), name="restore",
+                                          symbol="restore", role="quiet"), 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(rule())
+
+    def _forms(self, layout):
+        s = self.state
+        if not s.has_multiple_forms:
+            return
+        section = QWidget()
+        section.setObjectName("formsSection")
+        content = column(section, gap=4)
+        bar = row()
+        bar.addWidget(label("形态", "caption"))
+        bar.addStretch()
+        auto = s.settings.auto_form_switch_enabled
+        bar.addWidget(self._toggle("自动" if auto else "锁定", "auto_form_switch_enabled",
+                                   symbol="unlock" if auto else "lock", name="form_lock",
+                                   hint="锁定当前形态" if auto else "允许自动切换形态",
+                                   detail="锁定后可继续手动切换形态、播放演出。"))
+        mode = s.settings.form_switch_mode
+        next_mode = "instant" if mode == "transition" else "transition"
+        labels = dict(FORM_SWITCH_MODES)
+        bar.addWidget(self._button(
+            labels[mode], MenuCommand("form_switch_mode", next_mode), name="form_switch_mode",
+            checked=mode == "transition", hint=f"改用{labels[next_mode]}",
+            detail="完整过渡播放换形动画，直接切换立即显示目标形态。",
+        ))
+        content.addLayout(bar)
+        flow = FlowLayout()
+        for form in s.forms:
+            pill = self._button(form.label, MenuCommand("form", form.key),
+                                name=s.form_control_name(form.key), checked=form.key == s.form,
+                                hint=f"切换至「{form.label}」", elide=True)
+            pill.setAccessibleName(form.label)
+            flow.addWidget(pill)
+        content.addLayout(flow)
+        layout.addWidget(section)
+
+    def _sequences(self, layout):
+        sequences = self.state.sequences
+        if not sequences:
+            return
+        section = QWidget()
+        section.setObjectName("sequencesSection")
+        content = column(section, gap=4)
+        content.addWidget(label("演出", "caption"))
+        flow = FlowLayout()
+        for sequence in sequences:
+            button = self._button(sequence.label, MenuCommand("sequence", sequence.key),
+                                  name=f"sequence_{sequence.key}", symbol="actions", elide=True,
+                                  hint=f"播放「{sequence.label}」",
+                                  detail=f"按顺序播放 {len(sequence.steps_for(self.state.form))} 段动作。")
+            button.setAccessibleName(sequence.label)
+            flow.addWidget(button)
+        content.addLayout(flow)
+        layout.addWidget(section)
+
+    def _actions(self, layout):
+        s = self.state
+        heading = row()
+        heading.addWidget(label("互动动作", "caption"), 1)
+        if s.has_multiple_forms:
+            heading.addWidget(self._button("全部形态", callback=self._toggle_all_forms, role="subtle",
+                                           name="all_forms", checked=self._all_forms))
+        layout.addLayout(heading)
+        primary = row()
+        primary.addWidget(self._button("随机动作", s.random_command, name="random", role="primary",
+                                       symbol="random", hint="让灵伴自己挑一个动作",
+                                       detail="按当前形态的动作权重抽取，并遵守冷却时间。"), 1)
+        primary.addWidget(self._button("动作展示", MenuCommand("showcase"), name="showcase",
+                                       symbol="showcase", hint="依次欣赏可展示的动作"), 1)
+        layout.addLayout(primary)
+        if self._all_forms:
+            for form in s.forms:
+                actions = s.interactions_for(form.key)
+                if not actions:
+                    continue
+                group = QWidget()
+                group.setObjectName(f"interactions_{form.key}")
+                group_layout = column(group, gap=4)
+                title = row(gap=5)
+                title.addWidget(ElidedLabel(form.label, "caption"))
+                if form.key == s.form:
+                    title.addWidget(label("当前", "tag"))
+                title.addStretch()
+                group_layout.addLayout(title)
+                self._interaction_grid(group_layout, actions, form=form.key)
+                layout.addWidget(group)
+        else:
+            actions = s.interactions
+            self._interaction_grid(layout, actions if self._expanded_actions else actions[:6])
+            if len(actions) > 6:
+                layout.addWidget(self._button("收起动作" if self._expanded_actions else f"展开其余 {len(actions)-6} 项",
+                                              callback=self._expand_actions, role="quiet", name="more_actions"))
+        self._movement(layout)
+
+    def _movement(self, layout):
+        s = self.state
+        bursts = [action for direction in (-1, 1) for action in s.catalog.movement_actions_for(s.form, direction)
+                  if action.role == ActionRole.BURST_MOVE]
+        if self.tuning is not None and any(action.audio_path for action in bursts):
+            self._burst_ids = tuple(action.action_id for action in bursts)
+            heading = row()
+            heading.addWidget(label("位移", "caption"), 1)
+            self._burst_audio = BurstAudioButton(self.theme, lambda: self._toggle_audio(self._burst_ids))
+            heading.addWidget(self._burst_audio)
+            layout.addLayout(heading)
+        movement = row(gap=3)
+        movements = s.movements
+        for action, text in movements:
+            movement.addWidget(self._button(text, MenuCommand("action", action), name=f"move_{action}",
+                                            hint=s.catalog.definition(action).label, detail=s.action_detail(action),
+                                            role="subtle" if len(movements) == 1 else ""), int(len(movements) > 1))
+        if len(movements) == 1:
+            movement.addStretch()
+        layout.addLayout(movement)
+
+    def _interaction_grid(self, layout, actions, *, form=None):
+        if not actions:
+            return
+        s = self.state
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(4)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        prefix = "act_" if form is None else f"act_{form}_"
+        for i, action in enumerate(actions):
+            d = s.catalog.definition(action)
+            has_audio = d.audio_path is not None
+            owner = s.catalog.form_for_action(action, s.form) if form is not None else None
+            target = form if owner != form else None
+            b = self._button(d.label, MenuCommand("action", action, target), name=f"{prefix}{action}",
+                             badge=s.shortcut(action), audio=has_audio, elide=True,
+                             audio_callback=(lambda action_id=action: self._toggle_audio((action_id,)))
+                             if has_audio and self.tuning is not None else None,
+                             hint=f"播放「{d.label}」", detail=s.action_detail(action))
+            b.setAccessibleName(d.label)
+            b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            b.setFixedHeight(30)
+            b.setProperty("actionPill", True)
+            if has_audio:
+                self._audio_pills.append((action, b))
+            grid.addWidget(b, i//2, i%2, 1, 2 if len(actions) == 1 else 1)
+        layout.addLayout(grid)
+
+    def _overrides_changed(self, pet_id):
+        if pet_id == self.state.pet_id:
+            self._sync_audio()
+
+    def _sync_audio(self, *_):
+        if self.tuning is None or self.whisper is None:
+            return
+        sound_enabled = self.tuning.settings.sound_enabled
+        muted = self.tuning.overrides(self.state.pet_id).muted_actions
+        for action, pill in self._audio_pills:
+            pill.set_audio_state(muted=action in muted, sound_enabled=sound_enabled)
+        if self._burst_audio is not None:
+            self._burst_audio.set_audio_state(muted=all(action in muted for action in self._burst_ids),
+                                              sound_enabled=sound_enabled)
+        if self._sound_button is not None:
+            self._sound_button.setChecked(sound_enabled)
+            self._sound_button.setIcon(icon("volume" if sound_enabled else "mute", self.theme.accent))
+
+    def _toggle_audio(self, action_ids):
+        self._disarm_quit()
+        pet_id = self.state.pet_id
+        muted = self.tuning.overrides(pet_id).muted_actions
+        mute = not all(action in muted for action in action_ids)
+        self.tuning.edit(pet_id, muted_actions=dict.fromkeys(action_ids, mute))
+        if not self.tuning.settings.sound_enabled and self._sound_button is not None and not reduced_motion():
+            self._sound_button.setStyleSheet(f"border-color: {self.theme.warning}; background: {self.theme.warning_bg};")
+            self._sound_flash.start()
+
+    def _clear_sound_flash(self):
+        if self._sound_button is not None:
+            self._sound_button.setStyleSheet("")
+
+    def _expand_actions(self):
+        self._expanded_actions = not self._expanded_actions
+        self.refresh()
+
+    def _toggle_all_forms(self):
+        self._all_forms = not self._all_forms
+        self.refresh()
+
+    def _controls(self, layout):
+        s = self.state
+        layout.addWidget(rule())
+        dock = row(gap=4)
+        reason = s.wander_reason
+        wander = self._toggle("闲逛", "wander_enabled", name="wander", symbol="wander",
+                              hint=reason or "允许灵伴在桌面闲逛", detail="偏好会保留，回到可漫游形态后生效。")
+        dock.addWidget(wander, 1)
+        if s.any_gaze:
+            gaze = self._toggle("注视" if s.gaze_here else "注视暂挂", "gaze_enabled", name="gaze",
+                                symbol="gaze", hint="跟随鼠标目光" if s.gaze_here else "当前形态暂停注视")
+            gaze.setEnabled(s.gaze_here)
+            dock.addWidget(gaze, 1)
+        dock.addWidget(self._toggle("自主", "autonomous_actions_enabled", name="autonomous",
+                                    symbol="leaf", hint="让灵伴空闲时自己做小动作"), 1)
+        layout.addLayout(dock)
+        if reason:
+            layout.addWidget(label(f"闲逛 · {reason}", "caption"))
+        layout.addWidget(SegmentedPill([(n, f"{n}%") for n in SCALES], s.settings.scale_percent,
+                                      lambda n: self.manager.run(MenuCommand("scale", n)), key="scale",
+                                      hints=lambda n: f"缩放至 {n}%", detail=lambda n: f"当前形态 {s.scale_label(n)} 像素。"))
+
+    def _pets(self, layout):
+        s = self.state
+        layout.addWidget(rule())
+        strip = row(gap=4)
+        pets = list(s.snapshot.pets[:4])
+        current = s.snapshot.by_id(s.pet_id)
+        if current and current not in pets and pets:
+            pets[-1] = current
+        for pet in pets:
+            b = PetChoiceButton(pet, s.preview(pet.pet_id), self.theme, pet.pet_id == s.pet_id,
+                                lambda key=pet.pet_id: self.manager.run(MenuCommand("pet", key)), compact=True)
+            strip.addWidget(b, 1)
+        layout.addLayout(strip)
+
+    def _visible_tuning_hub(self):
+        hub = self.manager.hub
+        if hub is not None and hub.page_key == "full_settings" and hub.isVisible() and not hub.isMinimized():
+            return hub
+        return None
+
+    def _finish_deactivation(self):
+        if not self.isVisible() or self.manager.is_pin_focus_transfer(self):
+            return
+        active = QApplication.activeWindow()
+        hub = self._visible_tuning_hub()
+        if active is not self and (hub is None or active is not hub):
+            self.close()
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonRelease and self._first_release and event.button() == Qt.MouseButton.RightButton:
+            self._first_release = False
+            event.accept()
+            return True
+        if kind == QEvent.Type.MouseButtonPress and isinstance(watched, QWidget):
+            self._first_release = False
+            window = watched.window()
+            if window is not self and window is not self._visible_tuning_hub():
+                self.close()
+            elif self.whisper is not None and watched is not self.whisper.quit_button:
+                self._disarm_quit()
+        elif kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.close()
+            return True
+        elif (kind == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Enter, Qt.Key.Key_Return)
+              and isinstance(watched, QAbstractButton) and self.whisper is not None
+              and watched is not self.whisper.quit_button):
+            self._disarm_quit()
+        elif kind == QEvent.Type.WindowDeactivate and watched is self and not self.manager.in_command:
+            if not self.manager.is_pin_focus_transfer(self):
+                if self._visible_tuning_hub() is None:
+                    self.close()
+                else:
+                    self._disarm_quit()
+                    # Native activation may report the destination after WindowDeactivate.
+                    QTimer.singleShot(0, self, self._finish_deactivation)
+        return False
+
+    def closeEvent(self, event):
+        self._disarm_quit()
+        QApplication.instance().removeEventFilter(self)
+        self.dismissed.emit()
+        super().closeEvent(event)
+
+    def hideEvent(self, event):
+        self._disarm_quit()
+        super().hideEvent(event)

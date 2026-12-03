@@ -1,0 +1,226 @@
+"""Single non-modal, resizable companion control room."""
+
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QScrollArea, QWidget
+
+from ..menu_controller import MenuCommand
+from ..product import PRODUCT_NAME
+from ..resource_locator import resource_path
+from .full_settings_page import FullSettingsPage
+from .hub_pages import ActionsPage, BehaviorPage, DisplayPage, GalleryPage
+from .theme import apply_native_frame, stylesheet
+from .widgets import ElidedLabel, Portrait, SpiritPillButton, column, label, row, rule
+
+
+PAGES = (
+    ("gallery", "灵伴馆", "gallery", GalleryPage),
+    ("actions", "动作与罗盘", "compass", ActionsPage),
+    ("behavior", "行为与声音", "behavior", BehaviorPage),
+    ("display", "显示与系统", "display", DisplayPage),
+    ("full_settings", "完全设置", "sliders", FullSettingsPage),
+)
+
+
+class CompanionHubWindow(QWidget):
+    dismissed = Signal()
+
+    def __init__(self, manager, *, tuning=None):
+        super().__init__(None, Qt.WindowType.Window)
+        self.manager = manager
+        self.state = manager.state
+        self.tuning = tuning
+        self.tuning_target = self.state.pet_id
+        self.theme = None
+        self.setObjectName("hub")
+        self.setWindowTitle("灵伴主控台")
+        self.setWindowIcon(QIcon(str(resource_path("app.ico"))))
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        self.setMinimumSize(700, 480)
+        self.resize(860, 580)
+        self.page_key = "gallery"
+        self.browsing = self.state.pet_id
+        self._action_pet = self.state.pet_id
+        self.all_forms = False
+        self.category = "interact"
+        self.selected_action = None
+        self.show_issues = False
+        self.rail = None
+        self._rail_signature = None
+        self.nav = {}
+        self.page = None
+        self.outer = row(self, 0)
+        right = column(gap=0)
+        self.outer.addLayout(right, 1)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.viewport().setObjectName("pageViewport")
+        right.addWidget(self.scroll)
+        self.status = label("", "warning", wrap=True)
+        self.status.setContentsMargins(18, 4, 18, 6)
+        self.status.hide()
+        right.addWidget(self.status)
+        self.refresh()
+        if self.tuning is not None:
+            self.tuning.petOverridesChanged.connect(self._overrides_changed)
+
+    def refresh(self):
+        if self._action_pet != self.state.pet_id:
+            if self.tuning_target == self._action_pet:
+                self.tuning_target = self.state.pet_id
+            self._action_pet = self.state.pet_id
+            self.all_forms = False
+            self.category = "interact"
+            self.selected_action = None
+        if self.state.snapshot.by_id(self.tuning_target) is None:
+            self.tuning_target = self.state.pet_id
+        theme = self.state.theme()
+        if theme != self.theme:
+            self.theme = theme
+            self.setStyleSheet(stylesheet(theme) + f"""
+                QFrame[role="keycap"] {{ background: {theme.elevated}; border-radius: 5px;
+                    border-bottom: 2px solid {theme.line}; }}
+                QListWidget {{ background: {theme.canvas}; border: 1px solid {theme.line}; border-radius: 5px; }}
+                QListWidget::item {{ padding-left: 7px; }}
+                QListWidget::item:selected {{ background: {theme.tint}; color: {theme.accent}; }}
+            """)
+            apply_native_frame(self, theme)
+        signature = (self.theme, self.state.pet_id, self.state.form_label, id(self.state.snapshot))
+        if signature != self._rail_signature:
+            self._rail_signature = signature
+            self._build_rail()
+        else:
+            self.update_tuning_badge()
+        self.show_page(self.page_key, keep_scroll=True)
+
+    def _build_rail(self):
+        if self.rail is not None:
+            self.outer.removeWidget(self.rail)
+            self.rail.hide()
+            self.rail.deleteLater()
+        self.rail = QWidget()
+        self.rail.setObjectName("rail")
+        self.rail.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.rail.setFixedWidth(160)
+        rail = column(self.rail, 12, 6)
+        brand = row(gap=7)
+        mark = label("")
+        mark.setPixmap(self.windowIcon().pixmap(QSize(30, 30), self.devicePixelRatioF()))
+        brand.addWidget(mark)
+        identity = column(gap=0)
+        identity.addWidget(label(PRODUCT_NAME, "heading"))
+        identity.addWidget(label("灵伴主控台", "caption"))
+        brand.addLayout(identity, 1)
+        rail.addLayout(brand)
+        rail.addSpacing(8)
+        self.nav.clear()
+        for key, title, symbol, _ in PAGES:
+            b = SpiritPillButton(title, lambda k=key: self.show_page(k), name=f"nav_{key}",
+                                 symbol=symbol, theme=self.theme, checked=self.page_key == key, role="nav")
+            b.setAccessibleName(title)
+            b.setIconSize(QSize(19, 19))
+            self.nav[key] = b
+            rail.addWidget(b)
+            if key == "full_settings":
+                badge_layout = row(b, 0)
+                badge_layout.setContentsMargins(0, 0, 7, 0)
+                badge_layout.addStretch()
+                self.tuning_badge = label("", "tag")
+                self.tuning_badge.setObjectName("tuningOverrideBadge")
+                self.tuning_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                badge_layout.addWidget(self.tuning_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.update_tuning_badge()
+        rail.addStretch()
+        rail.addWidget(rule())
+        rail.addWidget(label("桌面使用中", "accent"))
+        current = row(gap=6)
+        current.addWidget(Portrait(self.state.preview(self.state.pet_id), self.state.catalog.display_name,
+                                   self.theme, 34))
+        identity = column(gap=1)
+        identity.addWidget(ElidedLabel(self.state.catalog.display_name, "heading"))
+        identity.addWidget(ElidedLabel(self.state.form_label, "caption"))
+        current.addLayout(identity, 1)
+        rail.addLayout(current)
+        rail.addSpacing(5)
+        quit_button = SpiritPillButton("退出桌面灵伴", lambda: self.manager.run(MenuCommand("quit")),
+                                      name="quit", role="quiet", symbol="exit", theme=self.theme)
+        quit_button.setAccessibleName("退出桌面灵伴")
+        rail.addWidget(quit_button)
+        self.outer.insertWidget(0, self.rail)
+
+    def show_page(self, key, *, keep_scroll=False):
+        if key == "tuning":
+            key = "full_settings"
+        page_type = next(page for page_key, _, _, page in PAGES if page_key == key)
+        self.page_key = key
+        for name, button in self.nav.items():
+            button.setChecked(name == key)
+        if page_type is FullSettingsPage and isinstance(self.page, FullSettingsPage):
+            self.page.sync()
+            return
+        position = self.scroll.verticalScrollBar().value() if keep_scroll else 0
+        focus = self.focusWidget()
+        focus_name = focus.objectName() if focus else ""
+        old = self.scroll.takeWidget()
+        if old:
+            old.hide()
+            old.deleteLater()
+        self.page = page_type(self)
+        self.scroll.setWidget(self.page)
+        self.page.show()
+        self.scroll.verticalScrollBar().setValue(position)
+        if keep_scroll and focus_name:
+            target = self.page.findChild(QWidget, focus_name)
+            if target:
+                target.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def update_tuning_badge(self):
+        count = self.tuning.overrides(self.tuning_target).count if self.tuning is not None else 0
+        self.tuning_badge.setText(str(count))
+        self.tuning_badge.setVisible(bool(count))
+        self.nav["full_settings"].setAccessibleName(f"完全设置 · {count} 项自定义" if count else "完全设置")
+
+    def _overrides_changed(self, pet_id):
+        if pet_id == self.tuning_target:
+            self.update_tuning_badge()
+            if isinstance(self.page, FullSettingsPage):
+                self.page.sync()
+
+    def browse(self, pet_id):
+        self.browsing = pet_id
+        self.show_page("gallery", keep_scroll=True)
+
+    def toggle_issues(self):
+        self.show_issues = not self.show_issues
+        self.show_page("gallery", keep_scroll=True)
+
+    def choose_category(self, category):
+        self.category = category
+        self.selected_action = None
+        self.show_page("actions", keep_scroll=True)
+
+    def choose_action_scope(self, scope):
+        all_forms = scope == "all"
+        if self.all_forms != all_forms:
+            self.all_forms = all_forms
+            self.show_page("actions", keep_scroll=True)
+
+    def set_status(self, message):
+        self.status.setText(message)
+        self.status.setVisible(bool(message))
+
+    def sync_direction(self):
+        if isinstance(self.page, ActionsPage):
+            self.page.sync_direction()
+
+    def sync_hook(self):
+        if isinstance(self.page, BehaviorPage):
+            self.page.sync_hook()
+
+    def closeEvent(self, event):
+        if self.tuning is not None:
+            self.tuning.flush()
+        self.dismissed.emit()
+        super().closeEvent(event)

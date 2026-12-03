@@ -5,24 +5,62 @@ from __future__ import annotations
 import configparser
 import logging
 import math
-from dataclasses import asdict, dataclass
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Protocol
 
-from .pet_registry import is_valid_pet_id
+from .pet_registry import PetRegistry, PetRegistrySnapshot, is_valid_pet_id
 from .product import DEFAULT_PET_ID
+from .resource_locator import resource_root
+from .tuning_catalog import TuningCatalog
 
 
-CURRENT_SCHEMA_VERSION = 7
+CURRENT_SCHEMA_VERSION = 8
 VALID_SCALES = frozenset({75, 100, 125, 150})
 VALID_SPEEDS = frozenset({"slow", "normal", "fast"})
 VALID_WANDER_INTENSITIES = frozenset({"quiet", "standard", "active"})
 VALID_GAZE_MODES = frozenset({"active", "always"})
 VALID_EFFECTS_QUALITIES = frozenset({"full", "simplified"})
+VALID_UI_THEMES = frozenset({"system", "dark", "light"})
+VALID_FORM_SWITCH_MODES = frozenset({"instant", "transition"})
 
 
 class Logger(Protocol):
     def warning(self, message: str, *args: object) -> None: ...
+
+
+@dataclass(frozen=True)
+class PetOverrides:
+    form_weights: dict[str, int] = field(default_factory=dict)
+    action_weights: dict[str, int] = field(default_factory=dict)
+    muted_actions: frozenset[str] = frozenset()
+
+    @property
+    def count(self) -> int:
+        return len(self.form_weights) + len(self.action_weights) + len(self.muted_actions)
+
+    def normalized(self, catalog: TuningCatalog | None = None) -> PetOverrides:
+        forms = _clamped_weights(self.form_weights)
+        actions = _clamped_weights(self.action_weights)
+        muted = frozenset(key for key in self.muted_actions if is_valid_pet_id(key))
+        if catalog is None:
+            return PetOverrides(forms, actions, muted)
+
+        forms = {key: value for key, value in forms.items()
+                 if key in catalog.form_defaults and value != catalog.form_defaults[key]}
+        if not any(forms.get(key, value) for key, value in catalog.form_defaults.items()):
+            forms.clear()
+        actions = {key: value for key, value in actions.items()
+                   if key in catalog.action_defaults and not catalog.action_matches_default(key, value)}
+        return PetOverrides(forms, actions, muted & catalog.mute_ids)
+
+
+def _clamped_weights(weights: Mapping[str, int]) -> dict[str, int]:
+    return {key: min(100, max(0, weight)) for key, weight in weights.items()
+            if is_valid_pet_id(key) and type(weight) is int}
 
 
 @dataclass(frozen=True)
@@ -34,8 +72,10 @@ class AppSettings:
     gaze_enabled: bool = True
     gaze_mode: str = "active"
     autonomous_actions_enabled: bool = True
+    auto_form_switch_enabled: bool = True
     hover_digits_enabled: bool = True
     always_on_top: bool = True
+    sound_enabled: bool = True
     menu_details_enabled: bool = False
     scale_percent: int = 100
     animation_speed: str = "normal"
@@ -44,6 +84,42 @@ class AppSettings:
     screen_name: str = ""
     relative_x: float = 0.85
     relative_y: float = 0.75
+    ui_theme: str = "system"
+    form_switch_mode: str = "transition"
+    pet_overrides: dict[str, PetOverrides] = field(default_factory=dict)
+
+    def overrides_for(self, pet_id: str) -> PetOverrides:
+        return self.pet_overrides.get(pet_id, PetOverrides())
+
+    def validated_overrides(self, snapshot: PetRegistrySnapshot) -> dict[str, PetOverrides]:
+        result = {}
+        for pet_id, overrides in self.pet_overrides.items():
+            if not is_valid_pet_id(pet_id) or not isinstance(overrides, PetOverrides):
+                continue
+            pet = snapshot.by_id(pet_id)
+            if pet is not None and pet.pet_id == pet_id:
+                tuning = overrides.normalized(TuningCatalog(pet))
+            elif (not snapshot.scan_complete or pet_id in snapshot.unavailable_pet_ids
+                  or (pet is None and pet_id.lower() in snapshot.unavailable_pet_ids)):
+                # A temporary read failure can hide a pack without uninstalling it.
+                tuning = overrides.normalized()
+            else:
+                continue
+            if tuning.count:
+                result[pet_id] = tuning
+        return result
+
+
+def _read_weights(value: str) -> dict[str, int]:
+    result = {}
+    for item in value.split(","):
+        key, separator, raw = item.strip().partition(":")
+        if separator and key.strip():
+            try:
+                result[key.strip()] = int(raw.strip())
+            except ValueError:
+                continue
+    return result
 
 
 class SettingsStore:
@@ -52,8 +128,43 @@ class SettingsStore:
     def __init__(self, path: Path, logger: Logger | None = None) -> None:
         self.path = Path(path)
         self._logger = logger or logging.getLogger(__name__)
+        self.pet_snapshot: PetRegistrySnapshot | None = None
 
-    def load(self) -> AppSettings:
+    @contextmanager
+    def using_pet_snapshot(self, snapshot: PetRegistrySnapshot) -> Iterator[None]:
+        previous = self.pet_snapshot
+        self.pet_snapshot = snapshot
+        try:
+            yield
+        finally:
+            self.pet_snapshot = previous
+
+    def _installed_catalog(self, pet_id: str) -> TuningCatalog | None:
+        # Standalone stores have no published registry. Read only metadata for edited pets.
+        for root, bundled in ((resource_root() / "pets", True), (self.path.parent / "pets", False)):
+            try:
+                pet = PetRegistry._load_definition(root / pet_id, is_bundled=bundled)
+            except (OSError, UnicodeError, ValueError, TypeError):
+                continue
+            if pet.pet_id == pet_id:
+                return TuningCatalog(pet)
+        return None
+
+    def _validated_overrides(self, settings: AppSettings) -> dict[str, PetOverrides]:
+        if self.pet_snapshot is not None:
+            return settings.validated_overrides(self.pet_snapshot)
+        result = {}
+        for pet_id, overrides in settings.pet_overrides.items():
+            if not is_valid_pet_id(pet_id) or not isinstance(overrides, PetOverrides):
+                continue
+            catalog = self._installed_catalog(pet_id)
+            if catalog is not None:
+                tuning = overrides.normalized(catalog)
+                if tuning.count:
+                    result[pet_id] = tuning
+        return result
+
+    def load(self, *, defer_pet_validation: bool = False) -> AppSettings:
         if not self.path.exists():
             return AppSettings()
 
@@ -68,7 +179,7 @@ class SettingsStore:
                 raise ValueError(f"unsupported schema version {schema_version}")
             if schema_version < 0:
                 raise ValueError(f"invalid schema version {schema_version}")
-            return self._load_known_schema(parser)
+            return self._load_known_schema(parser, defer_pet_validation)
         except (OSError, UnicodeError, configparser.Error, ValueError) as error:
             self._logger.warning("Could not load settings from %s: %s", self.path, error)
             return AppSettings()
@@ -76,23 +187,41 @@ class SettingsStore:
     def save(self, settings: AppSettings) -> None:
         normalized = self._normalize(settings)
         parser = configparser.ConfigParser(interpolation=None)
-        parser["settings"] = {key: str(value) for key, value in asdict(normalized).items()}
+        parser["settings"] = {item.name: str(getattr(normalized, item.name))
+                              for item in fields(normalized) if item.name != "pet_overrides"}
+        for pet_id, overrides in sorted(self._validated_overrides(settings).items()):
+            values = {}
+            for key in ("form_weights", "action_weights"):
+                weights = getattr(overrides, key)
+                if weights:
+                    values[key] = ",".join(f"{k}:{v}" for k, v in sorted(weights.items()))
+            if overrides.muted_actions:
+                values["muted_actions"] = ",".join(sorted(overrides.muted_actions))
+            parser[f"pet.{pet_id}"] = values
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = self.path.with_name(f"{self.path.name}.tmp")
+        temporary_path = None
         try:
-            with temporary_path.open("w", encoding="utf-8", newline="\n") as settings_file:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=self.path.parent,
+                                    prefix=f"{self.path.name}.", suffix=".tmp", delete=False) as settings_file:
+                temporary_path = Path(settings_file.name)
                 parser.write(settings_file)
             temporary_path.replace(self.path)
         finally:
-            if temporary_path.exists():
-                temporary_path.unlink()
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
-    def _load_known_schema(self, parser: configparser.ConfigParser) -> AppSettings:
+    def _load_known_schema(self, parser: configparser.ConfigParser, defer_pet_validation: bool) -> AppSettings:
         """Overlay older schemas' known values on current defaults."""
         defaults = AppSettings()
         section = parser["settings"]
-        values = asdict(defaults)
+        values = {item.name: getattr(defaults, item.name) for item in fields(defaults)}
+        theme = section.get("ui_theme", defaults.ui_theme).strip().lower()
+        values["ui_theme"] = theme if theme in VALID_UI_THEMES else defaults.ui_theme
+        switch_mode = section.get("form_switch_mode", defaults.form_switch_mode).strip().lower()
+        values["form_switch_mode"] = (
+            switch_mode if switch_mode in VALID_FORM_SWITCH_MODES else defaults.form_switch_mode
+        )
         pet_id = section.get("pet_id", defaults.pet_id).strip()
         values["pet_id"] = pet_id if is_valid_pet_id(pet_id) else defaults.pet_id
         values["wander_enabled"] = self._read_bool(section, "wander_enabled", defaults.wander_enabled)
@@ -114,10 +243,16 @@ class SettingsStore:
             "autonomous_actions_enabled",
             defaults.autonomous_actions_enabled,
         )
+        values["auto_form_switch_enabled"] = self._read_bool(
+            section,
+            "auto_form_switch_enabled",
+            defaults.auto_form_switch_enabled,
+        )
         values["hover_digits_enabled"] = self._read_bool(
             section, "hover_digits_enabled", defaults.hover_digits_enabled
         )
         values["always_on_top"] = self._read_bool(section, "always_on_top", defaults.always_on_top)
+        values["sound_enabled"] = self._read_bool(section, "sound_enabled", defaults.sound_enabled)
         values["menu_details_enabled"] = self._read_bool(
             section, "menu_details_enabled", defaults.menu_details_enabled
         )
@@ -146,7 +281,22 @@ class SettingsStore:
         values["relative_y"] = self._clamp(
             self._read_float(section, "relative_y", defaults.relative_y), defaults.relative_y
         )
-        return AppSettings(**values)
+        overrides = {}
+        for name in parser.sections():
+            if not name.startswith("pet.") or not is_valid_pet_id(pet_id := name[4:]):
+                continue
+            pet = parser[name]
+            tuning = PetOverrides(
+                _read_weights(pet.get("form_weights", "")),
+                _read_weights(pet.get("action_weights", "")),
+                frozenset(k.strip() for k in pet.get("muted_actions", "").split(",") if k.strip()),
+            ).normalized()
+            if tuning.count:
+                overrides[pet_id] = tuning
+        loaded = AppSettings(**(values | {"pet_overrides": overrides}))
+        if defer_pet_validation:
+            return loaded
+        return replace(loaded, pet_overrides=self._validated_overrides(loaded))
 
     @staticmethod
     def _read_schema_version(section: configparser.SectionProxy) -> int:
@@ -206,8 +356,10 @@ class SettingsStore:
                 else AppSettings.gaze_mode
             ),
             autonomous_actions_enabled=bool(settings.autonomous_actions_enabled),
+            auto_form_switch_enabled=bool(settings.auto_form_switch_enabled),
             hover_digits_enabled=bool(settings.hover_digits_enabled),
             always_on_top=bool(settings.always_on_top),
+            sound_enabled=bool(settings.sound_enabled),
             menu_details_enabled=bool(settings.menu_details_enabled),
             scale_percent=(
                 settings.scale_percent if settings.scale_percent in VALID_SCALES else AppSettings.scale_percent
@@ -226,6 +378,12 @@ class SettingsStore:
                 settings.effects_quality.lower()
                 if settings.effects_quality.lower() in VALID_EFFECTS_QUALITIES
                 else AppSettings.effects_quality
+            ),
+            ui_theme=(settings.ui_theme if settings.ui_theme in VALID_UI_THEMES else AppSettings.ui_theme),
+            form_switch_mode=(
+                settings.form_switch_mode
+                if settings.form_switch_mode in VALID_FORM_SWITCH_MODES
+                else AppSettings.form_switch_mode
             ),
             screen_name=str(settings.screen_name),
             relative_x=SettingsStore._clamp(float(settings.relative_x), AppSettings.relative_x),

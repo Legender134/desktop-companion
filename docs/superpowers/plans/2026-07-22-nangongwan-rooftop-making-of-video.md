@@ -24,8 +24,8 @@
 
 ## File Structure
 
-- Create: `tools/nangongwan_rooftop_making_of.py` — 数据模型、图集读取、桌面合成、MP4/静帧镜头、ASS字幕、FFprobe验证。
-- Create: `tools/render_nangongwan_rooftop_making_of.py` — 六章镜头表、源文件定位、生成流程和命令行入口。
+- Create: `tools/archives/nangongwan/nangongwan_rooftop_making_of.py` — 数据模型、图集读取、桌面合成、MP4/静帧镜头、ASS字幕、FFprobe验证。
+- Create: `tools/archives/nangongwan/render_nangongwan_rooftop_making_of.py` — 六章镜头表、源文件定位、生成流程和命令行入口。
 - Create: `tests/test_nangongwan_rooftop_making_of.py` — 时间线、历史素材、月亮公平对比、隐私边界和短视频编码测试。
 - Create locally: `work/nangongwan-rooftop-making-of-video/master-v1-no-voice-1920x1080.mp4` — 首次审片母版。
 - Create locally: `work/nangongwan-rooftop-making-of-video/master-v1.ass` — 后续可编辑字幕。
@@ -40,8 +40,8 @@
 
 **Files:**
 - Create: `tests/test_nangongwan_rooftop_making_of.py`
-- Create: `tools/nangongwan_rooftop_making_of.py`
-- Create: `tools/render_nangongwan_rooftop_making_of.py`
+- Create: `tools/archives/nangongwan/nangongwan_rooftop_making_of.py`
+- Create: `tools/archives/nangongwan/render_nangongwan_rooftop_making_of.py`
 
 **Interfaces:**
 - Produces: `ActionSource`, `ShotSpec`, `ChapterSpec`, `VideoPlan`, `build_video_plan(root: Path) -> VideoPlan`。
@@ -52,7 +52,7 @@
 ```python
 from pathlib import Path
 
-from tools.render_nangongwan_rooftop_making_of import build_video_plan
+from tools.archives.nangongwan.render_nangongwan_rooftop_making_of import build_video_plan
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,7 +95,7 @@ Expected: collection fails because the two new modules do not exist.
 
 - [ ] **Step 3: 建立不可变数据模型**
 
-In `tools/nangongwan_rooftop_making_of.py`:
+In `tools/archives/nangongwan/nangongwan_rooftop_making_of.py`:
 
 ```python
 from dataclasses import dataclass
@@ -152,7 +152,7 @@ class VideoPlan:
         return tuple(paths)
 ```
 
-In `tools/render_nangongwan_rooftop_making_of.py`, define `CHAPTER_DURATIONS` exactly as `(18000, 40000, 40000, 40000, 87000, 55000)` and build six chapters whose shot durations add exactly to each chapter duration. Use only these source roots:
+In `tools/archives/nangongwan/render_nangongwan_rooftop_making_of.py`, define `CHAPTER_DURATIONS` exactly as `(18000, 40000, 40000, 40000, 87000, 55000)` and build six chapters whose shot durations add exactly to each chapter duration. Use only these source roots:
 
 ```python
 HISTORY = root / "work" / "nangongwan-moonlit-rooftop-history"
@@ -186,7 +186,7 @@ Expected: 2 passed.
 - [ ] **Step 5: 提交时间线契约**
 
 ```powershell
-git add tools/nangongwan_rooftop_making_of.py tools/render_nangongwan_rooftop_making_of.py tests/test_nangongwan_rooftop_making_of.py
+git add tools/archives/nangongwan/nangongwan_rooftop_making_of.py tools/archives/nangongwan/render_nangongwan_rooftop_making_of.py tests/test_nangongwan_rooftop_making_of.py
 git commit -m "test: define Nangong Wan making-of timeline"
 ```
 
@@ -195,7 +195,7 @@ git commit -m "test: define Nangong Wan making-of timeline"
 ### Task 2: 实现动作读取与统一桌面素材渲染
 
 **Files:**
-- Modify: `tools/nangongwan_rooftop_making_of.py`
+- Modify: `tools/archives/nangongwan/nangongwan_rooftop_making_of.py`
 - Modify: `tests/test_nangongwan_rooftop_making_of.py`
 
 **Interfaces:**
@@ -210,7 +210,7 @@ import subprocess
 import pytest
 from PIL import Image, ImageDraw
 
-from tools.nangongwan_rooftop_making_of import ActionSource, TimedFrames, read_action, write_action_mp4
+from tools.archives.nangongwan.nangongwan_rooftop_making_of import ActionSource, TimedFrames, read_action, write_action_mp4
 
 
 @pytest.fixture
@@ -257,7 +257,7 @@ Expected: failures for undefined `TimedFrames`, `read_action`, and `write_action
 
 - [ ] **Step 3: 实现逐帧读取和桌面合成**
 
-Add to `tools/nangongwan_rooftop_making_of.py`:
+Add to `tools/archives/nangongwan/nangongwan_rooftop_making_of.py`:
 
 ```python
 @dataclass(frozen=True)
@@ -288,7 +288,7 @@ def read_action(source: ActionSource) -> TimedFrames:
     return TimedFrames(tuple(frames), durations)
 ```
 
-`compose_desktop()` must produce a 960×540 RGB frame: restrained blue desktop gradient, centered 432×468 pet area, and a visible bottom taskbar with four generic icons. Reuse the composition geometry from `tools/preview_nangongwan_rooftop_moon_vote.py::_desktop_frame` without importing private anime references.
+`compose_desktop()` must produce a 960×540 RGB frame: restrained blue desktop gradient, centered 432×468 pet area, and a visible bottom taskbar with four generic icons. Reuse the composition geometry from `tools/archives/nangongwan/preview_nangongwan_rooftop_moon_vote.py::_desktop_frame` without importing private anime references.
 
 `write_action_mp4()` streams RGB24 frames to FFmpeg at100fps, repeats each frame `duration_ms // 10` times, encodes H.264/yuv420p, disables audio and writes `+faststart`. Raise `CalledProcessError` on nonzero exit.
 
@@ -326,7 +326,7 @@ For this test, compute a foreground mask once from the union of non-background p
 - [ ] **Step 6: 提交动作渲染器**
 
 ```powershell
-git add tools/nangongwan_rooftop_making_of.py tests/test_nangongwan_rooftop_making_of.py
+git add tools/archives/nangongwan/nangongwan_rooftop_making_of.py tests/test_nangongwan_rooftop_making_of.py
 git commit -m "tools: render making-of action clips"
 ```
 
@@ -335,8 +335,8 @@ git commit -m "tools: render making-of action clips"
 ### Task 3: 构建六章镜头表和可编辑ASS字幕
 
 **Files:**
-- Modify: `tools/render_nangongwan_rooftop_making_of.py`
-- Modify: `tools/nangongwan_rooftop_making_of.py`
+- Modify: `tools/archives/nangongwan/render_nangongwan_rooftop_making_of.py`
+- Modify: `tools/archives/nangongwan/nangongwan_rooftop_making_of.py`
 - Modify: `tests/test_nangongwan_rooftop_making_of.py`
 
 **Interfaces:**
@@ -415,7 +415,7 @@ Expected: all unit tests pass.
 - [ ] **Step 5: 提交镜头与字幕结构**
 
 ```powershell
-git add tools/render_nangongwan_rooftop_making_of.py tools/nangongwan_rooftop_making_of.py tests/test_nangongwan_rooftop_making_of.py
+git add tools/archives/nangongwan/render_nangongwan_rooftop_making_of.py tools/archives/nangongwan/nangongwan_rooftop_making_of.py tests/test_nangongwan_rooftop_making_of.py
 git commit -m "feat: define making-of shots and subtitles"
 ```
 
@@ -424,8 +424,8 @@ git commit -m "feat: define making-of shots and subtitles"
 ### Task 4: 合成章节与无配音横屏母版
 
 **Files:**
-- Modify: `tools/nangongwan_rooftop_making_of.py`
-- Modify: `tools/render_nangongwan_rooftop_making_of.py`
+- Modify: `tools/archives/nangongwan/nangongwan_rooftop_making_of.py`
+- Modify: `tools/archives/nangongwan/render_nangongwan_rooftop_making_of.py`
 - Modify: `tests/test_nangongwan_rooftop_making_of.py`
 
 **Interfaces:**
@@ -476,7 +476,7 @@ To make subtitle filtering reliable on Windows, copy the generated ASS file to a
 - [ ] **Step 4: 运行完整生成命令**
 
 ```powershell
-& .\.venv\Scripts\python.exe tools\render_nangongwan_rooftop_making_of.py --build-all
+& .\.venv\Scripts\python.exe tools\archives\nangongwan\render_nangongwan_rooftop_making_of.py --build-all
 ```
 
 Expected outputs:
@@ -492,7 +492,7 @@ work/nangongwan-rooftop-making-of-video/intermediates/shots/*.mp4
 - [ ] **Step 5: 提交母版构建器**
 
 ```powershell
-git add tools/nangongwan_rooftop_making_of.py tools/render_nangongwan_rooftop_making_of.py tests/test_nangongwan_rooftop_making_of.py
+git add tools/archives/nangongwan/nangongwan_rooftop_making_of.py tools/archives/nangongwan/render_nangongwan_rooftop_making_of.py tests/test_nangongwan_rooftop_making_of.py
 git commit -m "feat: render Nangong Wan making-of master"
 ```
 
@@ -501,7 +501,7 @@ git commit -m "feat: render Nangong Wan making-of master"
 ### Task 5: 隐私、视觉和媒体完整性验收
 
 **Files:**
-- Modify: `tools/nangongwan_rooftop_making_of.py`
+- Modify: `tools/archives/nangongwan/nangongwan_rooftop_making_of.py`
 - Modify: `tests/test_nangongwan_rooftop_making_of.py`
 - Create locally: `work/nangongwan-rooftop-making-of-video/review-frames/*.jpg`
 - Create locally: `work/nangongwan-rooftop-making-of-video/validation-report.json`
@@ -574,7 +574,7 @@ Create `review-frames/contact-sheet.jpg` with seven columns and two rows. Confir
 ```powershell
 & .\.venv\Scripts\python.exe -m pytest tests\test_nangongwan_rooftop_making_of.py -q
 & .\.venv\Scripts\python.exe -m pytest -q --ignore=tests/integration/test_frozen_smoke.py
-& .\.venv\Scripts\python.exe tools\render_nangongwan_rooftop_making_of.py --validate-only
+& .\.venv\Scripts\python.exe tools\archives\nangongwan\render_nangongwan_rooftop_making_of.py --validate-only
 ```
 
 Expected: all tests pass; `validation-report.json::allPassed=true`.
@@ -586,7 +586,7 @@ Watch from00:00 to04:40 at normal speed. Record any unreadable subtitle, repeate
 - [ ] **Step 6: 提交验证逻辑**
 
 ```powershell
-git add tools/nangongwan_rooftop_making_of.py tools/render_nangongwan_rooftop_making_of.py tests/test_nangongwan_rooftop_making_of.py
+git add tools/archives/nangongwan/nangongwan_rooftop_making_of.py tools/archives/nangongwan/render_nangongwan_rooftop_making_of.py tests/test_nangongwan_rooftop_making_of.py
 git commit -m "test: validate making-of review master"
 ```
 

@@ -2,18 +2,139 @@
   "id": "shiyi",
   "displayName": "十一",
   "description": "一只好奇亲人、略带呆萌气质的银黑经典虎斑猫。",
-  "spriteVersionNumber": 2,
-  "spritesheetPath": "spritesheet.webp",
-  "iconFrame": {"row": 0, "column": 0},
+  "spriteVersionNumber": 4,
+  "defaultForm": "default",
+  "iconFrame": {
+    "atlas": "character",
+    "row": 0,
+    "column": 0
+  },
+  "atlases": {
+    "character": {
+      "path": "spritesheet.webp",
+      "cellWidth": 192,
+      "cellHeight": 208
+    }
+  },
+  "digitShortcuts": {
+    "1": "idle",
+    "2": "running-right",
+    "3": "running-left",
+    "4": "waving",
+    "5": "jumping",
+    "6": "failed",
+    "7": "waiting",
+    "8": "running",
+    "9": "review"
+  },
   "actions": {
-    "idle": {"label": "休息", "autoplayWeight": 0},
-    "moveRight": {"label": "向右奔跑", "autoplayWeight": 0},
-    "moveLeft": {"label": "向左奔跑", "autoplayWeight": 0},
-    "greet": {"label": "抬爪招呼", "autoplayWeight": 3},
-    "jump": {"label": "开心扑跳", "autoplayWeight": 1},
-    "special": {"label": "撒娇翻肚", "autoplayWeight": 2},
-    "wait": {"label": "乖乖等候", "autoplayWeight": 3},
-    "observe": {"label": "四处巡视", "autoplayWeight": 2},
-    "curious": {"label": "好奇观察", "autoplayWeight": 3}
+    "idle": {
+      "label": "休息",
+      "role": "idle",
+      "frameCount": 7,
+      "frameMs": 180,
+      "loop": true,
+      "autoplayWeight": 0,
+      "layers": [{"atlas": "character", "row": 0, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
+    },
+    "running-right": {
+      "label": "向右奔跑",
+      "role": "move",
+      "direction": "right",
+      "frameCount": 8,
+      "frameMs": 90,
+      "autoplayWeight": 0,
+      "layers": [{"atlas": "character", "row": 1, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
+    },
+    "running-left": {
+      "label": "向左奔跑",
+      "role": "move",
+      "direction": "left",
+      "frameCount": 8,
+      "frameMs": 90,
+      "autoplayWeight": 0,
+      "layers": [{"atlas": "character", "row": 2, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
+    },
+    "waving": {
+      "label": "抬爪招呼",
+      "role": "interaction",
+      "frameCount": 4,
+      "frameMs": 150,
+      "repeatCount": 3,
+      "autoplayWeight": 3,
+      "layers": [{"atlas": "character", "row": 3, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
+    },
+    "jumping": {
+      "label": "开心扑跳",
+      "role": "interaction",
+      "frameCount": 5,
+      "frameMs": 120,
+      "holdMs": 400,
+      "autoplayWeight": 1,
+      "layers": [{"atlas": "character", "row": 4, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
+    },
+    "failed": {
+      "label": "撒娇翻肚",
+      "role": "interaction",
+      "frameCount": 8,
+      "frameMs": 150,
+      "holdMs": 1000,
+      "autoplayWeight": 2,
+      "layers": [{"atlas": "character", "row": 5, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
+    },
+    "waiting": {
+      "label": "乖乖等候",
+      "role": "interaction",
+      "frameCount": 6,
+      "frameMs": 180,
+      "repeatCount": 2,
+      "autoplayWeight": 3,
+      "layers": [{"atlas": "character", "row": 6, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
+    },
+    "running": {
+      "label": "四处巡视",
+      "role": "interaction",
+      "frameCount": 6,
+      "frameMs": 140,
+      "repeatCount": 2,
+      "autoplayWeight": 2,
+      "layers": [{"atlas": "character", "row": 7, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
+    },
+    "review": {
+      "label": "好奇观察",
+      "role": "interaction",
+      "frameCount": 6,
+      "frameMs": 170,
+      "repeatCount": 2,
+      "autoplayWeight": 3,
+      "layers": [{"atlas": "character", "row": 8, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
+    },
+    "gaze": {
+      "label": "鼠标注视",
+      "role": "gaze",
+      "frameCount": 16,
+      "frameMs": 180,
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 9, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
+    }
+  },
+  "forms": {
+    "default": {
+      "label": "默认形态",
+      "idleAction": "idle",
+      "moveRightAction": "running-right",
+      "moveLeftAction": "running-left",
+      "gazeAction": "gaze",
+      "representativeAction": "idle",
+      "interactionActions": [
+        "waving",
+        "jumping",
+        "failed",
+        "waiting",
+        "running",
+        "review"
+      ],
+      "allowWander": true
+    }
   }
 }

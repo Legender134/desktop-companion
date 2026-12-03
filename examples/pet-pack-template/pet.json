@@ -1,52 +1,102 @@
 {
-  "id": "my_pet",
+  "id": "myPet",
   "displayName": "我的宠物",
-  "description": "这是一个动作数量和帧数可自由扩展的桌面灵伴 v3 宠物包模板。",
-  "spriteVersionNumber": 3,
-  "spritesheetPath": "spritesheet.webp",
-  "iconFrame": {"row": 0, "column": 0},
+  "description": "单图集、单形态的桌面灵伴宠物包模板。",
+  "spriteVersionNumber": 4,
+  "defaultForm": "default",
+  "iconFrame": {
+    "atlas": "character",
+    "row": 0,
+    "column": 0
+  },
+  "atlases": {
+    "character": {
+      "path": "spritesheet.webp",
+      "cellWidth": 192,
+      "cellHeight": 208
+    }
+  },
   "actions": {
     "idle": {
       "label": "安静陪伴",
       "role": "idle",
-      "row": 0,
       "frameCount": 4,
       "frameMs": 180,
       "loop": true,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 0,
+          "startColumn": 0,
+          "anchorX": 96,
+          "anchorY": 208,
+          "hitTest": true
+        }
+      ]
     },
     "moveRight": {
       "label": "向右移动",
       "role": "move",
       "direction": "right",
-      "row": 1,
       "frameCount": 8,
       "frameMs": 90,
       "loop": true,
-      "autoplayWeight": 19
+      "autoplayWeight": 19,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 1,
+          "startColumn": 0,
+          "anchorX": 96,
+          "anchorY": 208,
+          "hitTest": true
+        }
+      ]
     },
     "moveLeft": {
       "label": "向左移动",
       "role": "move",
       "direction": "left",
       "mirrorOf": "moveRight",
-      "autoplayWeight": 19
+      "autoplayWeight": 19,
+      "frameCount": 8,
+      "frameMs": 90,
+      "loop": true,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 1,
+          "startColumn": 0,
+          "anchorX": 96,
+          "anchorY": 208,
+          "hitTest": true
+        }
+      ]
     },
     "greet": {
       "label": "打个招呼",
       "role": "interaction",
-      "row": 2,
       "frameCount": 6,
       "frameMs": 150,
       "repeatCount": 2,
       "autoplayWeight": 3,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 2,
+          "startColumn": 0,
+          "anchorX": 96,
+          "anchorY": 208,
+          "hitTest": true
+        }
+      ]
     },
     "dashRight": {
       "label": "遁光向右",
       "role": "burstMove",
       "direction": "right",
-      "row": 3,
       "frameCount": 8,
       "frameMs": 90,
       "travelStartFrame": 3,
@@ -55,7 +105,17 @@
       "cooldownMs": 45000,
       "minDistance": 280,
       "travelDistanceRatio": 0.5,
-      "maxVerticalRatio": 0.1
+      "maxVerticalRatio": 0.1,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 3,
+          "startColumn": 0,
+          "anchorX": 96,
+          "anchorY": 208,
+          "hitTest": true
+        }
+      ]
     },
     "dashLeft": {
       "label": "遁光向左",
@@ -64,7 +124,35 @@
       "mirrorOf": "dashRight",
       "autoplayWeight": 1,
       "cooldownMs": 45000,
-      "minDistance": 280
+      "minDistance": 280,
+      "frameCount": 8,
+      "frameMs": 90,
+      "travelStartFrame": 3,
+      "travelEndFrame": 6,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 3,
+          "startColumn": 0,
+          "anchorX": 96,
+          "anchorY": 208,
+          "hitTest": true
+        }
+      ]
+    }
+  },
+  "forms": {
+    "default": {
+      "label": "默认形态",
+      "idleAction": "idle",
+      "moveRightAction": "moveRight",
+      "moveLeftAction": "moveLeft",
+      "representativeAction": "idle",
+      "interactionActions": [
+        "greet"
+      ]
     }
   }
 }

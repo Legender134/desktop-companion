@@ -25,11 +25,11 @@ class BehaviorEngine:
     def __post_init__(self) -> None:
         self.mode = self._base_mode()
 
-    def trigger_manual(self, action: ActionKey) -> None:
+    def trigger_manual(self, action: ActionKey, *, play_idle_clip: bool = False) -> None:
         if self.mode is BehaviorMode.SHUTTING_DOWN:
             return
         self._scripted_active = False
-        if action is ActionId.IDLE:
+        if action is ActionId.IDLE and not play_idle_clip:
             self.current_action = None
             if self.mode is not BehaviorMode.DRAGGING:
                 self.mode = BehaviorMode.IDLE

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "desktop-companion"
-version = "2.4.7"
+version = "3.0.0"
 requires-python = ">=3.12,<3.13"
 dependencies = ["PySide6==6.11.1"]
 
@@ -15,10 +15,17 @@ include-package-data = true
 [tool.setuptools.package-data]
 shiyi_desktop_pet = ["resources/*", "resources/pets/*/*"]
 
+[tool.setuptools.exclude-package-data]
+shiyi_desktop_pet = [
+    "resources/pets/nangongwan/spritesheet-moonlit-chestnut-v2.4.1-legacy.webp",
+    "resources/pets/nangongwan/spritesheet-moonlit-rooftop-v1.webp",
+]
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 qt_api = "pyside6"
 testpaths = ["tests"]
+markers = ["historical_assets: reproduces a production step using original local source material"]
 
 [tool.coverage.run]
 source = ["src/shiyi_desktop_pet"]

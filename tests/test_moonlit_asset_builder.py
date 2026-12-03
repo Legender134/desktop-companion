@@ -2,7 +2,7 @@ from hashlib import sha256
 
 from PIL import Image, ImageDraw
 
-from tools.build_nangongwan_moonlit_chestnut import (
+from tools.archives.nangongwan.build_nangongwan_moonlit_chestnut import (
     ATLAS_HEIGHT,
     ATLAS_WIDTH,
     CELL_SIZE,
@@ -10,7 +10,7 @@ from tools.build_nangongwan_moonlit_chestnut import (
     extend_atlas,
     extract_grid,
 )
-from tools.build_nangongwan_moonlit_rooftop_state import (
+from tools.archives.nangongwan.build_nangongwan_moonlit_rooftop_state import (
     CLIP_ORDER,
     MAX_VISIBLE_PIXELS,
     SEATED_FOOTLINE_Y,

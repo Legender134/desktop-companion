@@ -1,14 +1,17 @@
 import json
+import os
+import shutil
 import struct
 import subprocess
 import sys
 from dataclasses import replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 import pytest
+import PIL
 from PIL import Image, ImageChops, ImageDraw
 
 
@@ -16,9 +19,18 @@ _marker_config = getattr(pytest.mark, "_config", None)
 if _marker_config is not None:
     _marker_config.addinivalue_line("markers", "integration: exercises the FFmpeg render pipeline")
 
-from tools import nangongwan_rooftop_making_of as making_of
-from tools import render_nangongwan_rooftop_making_of as renderer
-from tools.nangongwan_rooftop_making_of import (
+from nangongwan_test_assets import (
+    ARCHIVED_PET_MANIFEST,
+    V9_PREVIEW,
+    historical_checkout_root,
+    require_historical_files,
+    rooftop_v9_root,
+    synthetic_showcase_files,
+)
+
+from tools.archives.nangongwan import nangongwan_rooftop_making_of as making_of
+from tools.archives.nangongwan import render_nangongwan_rooftop_making_of as renderer
+from tools.archives.nangongwan.nangongwan_rooftop_making_of import (
     ActionSource,
     ShotSpec,
     TimedFrames,
@@ -35,7 +47,7 @@ from tools.nangongwan_rooftop_making_of import (
     write_ass,
     write_action_mp4,
 )
-from tools.render_nangongwan_rooftop_making_of import (
+from tools.archives.nangongwan.render_nangongwan_rooftop_making_of import (
     build_frame_schedule,
     build_video_plan,
     quantize_subtitle_events,
@@ -43,6 +55,12 @@ from tools.render_nangongwan_rooftop_making_of import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
+ROOFTOP_HISTORY = Path("work/nangongwan-moonlit-rooftop-history")
+MOON_VARIANTS_RECIPE = ROOFTOP_HISTORY / "04-moon-background-variants/rebuild_moon_variants.py"
+FULL_FRAME_MOON_RECIPE = (
+    ROOFTOP_HISTORY / "05-source-assets-and-builders/scripts/build_nangongwan_moonlit_rooftop_state.py"
+)
+HISTORICAL_PILLOW_VERSION = "12.3.0"
 
 
 @pytest.fixture
@@ -69,7 +87,7 @@ def test_run_ffmpeg_raises_with_command_and_stderr(monkeypatch):
 
 
 def test_renderer_cli_is_directly_runnable_from_the_checkout():
-    command = [sys.executable, "tools/render_nangongwan_rooftop_making_of.py", "--help"]
+    command = [sys.executable, "tools/archives/nangongwan/render_nangongwan_rooftop_making_of.py", "--help"]
 
     completed = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
 
@@ -103,8 +121,8 @@ def _valid_master_probe():
     }
 
 
-def test_probe_injection_cannot_certify_a_nonexistent_master(tmp_path):
-    approved_plan = build_video_plan(ROOT)
+def test_probe_injection_cannot_certify_a_nonexistent_master(rooftop_v9_root, tmp_path):
+    approved_plan = build_video_plan(rooftop_v9_root)
 
     report = validate_master(tmp_path / "master.mp4", approved_plan, probe=_valid_master_probe())
 
@@ -127,21 +145,21 @@ def test_probe_injection_cannot_certify_a_nonexistent_master(tmp_path):
         (lambda probe: probe["streams"][0].update(avg_frame_rate="30/0"), "videoFrameRate"),
     ),
 )
-def test_validation_rejects_non_delivery_media_properties(tmp_path, mutate, failed_gate):
+def test_validation_rejects_non_delivery_media_properties(rooftop_v9_root, tmp_path, mutate, failed_gate):
     probe = _valid_master_probe()
     mutate(probe)
 
-    report = validate_master(tmp_path / "master.mp4", build_video_plan(ROOT), probe=probe)
+    report = validate_master(tmp_path / "master.mp4", build_video_plan(rooftop_v9_root), probe=probe)
 
     assert report["allPassed"] is False
     assert report["checks"][failed_gate] is False
 
 
-def test_validation_fails_closed_on_malformed_stream_records(tmp_path):
+def test_validation_fails_closed_on_malformed_stream_records(rooftop_v9_root, tmp_path):
     probe = _valid_master_probe()
     probe["streams"][0] = "not-a-stream-object"
 
-    report = validate_master(tmp_path / "master.mp4", build_video_plan(ROOT), probe=probe)
+    report = validate_master(tmp_path / "master.mp4", build_video_plan(rooftop_v9_root), probe=probe)
 
     assert report["checks"]["streamCount"] is False
     assert report["allPassed"] is False
@@ -161,9 +179,9 @@ def test_validation_fails_closed_on_malformed_stream_records(tmp_path):
     ),
 )
 def test_validation_rejects_forbidden_private_or_install_sources(
-    tmp_path, forbidden_source
+    rooftop_v9_root, tmp_path, forbidden_source
 ):
-    plan = build_video_plan(ROOT)
+    plan = build_video_plan(rooftop_v9_root)
     first_chapter = plan.chapters[0]
     unsafe_source = tmp_path / forbidden_source
     unsafe_source.parent.mkdir(parents=True, exist_ok=True)
@@ -196,8 +214,8 @@ def test_validation_rejects_forbidden_private_or_install_sources(
         "username: alice",
     ),
 )
-def test_validation_scans_public_text_but_not_internal_source_paths(tmp_path, leaked_text):
-    plan = build_video_plan(ROOT)
+def test_validation_scans_public_text_but_not_internal_source_paths(rooftop_v9_root, tmp_path, leaked_text):
+    plan = build_video_plan(rooftop_v9_root)
     first_chapter = plan.chapters[0]
     unsafe_shot = replace(first_chapter.shots[0], caption=leaked_text)
     unsafe_plan = replace(
@@ -216,7 +234,7 @@ def test_validation_scans_public_text_but_not_internal_source_paths(tmp_path, le
 
 
 @pytest.mark.parametrize("sidecar", ("timeline", "ass"))
-def test_validation_scans_public_strings_exported_to_rendered_sidecars(tmp_path, sidecar):
+def test_validation_scans_public_strings_exported_to_rendered_sidecars(rooftop_v9_root, tmp_path, sidecar):
     master = tmp_path / "master.mp4"
     timeline = tmp_path / "master-v1-timeline.json"
     timeline.write_text(
@@ -245,13 +263,13 @@ def test_validation_scans_public_strings_exported_to_rendered_sidecars(tmp_path,
             encoding="utf-8",
         )
 
-    report = validate_master(master, build_video_plan(ROOT), probe=_valid_master_probe())
+    report = validate_master(master, build_video_plan(rooftop_v9_root), probe=_valid_master_probe())
 
     assert report["privacyScanPassed"] is False
     assert report["checks"]["publicTextPrivacy"] is False
 
 
-def test_validation_resolves_timeline_sources_as_internal_provenance_not_public_text(tmp_path):
+def test_validation_resolves_timeline_sources_as_internal_provenance_not_public_text(rooftop_v9_root, tmp_path):
     master = tmp_path / "master.mp4"
     unsafe = tmp_path / "private-reference" / "frame.webp"
     (tmp_path / "master-v1-timeline.json").write_text(
@@ -266,7 +284,7 @@ def test_validation_resolves_timeline_sources_as_internal_provenance_not_public_
         encoding="utf-8",
     )
 
-    report = validate_master(master, build_video_plan(ROOT), probe=_valid_master_probe())
+    report = validate_master(master, build_video_plan(rooftop_v9_root), probe=_valid_master_probe())
 
     assert report["privacyScanPassed"] is True
     assert report["checks"]["sourceProvenance"] is False
@@ -350,7 +368,7 @@ def test_public_privacy_rejects_unc_and_windows_device_paths(leak):
     assert making_of._public_text_is_safe((leak,)) is False
 
 
-def test_validation_scans_ffprobe_metadata_for_private_text(tmp_path):
+def test_validation_scans_ffprobe_metadata_for_private_text(rooftop_v9_root, tmp_path):
     probe = _valid_master_probe()
     probe["format"]["tags"] = {
         "comment": r"\\server\share\private",
@@ -358,14 +376,14 @@ def test_validation_scans_ffprobe_metadata_for_private_text(tmp_path):
         "username": "alice",
     }
 
-    report = validate_master(tmp_path / "master.mp4", build_video_plan(ROOT), probe=probe)
+    report = validate_master(tmp_path / "master.mp4", build_video_plan(rooftop_v9_root), probe=probe)
 
     assert report["checks"]["publicMetadataPrivacy"] is False
     assert report["privacyScanPassed"] is False
 
 
-def test_dense_review_proxy_includes_every_second_and_every_shot_action_transition(tmp_path):
-    plan = build_video_plan(ROOT)
+def test_dense_review_proxy_includes_every_second_and_every_shot_action_transition(rooftop_v9_root, tmp_path):
+    plan = build_video_plan(rooftop_v9_root)
     schedule = build_frame_schedule(plan)
     rendered_events = quantize_subtitle_events(
         plan.subtitle_events, plan=plan, frame_schedule=schedule
@@ -587,8 +605,8 @@ def test_validation_report_is_overwritten_as_in_progress_before_validation(tmp_p
     assert json.loads(output.read_text(encoding="utf-8"))["allPassed"] is False
 
 
-def _expected_timeline(tmp_path):
-    plan = build_video_plan(ROOT)
+def _expected_timeline(rooftop_v9_root, tmp_path):
+    plan = build_video_plan(rooftop_v9_root)
     schedule = build_frame_schedule(plan)
     events = quantize_subtitle_events(plan.subtitle_events, plan=plan, frame_schedule=schedule)
     path = tmp_path / "expected.json"
@@ -596,8 +614,8 @@ def _expected_timeline(tmp_path):
     return plan, events, json.loads(path.read_text(encoding="utf-8"))
 
 
-def test_timeline_and_ass_must_match_independently_regenerated_expectations(tmp_path):
-    _, events, expected = _expected_timeline(tmp_path)
+def test_timeline_and_ass_must_match_independently_regenerated_expectations(tmp_path, rooftop_v9_root):
+    _, events, expected = _expected_timeline(rooftop_v9_root, tmp_path)
     master = tmp_path / "master.mp4"
     actual_timeline = tmp_path / "master-v1-timeline.json"
     actual_ass = tmp_path / "master-v1.ass"
@@ -772,8 +790,8 @@ def test_write_action_mp4_produces_960x540_h264_with_exact_length(
 def _archived_transparent_rooftop_chestnut_frames() -> tuple[Image.Image, ...]:
     """Rebuild the immutable archive's character-and-roof layer without a moon."""
 
-    from tools import build_nangongwan_moonlit_rooftop_state as rooftop
-    from tools.preview_nangongwan_rooftop_moon_vote import _build_clips
+    from tools.archives.nangongwan import build_nangongwan_moonlit_rooftop_state as rooftop
+    from tools.archives.nangongwan.preview_nangongwan_rooftop_moon_vote import _build_clips
 
     original_moon_builder = rooftop._prepared_local_moon
     rooftop._prepared_local_moon = lambda source, *, variant="current": Image.new(
@@ -798,44 +816,55 @@ def _rgba_hash_under_mask(frame: Image.Image, mask: Image.Image) -> str:
     ).hexdigest()
 
 
+def _load_historical_moon_recipe(path: Path):
+    from tools.archives.nangongwan import build_nangongwan_moonlit_chestnut as chestnut
+    from tools.archives.nangongwan import build_nangongwan_moonlit_rooftop_state as rooftop
+    from tools.archives.nangongwan import preview_nangongwan_rooftop_moon_vote as moon_vote
+
+    spec = spec_from_file_location("historical_moon_recipe", path)
+    assert spec is not None and spec.loader is not None
+    recipe = module_from_spec(spec)
+    # These byte-preserved recipes predate the archive package names.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "path", sys.path.copy())
+        patch.setitem(sys.modules, "tools.build_nangongwan_moonlit_chestnut", chestnut)
+        patch.setitem(sys.modules, "tools.build_nangongwan_moonlit_rooftop_state", rooftop)
+        patch.setitem(sys.modules, "tools.preview_nangongwan_rooftop_moon_vote", moon_vote)
+        spec.loader.exec_module(recipe)
+    return recipe
+
+
 @lru_cache
-def _rebuild_archived_moon_variant(action_name: str) -> tuple[Image.Image, ...]:
+def _rebuild_archived_moon_variant(root: Path, action_name: str) -> tuple[Image.Image, ...]:
     """Build a variant from immutable source layers, never from its atlas."""
 
-    from tools import build_nangongwan_moonlit_rooftop_state as rooftop
-    from tools.preview_nangongwan_rooftop_moon_vote import _build_clips
+    from tools.archives.nangongwan import build_nangongwan_moonlit_rooftop_state as rooftop
+    from tools.archives.nangongwan.preview_nangongwan_rooftop_moon_vote import _build_clips
 
     manifest = json.loads(rooftop.MANIFEST_PATH.read_text(encoding="utf-8"))
     if action_name == "moon_full":
-        clips = _build_clips(manifest, "anime")
+        # The original full-frame composition predates today's cropped anime moon.
+        recipe = _load_historical_moon_recipe(root / FULL_FRAME_MOON_RECIPE)
+        moon_builder = partial(recipe._prepared_local_moon, variant="anime")
     else:
-        history_path = (
-            ROOT
-            / "work"
-            / "nangongwan-moonlit-rooftop-history"
-            / "04-moon-background-variants"
-            / "rebuild_moon_variants.py"
-        )
-        spec = spec_from_file_location("moon_variant_history", history_path)
-        assert spec is not None and spec.loader is not None
-        history = module_from_spec(spec)
-        spec.loader.exec_module(history)
+        recipe = _load_historical_moon_recipe(root / MOON_VARIANTS_RECIPE)
         moon_builder = {
-            "moon_184": history._full_circle_184,
-            "moon_232": history._cropped_disc_232,
+            "moon_184": recipe._full_circle_184,
+            "moon_232": recipe._cropped_disc_232,
         }[action_name]
-        original_moon_builder = rooftop._prepared_local_moon
 
-        def build_requested_moon(source: Image.Image, *, variant: str = "current") -> Image.Image:
-            if variant == "anime":
-                return moon_builder(source)
-            return original_moon_builder(source, variant=variant)
+    original_moon_builder = rooftop._prepared_local_moon
 
-        rooftop._prepared_local_moon = build_requested_moon
-        try:
-            clips = _build_clips(manifest, "anime")
-        finally:
-            rooftop._prepared_local_moon = original_moon_builder
+    def build_requested_moon(source: Image.Image, *, variant: str = "current") -> Image.Image:
+        if variant == "anime":
+            return moon_builder(source)
+        return original_moon_builder(source, variant=variant)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(rooftop, "_prepared_local_moon", build_requested_moon)
+        if action_name == "moon_full":
+            patch.setattr(rooftop, "_validate_desktop_transparency", recipe._validate_desktop_transparency)
+        clips = _build_clips(manifest, "anime")
 
     with Image.open(rooftop.ATLAS_PATH) as source:
         rebuilt = rooftop.extend_atlas(source.convert("RGBA"), clips)
@@ -876,9 +905,24 @@ def _opaque_character_mask(frame: Image.Image, roof_alpha: Image.Image) -> Image
     )
 
 
-def test_three_moon_variants_share_character_motion_and_timing():
-    plan = build_video_plan(ROOT)
-    variants = [plan.action_sources[name] for name in ("moon_184", "moon_232", "moon_full")]
+def _historical_moon_variant_sources(*names):
+    root = historical_checkout_root()
+    action_sources, _, _ = renderer._sources(root)
+    require_historical_files(
+        (
+            *(path for name in names for path in (
+                action_sources[name].manifest, action_sources[name].atlas
+            )),
+            root / MOON_VARIANTS_RECIPE,
+            *((root / FULL_FRAME_MOON_RECIPE,) if "moon_full" in names else ()),
+        )
+    )
+    return root, action_sources
+
+
+def _assert_historical_moon_variants() -> None:
+    root, action_sources = _historical_moon_variant_sources("moon_184", "moon_232", "moon_full")
+    variants = [action_sources[name] for name in ("moon_184", "moon_232", "moon_full")]
     timed = [read_action(source) for source in variants]
 
     assert {item.durations_ms for item in timed} == {timed[0].durations_ms}
@@ -891,11 +935,14 @@ def test_three_moon_variants_share_character_motion_and_timing():
     foreground_mask = Image.new("L", (192, 208), 0)
     for frame in foregrounds:
         foreground_mask = ImageChops.lighter(foreground_mask, frame.getchannel("A"))
-    expected = [_rebuild_archived_moon_variant(name) for name in ("moon_184", "moon_232", "moon_full")]
+    expected = [
+        _rebuild_archived_moon_variant(root, name)
+        for name in ("moon_184", "moon_232", "moon_full")
+    ]
     for actual, rebuilt in zip((item.frames for item in timed), expected, strict=True):
         _assert_rebuild_matches_actual(actual, rebuilt, foreground_mask)
 
-    from tools import build_nangongwan_moonlit_rooftop_state as rooftop
+    from tools.archives.nangongwan import build_nangongwan_moonlit_rooftop_state as rooftop
 
     with Image.open(rooftop.ROOF_PATH) as source:
         roof_alpha = rooftop._prepared_local_roof(source).getchannel("A")
@@ -908,35 +955,80 @@ def test_three_moon_variants_share_character_motion_and_timing():
     assert body_hashes[0] == body_hashes[1] == body_hashes[2]
 
 
-def test_moon_variant_rebuild_check_rejects_an_opaque_character_mutation():
-    plan = build_video_plan(ROOT)
-    actual = read_action(plan.action_sources["moon_184"]).frames
-    mutated = list(actual)
-    foreground = _archived_transparent_rooftop_chestnut_frames()[0]
+@pytest.mark.historical_assets
+def test_three_moon_variants_share_character_motion_and_timing():
+    pillow_path = os.environ.get("NANGONGWAN_HISTORY_PILLOW")
+    if pillow_path is None:
+        _historical_moon_variant_sources("moon_184", "moon_232", "moon_full")
+        if PIL.__version__ != HISTORICAL_PILLOW_VERSION:
+            pytest.skip(f"historical moon reconstruction requires Pillow {HISTORICAL_PILLOW_VERSION}")
+        _assert_historical_moon_variants()
+        return
 
-    from tools import build_nangongwan_moonlit_rooftop_state as rooftop
+    pillow_root = Path(pillow_path).resolve()
+    assert (pillow_root / "PIL" / "__init__.py").is_file(), (
+        f"NANGONGWAN_HISTORY_PILLOW lacks the Pillow package: {pillow_root}"
+    )
+    _historical_moon_variant_sources("moon_184", "moon_232", "moon_full")
+    child_program = """
+import runpy
+import sys
+from pathlib import Path
+
+import PIL
+
+test_file, package_root = map(Path, sys.argv[1:3])
+expected_version = sys.argv[3]
+assert PIL.__version__ == expected_version, f"expected Pillow {expected_version}, found {PIL.__version__}"
+assert Path(PIL.__file__).resolve().is_relative_to(package_root)
+sys.path.insert(0, str(test_file.parent))
+runpy.run_path(str(test_file))["_assert_historical_moon_variants"]()
+"""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            child_program,
+            str(Path(__file__).resolve()),
+            str(pillow_root),
+            HISTORICAL_PILLOW_VERSION,
+        ],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(pillow_root), "PYTHONUTF8": "1"},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_moon_variant_rebuild_check_rejects_an_opaque_character_mutation():
+    foregrounds = _archived_transparent_rooftop_chestnut_frames()
+    mutated = list(foregrounds)
+
+    from tools.archives.nangongwan import build_nangongwan_moonlit_rooftop_state as rooftop
 
     with Image.open(rooftop.ROOF_PATH) as source:
         body_mask = _opaque_character_mask(
-            foreground, rooftop._prepared_local_roof(source).getchannel("A")
+            foregrounds[0], rooftop._prepared_local_roof(source).getchannel("A")
         )
     pixel = next(index for index, value in enumerate(body_mask.tobytes()) if value)
     y, x = divmod(pixel, 192)
-    mutated[0] = actual[0].copy()
-    red, green, blue, alpha = mutated[0].getpixel((x, y))
+    mutated[0] = foregrounds[0].copy()
+    red, green, blue, alpha = foregrounds[0].getpixel((x, y))
     mutated[0].putpixel((x, y), ((red + 1) % 256, green, blue, alpha))
 
     foreground_mask = Image.new("L", (192, 208), 0)
-    for frame in _archived_transparent_rooftop_chestnut_frames():
+    for frame in foregrounds:
         foreground_mask = ImageChops.lighter(foreground_mask, frame.getchannel("A"))
     with pytest.raises(AssertionError):
-        _assert_rebuild_matches_actual(
-            tuple(mutated), _rebuild_archived_moon_variant("moon_184"), foreground_mask
-        )
+        _assert_rebuild_matches_actual(tuple(mutated), foregrounds, foreground_mask)
 
 
-def test_video_plan_has_the_approved_six_chapters_and_exact_duration():
-    plan = build_video_plan(ROOT)
+def test_video_plan_has_the_approved_six_chapters_and_exact_duration(rooftop_v9_root):
+    plan = build_video_plan(rooftop_v9_root)
     assert [chapter.id for chapter in plan.chapters] == [
         "standing_chestnut",
         "cinematic_36",
@@ -951,8 +1043,8 @@ def test_video_plan_has_the_approved_six_chapters_and_exact_duration():
     assert plan.duration_ms == 280_000
 
 
-def test_video_plan_never_reads_private_anime_or_rejected_failure_media():
-    plan = build_video_plan(ROOT)
+def test_video_plan_never_reads_private_anime_or_rejected_failure_media(rooftop_v9_root):
+    plan = build_video_plan(rooftop_v9_root)
     source_text = "\n".join(str(path).lower() for path in plan.source_paths)
     assert "07-private-anime-reference-do-not-publish" not in source_text
     assert "anime-reference" not in source_text
@@ -960,18 +1052,18 @@ def test_video_plan_never_reads_private_anime_or_rejected_failure_media():
     assert "seat-anchor-diagnostic" not in source_text
 
 
-def test_every_chapter_shot_sum_matches_approved_duration():
-    plan = build_video_plan(ROOT)
+def test_every_chapter_shot_sum_matches_approved_duration(rooftop_v9_root):
+    plan = build_video_plan(rooftop_v9_root)
 
-    assert renderer.build_shots(ROOT) == tuple(
+    assert renderer.build_shots(rooftop_v9_root) == tuple(
         shot for chapter in plan.chapters for shot in chapter.shots
     )
     for chapter in plan.chapters:
         assert sum(shot.duration_ms for shot in chapter.shots) == chapter.duration_ms
 
 
-def test_chapter_frame_schedule_keeps_each_editorial_chapter_on_its_exact_30fps_boundary():
-    schedule = build_frame_schedule(build_video_plan(ROOT))
+def test_chapter_frame_schedule_keeps_each_editorial_chapter_on_its_exact_30fps_boundary(rooftop_v9_root):
+    schedule = build_frame_schedule(build_video_plan(rooftop_v9_root))
 
     assert [chapter.frame_count for chapter in schedule] == [540, 1200, 1200, 1200, 2610, 1650]
     assert sum(chapter.frame_count for chapter in schedule) == 8400
@@ -990,8 +1082,8 @@ def test_chapter_frame_schedule_keeps_each_editorial_chapter_on_its_exact_30fps_
     assert next(shot for shot in moon.shots if shot.shot.id == "moon-compare").frame_count == 450
 
 
-def test_rendered_timeline_and_subtitles_use_the_frame_schedule_without_title_action_collisions(tmp_path):
-    plan = build_video_plan(ROOT)
+def test_rendered_timeline_and_subtitles_use_the_frame_schedule_without_title_action_collisions(rooftop_v9_root, tmp_path):
+    plan = build_video_plan(rooftop_v9_root)
     schedule = build_frame_schedule(plan)
     rendered_events = quantize_subtitle_events(
         plan.subtitle_events, plan=plan, frame_schedule=schedule
@@ -1023,8 +1115,8 @@ def test_rendered_timeline_and_subtitles_use_the_frame_schedule_without_title_ac
     )
 
 
-def test_shot_scoped_subtitles_follow_every_allocated_shot_boundary_after_parity_adjustment(tmp_path):
-    plan = build_video_plan(ROOT)
+def test_shot_scoped_subtitles_follow_every_allocated_shot_boundary_after_parity_adjustment(rooftop_v9_root, tmp_path):
+    plan = build_video_plan(rooftop_v9_root)
     schedule = build_frame_schedule(plan)
     rendered_events = quantize_subtitle_events(
         plan.subtitle_events, plan=plan, frame_schedule=schedule
@@ -1102,11 +1194,43 @@ def test_shot_scoped_subtitles_follow_every_allocated_shot_boundary_after_parity
     assert "Dialogue: 0,0:04:15.00,0:04:30.00,Caption" in ass_text
 
 
+@pytest.fixture(scope="module")
+def historical_making_of_root(tmp_path_factory):
+    history_root = historical_checkout_root()
+    action_sources, videos, stills = renderer._sources(history_root)
+    rendered_actions = ("standing", "cinematic", "moon_184", "moon_232", "moon_full")
+    inputs = (
+        *(path for name in rendered_actions for path in (
+            action_sources[name].manifest, action_sources[name].atlas
+        )),
+        history_root / V9_PREVIEW,
+    )
+    review_assets = (videos["persistent"], videos["v9"], stills["v9_grid"])
+    require_historical_files(inputs)
+    require_historical_files(review_assets)
+    root = tmp_path_factory.mktemp("making-of")
+    for source in (*inputs, *review_assets):
+        target = root / source.relative_to(history_root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    anchored_archive = ROOT / "tools/archives/nangongwan-moonlit-chestnut-anchored-v1"
+    for original in (videos["anchored"], stills["anchored_compare"]):
+        source = original if original.exists() else anchored_archive / original.name
+        target = root / original.relative_to(history_root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    archived_manifest = root / renderer.V9_ARCHIVED_MANIFEST
+    archived_manifest.parent.mkdir(parents=True)
+    shutil.copy2(ARCHIVED_PET_MANIFEST, archived_manifest)
+    return root
+
+
+@pytest.mark.historical_assets
 @pytest.mark.integration
-def test_built_shots_match_the_exact_frame_schedule_and_v9_moon_boundary():
-    master = renderer.build_master(ROOT)
-    schedule = build_frame_schedule(build_video_plan(ROOT))
-    output = ROOT / "work" / "nangongwan-rooftop-making-of-video"
+def test_built_shots_match_the_exact_frame_schedule_and_v9_moon_boundary(historical_making_of_root):
+    master = renderer.build_master(historical_making_of_root)
+    schedule = build_frame_schedule(build_video_plan(historical_making_of_root))
+    output = historical_making_of_root / "work" / "nangongwan-rooftop-making-of-video"
     allocated_shots = tuple(shot for chapter in schedule for shot in chapter.shots)
 
     for allocated in allocated_shots:
@@ -1140,8 +1264,8 @@ def test_built_shots_match_the_exact_frame_schedule_and_v9_moon_boundary():
     assert timeline["chapters"][4]["endFrame"] == timeline["chapters"][5]["startFrame"] == 6750
 
 
-def test_v9_caption_explains_sequential_demo_vs_random_runtime():
-    plan = build_video_plan(ROOT)
+def test_v9_caption_explains_sequential_demo_vs_random_runtime(rooftop_v9_root):
+    plan = build_video_plan(rooftop_v9_root)
     chapter = next(item for item in plan.chapters if item.id == "v9_small_moon")
     captions = "\n".join(shot.caption for shot in chapter.shots)
 
@@ -1158,8 +1282,8 @@ def test_v9_overview_uses_clean_desktop_qa_instead_of_a_checkerboard_audit():
     assert "Windows、浅色与深色桌面" in shot.caption
 
 
-def test_public_text_is_privacy_safe():
-    plan = build_video_plan(ROOT)
+def test_public_text_is_privacy_safe(rooftop_v9_root):
+    plan = build_video_plan(rooftop_v9_root)
     text = "\n".join(
         shot.title + "\n" + shot.caption
         for chapter in plan.chapters
@@ -1204,8 +1328,8 @@ def test_ass_writer_rejects_an_event_style_absent_from_the_declared_header(tmp_p
     assert not output.parent.exists()
 
 
-def test_timeline_json_records_shots_subtitles_and_public_disclosures(tmp_path):
-    plan = build_video_plan(ROOT)
+def test_timeline_json_records_shots_subtitles_and_public_disclosures(rooftop_v9_root, tmp_path):
+    plan = build_video_plan(rooftop_v9_root)
     output = tmp_path / "master-v1-timeline.json"
 
     making_of.write_timeline_json(plan, output)
@@ -1222,8 +1346,8 @@ def test_timeline_json_records_shots_subtitles_and_public_disclosures(tmp_path):
     assert any(event["style"] == "Action" for event in timeline["subtitleEvents"])
 
 
-def test_v9_action_labels_follow_manifest_frame_durations_not_even_slices(tmp_path):
-    plan = build_video_plan(ROOT)
+def test_v9_action_labels_follow_manifest_frame_durations_not_even_slices(rooftop_v9_root, tmp_path):
+    plan = build_video_plan(rooftop_v9_root)
     output = tmp_path / "master-v1-timeline.json"
     making_of.write_timeline_json(plan, output)
     timeline = json.loads(output.read_text(encoding="utf-8"))
@@ -1239,12 +1363,13 @@ def test_v9_action_labels_follow_manifest_frame_durations_not_even_slices(tmp_pa
     ]
 
 
-def test_cinematic_contact_sheet_uses_all_and_only_the_36_approved_action_frames():
-    plan = build_video_plan(ROOT)
+def test_cinematic_contact_sheet_uses_all_and_only_the_36_approved_action_frames(synthetic_showcase_files):
+    root, _, _, _ = synthetic_showcase_files
+    plan = build_video_plan(root)
     source = plan.action_sources["cinematic"]
     source_frames = read_action(source).frames
 
-    renderer.build_review_stills(ROOT)
+    renderer.build_review_stills(root)
 
     sheet_path = next(
         shot.source
@@ -1261,9 +1386,10 @@ def test_cinematic_contact_sheet_uses_all_and_only_the_36_approved_action_frames
     assert sheet.crop((5 * 192, 5 * 208, 6 * 192, 6 * 208)).tobytes() == source_frames[-1].tobytes()
 
 
-def test_moon_comparison_uses_three_approved_rooftop_chestnut_frames_at_one_index():
-    plan = build_video_plan(ROOT)
-    renderer.build_review_stills(ROOT)
+def test_moon_comparison_uses_three_approved_rooftop_chestnut_frames_at_one_index(synthetic_showcase_files):
+    root, _, _, _ = synthetic_showcase_files
+    plan = build_video_plan(root)
+    renderer.build_review_stills(root)
     comparison_path = next(
         shot.source
         for chapter in plan.chapters
@@ -1287,8 +1413,8 @@ def test_moon_comparison_uses_three_approved_rooftop_chestnut_frames_at_one_inde
     assert [frame.tobytes() for frame in actual] == [frame.tobytes() for frame in expected]
 
 
-def test_v9_top_titles_never_overlap_top_action_labels():
-    events = build_video_plan(ROOT).subtitle_events
+def test_v9_top_titles_never_overlap_top_action_labels(rooftop_v9_root):
+    events = build_video_plan(rooftop_v9_root).subtitle_events
     titles = [event for event in events if event.style == "Title"]
     actions = [event for event in events if event.style == "Action"]
 

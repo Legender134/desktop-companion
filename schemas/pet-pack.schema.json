@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Legender134/desktop-companion/main/schemas/pet-pack.schema.json",
+  "title": "Desktop Companion pet-pack manifest",
+  "type": "object",
+  "required": ["id", "displayName", "spriteVersionNumber", "defaultForm", "atlases", "actions", "forms"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"$ref": "#/$defs/id"},
+    "displayName": {"$ref": "#/$defs/label"},
+    "description": {"type": "string", "maxLength": 500, "pattern": "^[^\\u0000-\\u001F\\u007F]*$"},
+    "spriteVersionNumber": {"const": 4},
+    "defaultForm": {"$ref": "#/$defs/id"},
+    "burstFootprintWidth": {"type": "integer", "minimum": 1, "maximum": 16384},
+    "formTransitionEffect": {
+      "type": "object", "required": ["action", "swapFrame"], "additionalProperties": false,
+      "properties": {
+        "action": {"$ref": "#/$defs/actionId"},
+        "swapFrame": {"type": "integer", "minimum": 0, "maximum": 511}
+      }
+    },
+    "formRotation": {
+      "type": "object", "required": ["mode"], "additionalProperties": false,
+      "properties": {"mode": {"enum": ["hubDefault", "peerUniform"], "default": "hubDefault"}}
+    },
+    "iconFrame": {"$ref": "#/$defs/iconFrame"},
+    "gazeAnchorRatio": {"$ref": "#/$defs/gazeAnchorRatio"},
+    "digitShortcuts": {"$ref": "#/$defs/digitShortcuts"},
+    "atlases": {"$ref": "#/$defs/atlases"},
+    "cooldownGroups": {"$ref": "#/$defs/cooldownGroups"},
+    "actions": {"$ref": "#/$defs/actions", "maxProperties": 128},
+    "forms": {"$ref": "#/$defs/forms", "maxProperties": 16},
+    "transformations": {"$ref": "#/$defs/transformations", "maxProperties": 32},
+    "sequences": {"$ref": "#/$defs/sequences", "maxProperties": 16}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][A-Za-z0-9]{0,63}$(?![\\s\\S])"},
+    "actionId": {"type": "string", "pattern": "^[a-z][A-Za-z0-9-]{0,63}$(?![\\s\\S])"},
+    "label": {"type": "string", "minLength": 1, "maxLength": 80, "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$"},
+    "path": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.webp$"},
+    "iconFrame": {
+      "type": "object", "required": ["atlas", "row", "column"], "additionalProperties": false,
+      "properties": {"atlas": {"$ref": "#/$defs/id"}, "row": {"type": "integer", "minimum": 0}, "column": {"type": "integer", "minimum": 0}}
+    },
+    "gazeAnchorRatio": {
+      "type": "object", "required": ["x", "y"], "additionalProperties": false,
+      "properties": {"x": {"type": "number", "minimum": 0, "maximum": 1}, "y": {"type": "number", "minimum": 0, "maximum": 1}}
+    },
+    "digitShortcuts": {
+      "type": "object", "additionalProperties": false,
+      "patternProperties": {"^[1-9]$(?![\\s\\S])": {"$ref": "#/$defs/actionId"}},
+      "$comment": "Overrides the supported numbered action slots. Digit 0 always requests a random action."
+    },
+    "atlas": {
+      "type": "object", "required": ["path", "cellWidth", "cellHeight"], "additionalProperties": false,
+      "properties": {"path": {"$ref": "#/$defs/path"}, "cellWidth": {"type": "integer", "minimum": 1}, "cellHeight": {"type": "integer", "minimum": 1}}
+    },
+    "atlases": {
+      "type": "object", "minProperties": 1, "maxProperties": 24,
+      "patternProperties": {"^[a-z][A-Za-z0-9]{0,63}$(?![\\s\\S])": {"$ref": "#/$defs/atlas"}}, "additionalProperties": false
+    },
+    "cooldownGroup": {
+      "type": "object", "required": ["cooldownMs"], "additionalProperties": false,
+      "properties": {"cooldownMs": {"type": "integer", "minimum": 0, "maximum": 1200000}}
+    },
+    "cooldownGroups": {
+      "type": "object", "maxProperties": 32,
+      "patternProperties": {"^[a-z][A-Za-z0-9]{0,63}$(?![\\s\\S])": {"$ref": "#/$defs/cooldownGroup"}}, "additionalProperties": false
+    },
+    "layer": {
+      "type": "object", "required": ["atlas", "row", "startColumn", "anchorX", "anchorY"], "additionalProperties": false,
+      "properties": {
+        "atlas": {"$ref": "#/$defs/id"}, "row": {"type": "integer", "minimum": 0}, "startColumn": {"type": "integer", "minimum": 0},
+        "anchorX": {"type": "integer", "minimum": 0}, "anchorY": {"type": "integer", "minimum": 0},
+        "offsetX": {"type": "integer", "minimum": -100000, "maximum": 100000}, "offsetY": {"type": "integer", "minimum": -100000, "maximum": 100000},
+        "scalePercent": {"type": "integer", "minimum": 1, "maximum": 1000}, "opacityPercent": {"type": "integer", "minimum": 0, "maximum": 100},
+        "hitTest": {"type": "boolean"}, "optionalInSimplified": {"type": "boolean"},
+        "frameMap": {"type": ["array", "null"], "minItems": 1, "maxItems": 512, "items": {"type": ["integer", "null"], "minimum": 0, "maximum": 511}, "$comment": "Parser validation requires length == containing action.frameCount and every integer reference to an available local layer frame; null skips drawing."}
+      }
+    },
+    "action": {
+      "type": "object", "required": ["label", "role", "frameCount", "layers"], "additionalProperties": false,
+      "properties": {
+        "label": {"$ref": "#/$defs/label"}, "role": {"enum": ["idle", "move", "interaction", "burstMove", "gaze"]}, "direction": {"enum": ["left", "right"]},
+        "showInMenu": {"type": "boolean"}, "includeInShowcase": {"type": "boolean"}, "autoplayWeight": {"type": "integer", "minimum": 0, "maximum": 100},
+        "cooldownMs": {"type": "integer", "minimum": 0, "maximum": 1200000}, "autoplayGroup": {"oneOf": [{"const": ""}, {"$ref": "#/$defs/id"}]},
+        "minDistance": {"type": "integer", "minimum": 0, "maximum": 10000}, "travelDistanceRatio": {"type": "number", "minimum": 0.05, "maximum": 1}, "maxVerticalRatio": {"type": "number", "minimum": 0, "maximum": 1},
+        "mirrorOf": {"$ref": "#/$defs/actionId"}, "frameCount": {"type": "integer", "minimum": 1, "maximum": 512},
+        "frameMs": {"type": "integer", "minimum": 33, "maximum": 2000}, "frameDurations": {"type": "array", "minItems": 1, "maxItems": 512, "items": {"type": "integer", "minimum": 33, "maximum": 2000}},
+        "loop": {"type": "boolean"}, "repeatCount": {"type": "integer", "minimum": 1, "maximum": 20}, "holdMs": {"type": "integer", "minimum": 0, "maximum": 10000},
+        "travelStartFrame": {"type": "integer", "minimum": 0, "maximum": 511}, "travelEndFrame": {"type": "integer", "minimum": 1, "maximum": 511},
+        "takeoffAction": {"$ref": "#/$defs/actionId"}, "landAction": {"$ref": "#/$defs/actionId"},
+        "layers": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/layer"}},
+        "audio": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:wav|ogg|mp3)$"},
+        "audioVolume": {"type": "number", "minimum": 0, "maximum": 1},
+        "audioLoop": {"type": "boolean"}
+      },
+      "oneOf": [{"required": ["frameMs"], "not": {"required": ["frameDurations"]}}, {"required": ["frameDurations"], "not": {"required": ["frameMs"]}}],
+      "if": {"anyOf": [{"required": ["takeoffAction"]}, {"required": ["landAction"]}]},
+      "then": {"properties": {"role": {"const": "move"}}}
+    },
+    "actions": {
+      "type": "object", "minProperties": 1, "maxProperties": 128,
+      "patternProperties": {"^[a-z][A-Za-z0-9-]{0,63}$(?![\\s\\S])": {"$ref": "#/$defs/action"}}, "additionalProperties": false
+    },
+    "form": {
+      "type": "object", "required": ["label", "idleAction", "representativeAction", "interactionActions"], "additionalProperties": false,
+      "dependentRequired": {
+        "moveRightAction": ["moveLeftAction"], "moveLeftAction": ["moveRightAction"],
+        "minDurationMs": ["maxDurationMs"], "maxDurationMs": ["minDurationMs"]
+      },
+      "if": {"properties": {"allowWander": {"const": true}}, "required": ["allowWander"]},
+      "then": {"required": ["moveRightAction", "moveLeftAction"]},
+      "properties": {
+        "label": {"$ref": "#/$defs/label"}, "idleAction": {"$ref": "#/$defs/actionId"}, "moveRightAction": {"$ref": "#/$defs/actionId"}, "moveLeftAction": {"$ref": "#/$defs/actionId"}, "gazeAction": {"$ref": "#/$defs/actionId"}, "representativeAction": {"$ref": "#/$defs/actionId"},
+        "interactionActions": {"type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true, "items": {"$ref": "#/$defs/actionId"}},
+        "burstRightAction": {"$ref": "#/$defs/actionId"}, "burstLeftAction": {"$ref": "#/$defs/actionId"},
+        "minDurationMs": {"type": "integer", "minimum": 0, "maximum": 1200000},
+        "maxDurationMs": {"type": "integer", "minimum": 0, "maximum": 1200000},
+        "allowWander": {"type": "boolean", "$comment": "Defaults to whether this form has primary movement with positive autoplay weight."}
+      }
+    },
+    "forms": {
+      "type": "object", "minProperties": 1, "maxProperties": 16,
+      "patternProperties": {"^[a-z][A-Za-z0-9]{0,63}$(?![\\s\\S])": {"$ref": "#/$defs/form"}}, "additionalProperties": false
+    },
+    "autoplay": {
+      "type": "object", "required": ["bucket", "weight", "minDelayMs", "maxDelayMs", "cooldownGroups"], "additionalProperties": false,
+      "properties": {"bucket": {"$ref": "#/$defs/id"}, "weight": {"type": "integer", "minimum": 1, "maximum": 100}, "minDelayMs": {"type": "integer", "minimum": 0, "maximum": 1200000}, "maxDelayMs": {"type": "integer", "minimum": 0, "maximum": 1200000}, "cooldownGroups": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/id"}}}
+    },
+    "residentChoice": {
+      "type": "object", "required": ["action", "weight"], "additionalProperties": false,
+      "properties": {"action": {"$ref": "#/$defs/actionId"}, "weight": {"type": "integer", "minimum": 1, "maximum": 100}}
+    },
+    "transformation": {
+      "type": "object", "required": ["label", "fromForm", "toForm", "enterAction", "residentActions", "exitAction", "minDurationMs", "maxDurationMs", "showInMenu"], "additionalProperties": false,
+      "dependentRequired": {
+        "rampDurationMs": ["exitChanceAfterMin", "exitChanceAfterRamp"],
+        "exitChanceAfterMin": ["rampDurationMs", "exitChanceAfterRamp"],
+        "exitChanceAfterRamp": ["rampDurationMs", "exitChanceAfterMin"]
+      },
+      "properties": {
+        "label": {"$ref": "#/$defs/label"}, "fromForm": {"$ref": "#/$defs/id"}, "toForm": {"$ref": "#/$defs/id"}, "enterAction": {"$ref": "#/$defs/actionId"}, "residentActions": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/residentChoice"}}, "exitAction": {"$ref": "#/$defs/actionId"},
+        "minDurationMs": {"type": "integer", "minimum": 0, "maximum": 1200000}, "maxDurationMs": {"type": "integer", "minimum": 0, "maximum": 1200000},
+        "rampDurationMs": {"type": "integer", "minimum": 0, "maximum": 1200000},
+        "exitChanceAfterMin": {"type": "integer", "minimum": 0, "maximum": 100}, "exitChanceAfterRamp": {"type": "integer", "minimum": 0, "maximum": 100},
+        "avoidResidentRepeat": {"type": "boolean", "default": false},
+        "showInMenu": {"type": "boolean"}, "autoplay": {"$ref": "#/$defs/autoplay"}
+      }
+    },
+    "transformations": {
+      "type": "object", "maxProperties": 32,
+      "patternProperties": {"^[a-z][A-Za-z0-9]{0,63}$(?![\\s\\S])": {"$ref": "#/$defs/transformation"}}, "additionalProperties": false
+    },
+    "sequenceStep": {
+      "type": "object", "required": ["action", "repeatCount", "holdMs", "safeStopAfter"], "additionalProperties": false,
+      "properties": {"action": {"$ref": "#/$defs/actionId"}, "repeatCount": {"type": "integer", "minimum": 1, "maximum": 20}, "holdMs": {"type": "integer", "minimum": 0, "maximum": 10000}, "formAfter": {"$ref": "#/$defs/id"}, "safeStopAfter": {"type": "boolean"}}
+    },
+    "sequence": {
+      "type": "object", "required": ["label", "showInMenu"], "additionalProperties": false,
+      "oneOf": [
+        {"required": ["steps"], "not": {"anyOf": [{"required": ["currentFormAction"]}, {"required": ["repeatCount"]}]}},
+        {"required": ["currentFormAction"], "not": {"required": ["steps"]}}
+      ],
+      "if": {"required": ["currentFormAction"], "properties": {"currentFormAction": {"enum": ["burstRight", "burstLeft"]}}},
+      "then": {"properties": {"repeatCount": {"const": 1}}},
+      "properties": {
+        "label": {"$ref": "#/$defs/label"},
+        "showInMenu": {"type": "boolean"},
+        "currentFormAction": {"enum": ["moveRight", "moveLeft", "burstRight", "burstLeft"]},
+        "repeatCount": {"type": "integer", "minimum": 1, "maximum": 20},
+        "steps": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/sequenceStep"}},
+        "autoplay": {"$ref": "#/$defs/autoplay"}
+      }
+    },
+    "sequences": {
+      "type": "object", "maxProperties": 16,
+      "patternProperties": {"^[a-z][A-Za-z0-9]{0,63}$(?![\\s\\S])": {"$ref": "#/$defs/sequence"}}, "additionalProperties": false
+    }
+  }
+}

@@ -11,7 +11,7 @@
 ## Global Constraints
 
 - 仅修改工作树 `D:\workspace\desktop-companion\十一桌面宠物-新电脑交接包\桌面灵伴-2.0\.worktrees\moonlit-chestnut-redesign`。
-- 不得修改或提交用户现有未提交文件：`tests/test_moonlit_asset_builder.py`、`tools/build_nangongwan_giant_moon_webp.py`、`tools/build_nangongwan_moonlit_rooftop_state.py`。
+- 不得修改或提交用户现有未提交文件：`tests/test_moonlit_asset_builder.py`、`tools/archives/nangongwan/build_nangongwan_giant_moon_webp.py`、`tools/archives/nangongwan/build_nangongwan_moonlit_rooftop_state.py`。
 - 动作固定为15段、448个压缩帧、82433毫秒；单帧时长必须在33–666毫秒。
 - 动作ID为 `completeShowcase`，标签为“完整动作展示”，`autoplayWeight=0`、`showInMenu=true`、`includeInShowcase=false`。
 - 正常速度82.433秒；慢速乘1.25，快速乘0.75。
@@ -28,7 +28,7 @@
 
 ### New files
 
-- `tools/build_nangongwan_complete_showcase_action.py`：编译15段源时间线、追加图集、更新清单、生成报告和审片图。
+- `tools/archives/nangongwan/build_nangongwan_complete_showcase_action.py`：编译15段源时间线、追加图集、更新清单、生成报告和审片图。
 - `tests/test_nangongwan_complete_showcase_action.py`：构建器、压缩时长、原子发布、幂等和素材保护测试。
 - `tools/archives/nangongwan-complete-showcase-v2.4.6/README.md`：归档来源、用途、哈希和“不进入安装包”说明。
 - `tools/archives/nangongwan-complete-showcase-v2.4.6/pet.json`：构建前2.4.6南宫婉清单。
@@ -288,10 +288,10 @@ git commit -m "docs: extend the v3 long-action contract"
 ### Task 3: 实现15段到448帧的确定性编译器
 
 **Files:**
-- Create: `tools/build_nangongwan_complete_showcase_action.py`
+- Create: `tools/archives/nangongwan/build_nangongwan_complete_showcase_action.py`
 - Create: `tests/test_nangongwan_complete_showcase_action.py`
-- Read: `tools/render_nangongwan_action_showcase_v2.py`
-- Read: `tools/nangongwan_action_showcase_v2.py`
+- Read: `tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py`
+- Read: `tools/archives/nangongwan/nangongwan_action_showcase_v2.py`
 
 **Interfaces:**
 - Consumes: `build_showcase_plan(root: Path, background_source: Path) -> ShowcasePlan`
@@ -335,7 +335,7 @@ Run:
 .\.venv\Scripts\python.exe -m pytest tests/test_nangongwan_complete_showcase_action.py -q
 ```
 
-Expected: FAIL with `ModuleNotFoundError: tools.build_nangongwan_complete_showcase_action`。
+Expected: FAIL with `ModuleNotFoundError: tools.archives.nangongwan.build_nangongwan_complete_showcase_action`。
 
 - [ ] **Step 3: 实现编译数据模型和精确时间边界**
 
@@ -406,7 +406,7 @@ result.save(path, "WEBP", lossless=True, method=6, exact=True)
 CLI：
 
 ```text
-python tools/build_nangongwan_complete_showcase_action.py
+python tools/archives/nangongwan/build_nangongwan_complete_showcase_action.py
   [--root PATH]
   [--background PATH]
   [--validate-only]
@@ -456,7 +456,7 @@ Expected: PASS。
 - [ ] **Step 8: 提交构建器**
 
 ```powershell
-git add -- tools/build_nangongwan_complete_showcase_action.py tests/test_nangongwan_complete_showcase_action.py
+git add -- tools/archives/nangongwan/build_nangongwan_complete_showcase_action.py tests/test_nangongwan_complete_showcase_action.py
 git commit -m "feat: compile the complete Nangong Wan showcase"
 ```
 
@@ -523,7 +523,7 @@ Expected: FAIL with missing `completeShowcase` and old atlas size3072×7072。
 Run:
 
 ```powershell
-.\.venv\Scripts\python.exe tools/build_nangongwan_complete_showcase_action.py
+.\.venv\Scripts\python.exe tools/archives/nangongwan/build_nangongwan_complete_showcase_action.py
 ```
 
 Expected:
@@ -782,7 +782,7 @@ Expected: 全部PASS，无跳过本功能关键测试。
 Run:
 
 ```powershell
-.\.venv\Scripts\python.exe tools/build_nangongwan_complete_showcase_action.py --validate-only
+.\.venv\Scripts\python.exe tools/archives/nangongwan/build_nangongwan_complete_showcase_action.py --validate-only
 ```
 
 Expected: 图集、清单、归档、15段、448帧、82433毫秒和审片报告全部通过，正式文件mtime不变化。

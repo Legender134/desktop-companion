@@ -1,6 +1,8 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import ClassVar
 
 from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QImage
@@ -78,6 +80,11 @@ class PetActionDefinition:
     max_vertical_ratio: float | None = None
     mirror_of: ActionKey | None = None
     layers: tuple[PetActionLayerDefinition, ...] = ()
+    audio_path: Path | None = None
+    audio_volume: float = 0.75
+    audio_loop: bool = False
+    takeoff_action: ActionKey | None = None
+    land_action: ActionKey | None = None
 
 
 @dataclass(frozen=True)
@@ -85,11 +92,22 @@ class PetFormDefinition:
     key: str
     label: str
     idle_action: ActionKey
-    move_right_action: ActionKey
-    move_left_action: ActionKey
+    move_right_action: ActionKey | None
+    move_left_action: ActionKey | None
     gaze_action: ActionKey | None
     representative_action: ActionKey
     interaction_actions: tuple[ActionKey, ...]
+    allow_wander: bool | None = None
+    burst_right_action: ActionKey | None = None
+    burst_left_action: ActionKey | None = None
+    min_duration_ms: int | None = None
+    max_duration_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class PetFormTransitionEffect:
+    action: ActionKey
+    swap_frame: int
 
 
 @dataclass(frozen=True)
@@ -114,6 +132,10 @@ class PetTransformationDefinition:
     max_duration_ms: int
     show_in_menu: bool
     autoplay: PetAutoplayDefinition | None = None
+    ramp_duration_ms: int | None = None
+    exit_chance_after_min: int | None = None
+    exit_chance_after_ramp: int | None = None
+    avoid_resident_repeat: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,30 +160,48 @@ class PetSequenceDefinition:
     show_in_menu: bool
     steps: tuple[PetSequenceStep, ...]
     autoplay: PetAutoplayDefinition | None = None
+    current_form_action: str | None = None
+    form_steps: Mapping[str, tuple[PetSequenceStep, ...]] | None = None
+
+    def steps_for(self, form: str) -> tuple[PetSequenceStep, ...]:
+        return self.form_steps[form] if self.form_steps is not None else self.steps
 
 
 @dataclass(frozen=True)
 class PetStateActionChoice:
-    """One finite animation that may play while a pet state is active."""
+    """One weighted animation available while a pet form is resident."""
 
     action_id: ActionKey
     weight: int
 
 
 @dataclass(frozen=True)
-class PetStateDefinition:
-    """A persistent pet state with finite enter, resident, and exit clips."""
+class PetDefinition:
+    sprite_version: ClassVar[int] = 4
 
-    key: str
-    label: str
-    enter_action: ActionKey
-    resident_actions: tuple[PetStateActionChoice, ...]
-    exit_action: ActionKey
-    min_duration_ms: int
-    ramp_duration_ms: int
-    max_duration_ms: int
-    exit_chance_after_min: int
-    exit_chance_after_ramp: int
+    pet_id: str
+    display_name: str
+    description: str
+    manifest_path: Path
+    is_bundled: bool
+    icon_frame: tuple[int, int]
+    actions: tuple[PetActionDefinition, ...]
+    atlases: tuple[PetAtlasDefinition, ...]
+    forms: tuple[PetFormDefinition, ...]
+    default_form: str
+    transformations: tuple[PetTransformationDefinition, ...] = ()
+    cooldown_groups: tuple[PetCooldownGroupDefinition, ...] = ()
+    sequences: tuple[PetSequenceDefinition, ...] = ()
+    icon_atlas: str | None = None
+    gaze_anchor_ratio: tuple[float, float] = (0.5, 0.5)
+    digit_shortcuts: tuple[tuple[int, ActionKey], ...] = ()
+    form_transition_effect: PetFormTransitionEffect | None = None
+    form_rotation_mode: str = "hubDefault"
+    burst_footprint_width: int | None = None
+
+    @property
+    def spritesheet_path(self) -> Path:
+        return self.atlases[0].path
 
 
 @dataclass(frozen=True)
@@ -213,3 +253,9 @@ class RenderedFrame:
     body_rect: QRect
     anchor: QPoint
     identity: tuple[object, ...]
+
+    def body_only(self) -> "RenderedFrame":
+        return RenderedFrame(
+            self.body_image, self.body_image, self.body_image.rect(),
+            self.anchor - self.body_rect.topLeft(), ("form-cleanup", self.identity),
+        )

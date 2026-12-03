@@ -22,22 +22,35 @@ def _powershell() -> str:
     return executable
 
 
-def _run_preflight(test_dir: Path) -> subprocess.CompletedProcess[str]:
+def _run_preflight(test_dir: Path, *, running_pet: bool = False) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
     environment["USERPROFILE"] = str(REPO_ROOT.parent)
+    environment["PET_TEST_VERIFIER"] = str(VERIFIER)
+    environment["PET_TEST_TARGET"] = str(test_dir)
+    environment["PET_TEST_RUNNING"] = str(int(running_pet))
+    # Exercise the preflight with a deterministic process inventory. Deployments
+    # may already be running on a developer's machine or WMI may be restricted.
+    probe = """
+    function Get-CimInstance {
+        [CmdletBinding()]
+        param([string]$ClassName, [string]$Filter)
+        if ($ClassName -ne 'Win32_Process' -or $Filter -ne "Name = 'DesktopCompanion.exe'") {
+            throw "Unexpected process query: $ClassName $Filter"
+        }
+        if ($env:PET_TEST_RUNNING -eq '1') {
+            [pscustomobject]@{ProcessId=12345; ExecutablePath='fixture'}
+        }
+    }
+    & $env:PET_TEST_VERIFIER -Installer $env:PET_TEST_VERIFIER -TestDir $env:PET_TEST_TARGET -PreflightOnly
+    """
     return subprocess.run(
         [
             _powershell(),
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
-            "-File",
-            str(VERIFIER),
-            "-Installer",
-            str(VERIFIER),
-            "-TestDir",
-            str(test_dir),
-            "-PreflightOnly",
+            "-Command",
+            probe,
         ],
         cwd=REPO_ROOT,
         env=environment,
@@ -57,6 +70,15 @@ def test_documented_work_target_is_allowed_below_user_profile() -> None:
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PREFLIGHT PASSED" in result.stdout
+    assert not test_dir.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="release verifier is Windows-only")
+def test_valid_work_target_still_rejects_a_running_pet() -> None:
+    test_dir = WORK_ROOT / f"pytest-release-smoke-{uuid4().hex}"
+    result = _run_preflight(test_dir, running_pet=True)
+    assert result.returncode != 0
+    assert "Refusing release verification" in result.stderr
     assert not test_dir.exists()
 
 

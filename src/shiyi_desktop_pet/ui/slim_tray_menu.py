@@ -1,0 +1,76 @@
+"""The tray keeps global recovery and session commands within one click."""
+
+from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtWidgets import QMenu
+
+from ..menu_controller import MenuCommand
+from .icons import icon
+from .theme import stylesheet
+
+
+class SlimTrayMenu(QMenu):
+    def __init__(self, manager, parent=None):
+        super().__init__(parent)
+        self.manager = manager
+        self._theme = None
+        self._choices = ()
+        self._portraits = {}
+        self.pet_menu = QMenu("切换灵伴", self)
+        self.header = self.addAction("")
+        self.header.setEnabled(False)
+        self.addSeparator()
+        self.open_hub = self.addAction("打开灵伴主控台…", manager.open_hub)
+        self.addMenu(self.pet_menu)
+        self.center = self.addAction("回到屏幕中央", lambda: manager.run(MenuCommand("center")))
+        self.addSeparator()
+        self.switches = {}
+        for key, title in (("wander_enabled", "自动闲逛"), ("sound_enabled", "动作音效"),
+                           ("always_on_top", "始终置顶")):
+            action = self.addAction(title)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked, k=key: manager.run(MenuCommand("toggle", checked, k)))
+            self.switches[key] = action
+        self.addSeparator()
+        self.quit = self.addAction("退出桌面灵伴", lambda: manager.run(MenuCommand("quit")))
+        self.aboutToShow.connect(self._opened)
+        self.aboutToHide.connect(self._closed)
+        self.refresh()
+
+    def _opened(self):
+        self.manager.refresh()
+        self.manager.active_tray = self
+        self.refresh()
+
+    def _closed(self):
+        self.manager.active_tray = None
+
+    def refresh(self):
+        s = self.manager.state
+        theme = s.theme()
+        if self._theme != theme:
+            self._theme = theme
+            self.setStyleSheet(stylesheet(theme))
+            self.open_hub.setIcon(icon("hub", theme.accent))
+            self.center.setIcon(icon("center", theme.accent))
+            self.quit.setIcon(icon("exit", theme.muted))
+        self.header.setText(f"{s.catalog.display_name} · {s.form_label}")
+        if self._choices != s.snapshot.choices:
+            self._choices = s.snapshot.choices
+            self.pet_menu.clear()
+            self._portraits.clear()
+            for key, title in self._choices:
+                action = self.pet_menu.addAction(title)
+                action.setData(key)
+                action.setCheckable(True)
+                action.triggered.connect(lambda _=False, k=key: self.manager.run(MenuCommand("pet", k)))
+        for action in self.pet_menu.actions():
+            key = action.data()
+            picture = s.preview(key)
+            stamp = picture.avatar.cacheKey() if picture else 0
+            if self._portraits.get(key) != stamp:
+                self._portraits[key] = stamp
+                action.setIcon(QIcon(QPixmap.fromImage(picture.avatar)) if picture else QIcon())
+            action.setChecked(key == s.pet_id)
+        for key, a in self.switches.items():
+            a.setChecked(getattr(s.settings, key))
+        self.switches["sound_enabled"].setVisible(s.catalog.has_audio)

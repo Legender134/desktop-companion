@@ -1,8 +1,9 @@
-"""Bucketed autonomous scheduling for data-only v4 pet events."""
+"""Bucketed autonomous scheduling for scripted pet events."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 import random
 from typing import Literal
 
@@ -20,16 +21,17 @@ AutoplayDefinition = PetTransformationDefinition | PetSequenceDefinition
 
 @dataclass(frozen=True)
 class AutoplayCandidate:
-    """A stable runtime-facing wrapper for either kind of v4 autoplay event."""
+    """A stable runtime-facing wrapper for either kind of scripted autoplay event."""
 
     kind: AutoplayCandidateKind
     key: str
     definition: AutoplayDefinition
     autoplay: PetAutoplayDefinition
+    form: str | None = None
 
 
 class AutoplayBucketScheduler:
-    """Schedule one weighted v4 event per bucket deadline."""
+    """Schedule one weighted event per bucket deadline."""
 
     DEFER_DELAY_MS = 1_000
 
@@ -41,6 +43,8 @@ class AutoplayBucketScheduler:
         *,
         default_form: str,
         rng: random.Random,
+        forms: tuple[str, ...] = (),
+        effective_weight: Callable[[AutoplayDefinition, str], int | None] | None = None,
     ) -> None:
         self.default_form = default_form
         self._rng = rng
@@ -53,26 +57,27 @@ class AutoplayBucketScheduler:
         }
 
         candidates: list[AutoplayCandidate] = []
-        for definition in transformations:
-            if definition.autoplay is not None:
-                candidates.append(
-                    AutoplayCandidate(
-                        "transformation",
-                        definition.key,
-                        definition,
-                        definition.autoplay,
-                    )
-                )
-        for definition in sequences:
-            if definition.autoplay is not None:
-                candidates.append(
-                    AutoplayCandidate(
-                        "sequence",
-                        definition.key,
-                        definition,
-                        definition.autoplay,
-                    )
-                )
+        for definition in (*transformations, *sequences):
+            autoplay = definition.autoplay
+            if autoplay is None:
+                continue
+            if isinstance(definition, PetTransformationDefinition):
+                kind = "transformation"
+                candidate_forms = (definition.from_form,)
+            else:
+                kind = "sequence"
+                candidate_forms = (forms or (default_form,)) if definition.current_form_action else (default_form,)
+            for form in candidate_forms:
+                weight = effective_weight(definition, form) if effective_weight is not None else None
+                if weight == 0:
+                    continue
+                candidates.append(AutoplayCandidate(
+                    kind,
+                    definition.key,
+                    definition,
+                    autoplay if weight is None else replace(autoplay, weight=weight),
+                    form,
+                ))
         self.candidates = tuple(candidates)
 
         self._buckets: dict[str, tuple[AutoplayCandidate, ...]] = {}
@@ -121,10 +126,23 @@ class AutoplayBucketScheduler:
             key: 0 for key in self._cooldown_durations
         }
 
-    def next_deadline_ms(self) -> int | None:
+    def next_deadline_ms(self, form: str | None = None) -> int | None:
         """Return the earliest bucket deadline, or ``None`` without candidates."""
 
-        return min(self.deadlines.values(), default=None)
+        return min((
+            deadline
+            for bucket, deadline in self.deadlines.items()
+            if form is None or any(candidate.form == form for candidate in self._buckets[bucket])
+        ), default=None)
+
+    def preserve_schedule(self, previous: AutoplayBucketScheduler, now_ms: int) -> None:
+        """Keep cooldowns and existing deadlines while weights change."""
+        self.cooldown_deadlines.update(previous.cooldown_deadlines)
+        for bucket in self._buckets:
+            if bucket in previous.deadlines:
+                self.deadlines[bucket] = previous.deadlines[bucket]
+            else:
+                self._schedule_bucket(bucket, now_ms)
 
     def choose_due(
         self,
@@ -140,8 +158,7 @@ class AutoplayBucketScheduler:
         """Choose one eligible candidate without consuming paused bucket state."""
 
         if (
-            current_form != self.default_form
-            or is_wandering
+            is_wandering
             or always_gaze
             or sequence_active
             or not autonomous_enabled
@@ -210,12 +227,7 @@ class AutoplayBucketScheduler:
         now_ms: int,
         current_form: str,
     ) -> bool:
-        definition = candidate.definition
-        if (
-            candidate.kind == "transformation"
-            and isinstance(definition, PetTransformationDefinition)
-            and definition.from_form != current_form
-        ):
+        if candidate.form != current_form:
             return False
         return all(
             now_ms >= self.cooldown_deadlines.get(group, 0)

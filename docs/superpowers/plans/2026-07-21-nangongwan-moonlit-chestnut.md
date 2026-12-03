@@ -157,7 +157,7 @@ git commit -m "feat: define Nangong Wan moonlit chestnut action"
 
 **Files:**
 
-- Create: `tools/build_nangongwan_moonlit_chestnut.py`
+- Create: `tools/archives/nangongwan/build_nangongwan_moonlit_chestnut.py`
 - Create: `work/moonlit-chestnut/keyframes/*.png` (ignored working evidence)
 - Create: `work/moonlit-chestnut/frames/frame-01.png` through `frame-36.png` (ignored working evidence)
 - Create: `work/moonlit-chestnut/audit.png` (ignored working evidence)
@@ -171,7 +171,7 @@ Reject and regenerate any keyframe that violates the Global Constraints or chang
 
 - [ ] **Step 2: Implement a deterministic frame builder**
 
-`tools/build_nangongwan_moonlit_chestnut.py` must:
+`tools/archives/nangongwan/build_nangongwan_moonlit_chestnut.py` must:
 
 - require the approved keyframe PNGs and fail with a clear missing-file error;
 - normalize every frame to 192×208 RGBA without an opaque rectangular background;
@@ -188,7 +188,7 @@ Reject and regenerate any keyframe that violates the Global Constraints or chang
 Run:
 
 ```powershell
-& .\.venv\Scripts\python.exe tools\build_nangongwan_moonlit_chestnut.py
+& .\.venv\Scripts\python.exe tools\archives\nangongwan\build_nangongwan_moonlit_chestnut.py
 ```
 
 Inspect `work/moonlit-chestnut/audit.png` at 100% and verify the nine approved story stages, exact character identity, readable hand/栗糕 interaction, smooth far-to-near and near-to-far transitions, and visible motion in every adjacent pair. Correct keyframes or interpolation until no duplicate-looking filler frame remains.
@@ -206,7 +206,7 @@ Expected: PASS with a 3072×5408 alpha atlas, all 36 new cells non-empty, and al
 - [ ] **Step 5: Commit the reproducible asset pipeline and atlas**
 
 ```powershell
-git add tools/build_nangongwan_moonlit_chestnut.py src/shiyi_desktop_pet/resources/pets/nangongwan/spritesheet.webp
+git add tools/archives/nangongwan/build_nangongwan_moonlit_chestnut.py src/shiyi_desktop_pet/resources/pets/nangongwan/spritesheet.webp
 git commit -m "art: add Nangong Wan moonlit rooftop animation"
 ```
 
