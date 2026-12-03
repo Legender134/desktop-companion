@@ -1,6 +1,6 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from .constants import ACTION_SPECS
 from .models import ActionId, ActionKey, AnimationSpec
 
 
@@ -11,19 +11,25 @@ class PlaybackStep:
 
 
 class AnimationTimeline:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        on_start: Callable[[ActionKey], None] | None = None,
+    ) -> None:
         self.action: ActionKey = ActionId.IDLE
         self.started_ms = 0
+        self._on_start = on_start
 
-    def start(self, action: ActionKey, now_ms: int) -> None:
+    def start(
+        self, action: ActionKey, now_ms: int, *, performed_action: ActionKey | None = None
+    ) -> None:
+        """Start an authored clip and notify listeners of the animation being shown."""
         self.action = action
         self.started_ms = now_ms
+        if self._on_start is not None:
+            self._on_start(performed_action if performed_action is not None else action)
 
-    def advance(
-        self, now_ms: int, spec: AnimationSpec | None = None
-    ) -> PlaybackStep:
-        if spec is None:
-            spec = ACTION_SPECS[self.action]
+    def advance(self, now_ms: int, spec: AnimationSpec) -> PlaybackStep:
         elapsed = max(0, now_ms - self.started_ms)
         cycle_ms = spec.cycle_ms
         if spec.loops is None:

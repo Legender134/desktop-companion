@@ -12,7 +12,6 @@ from PySide6.QtCore import QEvent, QObject, QRect, QSize, Qt
 from PySide6.QtGui import QAction, QActionGroup, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QMenu, QToolTip, QWidget
 
-from .constants import DEFAULT_PET_ACTIONS
 from .models import (
     ActionId,
     ActionKey,
@@ -50,11 +49,6 @@ class MenuItem:
 class _ActionBinding:
     action: QAction
     item: MenuItem
-
-
-_DEFAULT_ACTION_ITEMS = tuple(
-    (definition.label, definition.action_id) for definition in DEFAULT_PET_ACTIONS
-)
 
 
 def _direction_label(degrees: float) -> str:
@@ -232,18 +226,42 @@ def _choice(
     )
 
 
+def _sequence_description(sequence: PetSequenceDefinition) -> str:
+    if sequence.current_form_action in ("burstRight", "burstLeft"):
+        return "使用当前形态的遁光，沿用手动遁光的方向和中断方式。"
+    if sequence.current_form_action:
+        return "使用当前形态的移动动作及其起飞、落地动画。"
+    steps = "；".join(
+        f"{step.action_id} ×{step.repeat_count}"
+        + (f"，停留 {step.hold_ms} 毫秒" if step.hold_ms else "")
+        for step in sequence.steps
+    )
+    return (f"播放“{sequence.label}”序列，共 {len(sequence.steps)} 个声明步骤：{steps}。"
+            "手动选择会按声明顺序、形态切换和安全停止边界执行。")
+
+
 def _menu_items(
     pet_choices: tuple[tuple[str, str], ...],
     action_items: tuple[tuple[str, ActionKey], ...],
-    look_degrees: tuple[float, ...] = tuple(index * 22.5 for index in range(16)),
+    look_degrees: tuple[float, ...] = (),
     action_details: Mapping[ActionKey, str] | None = None,
-    gaze_frame_count: int = 16,
+    gaze_frame_count: int = 0,
     shortcut_labels: tuple[tuple[int, str], ...] = (),
     transformation_items: tuple[PetTransformationDefinition, ...] = (),
     sequence_items: tuple[PetSequenceDefinition, ...] = (),
     effects_quality_available: bool = False,
+    sound_available: bool = False,
+    base_size: tuple[int, int] | None = None,
 ) -> tuple[MenuItem, ...]:
     action_details = action_details or {}
+    scales = (75, 100, 125, 150)
+    scaled_sizes = {}
+    if base_size is not None:
+        width, height = base_size
+        scaled_sizes = {
+            scale: f"{round(width * scale / 100)}×{round(height * scale / 100)}"
+            for scale in scales
+        }
     gaze_step = 360.0 / gaze_frame_count if gaze_frame_count else 0.0
     shortcut_text = "、".join(
         f"{digit}={label}" for digit, label in shortcut_labels
@@ -265,9 +283,8 @@ def _menu_items(
                     for degrees in look_degrees
                 ),
                 description=(
-                    f"这里列出 {len(look_degrees)} 个固定测试角度，相邻间隔通常为 22.5°。"
-                    f"当前宠物自动看鼠标实际可使用 {gaze_frame_count} 帧，角度间隔"
-                    f" {gaze_step:g}°；因此南宫婉等高密度宠物的自动注视会比这个测试菜单更细。"
+                    f"这里列出 {len(look_degrees)} 个固定测试角度。"
+                    f"当前形态自动注视使用 {gaze_frame_count} 帧，角度间隔 {gaze_step:g}°。"
                 ),
             ),
         )
@@ -369,15 +386,7 @@ def _menu_items(
         MenuItem(
             definition.label,
             MenuCommand("sequence", definition.key),
-            description=(
-                f"播放“{definition.label}”序列，共 {len(definition.steps)} 个声明步骤："
-                + "；".join(
-                    f"{step.action_id} ×{step.repeat_count}"
-                    + (f"，停留 {step.hold_ms} 毫秒" if step.hold_ms else "")
-                    for step in definition.steps
-                )
-                + "。手动选择会按声明顺序、形态切换和安全停止边界执行。"
-            ),
+            description=_sequence_description(definition),
         )
         for definition in visible_sequences
     )
@@ -416,8 +425,8 @@ def _menu_items(
                         "按 pet.json 的定义顺序，连续播放菜单可见或允许自主触发的"
                         " role=interaction 动作，包括 showInMenu=false 但权重大于 0 的隐藏自主"
                         "动作；既不显示菜单、权重也为 0 的休眠/彩蛋动作不会播放。待机、普通"
-                        "移动、遁光和注视帧同样不在展示范围内；需要持续 25–60 秒的常驻状态"
-                        "入口也会跳过，以免整套展示长时间停在同一场景。"
+                        "移动、遁光和注视帧同样不在展示范围内。常驻状态入口和标为 "
+                        "includeInShowcase=false 的动作会跳过，包括可单独从菜单播放的动作。"
                         "每项严格使用自己的 frameDurations、repeatCount 和 holdMs，当前动画速度"
                         "仍会按慢速×1.25、正常×1、快速×0.75换算时长。单击、双击、拖动或"
                         "选择其他动作可立即中断。"
@@ -489,6 +498,18 @@ def _menu_items(
             "之后仍按 15–35 秒。候选仅限 role=interaction 且权重>0，排除移动、遁光、"
             "待机和注视，并遵守每项冷却及同动作/同特效组不连续规则。",
         ),
+        *(
+            (
+                _toggle(
+                    "自动切换形态",
+                    "auto_form_switch_enabled",
+                    "开启后，灵伴按宠物包设定的驻留时间和切换规则变身。采用等概率轮换的"
+                    "灵伴会从其他形态中随机选择一个。关闭后会锁定当前形态，仍可互动和手动切换。",
+                ),
+            )
+            if transformation_items
+            else ()
+        ),
         _toggle(
             "悬停数字快捷键",
             "hover_digits_enabled",
@@ -496,6 +517,18 @@ def _menu_items(
             "宠物接收；透明区域和其他位置的数字会原样交给当前应用，程序不记录输入。"
             + (f"当前映射：{shortcut_text}。" if shortcut_text else "固定语义槽为1待机、2右移、3左移、4–9互动、0随机。")
             + "关闭后会停用这组全局悬停监听。",
+        ),
+        *(
+            (
+                _toggle(
+                    "动作音效",
+                    "sound_enabled",
+                    "开启后，播放带有配套音效文件的宠物动作时会同步播放原声/音效；"
+                    "关闭后会立即静音并停止当前正在播放的动作音频，不影响动画本身。",
+                ),
+            )
+            if sound_available
+            else ()
         ),
         _toggle(
             "始终置顶",
@@ -542,7 +575,7 @@ def _menu_items(
             MenuCommand("refresh_pets"),
             description=(
                 "立即重新读取内置资源和 %APPDATA%\\DesktopCompanion\\pets 下的每个子目录。"
-                "程序校验 pet.json、宠物ID、192×208单元格、图集尺寸/透明通道、帧坐标、"
+                "程序校验 pet.json、宠物ID、单元格及图集尺寸、透明通道、帧坐标、"
                 "动作角色、帧时长、权重和冷却；有效修改马上生效，无效或重复包会被忽略，"
                 "托盘通知会显示发现数量和忽略数量。"
             ),
@@ -552,8 +585,8 @@ def _menu_items(
             MenuCommand("open_pets_directory"),
             description=(
                 "打开 %APPDATA%\\DesktopCompanion\\pets；目录不存在时自动创建。每只宠物"
-                "必须独占一个以安全宠物ID命名的子文件夹，至少包含 pet.json 和"
-                " spritesheet.webp。复制完成后要点“重新扫描宠物”；覆盖安装会保留此目录，"
+                "必须独占一个以安全宠物ID命名的子文件夹，包含 pet.json 及清单中声明的"
+                "全部 WebP 图集和动作音频。复制完成后要点“重新扫描宠物”；覆盖安装会保留此目录，"
                 "但卸载会清理，重要自制素材应另行备份。"
             ),
         ),
@@ -566,16 +599,24 @@ def _menu_items(
                     scale,
                     "scale_percent",
                     "scale",
-                    f"把 192×208 像素的基础单元格显示为 {192 * scale // 100}×"
-                    f"{208 * scale // 100} 像素（{scale}%）。窗口、点击区域、注视中心死区、"
-                    "手动移动步长和自动移动速度会同比缩放；原始 WebP 图集不会被改写。",
+                    (
+                        f"将当前形态显示为 {scaled_sizes[scale]} 像素（{scale}%）。"
+                        if scale in scaled_sizes
+                        else f"将当前形态显示为原始大小的 {scale}%。"
+                    )
+                    + "窗口、点击区域、注视中心死区、手动移动步长和自动移动速度会同比缩放。",
                 )
-                for scale in (75, 100, 125, 150)
+                for scale in scales
             ),
             description=(
-                "四档对应实际窗口尺寸：75%=144×156、100%=192×208、125%=240×260、"
-                "150%=288×312 像素。缩放会同比影响点击区域、24像素注视死区、手动每帧"
-                "12像素步长和自动移动像素/秒；动作的时间长度不变。"
+                (
+                    "当前形态的待机身体尺寸为 "
+                    + "、".join(f"{scale}%={size}" for scale, size in scaled_sizes.items())
+                    + " 像素。"
+                    if scaled_sizes
+                    else ""
+                )
+                + "缩放会同比影响点击区域、24像素注视死区、手动每帧12像素步长和自动移动速度。"
             ),
         ),
         MenuItem(
@@ -716,20 +757,18 @@ class MenuController:
             [], tuple[PetSequenceDefinition, ...]
         ] | None = None,
         effects_quality_available_supplier: Callable[[], bool] | None = None,
+        sound_available_supplier: Callable[[], bool] | None = None,
+        base_size_supplier: Callable[[], tuple[int, int]] | None = None,
     ) -> None:
         self._settings_supplier = settings_supplier
         self._startup_supplier = startup_supplier
         self._dispatch = dispatch
         self._error_reporter = error_reporter if error_reporter is not None else _LOGGER
         self._pet_choices_supplier = pet_choices_supplier or (lambda: ())
-        self._action_items_supplier = action_items_supplier or (
-            lambda: _DEFAULT_ACTION_ITEMS
-        )
-        self._look_degrees_supplier = look_degrees_supplier or (
-            lambda: tuple(index * 22.5 for index in range(16))
-        )
+        self._action_items_supplier = action_items_supplier or (lambda: ())
+        self._look_degrees_supplier = look_degrees_supplier or (lambda: ())
         self._action_details_supplier = action_details_supplier or (lambda: {})
-        self._gaze_frame_count_supplier = gaze_frame_count_supplier or (lambda: 16)
+        self._gaze_frame_count_supplier = gaze_frame_count_supplier or (lambda: 0)
         self._shortcut_labels_supplier = shortcut_labels_supplier or (lambda: ())
         self._transformation_items_supplier = (
             transformation_items_supplier or (lambda: ())
@@ -738,6 +777,10 @@ class MenuController:
         self._effects_quality_available_supplier = (
             effects_quality_available_supplier or (lambda: False)
         )
+        self._sound_available_supplier = (
+            sound_available_supplier or (lambda: False)
+        )
+        self._base_size_supplier = base_size_supplier
         self._menus: list[QMenu] = []
 
     @property
@@ -752,7 +795,21 @@ class MenuController:
             self._transformation_items(),
             self._sequence_items(),
             self._effects_quality_available(),
+            self._sound_available(),
+            self._base_size(),
         )
+
+    def _base_size(self) -> tuple[int, int] | None:
+        if self._base_size_supplier is None:
+            return None
+        try:
+            width, height = self._base_size_supplier()
+            if any(type(value) is not int or value <= 0 for value in (width, height)):
+                raise ValueError("expected two positive pixel dimensions")
+            return width, height
+        except Exception as error:
+            self._report_supplier_error("base size supplier", error)
+            return None
 
     def flattened_labels(self) -> tuple[str, ...]:
         def flatten(items: tuple[MenuItem, ...]):
@@ -839,8 +896,7 @@ class MenuController:
         try:
             items = tuple(self._action_items_supplier())
             if (
-                not items
-                or len({action for _, action in items}) != len(items)
+                len({action for _, action in items}) != len(items)
                 or any(
                     not isinstance(label, str)
                     or not label
@@ -853,7 +909,7 @@ class MenuController:
             return items
         except Exception as error:
             self._report_supplier_error("action items supplier", error)
-            return _DEFAULT_ACTION_ITEMS
+            return ()
 
     def _look_degrees(self) -> tuple[float, ...]:
         try:
@@ -948,6 +1004,20 @@ class MenuController:
         except Exception as error:
             self._report_supplier_error(
                 "effects quality available supplier", error
+            )
+            return False
+
+    def _sound_available(self) -> bool:
+        try:
+            available = self._sound_available_supplier()
+            if not isinstance(available, bool):
+                raise TypeError(
+                    "sound available supplier returned an invalid value"
+                )
+            return available
+        except Exception as error:
+            self._report_supplier_error(
+                "sound available supplier", error
             )
             return False
 

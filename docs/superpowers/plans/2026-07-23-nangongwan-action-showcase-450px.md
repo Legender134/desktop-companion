@@ -24,21 +24,21 @@
 - 禁止读取 `07-private-anime-reference-DO-NOT-PUBLISH/`；16项不可变素材SHA-256清单必须继续通过。
 - 构建必须先进入暂存目录，全部验证通过后原子发布；失败时不得留下旧的通过报告或混合产物。
 - 不修改安装包、桌面宠物本体、GitHub或Gitee仓库。
-- 保持三个既有未提交文件完全不动：`tests/test_moonlit_asset_builder.py`、`tools/build_nangongwan_giant_moon_webp.py`、`tools/build_nangongwan_moonlit_rooftop_state.py`。
+- 保持三个既有未提交文件完全不动：`tests/test_moonlit_asset_builder.py`、`tools/archives/nangongwan/build_nangongwan_giant_moon_webp.py`、`tools/archives/nangongwan/build_nangongwan_moonlit_rooftop_state.py`。
 
 ---
 
 ## File Structure
 
-- Modify: `tools/nangongwan_action_showcase_v2.py` — 区分源尺寸和渲染尺寸，新增预乘Alpha缩放，所有合成与媒体验证改用450×488矩形。
-- Modify: `tools/render_nangongwan_action_showcase_v2.py` — 新输出目录/文件名、时间线schema2、渲染几何门禁和独立原子发布。
+- Modify: `tools/archives/nangongwan/nangongwan_action_showcase_v2.py` — 区分源尺寸和渲染尺寸，新增预乘Alpha缩放，所有合成与媒体验证改用450×488矩形。
+- Modify: `tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py` — 新输出目录/文件名、时间线schema2、渲染几何门禁和独立原子发布。
 - Modify: `tests/test_nangongwan_action_showcase_v2.py` — 几何、缩放边缘、时间线、逐帧验证、旧版保留和真实FFmpeg回归。
 - Create locally: `work/nangongwan-action-showcase-450px/` — 15个片段、背景、时间线、主视频、验证报告和审片图；保持Git忽略。
 
 ### Task 1: 拆分源尺寸与渲染尺寸并实现高质量固定缩放
 
 **Files:**
-- Modify: `tools/nangongwan_action_showcase_v2.py`
+- Modify: `tools/archives/nangongwan/nangongwan_action_showcase_v2.py`
 - Modify: `tests/test_nangongwan_action_showcase_v2.py`
 
 **Interfaces:**
@@ -116,7 +116,7 @@ Expected: collection or assertions fail because the new constants/functions do n
 
 - [ ] **Step 3: 实现源/渲染常量和预乘Alpha缩放**
 
-Replace the ambiguous constants at the top of `tools/nangongwan_action_showcase_v2.py`:
+Replace the ambiguous constants at the top of `tools/archives/nangongwan/nangongwan_action_showcase_v2.py`:
 
 ```python
 FPS = 30
@@ -200,7 +200,7 @@ In `_iter_decoded_center_frames()`, use `"-vf", _rendered_sprite_crop_filter()` 
 Within the core module, source operations must use `SOURCE_SPRITE_SIZE`; every rendered rectangle, full-video composition, FFmpeg crop, SSIM/PSNR mask and center comparison must use `RENDERED_SPRITE_SIZE`, `RENDERED_SPRITE_ORIGIN` or `RENDERED_SPRITE_BOX`。Run:
 
 ```powershell
-rg -n "\bSPRITE_SIZE\b|\bSPRITE_ORIGIN\b" tools\nangongwan_action_showcase_v2.py
+rg -n "\bSPRITE_SIZE\b|\bSPRITE_ORIGIN\b" tools\archives\nangongwan\nangongwan_action_showcase_v2.py
 & .\.venv\Scripts\python.exe -m pytest tests\test_nangongwan_action_showcase_v2.py -q -k "geometry or scale_sprite or compose_frame or resample or blink"
 ```
 
@@ -209,15 +209,15 @@ Expected: `rg` returns no matches; selected tests pass with no warnings。Existi
 - [ ] **Step 5: 提交核心缩放器**
 
 ```powershell
-git add tools/nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
+git add tools/archives/nangongwan/nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
 git commit -m "feat: scale showcase sprites to 450px"
 ```
 
 ### Task 2: 更新时间线门禁和独立450px输出
 
 **Files:**
-- Modify: `tools/nangongwan_action_showcase_v2.py`
-- Modify: `tools/render_nangongwan_action_showcase_v2.py`
+- Modify: `tools/archives/nangongwan/nangongwan_action_showcase_v2.py`
+- Modify: `tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py`
 - Modify: `tests/test_nangongwan_action_showcase_v2.py`
 
 **Interfaces:**
@@ -283,7 +283,7 @@ Expected: three failures because timeline remains schema1, the render-geometry g
 
 - [ ] **Step 3: 增加时间线渲染几何门禁**
 
-In `tools/nangongwan_action_showcase_v2.py`:
+In `tools/archives/nangongwan/nangongwan_action_showcase_v2.py`:
 
 Add the exact geometry gate:
 
@@ -319,7 +319,7 @@ Call it from `validate_showcase()` and add `renderGeometry` to `checks`; `allPas
 
 - [ ] **Step 4: 更新时间线schema和输出常量**
 
-In `tools/render_nangongwan_action_showcase_v2.py`, import the four new geometry constants and set:
+In `tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py`, import the four new geometry constants and set:
 
 ```python
 _OUTPUT_DIRECTORY = Path("work") / "nangongwan-action-showcase-450px"
@@ -393,7 +393,7 @@ Then run:
 
 ```powershell
 & .\.venv\Scripts\python.exe -m pytest tests\test_nangongwan_action_showcase_v2.py -q
-rg -n "704|346|crop=192:208|over every 192x208 center crop|nangongwan-action-showcase-v2-video-only" tools\nangongwan_action_showcase_v2.py tools\render_nangongwan_action_showcase_v2.py
+rg -n "704|346|crop=192:208|over every 192x208 center crop|nangongwan-action-showcase-v2-video-only" tools\archives\nangongwan\nangongwan_action_showcase_v2.py tools\archives\nangongwan\render_nangongwan_action_showcase_v2.py
 ```
 
 Expected: focused suite passes; `rg` returns no obsolete rendered-geometry/output matches。References to192×208 are allowed only for `SOURCE_SPRITE_SIZE`, source fixtures and source validation。
@@ -409,7 +409,7 @@ Expected: all selected tests pass; realistic adjacent-frame tampering still fail
 - [ ] **Step 7: 提交450px时间线和验证器**
 
 ```powershell
-git add tools/nangongwan_action_showcase_v2.py tools/render_nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
+git add tools/archives/nangongwan/nangongwan_action_showcase_v2.py tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
 git commit -m "feat: validate isolated 450px showcase"
 ```
 
@@ -464,7 +464,7 @@ Expected: both commands exit0 with pristine output。Do not rerun the full suite
 - [ ] **Step 3: 通过暂存验证和原子发布生成新版本**
 
 ```powershell
-& .\.venv\Scripts\python.exe tools\render_nangongwan_action_showcase_v2.py `
+& .\.venv\Scripts\python.exe tools\archives\nangongwan\render_nangongwan_action_showcase_v2.py `
   --build-all `
   --background 'C:\Users\23644\AppData\Local\Temp\codex-clipboard-fa2f4101-2de0-4c4a-a1c9-01fc1c2a4412.png'
 ```
@@ -474,7 +474,7 @@ Expected: prints `Built, validated, and published ...\work\nangongwan-action-sho
 - [ ] **Step 4: 运行不依赖Temp截图的正式验证**
 
 ```powershell
-& .\.venv\Scripts\python.exe tools\render_nangongwan_action_showcase_v2.py --validate-only
+& .\.venv\Scripts\python.exe tools\archives\nangongwan\render_nangongwan_action_showcase_v2.py --validate-only
 ```
 
 Expected: exit0 and `allPassed=true`。Inspect `validation-report.json` and require:

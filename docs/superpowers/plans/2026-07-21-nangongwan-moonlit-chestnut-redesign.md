@@ -69,7 +69,7 @@
 **文件：**
 
 - 新增：`tools/assets/nangongwan-moonlit-chestnut-redesign-reference.png`
-- 新增或修改：`tools/build_nangongwan_moonlit_chestnut.py`
+- 新增或修改：`tools/archives/nangongwan/build_nangongwan_moonlit_chestnut.py`
 - 本地审图：`work/moonlit-chestnut-redesign/reference-audit.png`
 
 **操作：**
@@ -109,7 +109,7 @@
 
 **文件：**
 
-- 修改：`tools/build_nangongwan_moonlit_chestnut.py`
+- 修改：`tools/archives/nangongwan/build_nangongwan_moonlit_chestnut.py`
 - 修改：`src/shiyi_desktop_pet/resources/pets/nangongwan/spritesheet.webp`
 - 修改：`tests/test_moonlit_asset_builder.py`
 - 新增本地审图：`work/moonlit-chestnut-redesign/audit-48.png`
@@ -128,7 +128,7 @@
 
 **文件：**
 
-- 新增或修改：`tools/preview_nangongwan_moonlit_chestnut.py`
+- 新增或修改：`tools/archives/nangongwan/preview_nangongwan_moonlit_chestnut.py`
 - 本地输出：`work/moonlit-chestnut-redesign/moonlit-chestnut-9600ms.gif`
 - 本地输出：`work/moonlit-chestnut-redesign/moonlit-chestnut-9600ms.mp4`
 - 本地输出：`work/moonlit-chestnut-redesign/transition-metrics.json`

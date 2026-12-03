@@ -1,0 +1,938 @@
+{
+  "id": "songyu",
+  "displayName": "宋玉",
+  "description": "《凡人修仙传》落云宗白凤峰宋玉三形态 4K 音画同步桌宠（白凤常服态含极速起落御风与南宫婉式冰青长虹遁光 × 紫银宝莲铃御宝态含极速起落御风 × 大殿抚古筝态无飞行过渡，首尾帧锁定零抖动）。",
+  "spriteVersionNumber": 4,
+  "defaultForm": "default",
+  "iconFrame": {
+    "atlas": "character",
+    "row": 0,
+    "column": 0
+  },
+  "atlases": {
+    "character": {
+      "path": "spritesheet.webp",
+      "cellWidth": 296,
+      "cellHeight": 382
+    }
+  },
+  "actions": {
+    "idle": {
+      "label": "静立微风",
+      "role": "idle",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 0,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "frameMs": 110,
+      "loop": true,
+      "autoplayWeight": 0
+    },
+    "blowTea": {
+      "label": "端盏吹茶",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 2,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 22,
+      "cooldownMs": 18000,
+      "audio": "audio_blowTea.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "talismanProbe": {
+      "label": "通明灵犀·浮符",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 4,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 20,
+      "cooldownMs": 20000,
+      "audio": "audio_talismanProbe.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "jadeScroll": {
+      "label": "展阅翠玉简",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 6,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 18,
+      "cooldownMs": 20000,
+      "audio": "audio_jadeScroll.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "gentleSmile": {
+      "label": "温婉浅笑",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 8,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 165,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 22,
+      "cooldownMs": 14000
+    },
+    "takeoffRight": {
+      "label": "凌空起飞",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 10,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 33,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "takeoffLeft": {
+      "label": "凌空起飞·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 10,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "takeoffRight",
+      "includeInShowcase": false,
+      "frameMs": 33,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "moveRight": {
+      "label": "御风向右",
+      "role": "move",
+      "frameCount": 14,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 11,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "takeoffAction": "takeoffRight",
+      "landAction": "landRight",
+      "frameMs": 72,
+      "loop": true,
+      "autoplayWeight": 19
+    },
+    "moveLeft": {
+      "label": "御风向左",
+      "role": "move",
+      "frameCount": 14,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 11,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "moveRight",
+      "takeoffAction": "takeoffLeft",
+      "landAction": "landLeft",
+      "frameMs": 72,
+      "loop": true,
+      "autoplayWeight": 19
+    },
+    "flightCruiseRight": {
+      "label": "御风巡航",
+      "role": "move",
+      "frameCount": 14,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 11,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "direction": "right",
+      "includeInShowcase": false,
+      "frameMs": 72,
+      "loop": false,
+      "autoplayWeight": 0
+    },
+    "landRight": {
+      "label": "收风落地",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 12,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 33,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "landLeft": {
+      "label": "收风落地·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 12,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "landRight",
+      "includeInShowcase": false,
+      "frameMs": 33,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "burstRight": {
+      "label": "遁光向右",
+      "role": "burstMove",
+      "frameCount": 14,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 13,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "includeInShowcase": true,
+      "frameDurations": [
+        35,
+        35,
+        42,
+        42,
+        42,
+        42,
+        42,
+        42,
+        42,
+        42,
+        35,
+        35,
+        35,
+        35
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 2,
+      "travelEndFrame": 9,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 3,
+      "cooldownMs": 35000,
+      "audio": "audio_burstRight.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    },
+    "burstLeft": {
+      "label": "遁光向左",
+      "role": "burstMove",
+      "frameCount": 14,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 13,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "burstRight",
+      "includeInShowcase": true,
+      "frameDurations": [
+        35,
+        35,
+        42,
+        42,
+        42,
+        42,
+        42,
+        42,
+        42,
+        42,
+        35,
+        35,
+        35,
+        35
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 2,
+      "travelEndFrame": 9,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 3,
+      "cooldownMs": 35000,
+      "audio": "audio_burstRight.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    },
+    "summonBell": {
+      "label": "祭出宝莲铃",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 14,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 185,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_summonBell.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    },
+    "bellIdle": {
+      "label": "宝铃伴身",
+      "role": "idle",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 16,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 110,
+      "loop": true,
+      "autoplayWeight": 0
+    },
+    "bellWave": {
+      "label": "宝莲音浪",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 18,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 30,
+      "cooldownMs": 15000,
+      "audio": "audio_bellWave.wav",
+      "audioVolume": 0.9,
+      "audioLoop": false
+    },
+    "dismissBell": {
+      "label": "收铃归囊",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 20,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 185,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_dismissBell.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "bellTakeoffRight": {
+      "label": "御铃起飞",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 22,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 33,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "bellTakeoffLeft": {
+      "label": "御铃起飞·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 22,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "bellTakeoffRight",
+      "includeInShowcase": false,
+      "frameMs": 33,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "bellMoveRight": {
+      "label": "御铃御风·右",
+      "role": "move",
+      "frameCount": 14,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 23,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "takeoffAction": "bellTakeoffRight",
+      "landAction": "bellLandRight",
+      "includeInShowcase": true,
+      "frameMs": 72,
+      "loop": true,
+      "autoplayWeight": 19
+    },
+    "bellMoveLeft": {
+      "label": "御铃御风·左",
+      "role": "move",
+      "frameCount": 14,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 23,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "bellMoveRight",
+      "takeoffAction": "bellTakeoffLeft",
+      "landAction": "bellLandLeft",
+      "includeInShowcase": false,
+      "frameMs": 72,
+      "loop": true,
+      "autoplayWeight": 19
+    },
+    "bellFlightCruiseRight": {
+      "label": "御铃巡航",
+      "role": "move",
+      "frameCount": 14,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 23,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "direction": "right",
+      "includeInShowcase": false,
+      "frameMs": 72,
+      "loop": false,
+      "autoplayWeight": 0
+    },
+    "bellLandRight": {
+      "label": "御铃落地",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 24,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 33,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "bellLandLeft": {
+      "label": "御铃落地·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 24,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "bellLandRight",
+      "includeInShowcase": false,
+      "frameMs": 33,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "summonGuzheng": {
+      "label": "抚琴入座",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 25,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_summonGuzheng.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    },
+    "guzhengPlay": {
+      "label": "瑶琴清韵",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 27,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 215,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 35,
+      "cooldownMs": 12000,
+      "audio": "audio_guzhengPlay.wav",
+      "audioVolume": 0.9,
+      "audioLoop": false
+    },
+    "guzhengIdle": {
+      "label": "静坐抚琴",
+      "role": "idle",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 27,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 215,
+      "loop": true,
+      "autoplayWeight": 0
+    },
+    "guzhengMoveRight": {
+      "label": "抚琴微韵·右",
+      "role": "move",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 27,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "direction": "right",
+      "includeInShowcase": false,
+      "frameMs": 215,
+      "loop": true,
+      "autoplayWeight": 0
+    },
+    "guzhengMoveLeft": {
+      "label": "抚琴微韵·左",
+      "role": "move",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 27,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "direction": "left",
+      "includeInShowcase": false,
+      "frameMs": 215,
+      "loop": true,
+      "autoplayWeight": 0
+    },
+    "dismissGuzheng": {
+      "label": "收琴起身",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "character",
+          "row": 29,
+          "startColumn": 0,
+          "anchorX": 148,
+          "anchorY": 378,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_dismissGuzheng.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    }
+  },
+  "forms": {
+    "default": {
+      "label": "白凤常服态",
+      "idleAction": "idle",
+      "moveRightAction": "moveRight",
+      "moveLeftAction": "moveLeft",
+      "representativeAction": "idle",
+      "interactionActions": [
+        "blowTea",
+        "talismanProbe",
+        "jadeScroll",
+        "gentleSmile",
+        "takeoffRight",
+        "takeoffLeft",
+        "landRight",
+        "landLeft"
+      ]
+    },
+    "bell": {
+      "label": "紫银宝莲铃御宝态",
+      "idleAction": "bellIdle",
+      "moveRightAction": "bellMoveRight",
+      "moveLeftAction": "bellMoveLeft",
+      "representativeAction": "bellWave",
+      "interactionActions": [
+        "bellWave",
+        "bellTakeoffRight",
+        "bellTakeoffLeft",
+        "bellLandRight",
+        "bellLandLeft"
+      ]
+    },
+    "guzheng": {
+      "label": "大殿抚古筝态",
+      "idleAction": "guzhengIdle",
+      "moveRightAction": "guzhengMoveRight",
+      "moveLeftAction": "guzhengMoveLeft",
+      "representativeAction": "guzhengPlay",
+      "interactionActions": [
+        "guzhengPlay"
+      ]
+    }
+  },
+  "transformations": {
+    "enterBell": {
+      "label": "祭出宝莲铃",
+      "fromForm": "default",
+      "toForm": "bell",
+      "enterAction": "summonBell",
+      "residentActions": [
+        {
+          "action": "bellWave",
+          "weight": 100
+        }
+      ],
+      "exitAction": "dismissBell",
+      "minDurationMs": 18000,
+      "maxDurationMs": 36000,
+      "showInMenu": true,
+      "autoplay": {
+        "bucket": "form",
+        "weight": 15,
+        "minDelayMs": 45000,
+        "maxDelayMs": 120000,
+        "cooldownGroups": [
+          "formSwitch"
+        ]
+      }
+    },
+    "enterGuzheng": {
+      "label": "大殿抚古筝",
+      "fromForm": "default",
+      "toForm": "guzheng",
+      "enterAction": "summonGuzheng",
+      "residentActions": [
+        {
+          "action": "guzhengPlay",
+          "weight": 100
+        }
+      ],
+      "exitAction": "dismissGuzheng",
+      "minDurationMs": 18000,
+      "maxDurationMs": 36000,
+      "showInMenu": true,
+      "autoplay": {
+        "bucket": "form",
+        "weight": 12,
+        "minDelayMs": 45000,
+        "maxDelayMs": 120000,
+        "cooldownGroups": [
+          "formSwitch"
+        ]
+      }
+    }
+  },
+  "sequences": {
+    "flightSortie": {
+      "label": "御风起落巡游",
+      "showInMenu": true,
+      "steps": [
+        {
+          "action": "takeoffRight",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "flightCruiseRight",
+          "repeatCount": 2,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "landRight",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": true
+        }
+      ]
+    },
+    "dunguangDash": {
+      "label": "化虹遁光",
+      "showInMenu": true,
+      "steps": [
+        {
+          "action": "burstRight",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": true
+        }
+      ]
+    },
+    "bellFlightSortie": {
+      "label": "御铃起落巡游",
+      "showInMenu": true,
+      "steps": [
+        {
+          "action": "summonBell",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "bellTakeoffRight",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "bellFlightCruiseRight",
+          "repeatCount": 2,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "bellLandRight",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "dismissBell",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": true
+        }
+      ]
+    }
+  },
+  "cooldownGroups": {
+    "formSwitch": {
+      "cooldownMs": 30000
+    }
+  }
+}

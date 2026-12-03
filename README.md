@@ -1,54 +1,54 @@
-# 桌面灵伴 2.4.7
+# 桌面灵伴 3.0.0
 
-桌面灵伴是面向 Windows 10/11 x64 的透明桌面宠物。它内置“十一”“紫灵”和同人宠物“南宫婉”，支持切换宠物、单击互动、看向鼠标、自动闲逛、自主小动作和自制宠物包。程序本身不发起网络请求。
+桌面灵伴是面向 Windows 10/11 x64 的透明桌面宠物。它内置**十一、南宫婉、宋玉和紫灵**四只灵伴，采用全新玻璃拟态右键浮窗、五页主控台（含单灵伴「完全设置」形态/动作权重与独立音效开关）、多形态自由切换与同步动作原声，并针对启动与关闭速度进行了全链路优化。程序本身不发起网络请求。
 
 ## 第一次来这里？从这里开始
 
 | 你想做什么 | 应该点击哪里 |
 |---|---|
-| 只想安装使用 | [Gitee 直接下载](https://gitee.com/legender134/desktop-companion/releases/download/v2.4.7/DesktopCompanion-2.4.7-setup.exe) / [GitHub 直接下载](https://github.com/Legender134/desktop-companion/releases/download/v2.4.7/DesktopCompanion-2.4.7-setup.exe) |
+| 只想安装使用 | [Gitee 直接下载](https://gitee.com/legender134/desktop-companion/releases/download/v3.0.0/DesktopCompanion-3.0.0-setup.exe) / [GitHub 直接下载](https://github.com/Legender134/desktop-companion/releases/download/v3.0.0/DesktopCompanion-3.0.0-setup.exe) |
 | 完全不懂代码托管网站 | [查看新手使用指南](docs/新手使用指南.md) |
 | 想知道每版更新了什么 | [查看完整更新日志](CHANGELOG.md) |
 | 想添加自己的宠物 | [查看添加新宠物指南](docs/添加新宠物指南.md) |
-| 已经会制作图集，需要查精确标准 | [查看 v3 动态宠物包技术规范](docs/pet-pack-format-v3.md) |
+| 已经会制作图集，需要查精确标准 | [查看宠物包格式](docs/pet-pack-format.md) |
 | 想修改或构建程序 | 跳到[从源码准备、构建与验证](#从源码准备构建与验证) |
 
-> 普通用户只需要下载其中一个平台的 `DesktopCompanion-2.4.7-setup.exe`。不要下载名字中带有 `Source`、`源代码` 的压缩包，它们是给开发者看的源码，不能直接安装。
+> 普通用户只需要下载其中一个平台的 `DesktopCompanion-3.0.0-setup.exe`。不要下载名字中带有 `Source`、`源代码` 的压缩包，它们是给开发者看的源码，不能直接安装。
 
 ### 三步开始使用
 
-1. 从 Gitee 或 GitHub 下载并双击 `DesktopCompanion-2.4.7-setup.exe`。
+1. 从 Gitee 或 GitHub 下载并双击 `DesktopCompanion-3.0.0-setup.exe`。
 2. 按安装向导完成安装；不需要安装 Python、Qt、Codex 或开发工具。
-3. 从桌面“桌面灵伴”快捷方式启动。右键宠物或右下角托盘图标即可切换宠物、播放动作和修改设置。
+3. 从桌面“桌面灵伴”快捷方式启动。右键宠物打开快捷浮窗（切换形态、点击动作与独立 `♫` 音效开关、进入五页主控台或安全退出），或右键右下角托盘图标快速操作。
 
 如果下载、安装、托盘图标或卸载过程不清楚，请直接按照[新手使用指南](docs/新手使用指南.md)逐步操作。
 
 ## 它能做什么
 
-- 内置十一、紫灵和南宫婉，并能在运行时切换；
-- 单击随机回应、双击跳跃、拖动改变位置；
-- 沿最短方向平滑看向鼠标、自动闲逛和不改变位置的自主小动作；
-- 动作展示、大小与速度调整、开机启动和多显示器位置记忆；
-- 从 `%APPDATA%\DesktopCompanion\pets` 读取由 `pet.json` 和 `spritesheet.webp` 组成的用户宠物包；
-- 每只宠物可以动态定义动作数量、每个动作的帧数与时长、托盘代表帧、自动权重和低频快速移动；旧 v2 固定图集继续兼容。
+- **四只内置灵伴随时切换**：十一、南宫婉（含 64 向注视与月下屋檐）、宋玉（白凤常服 / 宝莲铃 / 大殿抚古筝 3 形态 + 10 段原声）、紫灵（紫纱常服 / 外海白衣 / 灯影辞别 / 天南真容 / 霓裳紫魅 5 形态等权轮换 + 12 向紫金莲涡直切 + 全形态御风与化虹遁光 + 33 段原声）；
+- **全新玻璃拟态右键浮窗（`PetQuickPopover`）**：贴身展示形态切换（自动/锁定、完整过渡/直接切换）、编排演出、动作网格（支持点击右侧独立 `♫` 图标单独静音/开启该动作音效）、位移与 `遁光音 ♫` 联动、底部「灵犀低语」实时提示与两步防误触「退出」按钮；
+- **五页灵伴主控台（`CompanionHubWindow`）**：支持「跟随系统 / 松烟深 / 月白浅」三套主题，内置「灵伴馆」「动作与罗盘」「行为与声音」「显示与系统」以及全新第 5 页 **「完全设置」**——按灵伴独立调校形态轮换权重、各动作自主触发权重（左右位移/遁光成对联动、`0` 权重保留手动点播）与单动作独立音效开关（与右键浮窗实时双向同步）；
+- **极速启动与瞬隐退出**：本地缩略图缓存、`Format_Alpha8` 图集快速校验、托盘图标零循环裁剪、音频延迟预热与关闭零解码瞬隐，大幅缩短冷热启动与退出耗时；
+- **统一 v4 宠物包扩展**：从 `%APPDATA%\DesktopCompanion\pets` 读取由 `pet.json`、透明 WebP 多图集和可选 WAV 动作音频组成的用户宠物包。
 
 ## 下载文件怎么选
 
-[Gitee v2.4.7 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v2.4.7)和 [GitHub 最新版发布页](https://github.com/Legender134/desktop-companion/releases/latest)都提供可直接下载的安装程序：
+[Gitee v3.0.0 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.0.0)和 [GitHub 最新版发布页](https://github.com/Legender134/desktop-companion/releases/latest)都提供可直接下载的安装程序：
 
 | 文件 | 用途 | 普通用户需要吗 |
 |---|---|---|
-| `DesktopCompanion-2.4.7-setup.exe` | Windows 安装程序 | **需要，下载这个** |
+| `DesktopCompanion-3.0.0-setup.exe` | Windows 安装程序 | **需要，下载这个** |
 | GitHub 自动生成的 `Source code` | 标签源码快照 | 不需要 |
 
-本项目已经完成源码测试、PyInstaller 冻结、Inno Setup 当前用户安装、真实安装/升级/卸载冒烟测试和 Windows 桌面交互验收。v2.4.7 发布验证结果见 [docs/manual-qa-v2.4.7.md](docs/manual-qa-v2.4.7.md)，每个正式版本的主要变化见[更新日志](CHANGELOG.md)。
+本项目已完成 1,285+ 项源码与界面自动化测试、PyInstaller 冻结、Inno Setup 当前用户安装、真实安装/升级自检与深浅双主题视觉验收。每个正式版本的主要变化见[更新日志](CHANGELOG.md)。
 
 ### 历史版本
 
-新用户应优先安装 v2.4.7。旧版本仍保留用于学习、比较和回退：
+新用户应优先安装 v3.0.0。旧版本仍保留用于学习、比较和回退：
 
 | 版本 | 主要内容 | Gitee 下载页 | GitHub 下载页 |
 |---|---|---|---|
+| v3.0.0 | 新增宋玉（3 形态 + 10 段原声）与紫灵 5 形态等权轮换（33 段原声）；全新 Fusion 玻璃浮窗与五页主控台（含单动作 `♫` 开关、右键防误触退出、主控台「完全设置」权重与音效调校）；启动提速 3× 与毫秒级瞬隐关闭 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v3.0.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v3.0.0) |
 | v2.4.7 | 南宫婉新增 448 帧、82.433 秒的右键“完整动作展示”，串联站立含栗、影视分镜、原地展开和四种月下屋檐版本 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v2.4.7) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.4.7) |
 | v2.4.1 | 南宫婉 36 帧“月下含栗”招牌动作、约 1/20 自主权重和旧短动作彩蛋化 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v2.4.1) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.4.1) |
 | v2.4.0 | 南宫婉 64 方向平滑注视、两种注视模式、菜单圆形问号与参数级详情 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v2.4.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.4.0) |
@@ -78,7 +78,7 @@ py -3.12 -m venv .venv
     -TestDir (Join-Path $PWD 'work\release-smoke')
 ```
 
-`tools\make_icon.py` 读取默认宠物十一的休息动作第 0 行第 0 列，裁剪透明边界后居中并加入 8% 透明留白，确定性生成包含 16、32、48 和 256 像素图层的静态 `app.ico`。安装程序、EXE、开始菜单和桌面快捷方式使用这个十一图标；应用运行后，托盘图标会改为当前宠物在 `pet.json` 中指定的代表帧。整个过程不重绘角色。
+`tools\make_icon.py` 读取 `tools\assets\app-icon\yinyue_ep151_portrait.png`（动漫原片银月雪云狐特写），经松烟青玉超椭圆框精修与分档光学锐化，确定性生成包含 `16 / 20 / 24 / 30 / 32 / 36 / 40 / 42 / 48 / 60 / 64 / 72 / 80 / 84 / 96 / 256` 共 16 层图层的静态 `app.ico`。安装程序、EXE、开始菜单、桌面快捷方式与主控台品牌位使用这个银月图标；应用运行后，托盘图标会改为当前宠物在 `pet.json` 中指定的代表帧。
 
 通过自检后可从源码启动：
 
@@ -122,7 +122,7 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DesktopCompanion
 
 ## 安装用户宠物包
 
-> v2.3.0 已正式支持 v3 动态动作宠物包；旧 v2 固定图集继续兼容。
+当前源码使用[统一宠物包格式](docs/pet-pack-format.md)。旧格式自制清单需要迁移后才能加载。
 
 在宠物或托盘菜单中选择“打开宠物目录”，程序会打开并在需要时创建：
 
@@ -134,14 +134,14 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DesktopCompanion
 
 ```text
 pets\
-└─ new_pet\
+└─ newPet\
    ├─ pet.json
    └─ spritesheet.webp
 ```
 
-复制完成后选择“重新扫描宠物”。通过校验的角色会出现在“切换宠物”子菜单中；损坏、重复或不符合 v2/v3 图集契约的宠物包会被忽略并显示通知，不会阻止内置宠物启动。内置 ID `shiyi` 和 `ziling` 不允许被用户包覆盖。
+复制完成后选择“重新扫描宠物”。通过校验的角色会出现在“切换宠物”子菜单中；损坏、重复或不符合宠物包规范的宠物包会被忽略并显示通知，不会阻止内置宠物启动。四只内置宠物的 ID 均已保留。
 
-第一次制作时请按[添加新宠物指南](docs/添加新宠物指南.md)操作，并从 [`examples/pet-pack-template`](examples/pet-pack-template) 复制 v3 JSON 模板。动态动作、帧数、快速移动和安全限制见 [v3 宠物包格式](docs/pet-pack-format-v3.md)，旧式图集见 [v2 兼容格式](docs/pet-pack-format-v2.md)。覆盖升级会保留用户宠物目录；卸载会清理整个 `%APPDATA%\DesktopCompanion`，需要保留自制宠物时请先备份 `pets` 文件夹。
+第一次制作时请按[添加新宠物指南](docs/添加新宠物指南.md)操作，并从 [`examples/pet-pack-template`](examples/pet-pack-template) 复制 JSON 模板。图集、动作、形态、音频和安全限制见[宠物包格式](docs/pet-pack-format.md)。覆盖升级会保留用户宠物目录；卸载会清理整个 `%APPDATA%\DesktopCompanion`，需要保留自制宠物时请先备份 `pets` 文件夹。
 
 ## 鼠标和托盘控制
 
@@ -193,7 +193,7 @@ pets\
 悬停数字快捷键
 始终置顶
 开机启动
-切换宠物 > 十一 / 紫灵 / 所有通过校验的用户宠物
+切换宠物 > 南宫婉 / 十一 / 宋玉 / 紫灵 / 所有通过校验的用户宠物
 重新扫描宠物
 打开宠物目录
 大小 > 75% / 100% / 125% / 150%
@@ -213,7 +213,7 @@ pets\
 
 “鼠标活动时”是推荐注视方式：移动鼠标时宠物立即看向鼠标；连续静止约 8 秒后暂时释放注视。此时若已勾选自动闲逛就开始闲逛；否则在勾选自主小动作时触发原地动作；两项都未勾选则保持待机。鼠标再次移动会立即恢复注视。选择“始终看向鼠标”后不会因静止而释放注视，并暂停自动闲逛和自主小动作。
 
-v3 宠物包的 `gaze` 支持 16、32 或 64 个等角度方向。南宫婉使用 64 方向、每 5.625° 一帧的伪连续注视；右键“观察方向”仍只保留16个常用测试角度，自动看向鼠标会使用完整64帧。
+宠物包的 `gaze` 支持 16、32 或 64 个等角度方向。南宫婉使用 64 方向、每 5.625° 一帧的伪连续注视；右键“观察方向”仍只保留16个常用测试角度，自动看向鼠标会使用完整64帧。
 
 不支持 `gaze` 的宠物和关闭看向鼠标时，仍按约 15–35 秒随机间隔触发自主动作。动作结束后还有独立冷却，左右移动不会进入自主动作池，同一动作不会连续出现；具有相同 `autoplayGroup` 的术法或强特效也不会连续随机播放。
 
@@ -237,7 +237,7 @@ v3 宠物包的 `gaze` 支持 16、32 或 64 个等角度方向。南宫婉使�
 
 ## 同人内容说明
 
-南宫婉和紫灵为基于《凡人修仙传》角色制作的非官方同人桌面宠物，仅用于学习与交流，不代表原作、动画制作方或相关权利方。角色及原作相关权利归其各自权利人所有；请勿将相关视觉资源用于商业用途。
+南宫婉、宋玉和紫灵为基于《凡人修仙传》角色制作的非官方同人桌面宠物，仅用于学习与交流，不代表原作、动画制作方或相关权利方。角色及原作相关权利归其各自权利人所有；请勿将相关视觉资源用于商业用途。
 
 如需核验下载文件，请在 PowerShell 中运行 `Get-FileHash -Algorithm SHA256`，并与同目录的 `SHA256SUMS.txt` 比较。更简明的用户说明见发布目录中的 `安装说明.md`。
 
@@ -261,10 +261,19 @@ v3 宠物包的 `gaze` 支持 16、32 或 64 个等角度方向。南宫婉使�
 
 ### 资源或 WebP 自检失败
 
-运行 `--self-test` 查看 JSON 结果；成功报告中的 `pets` 应为 `["shiyi","ziling"]`。源码模式中重新安装精确锁定的 `requirements\dev.txt`，并确认 `src\shiyi_desktop_pet\resources\pets\shiyi`、`pets\ziling` 和 `app.ico` 没有缺失。资源契约失败时程序会记录错误并退出，不会显示空白宠物窗口。
+运行 `--self-test` 查看 JSON 结果。完整发行版的 `pets` 为 `["nangongwan","shiyi","songyu","ziling"]`。源码模式请核对 `requirements/dev.txt` 中的依赖，以及 `src/shiyi_desktop_pet/resources/` 下的图标和四个宠物包。资源契约失败时程序会记录错误并退出，不会显示空白宠物窗口。
 
 ### 新宠物没有出现在菜单中
 
-确认文件夹位于 `%APPDATA%\DesktopCompanion\pets\<pet_id>`，目录名与 JSON 的 `id` 完全对应，并且文件名正好是 `pet.json` 和 `spritesheet.webp`。选择“重新扫描宠物”后查看托盘通知和 `%LOCALAPPDATA%\DesktopCompanion\logs\DesktopCompanion.log`。内置宠物自检只报告 `shiyi`、`ziling`；用户宠物由正常启动和重新扫描流程单独校验。
+确认文件夹位于 `%APPDATA%\DesktopCompanion\pets\<pet_id>`，目录名与 JSON 的 `id` 完全对应，并且文件名正好是 `pet.json` 和 `spritesheet.webp`。选择“重新扫描宠物”后查看托盘通知和 `%LOCALAPPDATA%\DesktopCompanion\logs\DesktopCompanion.log`。自检报告列出四只内置宠物。程序在正常启动和重新扫描时校验用户宠物。
 
 第三方组件及许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+
+### 宠物制作工作流
+
+宠物制作遵循根目录 [AGENTS.md](AGENTS.md) 和全局安装的 `crafting-desktop-companion-pets` 技能。
+研究、制作和审查的业务说明位于 [docs/agent-briefs](docs/agent-briefs)，作为任务上下文传给全局角色；模型、推理强度和并发继承用户全局配置。
+工具链准备及验证见 [宠物工具链操作指南](docs/development-pet-toolchain.md)。
+恢复制作时先读取该宠物已有状态和证据，保留已确认决定及通过检查的成果；新运行由技能的 `prepare_pet_run.py` 创建，包含 `production-state.json`。
+默认使用内置图像生成；制作授权不包含 API 计费、安装或发布。

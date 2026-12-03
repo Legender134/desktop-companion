@@ -1,0 +1,658 @@
+"""Shared Qt controls for the compact panel and the companion library."""
+
+from math import ceil
+
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal, QTimer, QVariantAnimation
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QAbstractButton, QFrame, QHBoxLayout, QLabel, QLayout, QPushButton, QSizePolicy,
+    QScrollArea, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
+)
+
+from .icons import glyph, icon
+from .theme import Theme, blend, make_theme, reduced_motion
+
+
+CENTER = Qt.AlignmentFlag.AlignCenter
+LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+
+
+def label(text, role="", *, wrap=False):
+    item = QLabel(text)
+    item.setTextFormat(Qt.TextFormat.PlainText)
+    item.setProperty("role", role)
+    item.setWordWrap(wrap)
+    return item
+
+
+class ElidedLabel(QLabel):
+    """Keep a label on one line and retain its full text for accessibility."""
+
+    def __init__(self, text, role):
+        super().__init__(text)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setProperty("role", role)
+        self.setToolTip(text)
+
+    def minimumSizeHint(self):
+        return QSize(0, self.sizeHint().height())
+
+    def paintEvent(self, event):
+        QFrame.paintEvent(self, event)
+        painter = QPainter(self)
+        area = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, area.width())
+        self.style().drawItemText(painter, area, LEFT, self.palette(), self.isEnabled(),
+                                  text, self.foregroundRole())
+
+
+def column(parent=None, margin=0, gap=6):
+    layout = QVBoxLayout(parent)
+    layout.setContentsMargins(margin, margin, margin, margin)
+    layout.setSpacing(gap)
+    return layout
+
+
+def row(parent=None, gap=6):
+    layout = QHBoxLayout(parent)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(gap)
+    return layout
+
+
+def rule():
+    line = QFrame()
+    line.setProperty("role", "rule")
+    line.setFixedHeight(1)
+    return line
+
+
+def surface():
+    item = QFrame()
+    item.setProperty("role", "surface")
+    return item
+
+
+def fitted_image(painter, image, box):
+    if image is None or image.isNull():
+        return
+    size = image.size().scaled(box.size().toSize(), Qt.AspectRatioMode.KeepAspectRatio)
+    target = QRectF(0, 0, size.width(), size.height())
+    target.moveCenter(box.center())
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    painter.drawImage(target, image)
+
+
+def draw_portrait(painter, box, preview, name, theme):
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(theme.tint))
+    painter.drawRoundedRect(box, box.width() * .28, box.width() * .28)
+    if preview:
+        fitted_image(painter, preview.avatar, box.adjusted(2, 2, -2, -2))
+    else:
+        painter.setPen(QColor(theme.accent))
+        painter.drawText(box, CENTER, name[:1])
+
+
+class Portrait(QWidget):
+    def __init__(self, preview, name, theme, side):
+        super().__init__()
+        self.preview, self.name, self.theme = preview, name, theme
+        self.setFixedSize(side, side)
+        self.setAccessibleName(name)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        draw_portrait(p, QRectF(self.rect()), self.preview, self.name, self.theme)
+
+
+class FigurePlate(QWidget):
+    """An uncropped specimen portrait above a fine engraved baseline."""
+
+    def __init__(self, preview, name, theme):
+        super().__init__()
+        self.preview, self.name, self.theme = preview, name, theme
+        self.setMinimumSize(124, 165)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setAccessibleName(f"{name}全身立绘")
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        t = self.theme
+        box = QRectF(self.rect()).adjusted(.5, .5, -.5, -.5)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(blend(t.canvas, t.raw_accent, .08)))
+        p.drawRoundedRect(box, 8, 8)
+        middle = box.center()
+        radius = min(box.width() * .37, box.height() * .38)
+        ring = QRectF(middle.x()-radius, middle.y()-radius, 2*radius, 2*radius)
+        p.setBrush(QColor(blend(t.canvas, t.raw_accent, .14)))
+        p.setPen(QPen(QColor(blend(t.canvas, t.raw_accent, .31)), 1))
+        p.drawEllipse(ring)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        outer = ring.adjusted(-6, -6, 6, 6)
+        for start in (15, 195):
+            p.drawArc(outer, start*16, 82*16)
+        floor = box.bottom() - 9
+        p.drawLine(QPointF(box.width()*.23, floor), QPointF(box.width()*.77, floor))
+        if self.preview:
+            fitted_image(p, self.preview.figure, box.adjusted(10, 8, -10, -9))
+        else:
+            p.setPen(QColor(t.text))
+            p.drawText(box, CENTER, self.name)
+
+
+class GlassPanel(QWidget):
+    shadow_margin = 8
+
+    def set_theme(self, theme):
+        self.theme = theme
+        self._shadow_key = None
+        self.update()
+
+    def paintEvent(self, event):
+        dpr = self.devicePixelRatioF()
+        key = (self.size(), dpr, self.theme)
+        if getattr(self, "_shadow_key", None) != key:
+            self._shadow_key = key
+            self._back = QPixmap(ceil(self.width()*dpr), ceil(self.height()*dpr))
+            self._back.setDevicePixelRatio(dpr)
+            self._back.fill(Qt.GlobalColor.transparent)
+            p = QPainter(self._back)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            m = self.shadow_margin + .5
+            rect = QRectF(self.rect()).adjusted(m, m, -m, -m)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            if not self.theme.high_contrast:
+                for spread in range(7, 0, -1):
+                    p.setPen(QPen(QColor(4, 14, 15, 4 + (8-spread)*3), 1.8))
+                    p.drawRoundedRect(rect.adjusted(-spread, -spread, spread, spread),
+                                      14+spread, 14+spread)
+            p.setBrush(QColor(self.theme.panel))
+            p.setPen(QPen(QColor(self.theme.line), 1))
+            p.drawRoundedRect(rect, 14, 14)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(blend(self.theme.panel, self.theme.text, .09)), 1))
+            p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 13, 13)
+            p.end()
+        QPainter(self).drawPixmap(0, 0, self._back)
+
+
+def draw_action_note(painter, area, theme, *, muted, sound_enabled, hovered=False):
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    if hovered:
+        painter.setBrush(QColor(theme.tint))
+        hover = QRectF(0, 0, 22, 22)
+        hover.moveCenter(area.center())
+        painter.drawRoundedRect(hover, 5, 5)
+    painter.setOpacity(.65 if muted else 1.0 if sound_enabled else .38)
+    image = glyph("note_muted" if muted else "note_on", theme.muted if muted or not sound_enabled else theme.accent,
+                  14, painter.device().devicePixelRatioF())
+    painter.drawPixmap(area.center() - QPointF(7, 7), image)
+    if not muted and not sound_enabled:
+        painter.setOpacity(1)
+        painter.setBrush(QColor(theme.warning))
+        painter.drawEllipse(area.center() + QPointF(6, 6), 1.5, 1.5)
+    painter.restore()
+
+
+class SpiritPillButton(QPushButton):
+    hinted = Signal(str, str)
+
+    def __init__(self, text, callback=None, *, name="", role="", hint="", detail="",
+                 checked=None, symbol="", theme=None, badge="", audio=False, elide=False,
+                 audio_callback=None):
+        super().__init__(text)
+        self.badge = badge
+        self.audio = audio
+        self.theme = theme
+        self._audio_callback = audio_callback if audio else None
+        self._audio_muted = False
+        self._sound_enabled = True
+        self._audio_pressed = False
+        self._audio_hovered = False
+        self._pointer_inside = False
+        if self._audio_callback is not None:
+            if self.theme is None:
+                self.theme = make_theme("system", "", "default")
+            self.setMouseTracking(True)
+        self.elide = elide
+        if elide:
+            self.setSizePolicy(QSizePolicy.Policy.Preferred, self.sizePolicy().verticalPolicy())
+        self.hint, self.detail = hint or text, detail
+        self.setAccessibleName(name or text or hint)
+        self.setAccessibleDescription(detail or self.hint)
+        self.setProperty("role", role)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        if name:
+            self.setObjectName(name)
+        if checked is not None:
+            self.setCheckable(True)
+            self.setChecked(checked)
+        if symbol:
+            self.setIcon(icon(symbol, self.theme.on_accent if role == "primary" else self.theme.accent))
+            self.setIconSize(QSize(16, 16))
+        if callback:
+            self.clicked.connect(lambda _=False: callback())
+
+    def event(self, event):
+        if hasattr(self, "hint"):
+            if event.type() == QEvent.Type.Enter:
+                position = event.position().toPoint() if hasattr(event, "position") else QPoint(-1, -1)
+                self._pointer_inside = True
+                self._audio_hovered = self._audio_hit_rect().contains(position)
+                self._emit_hint()
+            elif event.type() == QEvent.Type.FocusIn:
+                self._emit_hint()
+            elif event.type() == QEvent.Type.Leave:
+                self._pointer_inside = False
+                if self._audio_hovered:
+                    self._audio_hovered = False
+                    self.update()
+        return super().event(event)
+
+    def _audio_hit_rect(self):
+        if self._audio_callback is None:
+            return QRect()
+        return QRect(max(0, self.width() - 28), 0, min(28, self.width()), self.height())
+
+    def _audio_hint(self):
+        if self._audio_muted:
+            return f"{self.text()} · 已单独静音（点击恢复音效）"
+        if self._sound_enabled:
+            return f"{self.text()} · 专属音效已开启（点击单独静音）"
+        return "全局声音已关（点顶栏恢复）· 本动作预设为开启"
+
+    def _emit_hint(self):
+        if self._audio_hovered:
+            self.hinted.emit(self._audio_hint(), self.detail)
+        else:
+            self.hinted.emit(self.hint, self.detail)
+
+    def set_audio_state(self, *, muted, sound_enabled):
+        if (muted, sound_enabled) == (self._audio_muted, self._sound_enabled):
+            return
+        self._audio_muted, self._sound_enabled = muted, sound_enabled
+        self.update()
+        if self._audio_hovered:
+            self._emit_hint()
+
+    def hitButton(self, point):
+        return super().hitButton(point) and not self._audio_hit_rect().contains(point)
+
+    def _update_audio_hover(self, position):
+        hovered = self._audio_hit_rect().contains(position)
+        changed = hovered != self._audio_hovered
+        entered = not self._pointer_inside
+        self._pointer_inside = True
+        self._audio_hovered = hovered
+        if entered or changed:
+            self._emit_hint()
+        if changed:
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        self._update_audio_hover(event.position().toPoint())
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event):
+        self._update_audio_hover(event.position().toPoint())
+        if event.button() == Qt.MouseButton.LeftButton and self._audio_hovered:
+            self._audio_pressed = True
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self._audio_callback is not None:
+            self.mousePressEvent(event)
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._audio_pressed:
+            self._audio_pressed = False
+            event.accept()
+            if self._audio_hit_rect().contains(event.position().toPoint()):
+                self._audio_callback()
+            return
+        super().mouseReleaseEvent(event)
+
+    def sizeHint(self):
+        size = super().sizeHint()
+        if self.badge:
+            size.setWidth(size.width() + self.fontMetrics().horizontalAdvance(self.badge) + 9)
+        if self.audio:
+            size.setWidth(size.width() + (28 if self._audio_callback is not None else 13))
+        return size
+
+    def minimumSizeHint(self):
+        size = super().minimumSizeHint()
+        if self.elide:
+            size.setWidth(0)
+        return size
+
+    def nextCheckState(self):
+        # The accepted application command determines the new selection.
+        pass
+
+    def paintEvent(self, event):
+        if not self.badge and not self.audio:
+            if not self.elide:
+                return super().paintEvent(event)
+            option = QStyleOptionButton()
+            self.initStyleOption(option)
+            area = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, option, self)
+            width = area.width() - (option.iconSize.width() + 4 if not option.icon.isNull() else 0)
+            option.text = self.fontMetrics().elidedText(option.text, Qt.TextElideMode.ElideRight, width)
+            painter = QPainter(self)
+            self.style().drawControl(QStyle.ControlElement.CE_PushButton, option, painter, self)
+            return
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = ""
+        p = QPainter(self)
+        self.style().drawControl(QStyle.ControlElement.CE_PushButton, option, p, self)
+        area = self.rect().adjusted(8, 0, -7, 0)
+        color = self.palette().buttonText().color()
+        hit = self._audio_hit_rect()
+        if not hit.isEmpty():
+            p.setPen(QColor(self.theme.line))
+            p.drawLine(hit.left(), 5, hit.left(), self.height() - 6)
+            draw_action_note(p, QRectF(hit), self.theme, muted=self._audio_muted,
+                             sound_enabled=self._sound_enabled, hovered=self._audio_hovered)
+            area.setRight(hit.left() - 5)
+        p.setPen(color)
+        font = QFont(self.font())
+        font.setPixelSize(11)
+        p.setFont(font)
+        badge_width = p.fontMetrics().horizontalAdvance(self.badge)
+        p.drawText(area, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self.badge)
+        if self.audio and hit.isEmpty():
+            note = glyph("sound", color.name(), 13, self.devicePixelRatioF())
+            p.drawPixmap(area.right() - badge_width - 13, area.center().y() - 6, note)
+            badge_width += 14
+        p.setFont(self.font())
+        area.adjust(0, 0, -badge_width - 4, 0)
+        p.drawText(area, LEFT, p.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, area.width()))
+
+
+class PetChoiceButton(SpiritPillButton):
+    def __init__(self, pet, preview, theme, selected, callback, *, compact=False, status=""):
+        super().__init__("", callback, name=f"pet_{pet.pet_id}", checked=selected,
+                         hint=f"切换到{pet.display_name}" if compact else f"浏览{pet.display_name}的小传")
+        self.preview, self.theme = preview, theme
+        self.display_name, self.status, self.compact = pet.display_name, status, compact
+        self.setAccessibleName(f"{pet.display_name} {status}".strip())
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(0)
+        self.setFixedHeight(49 if compact else 80)
+
+    def sizeHint(self):
+        return QSize(56 if self.compact else 106, self.height())
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        side = 25 if self.compact else 36
+        box = QRectF((self.width()-side)/2, 3 if self.compact else 5, side, side)
+        draw_portrait(p, box, self.preview, self.display_name, self.theme)
+        p.setPen(QColor(self.theme.accent if self.isChecked() else self.theme.text))
+        name_box = QRectF(3, box.bottom()+1, self.width()-6, 18)
+        p.drawText(name_box, CENTER, p.fontMetrics().elidedText(self.display_name, Qt.TextElideMode.ElideRight, int(name_box.width())))
+        if self.status:
+            font = QFont(self.font())
+            font.setPixelSize(11)
+            p.setFont(font)
+            p.setPen(QColor(self.theme.muted))
+            p.drawText(name_box.translated(0, 17), CENTER, self.status)
+
+
+class ToggleSwitch(QAbstractButton):
+    def __init__(self, name, checked, theme, callback):
+        super().__init__()
+        self.theme = theme
+        self.setAccessibleName(name)
+        self.setCheckable(True)
+        self.setChecked(checked)
+        self.setFixedSize(43, 26)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.clicked.connect(lambda _=False: callback())
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        t = self.theme
+        checked = self.isChecked()
+        track = t.accent if checked and self.isEnabled() else t.elevated
+        p.setPen(QPen(QColor(t.accent if self.hasFocus() else t.line), 1))
+        p.setBrush(QColor(track))
+        p.drawRoundedRect(QRectF(2, 3, 39, 20), 10, 10)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(t.on_accent if checked and self.isEnabled() else t.muted))
+        p.drawEllipse(QRectF(23 if checked else 5, 6, 14, 14))
+
+
+class SegmentedPill(QWidget):
+    def __init__(self, options, current, callback, *, key, hints=None, detail=None):
+        super().__init__()
+        layout = row(self, 3)
+        self.buttons = []
+        for value, text in options:
+            button = SpiritPillButton(text, lambda v=value: callback(v), checked=current == value,
+                                      name=f"{key}_{value}", hint=hints(value) if hints else text,
+                                      detail=detail(value) if detail else "")
+            button.setAccessibleName(text)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            layout.addWidget(button, 1)
+            self.buttons.append(button)
+
+
+class QuitButton(SpiritPillButton):
+    armed_changed = Signal(bool)
+
+    def __init__(self, theme, quit_app):
+        super().__init__("退出", self._activate, name="quit", theme=theme,
+                         hint="暂别桌面灵伴 · 点击进入退出确认",
+                         detail="安全保存当前坐标、形态与设置并结束驻留进程")
+        self.setAccessibleName("退出桌面灵伴")
+        self.setFixedSize(54, 24)
+        self.armed = False
+        self._quit_app = quit_app
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(3000)
+        self._timer.timeout.connect(self.disarm)
+        self._countdown = QVariantAnimation(self)
+        self._countdown.setDuration(self._timer.interval())
+        self._countdown.setStartValue(1.0)
+        self._countdown.setEndValue(0.0)
+        self._countdown.valueChanged.connect(lambda _: self.update())
+        self._show_countdown = False
+
+    def _activate(self):
+        if self.armed:
+            confirm = self._timer.remainingTime() > 0
+            self.disarm()
+            if confirm:
+                self._quit_app()
+                return
+        self.armed = True
+        self.setText("再点退出")
+        self.setAccessibleName("再点退出桌面灵伴")
+        self.setFixedWidth(78)
+        self._timer.start()
+        self._show_countdown = not reduced_motion()
+        if self._show_countdown:
+            self._countdown.start()
+        self.armed_changed.emit(True)
+        self.update()
+
+    def disarm(self):
+        if not self.armed:
+            return
+        self.armed = False
+        self._timer.stop()
+        self._countdown.stop()
+        self._show_countdown = False
+        self.setText("退出")
+        self.setAccessibleName("退出桌面灵伴")
+        self.setFixedWidth(54)
+        self.armed_changed.emit(False)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        theme = self.theme
+        if self.armed:
+            ink, fill, line = theme.armed_fg, theme.armed_bg, theme.armed_line
+        elif self.underMouse() or self.hasFocus():
+            ink, fill, line = theme.danger_fg, theme.danger_bg, theme.danger_line
+        else:
+            ink, fill, line = theme.muted, theme.panel, theme.panel
+        painter.setPen(QPen(QColor(ink if self.hasFocus() else line), 1))
+        painter.setBrush(QColor(fill))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 6, 6)
+        font = QFont(self.font())
+        font.setPixelSize(12)
+        painter.setFont(font)
+        painter.setPen(QColor(ink))
+        text_width = painter.fontMetrics().horizontalAdvance(self.text())
+        left = (self.width() - text_width - 17) // 2
+        painter.drawPixmap(left, 5, glyph("power", ink, 13, self.devicePixelRatioF()))
+        painter.drawText(QRect(left + 17, 0, text_width, self.height()), LEFT, self.text())
+        if self.armed and self._show_countdown:
+            width = (self.width() - 12) * float(self._countdown.currentValue())
+            painter.fillRect(QRectF(6, self.height()-3, width, 2), QColor(ink))
+
+
+class WhisperBar(QWidget):
+    def __init__(self, theme, expanded, toggle_detail, *, pet_name, quit_app):
+        super().__init__()
+        self.expanded = expanded
+        self.theme = theme
+        self.pet_name = pet_name
+        self._hint = ("灵犀低语", "指向控件可查看作用与参数。")
+        layout = column(self, gap=3)
+        toolbar = QWidget()
+        toolbar.setFixedHeight(26)
+        top = row(toolbar, gap=6)
+        layout.addWidget(toolbar)
+        message = row(gap=3)
+        self.sparkle = QLabel()
+        self.sparkle.setPixmap(glyph("transform", theme.accent, 11, self.devicePixelRatioF()))
+        self.sparkle.setAlignment(CENTER)
+        self.sparkle.setFixedWidth(11)
+        message.addWidget(self.sparkle)
+        self.summary = ElidedLabel("灵犀低语", "accent")
+        message.addWidget(self.summary, 1)
+        top.addLayout(message, 1)
+        self.more = SpiritPillButton("详述", toggle_detail, role="quiet", checked=expanded,
+                                     name="details", hint="展开或收起参数说明")
+        self.more.setFixedSize(42, 24)
+        self.more.setAccessibleName("详述")
+        top.addWidget(self.more)
+        divider = QFrame()
+        divider.setProperty("role", "rule")
+        divider.setFixedSize(1, 14)
+        top.addWidget(divider, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.quit_button = QuitButton(theme, quit_app)
+        top.addWidget(self.quit_button)
+        self.quit_button.armed_changed.connect(self._render_hint)
+        self.technical = label("", "caption", wrap=True)
+        self.technical.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.details_area = QScrollArea()
+        self.details_area.setWidgetResizable(True)
+        self.details_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.details_area.setFixedHeight(self.technical.fontMetrics().lineSpacing() * 4 + 4)
+        self.details_area.setWidget(self.technical)
+        layout.addWidget(self.details_area)
+        self._render_hint()
+
+    def set_hint(self, summary, detail):
+        self._hint = summary, detail
+        self._render_hint()
+
+    def _render_hint(self, *_):
+        summary, detail = self._hint
+        self.sparkle.setVisible(not self.quit_button.armed)
+        if self.quit_button.armed:
+            summary = f"再点一次暂别{self.pet_name} · 3秒后自动取消"
+            detail = self.quit_button.detail
+            size = 9 if len(self.pet_name) > 2 else 10
+            self.summary.setStyleSheet(f"color: {self.theme.danger_fg}; background: {self.theme.danger_bg};"
+                                       f"font-size: {size}px; padding: 3px 1px; border-radius: 4px;")
+        elif summary == self.quit_button.hint:
+            self.summary.setStyleSheet("font-size: 11px;")
+        else:
+            self.summary.setStyleSheet("")
+        self.summary.setText(summary)
+        self.summary.setToolTip(summary)
+        self.technical.setText(detail or summary)
+        self.details_area.setVisible(self.expanded)
+        self.details_area.verticalScrollBar().setValue(0)
+
+
+class FlowLayout(QLayout):
+    """Wrap variable-width action labels at the actual available width."""
+    def __init__(self, parent=None, spacing=5):
+        super().__init__(parent)
+        self._items = []
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(spacing)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):
+        return self._items[index] if 0 <= index < self.count() else None
+
+    def takeAt(self, index):
+        return self._items.pop(index) if 0 <= index < self.count() else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._arrange(QRect(0, 0, width, 0), False)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._arrange(rect, True)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        return size
+
+    def _arrange(self, rect, apply):
+        x, y, line = rect.x(), rect.y(), 0
+        for item in self._items:
+            size = item.sizeHint()
+            size.setWidth(min(size.width(), rect.width()))
+            if line and x + size.width() > rect.x() + rect.width():
+                x, y, line = rect.x(), y + line + self.spacing(), 0
+            if apply:
+                item.setGeometry(QRect(QPoint(x, y), size))
+            x += size.width() + self.spacing()
+            line = max(line, size.height())
+        return y - rect.y() + line

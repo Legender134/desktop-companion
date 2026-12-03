@@ -17,6 +17,15 @@ from shiyi_desktop_pet.settings import AppSettings
 from shiyi_desktop_pet.tray_controller import TrayController
 
 
+def _catalog_menu_sources():
+    catalog = AnimationCatalog.load_default()
+    return {
+        "action_items_supplier": catalog.action_menu_items,
+        "look_degrees_supplier": lambda: catalog.manual_look_degrees,
+        "gaze_frame_count_supplier": lambda: len(catalog.look_degrees),
+    }
+
+
 def _action(menu, label):
     for candidate in menu.actions():
         if candidate.text() == label:
@@ -69,7 +78,7 @@ def test_menu_contains_every_action_direction_and_toggle():
             ("ziling", "紫灵"),
             ("new_pet", "新宠物"),
         ),
-        action_items_supplier=AnimationCatalog.load_default().action_menu_items,
+        **_catalog_menu_sources(),
     )
     labels = menu_controller.flattened_labels()
     for label in (
@@ -132,7 +141,7 @@ def test_menu_dispatches_typed_values_from_one_command_model(qtbot):
             ("ziling", "紫灵"),
             ("new_pet", "新宠物"),
         ),
-        action_items_supplier=AnimationCatalog.load_default().action_menu_items,
+        **_catalog_menu_sources(),
     )
     menu = controller.create_menu()
 
@@ -166,6 +175,7 @@ def test_checked_state_refreshes_each_time_menu_opens(qtbot):
         lambda: state["startup"],
         lambda command: None,
         pet_choices_supplier=lambda: (("shiyi", "十一"), ("ziling", "紫灵")),
+        **_catalog_menu_sources(),
     )
     menu = controller.create_menu()
 
@@ -239,6 +249,7 @@ def test_details_mode_marks_every_item_and_explains_only_question_area(
     assert "45" in compact_tooltip("遁光向右")
     assert "1=静立凝神" in compact_tooltip("悬停数字快捷键")
     assert "菜单可见或允许自主触发" in compact_tooltip("动作展示")
+    assert "includeInShowcase=false" in compact_tooltip("动作展示")
     assert "休眠/彩蛋动作不会播放" in compact_tooltip("动作展示")
     assert _rendered_action(menu, "显示详情").isChecked()
 
@@ -378,10 +389,10 @@ def test_action_names_are_rebuilt_from_the_current_pet(qtbot):
     menu.aboutToShow.emit()
 
     assert _action(menu, "抬爪招呼") is None
-    assert _action(menu, "挥手问候") is not None
+    assert _action(menu, "拱手稽首") is not None
 
 
-def test_v4_dynamic_forms_and_sequences_use_definition_order_visibility_and_kind(qtbot):
+def test_dynamic_forms_and_sequences_use_definition_order_visibility_and_kind(qtbot):
     transformations = [
         PetTransformationDefinition(
             "shared",
@@ -617,6 +628,7 @@ def test_supplier_failures_fall_back_report_and_do_not_escape_refresh(qtbot):
         broken_startup,
         lambda command: None,
         error_reporter=lambda context, error_type: reported.append((context, error_type)),
+        **_catalog_menu_sources(),
     )
     menu = controller.create_menu()
 
@@ -648,6 +660,7 @@ def test_command_model_has_complete_exact_payload_table():
             ("ziling", "紫灵"),
             ("new_pet", "新宠物"),
         ),
+        **_catalog_menu_sources(),
     )
     commands = [item.command for item in _leaf_items(controller.items)]
     action_commands = [command for command in commands if command.kind == "action"]

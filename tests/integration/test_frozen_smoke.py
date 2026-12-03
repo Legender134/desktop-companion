@@ -3,7 +3,7 @@ import subprocess
 from pathlib import Path
 
 
-def test_frozen_exe_self_test(repo_root: Path):
+def test_frozen_exe_self_test(repo_root: Path, release_pet_ids):
     exe = repo_root / "dist" / "DesktopCompanion" / "DesktopCompanion.exe"
     assert exe.is_file(), f"missing frozen executable: {exe}"
     result = subprocess.run(
@@ -14,4 +14,5 @@ def test_frozen_exe_self_test(repo_root: Path):
     assert report["ok"] is True
     assert report["webp_plugin"] is True
     assert report["atlas"]["frames"] == 74
-    assert report["pets"] == ["nangongwan", "shiyi", "ziling"]
+    assert report["pets"] == release_pet_ids
+    print(result.stdout.strip())

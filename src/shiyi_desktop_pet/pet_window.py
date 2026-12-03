@@ -57,6 +57,13 @@ class PetWindow(QWidget):
     def scale_percent(self) -> int:
         return self._scale_percent
 
+    def release_render_buffers(self) -> None:
+        """Release the hidden window's composited pixels without scheduling a paint."""
+        self._single_click_timer.stop()
+        self._scaled_image = QImage()
+        if self._current_frame is not None:
+            self._current_frame = self._current_frame.body_only()
+
     def set_frame(
         self,
         frame: RenderedFrame,
@@ -77,12 +84,15 @@ class PetWindow(QWidget):
         scale = scale_percent / 100.0
         width = round(frame.image.width() * scale_percent / 100)
         height = round(frame.image.height() * scale_percent / 100)
-        self._scaled_image = frame.image.scaled(
-            width,
-            height,
-            Qt.AspectRatioMode.IgnoreAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
+        if scale_percent == 100:
+            self._scaled_image = frame.image
+        else:
+            self._scaled_image = frame.image.scaled(
+                width,
+                height,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
         self._scaled_body_rect = QRectF(
             frame.body_rect.x() * scale,
             frame.body_rect.y() * scale,

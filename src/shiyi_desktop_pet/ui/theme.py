@@ -1,0 +1,220 @@
+"""Local palettes, accessible accent ink and Windows appearance integration."""
+
+from dataclasses import dataclass
+import ctypes
+import os
+from pathlib import Path
+import sys
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication, QPalette
+
+
+PET_ACCENTS = {
+    "songyu": {"default": "#4FD1C5", "bell": "#AE93FA", "guzheng": "#DFB072"},
+    "nangongwan": {"default": "#7AA2F7", "moonlitRooftop": "#E8B87D"},
+    "ziling": {
+        "default": "#C084FC",
+        "whiteForm": "#95B8D8",
+        "lanternFarewell": "#E6B37A",
+        "tiannan": "#72B9A6",
+        "amethystDance": "#D98BCB",
+    },
+    "shiyi": {"default": "#F59E0B"},
+}
+THEME_OPTIONS = (("system", "跟随系统"), ("dark", "松烟深"), ("light", "月白浅"))
+
+
+def blend(base: str, tint: str, amount: float) -> str:
+    a, b = QColor(base), QColor(tint)
+    return QColor(*(round(i + (j - i) * amount)
+                    for i, j in zip(a.getRgb()[:3], b.getRgb()[:3]))).name()
+
+
+def _luminance(color: str) -> float:
+    rgb = [n / 255 for n in QColor(color).getRgb()[:3]]
+    linear = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in rgb]
+    return sum(a*b for a, b in zip(linear, (.2126, .7152, .0722)))
+
+
+def contrast(a: str, b: str) -> float:
+    high, low = sorted((_luminance(a), _luminance(b)), reverse=True)
+    return (high + .05) / (low + .05)
+
+
+def accessible_ink(color: str, surface: str) -> str:
+    end = max(("#000000", "#ffffff"), key=lambda c: contrast(c, surface))
+    for step in range(21):
+        candidate = blend(color, end, step / 20)
+        if contrast(candidate, surface) >= 4.5:
+            return candidate
+    return end
+
+
+def platform_hints():
+    # Keep the PySide parent wrapper alive for its borrowed accessibility object.
+    app = QGuiApplication.instance()
+    if not hasattr(app, "_companion_style_hints"):
+        app._companion_style_hints = app.styleHints()
+    return app._companion_style_hints
+
+
+def prepare_surface_fonts():
+    # The Windows offscreen QPA backend has no platform font database. Use
+    # installed fonts for the same typography as the native Windows backend.
+    if (sys.platform == "win32" and QGuiApplication.platformName() == "offscreen"
+            and not QFontDatabase.families()):
+        folder = Path(os.environ.get("SystemRoot", "C:/Windows")) / "Fonts"
+        for name in ("msyh.ttc", "msyhbd.ttc", "simsun.ttc"):
+            QFontDatabase.addApplicationFont(str(folder / name))
+
+
+def system_is_dark() -> bool:
+    hints = platform_hints()
+    scheme = hints.colorScheme()
+    if scheme != Qt.ColorScheme.Unknown:
+        return scheme == Qt.ColorScheme.Dark
+    if sys.platform == "win32":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+                return not winreg.QueryValueEx(key, "AppsUseLightTheme")[0]
+        except OSError:
+            pass
+    return QGuiApplication.palette().window().color().lightness() < 128
+
+
+def reduced_motion() -> bool:
+    if sys.platform == "win32":
+        enabled = ctypes.c_int()
+        try:
+            if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0):
+                return not bool(enabled.value)
+        except (AttributeError, OSError):
+            pass
+    return False
+
+
+@dataclass(frozen=True, slots=True)
+class Theme:
+    dark: bool
+    high_contrast: bool
+    canvas: str
+    panel: str
+    elevated: str
+    line: str
+    text: str
+    muted: str
+    raw_accent: str
+    accent: str
+    tint: str
+    on_accent: str
+    warning: str
+    danger_fg: str
+    danger_bg: str
+    danger_line: str
+    armed_fg: str
+    armed_bg: str
+    armed_line: str
+    warning_bg: str
+    warning_line: str
+
+
+def _semantic_colors(dark: bool) -> dict[str, str]:
+    if dark:
+        return dict(danger_fg="#ffb4ab", danger_bg="#3a2224", danger_line="#7a3b40",
+                    armed_fg="#fff5f4", armed_bg="#8c2d32", armed_line="#ff8980",
+                    warning="#efc582", warning_bg="#2b2b25", warning_line="#766346")
+    return dict(danger_fg="#a62626", danger_bg="#fcebea", danger_line="#e0a8a5",
+                armed_fg="#ffffff", armed_bg="#b4232a", armed_line="#8a181e",
+                warning="#835112", warning_bg="#f8efe0", warning_line="#c49c66")
+
+
+def make_theme(mode: str, pet_id: str, form: str, sampled: str = "#68c4ae") -> Theme:
+    colors = PET_ACCENTS.get(pet_id, {})
+    raw = colors.get(form, colors.get("default", sampled))
+    hints = platform_hints().accessibility()
+    if hints.contrastPreference() == Qt.ContrastPreference.HighContrast:
+        pal = QGuiApplication.palette()
+        def role(which):
+            return pal.color(which).name()
+        r = QPalette.ColorRole
+        bg, fg, hl = role(r.Window), role(r.WindowText), role(r.Highlight)
+        dark = _luminance(bg) < .3
+        colors = _semantic_colors(dark)
+        colors.update(danger_line=colors["danger_fg"], armed_line=colors["armed_fg"],
+                      warning_line=colors["warning"])
+        return Theme(dark, True, bg, bg, role(r.Button), fg, fg, fg,
+                     hl, accessible_ink(hl, bg), bg, role(r.HighlightedText), **colors)
+    dark = system_is_dark() if mode == "system" else mode == "dark"
+    if dark:
+        canvas, panel, raised, line = "#161e20", "#1d282b", "#273336", "#394549"
+        text, muted = "#edf3ef", "#adbfbd"
+    else:
+        canvas, panel, raised, line = "#f5f3ed", "#fffdf8", "#ebe9e1", "#d6d6cb"
+        text, muted = "#23332f", "#52635d"
+    tint = blend(raised, raw, .12 if dark else .16)
+    ink = accessible_ink(raw, tint)
+    on_ink = max(("#101c1b", "#ffffff"), key=lambda c: contrast(c, ink))
+    return Theme(dark, False, canvas, panel, raised, line, text, muted, raw, ink, tint, on_ink,
+                 **_semantic_colors(dark))
+
+
+def apply_native_frame(widget, theme: Theme) -> None:
+    if sys.platform != "win32" or QGuiApplication.platformName() != "windows":
+        return
+    try:
+        setter = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        handle = ctypes.c_void_p(int(widget.winId()))
+        # Dark caption, rounded corners and a COLORREF border on supported builds.
+        rgb = QColor(theme.line)
+        border = rgb.red() | (rgb.green() << 8) | (rgb.blue() << 16)
+        for attribute, value in ((20, int(theme.dark)), (33, 0 if theme.high_contrast else 2),
+                                 (34, 0xffffffff if theme.high_contrast else border)):
+            data = ctypes.c_uint32(value)
+            setter(handle, attribute, ctypes.byref(data), ctypes.sizeof(data))
+    except (AttributeError, OSError):
+        pass
+
+
+def stylesheet(t: Theme) -> str:
+    # System font family fallback is intentional for systems without YaHei.
+    return f"""
+    QWidget {{ color: {t.text}; font-family: 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif; font-size: 13px; }}
+    QWidget#hub, QWidget#page, QWidget#pageViewport {{ background: {t.canvas}; }}
+    QWidget#rail, QFrame[role="surface"] {{ background: {t.panel}; }}
+    QWidget#rail {{ border-right: 1px solid {t.line}; }}
+    QFrame[role="surface"] {{ border: 1px solid {t.line}; border-radius: 10px; }}
+    QLabel {{ background: transparent; border: none; }}
+    QLabel[role="title"] {{ font-size: 23px; font-weight: 700; }}
+    QLabel[role="name"] {{ font-size: 27px; font-family: 'SimSun', 'Microsoft YaHei UI'; font-weight: 700; }}
+    QLabel[role="heading"] {{ font-size: 15px; font-weight: 700; }}
+    QLabel[role="caption"] {{ color: {t.muted}; font-size: 12px; }}
+    QLabel[role="tag"] {{ color: {t.accent}; background: {t.tint}; border-radius: 5px; padding: 2px 6px; font-size: 11px; }}
+    QLabel[role="accent"] {{ color: {t.accent}; font-size: 12px; font-weight: 600; }}
+    QLabel[role="warning"] {{ color: {t.warning}; }}
+    QFrame[role="rule"] {{ background: {t.line}; border: none; }}
+    QPushButton {{ border: 1px solid transparent; border-radius: 6px; padding: 4px 8px; background: {t.elevated}; }}
+    QPushButton:hover {{ background: {t.tint}; border-color: {t.line}; }}
+    QPushButton:pressed, QPushButton:checked {{ background: {t.tint}; color: {t.accent}; border-color: {t.accent}; }}
+    QPushButton[role="primary"] {{ background: {t.accent}; color: {t.on_accent}; font-weight: 600; }}
+    QPushButton[role="primary"]:hover {{ border-color: {t.text}; }}
+    QPushButton[role="quiet"], QPushButton[role="nav"] {{ background: transparent; }}
+    QPushButton[role="quiet"]:hover, QPushButton[role="nav"]:hover {{ background: {t.elevated}; }}
+    QPushButton[role="nav"] {{ text-align: left; padding: 9px 8px; }}
+    QPushButton[role="nav"]:checked, QPushButton[role="quiet"]:checked {{ background: {t.tint}; color: {t.accent}; }}
+    QPushButton:focus {{ border: 1px solid {t.accent}; }}
+    QPushButton:disabled {{ color: {t.muted}; background: {t.canvas}; }}
+    QPushButton:disabled:checked {{ color: {t.muted}; background: {t.elevated}; border-color: {t.line}; }}
+    QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: none; }}
+    QScrollBar:vertical {{ width: 5px; background: transparent; margin: 2px 0; }}
+    QScrollBar::handle:vertical {{ background: {t.line}; min-height: 18px; border-radius: 2px; }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+    QMenu {{ background: {t.panel}; color: {t.text}; border: 1px solid {t.line}; border-radius: 9px; padding: 5px; }}
+    QMenu::item {{ padding: 6px 24px 6px 10px; border-radius: 5px; }}
+    QMenu::item:selected {{ background: {t.tint}; color: {t.accent}; }}
+    QMenu::item:disabled {{ color: {t.muted}; }}
+    QMenu::separator {{ height: 1px; background: {t.line}; margin: 4px 8px; }}
+    """

@@ -1,7 +1,7 @@
 [Setup]
 AppId={{024D8DE0-D8D7-46BD-B09D-CB89484282B4}
 AppName=桌面灵伴
-AppVersion=2.4.7
+AppVersion=3.0.0
 AppPublisher=桌面灵伴
 DefaultDirName={localappdata}\Programs\DesktopCompanion
 DefaultGroupName=桌面灵伴
@@ -15,7 +15,7 @@ CloseApplications=force
 RestartApplications=no
 UninstallDisplayIcon={app}\DesktopCompanion.exe
 SetupIconFile=..\src\shiyi_desktop_pet\resources\app.ico
-VersionInfoVersion=2.4.7.0
+VersionInfoVersion=3.0.0.0
 
 [Languages]
 Name: chinesesimplified; MessagesFile: "languages\ChineseSimplified.isl"
@@ -25,6 +25,11 @@ Name: startup; Description: 开机自动启动桌面灵伴; Flags: checkedonce
 
 [Files]
 Source: ..\dist\DesktopCompanion\*; DestDir: {app}; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[InstallDelete]
+Type: files; Name: {app}\_internal\resources\pets\nangongwan\spritesheet-moonlit-chestnut-v2.4.1-legacy.webp
+Type: files; Name: {app}\_internal\resources\pets\nangongwan\spritesheet-moonlit-rooftop-v1.webp
+Type: filesandordirs; Name: {app}\_internal\resources\pets\ziling
 
 [Icons]
 Name: {group}\桌面灵伴; Filename: {app}\DesktopCompanion.exe

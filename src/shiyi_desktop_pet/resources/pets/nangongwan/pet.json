@@ -2,17 +2,35 @@
   "id": "nangongwan",
   "displayName": "南宫婉",
   "description": "《凡人修仙传》蓝银造型的南宫婉桌面灵伴，含六十四向伪连续鼠标注视、左右御风、双向遁光、日常与术法动作，以及可持续二十五至六十秒、随机切换九种坐姿小动作的月下屋檐状态。",
-  "spriteVersionNumber": 3,
-  "spritesheetPath": "spritesheet.webp",
+  "spriteVersionNumber": 4,
+  "defaultForm": "default",
   "iconFrame": {
+    "atlas": "character",
     "row": 0,
     "column": 0
+  },
+  "atlases": {
+    "character": {
+      "path": "spritesheet.webp",
+      "cellWidth": 192,
+      "cellHeight": 208
+    }
+  },
+  "digitShortcuts": {
+    "1": "idle",
+    "2": "moveRight",
+    "3": "moveLeft",
+    "4": "offerVeil",
+    "5": "offerVeil",
+    "6": "offerVeil",
+    "7": "offerVeil",
+    "8": "observe",
+    "9": "offerVeil"
   },
   "actions": {
     "idle": {
       "label": "静立凝神",
       "role": "idle",
-      "row": 0,
       "frameCount": 8,
       "frameDurations": [
         360,
@@ -25,34 +43,34 @@
         480
       ],
       "loop": true,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 0, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "moveRight": {
       "label": "御风向右",
       "role": "move",
       "direction": "right",
-      "row": 1,
       "frameCount": 8,
       "frameMs": 100,
       "loop": true,
       "autoplayWeight": 19,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 1, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "moveLeft": {
       "label": "御风向左",
       "role": "move",
       "direction": "left",
-      "row": 2,
       "frameCount": 8,
       "frameMs": 100,
       "loop": true,
       "autoplayWeight": 19,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 2, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "offerVeil": {
       "label": "遗帕相赠",
       "role": "interaction",
-      "row": 3,
       "frameCount": 10,
       "frameDurations": [
         140,
@@ -69,13 +87,13 @@
       "repeatCount": 1,
       "autoplayWeight": 6,
       "cooldownMs": 45000,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 3, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "burstRight": {
       "label": "遁光向右",
       "role": "burstMove",
       "direction": "right",
-      "row": 4,
       "frameCount": 10,
       "frameDurations": [
         130,
@@ -97,13 +115,13 @@
       "minDistance": 280,
       "travelDistanceRatio": 0.5,
       "maxVerticalRatio": 0.1,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 4, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "burstLeft": {
       "label": "遁光向左",
       "role": "burstMove",
       "direction": "left",
-      "row": 5,
       "frameCount": 10,
       "frameDurations": [
         130,
@@ -125,12 +143,12 @@
       "minDistance": 280,
       "travelDistanceRatio": 0.5,
       "maxVerticalRatio": 0.1,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 5, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "relievedSmile": {
       "label": "释然浅笑",
       "role": "interaction",
-      "row": 6,
       "frameCount": 8,
       "frameDurations": [
         180,
@@ -145,12 +163,12 @@
       "repeatCount": 1,
       "autoplayWeight": 15,
       "cooldownMs": 15000,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 6, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "tasteCake": {
       "label": "栗糕轻尝",
       "role": "interaction",
-      "row": 7,
       "frameCount": 10,
       "frameDurations": [
         160,
@@ -167,12 +185,12 @@
       "repeatCount": 1,
       "autoplayWeight": 2,
       "cooldownMs": 35000,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 7, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "foldArms": {
       "label": "抱臂轻问",
       "role": "interaction",
-      "row": 8,
       "frameCount": 8,
       "frameDurations": [
         170,
@@ -187,12 +205,12 @@
       "repeatCount": 1,
       "autoplayWeight": 9,
       "cooldownMs": 22000,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 8, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "gatherSleeves": {
       "label": "拢袖思量",
       "role": "interaction",
-      "row": 9,
       "frameCount": 8,
       "frameDurations": [
         160,
@@ -207,12 +225,12 @@
       "repeatCount": 1,
       "autoplayWeight": 18,
       "cooldownMs": 12000,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 9, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "listen": {
       "label": "侧耳相听",
       "role": "interaction",
-      "row": 10,
       "frameCount": 8,
       "frameDurations": [
         180,
@@ -227,12 +245,12 @@
       "repeatCount": 1,
       "autoplayWeight": 12,
       "cooldownMs": 18000,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 10, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "observe": {
       "label": "回身相候",
       "role": "interaction",
-      "row": 11,
       "frameCount": 10,
       "frameDurations": [
         160,
@@ -249,12 +267,12 @@
       "repeatCount": 1,
       "autoplayWeight": 12,
       "cooldownMs": 22000,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 11, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "sealLight": {
       "label": "结印凝光",
       "role": "interaction",
-      "row": 12,
       "frameCount": 9,
       "frameDurations": [
         160,
@@ -271,12 +289,12 @@
       "autoplayWeight": 6,
       "cooldownMs": 45000,
       "autoplayGroup": "spell",
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 12, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "moonHalo": {
       "label": "月轮映身",
       "role": "interaction",
-      "row": 13,
       "frameCount": 10,
       "frameDurations": [
         160,
@@ -294,12 +312,12 @@
       "autoplayWeight": 3,
       "cooldownMs": 60000,
       "autoplayGroup": "spell",
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 13, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "moonHover": {
       "label": "踏月悬停",
       "role": "interaction",
-      "row": 14,
       "frameCount": 10,
       "frameDurations": [
         160,
@@ -317,12 +335,12 @@
       "autoplayWeight": 3,
       "cooldownMs": 65000,
       "autoplayGroup": "spell",
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 14, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "starGather": {
       "label": "引星凝辉",
       "role": "interaction",
-      "row": 15,
       "frameCount": 9,
       "frameDurations": [
         160,
@@ -339,12 +357,12 @@
       "autoplayWeight": 3,
       "cooldownMs": 55000,
       "autoplayGroup": "spell",
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 15, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "moonPulse": {
       "label": "月轮震辉",
       "role": "interaction",
-      "row": 16,
       "frameCount": 10,
       "frameDurations": [
         160,
@@ -362,12 +380,12 @@
       "autoplayWeight": 3,
       "cooldownMs": 75000,
       "autoplayGroup": "spell",
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 16, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "divinePillars": {
       "label": "神光垂落",
       "role": "interaction",
-      "row": 17,
       "frameCount": 10,
       "frameDurations": [
         160,
@@ -385,12 +403,12 @@
       "autoplayWeight": 3,
       "cooldownMs": 120000,
       "autoplayGroup": "spell",
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 17, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "reincarnationLight": {
       "label": "轮回神光",
       "role": "interaction",
-      "row": 18,
       "frameCount": 10,
       "frameDurations": [
         180,
@@ -408,12 +426,12 @@
       "autoplayWeight": 3,
       "cooldownMs": 180000,
       "autoplayGroup": "spell",
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 18, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "moonlitChestnut": {
       "label": "月下屋檐",
       "role": "interaction",
-      "row": 23,
       "frameCount": 18,
       "frameDurations": [
         90,
@@ -438,13 +456,12 @@
       "repeatCount": 1,
       "autoplayWeight": 5,
       "cooldownMs": 90000,
-      "showInMenu": true
+      "showInMenu": true,
+      "layers": [{"atlas": "character", "row": 23, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "rooftopIdle": {
       "label": "屋檐静坐",
       "role": "interaction",
-      "row": 24,
-      "startColumn": 2,
       "frameCount": 9,
       "frameDurations": [
         220,
@@ -458,13 +475,12 @@
         240
       ],
       "repeatCount": 1,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 24, "startColumn": 2, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "rooftopMoonGaze": {
       "label": "仰望月色",
       "role": "interaction",
-      "row": 24,
-      "startColumn": 11,
       "frameCount": 7,
       "frameDurations": [
         160,
@@ -476,13 +492,12 @@
         200
       ],
       "repeatCount": 1,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 24, "startColumn": 11, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "rooftopChestnut": {
       "label": "月下含栗",
       "role": "interaction",
-      "row": 25,
-      "startColumn": 2,
       "frameCount": 44,
       "frameDurations": [
         260,
@@ -531,13 +546,12 @@
         280
       ],
       "repeatCount": 1,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 25, "startColumn": 2, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "rooftopRest": {
       "label": "含栗欲眠",
       "role": "interaction",
-      "row": 27,
-      "startColumn": 14,
       "frameCount": 13,
       "frameDurations": [
         220,
@@ -555,13 +569,12 @@
         260
       ],
       "repeatCount": 1,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 27, "startColumn": 14, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "rooftopBreeze": {
       "label": "夜风拂袖",
       "role": "interaction",
-      "row": 28,
-      "startColumn": 11,
       "frameCount": 7,
       "frameDurations": [
         140,
@@ -573,13 +586,12 @@
         180
       ],
       "repeatCount": 1,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 28, "startColumn": 11, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "rooftopGlance": {
       "label": "侧眸相望",
       "role": "interaction",
-      "row": 29,
-      "startColumn": 2,
       "frameCount": 9,
       "frameDurations": [
         150,
@@ -593,13 +605,12 @@
         180
       ],
       "repeatCount": 1,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 29, "startColumn": 2, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "rooftopHair": {
       "label": "抬手拢发",
       "role": "interaction",
-      "row": 29,
-      "startColumn": 11,
       "frameCount": 13,
       "frameDurations": [
         220,
@@ -617,13 +628,12 @@
         260
       ],
       "repeatCount": 1,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 29, "startColumn": 11, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "rooftopBracelet": {
       "label": "轻触朱雀环",
       "role": "interaction",
-      "row": 30,
-      "startColumn": 8,
       "frameCount": 13,
       "frameDurations": [
         220,
@@ -641,13 +651,12 @@
         260
       ],
       "repeatCount": 1,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 30, "startColumn": 8, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "rooftopCranes": {
       "label": "白鹤掠月",
       "role": "interaction",
-      "row": 31,
-      "startColumn": 5,
       "frameCount": 15,
       "frameDurations": [
         220,
@@ -667,13 +676,12 @@
         240
       ],
       "repeatCount": 1,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 31, "startColumn": 5, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "rooftopExit": {
       "label": "离开屋檐",
       "role": "interaction",
-      "row": 32,
-      "startColumn": 4,
       "frameCount": 18,
       "frameDurations": [
         220,
@@ -696,21 +704,20 @@
         90
       ],
       "repeatCount": 1,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 32, "startColumn": 4, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "gaze": {
       "label": "随眸相望",
       "role": "gaze",
-      "row": 19,
       "frameCount": 64,
       "frameMs": 100,
-      "showInMenu": false
+      "showInMenu": false,
+      "layers": [{"atlas": "character", "row": 19, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     },
     "completeShowcase": {
       "label": "完整动作展示",
       "role": "interaction",
-      "row": 34,
-      "startColumn": 0,
       "frameCount": 448,
       "frameDurations": [
         100,
@@ -1165,12 +1172,59 @@
       "repeatCount": 1,
       "autoplayWeight": 0,
       "showInMenu": true,
-      "includeInShowcase": false
+      "includeInShowcase": false,
+      "layers": [{"atlas": "character", "row": 34, "startColumn": 0, "anchorX": 96, "anchorY": 208, "hitTest": true}]
     }
   },
-  "states": {
+  "forms": {
+    "default": {
+      "label": "默认形态",
+      "idleAction": "idle",
+      "moveRightAction": "moveRight",
+      "moveLeftAction": "moveLeft",
+      "gazeAction": "gaze",
+      "representativeAction": "idle",
+      "interactionActions": [
+        "offerVeil",
+        "relievedSmile",
+        "tasteCake",
+        "foldArms",
+        "gatherSleeves",
+        "listen",
+        "observe",
+        "sealLight",
+        "moonHalo",
+        "moonHover",
+        "starGather",
+        "moonPulse",
+        "divinePillars",
+        "reincarnationLight",
+        "moonlitChestnut",
+        "completeShowcase"
+      ]
+    },
     "moonlitRooftop": {
       "label": "月下屋檐",
+      "idleAction": "rooftopIdle",
+      "representativeAction": "rooftopIdle",
+      "interactionActions": [
+        "rooftopIdle",
+        "rooftopMoonGaze",
+        "rooftopChestnut",
+        "rooftopRest",
+        "rooftopBreeze",
+        "rooftopGlance",
+        "rooftopHair",
+        "rooftopBracelet",
+        "rooftopCranes"
+      ]
+    }
+  },
+  "transformations": {
+    "moonlitRooftop": {
+      "label": "月下屋檐",
+      "fromForm": "default",
+      "toForm": "moonlitRooftop",
       "enterAction": "moonlitChestnut",
       "residentActions": [
         {
@@ -1215,7 +1269,9 @@
       "rampDurationMs": 20000,
       "maxDurationMs": 60000,
       "exitChanceAfterMin": 12,
-      "exitChanceAfterRamp": 30
+      "exitChanceAfterRamp": 30,
+      "avoidResidentRepeat": true,
+      "showInMenu": true
     }
   }
 }

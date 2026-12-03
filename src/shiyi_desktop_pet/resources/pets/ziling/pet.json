@@ -1,19 +1,2334 @@
 {
   "id": "ziling",
-  "displayName": "\u7d2b\u7075",
-  "description": "\u300a\u51e1\u4eba\u4fee\u4ed9\u4f20\u300b\u52a8\u753b\u4e2d\u7684\u6210\u5e74\u7d2b\u7075\uff0c\u6e05\u51b7\u6e29\u67d4\u7684\u7cbe\u81f4Q\u7248\u7d2b\u767d\u4ed9\u88d9\u4eba\u7269\u5ba0\u7269\u3002",
-  "spriteVersionNumber": 2,
-  "spritesheetPath": "spritesheet.webp",
-  "iconFrame": {"row": 0, "column": 0},
+  "displayName": "紫灵",
+  "description": "《凡人修仙传》紫灵（汪凝）五形态平等轮换。五态皆可御风起落，以南宫婉节奏化为遁光飞掠。紫纱常服与其余四态之间各有往返，共八段专属蜕变；其余形态之间以通用紫金莲涡特效直接切换。",
+  "spriteVersionNumber": 4,
+  "defaultForm": "default",
+  "iconFrame": {
+    "atlas": "main",
+    "row": 0,
+    "column": 0
+  },
+  "atlases": {
+    "main": {
+      "path": "spritesheet.webp",
+      "cellWidth": 384,
+      "cellHeight": 496
+    },
+    "main2": {
+      "path": "spritesheet_2.webp",
+      "cellWidth": 384,
+      "cellHeight": 496
+    },
+    "main3": {
+      "path": "spritesheet_3.webp",
+      "cellWidth": 384,
+      "cellHeight": 496
+    },
+    "main4": {
+      "path": "spritesheet_4.webp",
+      "cellWidth": 384,
+      "cellHeight": 496
+    }
+  },
   "actions": {
-    "idle": {"label": "静静相伴", "autoplayWeight": 0},
-    "moveRight": {"label": "向右轻行", "autoplayWeight": 0},
-    "moveLeft": {"label": "向左轻行", "autoplayWeight": 0},
-    "greet": {"label": "挥手问候", "autoplayWeight": 3},
-    "jump": {"label": "翩然旋舞", "autoplayWeight": 1},
-    "special": {"label": "舒展衣袖", "autoplayWeight": 2},
-    "wait": {"label": "安静等候", "autoplayWeight": 3},
-    "observe": {"label": "凝神静气", "autoplayWeight": 2},
-    "curious": {"label": "若有所思", "autoplayWeight": 3}
+    "idle": {
+      "label": "静立微风",
+      "role": "idle",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 0,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "frameMs": 110,
+      "loop": true,
+      "autoplayWeight": 0
+    },
+    "salute": {
+      "label": "拱手稽首",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 2,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 18,
+      "cooldownMs": 16000,
+      "audio": "audio_salute.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "veilTouch": {
+      "label": "轻拂紫纱",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 4,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 18,
+      "cooldownMs": 16000,
+      "audio": "audio_veilTouch.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "pipaCast": {
+      "label": "琵琶惊雷",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 6,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 22,
+      "cooldownMs": 20000,
+      "audio": "audio_pipaCast.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    },
+    "bellAndOrbs": {
+      "label": "宝铃灵珠",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 8,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 20,
+      "cooldownMs": 20000,
+      "audio": "audio_bellAndOrbs.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    },
+    "dualOrbs": {
+      "label": "虎贲留影",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 10,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 18,
+      "cooldownMs": 20000,
+      "audio": "audio_dualOrbs.wav",
+      "audioVolume": 0.86,
+      "audioLoop": false
+    },
+    "takeoffRight": {
+      "label": "紫纱起飞·右",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 12,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "takeoffLeft": {
+      "label": "紫纱起飞·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 12,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "takeoffRight",
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "moveRight": {
+      "label": "紫纱御风·右",
+      "role": "move",
+      "frameCount": 20,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 13,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "frameMs": 90,
+      "loop": true,
+      "autoplayWeight": 19,
+      "takeoffAction": "takeoffRight",
+      "landAction": "landRight"
+    },
+    "moveLeft": {
+      "label": "紫纱御风·左",
+      "role": "move",
+      "frameCount": 20,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 13,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "moveRight",
+      "frameMs": 90,
+      "loop": true,
+      "autoplayWeight": 19,
+      "takeoffAction": "takeoffLeft",
+      "landAction": "landLeft"
+    },
+    "landRight": {
+      "label": "紫纱落地·右",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 15,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameDurations": [
+        60,
+        70,
+        82,
+        92,
+        87,
+        75,
+        65,
+        50,
+        40,
+        33,
+        33,
+        33
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "landLeft": {
+      "label": "紫纱落地·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 15,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "landRight",
+      "includeInShowcase": false,
+      "frameDurations": [
+        60,
+        70,
+        82,
+        92,
+        87,
+        75,
+        65,
+        50,
+        40,
+        33,
+        33,
+        33
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "burstRight": {
+      "label": "紫纱遁光·右",
+      "role": "burstMove",
+      "frameCount": 10,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 16,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "includeInShowcase": true,
+      "frameDurations": [
+        130,
+        110,
+        90,
+        120,
+        120,
+        120,
+        120,
+        100,
+        130,
+        160
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 3,
+      "travelEndFrame": 7,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 1,
+      "cooldownMs": 45000,
+      "audio": "audio_burstRight.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "burstLeft": {
+      "label": "紫纱遁光·左",
+      "role": "burstMove",
+      "frameCount": 10,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 16,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "burstRight",
+      "includeInShowcase": true,
+      "frameDurations": [
+        130,
+        110,
+        90,
+        120,
+        120,
+        120,
+        120,
+        100,
+        130,
+        160
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 3,
+      "travelEndFrame": 7,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 1,
+      "cooldownMs": 45000,
+      "audio": "audio_burstRight.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "enterWhite": {
+      "label": "幻化白衣",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 17,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_enterWhite.wav",
+      "audioVolume": 0.86,
+      "audioLoop": false
+    },
+    "whiteIdle": {
+      "label": "白衣静立",
+      "role": "idle",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 19,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 110,
+      "loop": true,
+      "autoplayWeight": 0
+    },
+    "whiteTakeoffRight": {
+      "label": "白衣起飞·右",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 21,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "whiteTakeoffLeft": {
+      "label": "白衣起飞·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 21,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "whiteTakeoffRight",
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "whiteMoveRight": {
+      "label": "白衣御风·右",
+      "role": "move",
+      "frameCount": 19,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 22,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "frameMs": 90,
+      "loop": true,
+      "autoplayWeight": 19,
+      "takeoffAction": "whiteTakeoffRight",
+      "landAction": "whiteLandRight"
+    },
+    "whiteMoveLeft": {
+      "label": "白衣御风·左",
+      "role": "move",
+      "frameCount": 19,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 22,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "whiteMoveRight",
+      "frameMs": 90,
+      "loop": true,
+      "autoplayWeight": 19,
+      "takeoffAction": "whiteTakeoffLeft",
+      "landAction": "whiteLandLeft"
+    },
+    "whiteLandRight": {
+      "label": "白衣落地·右",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 24,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "whiteLandLeft": {
+      "label": "白衣落地·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main",
+          "row": 24,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "whiteLandRight",
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "whiteBurstRight": {
+      "label": "白衣遁光·右",
+      "role": "burstMove",
+      "frameCount": 10,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 0,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "includeInShowcase": true,
+      "frameDurations": [
+        130,
+        110,
+        90,
+        120,
+        120,
+        120,
+        120,
+        100,
+        130,
+        160
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 3,
+      "travelEndFrame": 7,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 1,
+      "cooldownMs": 45000,
+      "audio": "audio_whiteBurstRight.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "whiteBurstLeft": {
+      "label": "白衣遁光·左",
+      "role": "burstMove",
+      "frameCount": 10,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 0,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "whiteBurstRight",
+      "includeInShowcase": true,
+      "frameDurations": [
+        130,
+        110,
+        90,
+        120,
+        120,
+        120,
+        120,
+        100,
+        130,
+        160
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 3,
+      "travelEndFrame": 7,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 1,
+      "cooldownMs": 45000,
+      "audio": "audio_whiteBurstRight.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "whiteWatch": {
+      "label": "凝眸远望",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 1,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 180,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 22,
+      "cooldownMs": 15000
+    },
+    "pendantGlow": {
+      "label": "灵佩传讯",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 3,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 28,
+      "cooldownMs": 18000,
+      "audio": "audio_pendantGlow.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    },
+    "exitWhite": {
+      "label": "返归紫纱",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 5,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_exitWhite.wav",
+      "audioVolume": 0.86,
+      "audioLoop": false
+    },
+    "revealVeil": {
+      "label": "卸纱露容",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 7,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_revealVeil.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    },
+    "farewellIdle": {
+      "label": "灯影静候",
+      "role": "idle",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 9,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 110,
+      "loop": true,
+      "autoplayWeight": 0
+    },
+    "farewellTakeoffRight": {
+      "label": "辞别起飞·右",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 11,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "farewellTakeoffLeft": {
+      "label": "辞别起飞·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 11,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "farewellTakeoffRight",
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "farewellMoveRight": {
+      "label": "辞别御风·右",
+      "role": "move",
+      "frameCount": 19,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 12,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "frameMs": 90,
+      "loop": true,
+      "autoplayWeight": 19,
+      "takeoffAction": "farewellTakeoffRight",
+      "landAction": "farewellLandRight"
+    },
+    "farewellMoveLeft": {
+      "label": "辞别御风·左",
+      "role": "move",
+      "frameCount": 19,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 12,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "farewellMoveRight",
+      "frameMs": 90,
+      "loop": true,
+      "autoplayWeight": 19,
+      "takeoffAction": "farewellTakeoffLeft",
+      "landAction": "farewellLandLeft"
+    },
+    "farewellLandRight": {
+      "label": "辞别落地·右",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 14,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameDurations": [
+        57,
+        65,
+        70,
+        72,
+        72,
+        70,
+        68,
+        63,
+        55,
+        48,
+        42,
+        38
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "farewellLandLeft": {
+      "label": "辞别落地·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 14,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "farewellLandRight",
+      "includeInShowcase": false,
+      "frameDurations": [
+        57,
+        65,
+        70,
+        72,
+        72,
+        70,
+        68,
+        63,
+        55,
+        48,
+        42,
+        38
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "farewellBurstRight": {
+      "label": "辞别遁光·右",
+      "role": "burstMove",
+      "frameCount": 10,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 15,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "includeInShowcase": true,
+      "frameDurations": [
+        130,
+        110,
+        90,
+        120,
+        120,
+        120,
+        120,
+        100,
+        130,
+        160
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 3,
+      "travelEndFrame": 7,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 1,
+      "cooldownMs": 45000,
+      "audio": "audio_farewellBurstRight.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "farewellBurstLeft": {
+      "label": "辞别遁光·左",
+      "role": "burstMove",
+      "frameCount": 10,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 15,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "farewellBurstRight",
+      "includeInShowcase": true,
+      "frameDurations": [
+        130,
+        110,
+        90,
+        120,
+        120,
+        120,
+        120,
+        100,
+        130,
+        160
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 3,
+      "travelEndFrame": 7,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 1,
+      "cooldownMs": 45000,
+      "audio": "audio_farewellBurstRight.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "farewellLook": {
+      "label": "回眸辞别",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 16,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 185,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 20,
+      "cooldownMs": 15000
+    },
+    "zhengPhrase": {
+      "label": "广寒抚筝",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 18,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 205,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 30,
+      "cooldownMs": 16000,
+      "audio": "audio_zhengPhrase.wav",
+      "audioVolume": 0.9,
+      "audioLoop": false
+    },
+    "passVial": {
+      "label": "轻赠降尘丹",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 20,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 22,
+      "cooldownMs": 18000,
+      "audio": "audio_passVial.wav",
+      "audioVolume": 0.86,
+      "audioLoop": false
+    },
+    "exitFarewell": {
+      "label": "重覆紫纱",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main2",
+          "row": 22,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_exitFarewell.wav",
+      "audioVolume": 0.86,
+      "audioLoop": false
+    },
+    "enterTiannan": {
+      "label": "天南重逢",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 0,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_enterTiannan.wav",
+      "audioVolume": 0.86,
+      "audioLoop": false
+    },
+    "tiannanIdle": {
+      "label": "真容静立",
+      "role": "idle",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 2,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 110,
+      "loop": true,
+      "autoplayWeight": 0
+    },
+    "tiannanTakeoffRight": {
+      "label": "天南起飞·右",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 4,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "tiannanTakeoffLeft": {
+      "label": "天南起飞·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 4,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "tiannanTakeoffRight",
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "tiannanMoveRight": {
+      "label": "天南御风·右",
+      "role": "move",
+      "frameCount": 20,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 5,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "frameMs": 90,
+      "loop": true,
+      "autoplayWeight": 19,
+      "takeoffAction": "tiannanTakeoffRight",
+      "landAction": "tiannanLandRight"
+    },
+    "tiannanMoveLeft": {
+      "label": "天南御风·左",
+      "role": "move",
+      "frameCount": 20,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 5,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "tiannanMoveRight",
+      "frameMs": 90,
+      "loop": true,
+      "autoplayWeight": 19,
+      "takeoffAction": "tiannanTakeoffLeft",
+      "landAction": "tiannanLandLeft"
+    },
+    "tiannanLandRight": {
+      "label": "天南落地·右",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 7,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameDurations": [
+        57,
+        65,
+        70,
+        72,
+        72,
+        70,
+        68,
+        63,
+        55,
+        48,
+        42,
+        38
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "tiannanLandLeft": {
+      "label": "天南落地·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 7,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "tiannanLandRight",
+      "includeInShowcase": false,
+      "frameDurations": [
+        57,
+        65,
+        70,
+        72,
+        72,
+        70,
+        68,
+        63,
+        55,
+        48,
+        42,
+        38
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "tiannanBurstRight": {
+      "label": "天南遁光·右",
+      "role": "burstMove",
+      "frameCount": 10,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 8,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "includeInShowcase": true,
+      "frameDurations": [
+        130,
+        110,
+        90,
+        120,
+        120,
+        120,
+        120,
+        100,
+        130,
+        160
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 3,
+      "travelEndFrame": 7,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 1,
+      "cooldownMs": 45000,
+      "audio": "audio_tiannanBurstRight.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "tiannanBurstLeft": {
+      "label": "天南遁光·左",
+      "role": "burstMove",
+      "frameCount": 10,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 8,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "tiannanBurstRight",
+      "includeInShowcase": true,
+      "frameDurations": [
+        130,
+        110,
+        90,
+        120,
+        120,
+        120,
+        120,
+        100,
+        130,
+        160
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 3,
+      "travelEndFrame": 7,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 1,
+      "cooldownMs": 45000,
+      "audio": "audio_tiannanBurstRight.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "serveTea": {
+      "label": "素手奉茶",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 9,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 28,
+      "cooldownMs": 16000,
+      "audio": "audio_serveTea.wav",
+      "audioVolume": 0.86,
+      "audioLoop": false
+    },
+    "tiannanSmile": {
+      "label": "清颜浅笑",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 11,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 180,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 22,
+      "cooldownMs": 14000
+    },
+    "exitTiannan": {
+      "label": "归复紫衣",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 13,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_exitTiannan.wav",
+      "audioVolume": 0.86,
+      "audioLoop": false
+    },
+    "enterGlamour": {
+      "label": "霓裳幻魅",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 15,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_enterGlamour.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    },
+    "glamourIdle": {
+      "label": "霓裳轻立",
+      "role": "idle",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 17,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 110,
+      "loop": true,
+      "autoplayWeight": 0
+    },
+    "glamourTakeoffRight": {
+      "label": "霓裳起飞·右",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 19,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "glamourTakeoffLeft": {
+      "label": "霓裳起飞·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 19,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "glamourTakeoffRight",
+      "includeInShowcase": false,
+      "frameMs": 60,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "glamourMoveRight": {
+      "label": "霓裳御风·右",
+      "role": "move",
+      "frameCount": 20,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 20,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "frameMs": 90,
+      "loop": true,
+      "autoplayWeight": 19,
+      "takeoffAction": "glamourTakeoffRight",
+      "landAction": "glamourLandRight"
+    },
+    "glamourMoveLeft": {
+      "label": "霓裳御风·左",
+      "role": "move",
+      "frameCount": 20,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 20,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "glamourMoveRight",
+      "frameMs": 90,
+      "loop": true,
+      "autoplayWeight": 19,
+      "takeoffAction": "glamourTakeoffLeft",
+      "landAction": "glamourLandLeft"
+    },
+    "glamourLandRight": {
+      "label": "霓裳落地·右",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 22,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameDurations": [
+        57,
+        65,
+        70,
+        72,
+        72,
+        70,
+        68,
+        63,
+        55,
+        48,
+        42,
+        38
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "glamourLandLeft": {
+      "label": "霓裳落地·左",
+      "role": "interaction",
+      "frameCount": 12,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 22,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "mirrorOf": "glamourLandRight",
+      "includeInShowcase": false,
+      "frameDurations": [
+        57,
+        65,
+        70,
+        72,
+        72,
+        70,
+        68,
+        63,
+        55,
+        48,
+        42,
+        38
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0
+    },
+    "glamourBurstRight": {
+      "label": "霓裳遁光·右",
+      "role": "burstMove",
+      "frameCount": 10,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 23,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "right",
+      "includeInShowcase": true,
+      "frameDurations": [
+        130,
+        110,
+        90,
+        120,
+        120,
+        120,
+        120,
+        100,
+        130,
+        160
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 3,
+      "travelEndFrame": 7,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 1,
+      "cooldownMs": 45000,
+      "audio": "audio_glamourBurstRight.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "glamourBurstLeft": {
+      "label": "霓裳遁光·左",
+      "role": "burstMove",
+      "frameCount": 10,
+      "layers": [
+        {
+          "atlas": "main3",
+          "row": 23,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "direction": "left",
+      "mirrorOf": "glamourBurstRight",
+      "includeInShowcase": true,
+      "frameDurations": [
+        130,
+        110,
+        90,
+        120,
+        120,
+        120,
+        120,
+        100,
+        130,
+        160
+      ],
+      "loop": false,
+      "repeatCount": 1,
+      "minDistance": 280,
+      "travelStartFrame": 3,
+      "travelEndFrame": 7,
+      "travelDistanceRatio": 0.5,
+      "maxVerticalRatio": 0.1,
+      "autoplayWeight": 1,
+      "cooldownMs": 45000,
+      "audio": "audio_glamourBurstRight.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "silkRibbonDance": {
+      "label": "惊鸿袖舞",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main4",
+          "row": 0,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 26,
+      "cooldownMs": 16000,
+      "audio": "audio_silkRibbonDance.wav",
+      "audioVolume": 0.9,
+      "audioLoop": false
+    },
+    "ankletStep": {
+      "label": "莲步铃音",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main4",
+          "row": 2,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 24,
+      "cooldownMs": 16000,
+      "audio": "audio_ankletStep.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    },
+    "waistSway": {
+      "label": "盈盈轻摆",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main4",
+          "row": 4,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 22,
+      "cooldownMs": 15000,
+      "audio": "audio_waistSway.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    },
+    "charmWink": {
+      "label": "魅影回眸",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main4",
+          "row": 6,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 24,
+      "cooldownMs": 15000,
+      "audio": "audio_charmWink.wav",
+      "audioVolume": 0.86,
+      "audioLoop": false
+    },
+    "lotusTiptoe": {
+      "label": "步生紫莲",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main4",
+          "row": 8,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": true,
+      "includeInShowcase": true,
+      "frameMs": 200,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 24,
+      "cooldownMs": 16000,
+      "audio": "audio_lotusTiptoe.wav",
+      "audioVolume": 0.88,
+      "audioLoop": false
+    },
+    "exitGlamour": {
+      "label": "敛袂归紫",
+      "role": "interaction",
+      "frameCount": 28,
+      "layers": [
+        {
+          "atlas": "main4",
+          "row": 10,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 195,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_exitGlamour.wav",
+      "audioVolume": 0.86,
+      "audioLoop": false
+    },
+    "formShiftOverlay": {
+      "label": "紫金莲涡换形",
+      "role": "interaction",
+      "frameCount": 16,
+      "layers": [
+        {
+          "atlas": "main4",
+          "row": 12,
+          "startColumn": 0,
+          "anchorX": 192,
+          "anchorY": 492,
+          "hitTest": true
+        }
+      ],
+      "showInMenu": false,
+      "includeInShowcase": false,
+      "frameMs": 90,
+      "loop": false,
+      "repeatCount": 1,
+      "autoplayWeight": 0,
+      "audio": "audio_formShiftOverlay.wav",
+      "audioVolume": 0.85,
+      "audioLoop": false
+    }
+  },
+  "forms": {
+    "default": {
+      "label": "紫纱常服态",
+      "idleAction": "idle",
+      "moveRightAction": "moveRight",
+      "moveLeftAction": "moveLeft",
+      "representativeAction": "idle",
+      "interactionActions": [
+        "salute",
+        "veilTouch",
+        "pipaCast",
+        "bellAndOrbs",
+        "dualOrbs",
+        "takeoffRight",
+        "takeoffLeft",
+        "landRight",
+        "landLeft"
+      ],
+      "allowWander": true,
+      "burstRightAction": "burstRight",
+      "burstLeftAction": "burstLeft",
+      "minDurationMs": 45000,
+      "maxDurationMs": 70000
+    },
+    "whiteForm": {
+      "label": "外海白衣态",
+      "idleAction": "whiteIdle",
+      "moveRightAction": "whiteMoveRight",
+      "moveLeftAction": "whiteMoveLeft",
+      "representativeAction": "whiteIdle",
+      "interactionActions": [
+        "whiteWatch",
+        "pendantGlow"
+      ],
+      "allowWander": true,
+      "burstRightAction": "whiteBurstRight",
+      "burstLeftAction": "whiteBurstLeft",
+      "minDurationMs": 22000,
+      "maxDurationMs": 34000
+    },
+    "lanternFarewell": {
+      "label": "灯影辞别态",
+      "idleAction": "farewellIdle",
+      "moveRightAction": "farewellMoveRight",
+      "moveLeftAction": "farewellMoveLeft",
+      "representativeAction": "farewellIdle",
+      "interactionActions": [
+        "farewellLook",
+        "zhengPhrase",
+        "passVial"
+      ],
+      "allowWander": true,
+      "burstRightAction": "farewellBurstRight",
+      "burstLeftAction": "farewellBurstLeft",
+      "minDurationMs": 30000,
+      "maxDurationMs": 46000
+    },
+    "tiannan": {
+      "label": "天南真容态",
+      "idleAction": "tiannanIdle",
+      "moveRightAction": "tiannanMoveRight",
+      "moveLeftAction": "tiannanMoveLeft",
+      "representativeAction": "tiannanIdle",
+      "interactionActions": [
+        "serveTea",
+        "tiannanSmile"
+      ],
+      "allowWander": true,
+      "burstRightAction": "tiannanBurstRight",
+      "burstLeftAction": "tiannanBurstLeft",
+      "minDurationMs": 22000,
+      "maxDurationMs": 34000
+    },
+    "amethystDance": {
+      "label": "霓裳紫魅态",
+      "idleAction": "glamourIdle",
+      "moveRightAction": "glamourMoveRight",
+      "moveLeftAction": "glamourMoveLeft",
+      "representativeAction": "glamourIdle",
+      "interactionActions": [
+        "silkRibbonDance",
+        "ankletStep",
+        "waistSway",
+        "charmWink",
+        "lotusTiptoe"
+      ],
+      "allowWander": true,
+      "burstRightAction": "glamourBurstRight",
+      "burstLeftAction": "glamourBurstLeft",
+      "minDurationMs": 45000,
+      "maxDurationMs": 70000
+    }
+  },
+  "formTransitionEffect": {
+    "action": "formShiftOverlay",
+    "swapFrame": 6
+  },
+  "formRotation": {
+    "mode": "peerUniform"
+  },
+  "burstFootprintWidth": 192,
+  "transformations": {
+    "toWhite": {
+      "label": "幻化白衣",
+      "fromForm": "default",
+      "toForm": "whiteForm",
+      "enterAction": "enterWhite",
+      "residentActions": [
+        {
+          "action": "whiteWatch",
+          "weight": 45
+        },
+        {
+          "action": "pendantGlow",
+          "weight": 55
+        }
+      ],
+      "exitAction": "exitWhite",
+      "minDurationMs": 20000,
+      "maxDurationMs": 42000,
+      "avoidResidentRepeat": true,
+      "showInMenu": true,
+      "autoplay": {
+        "bucket": "form",
+        "weight": 10,
+        "minDelayMs": 45000,
+        "maxDelayMs": 120000,
+        "cooldownGroups": [
+          "formSwitch"
+        ]
+      }
+    },
+    "toFarewell": {
+      "label": "卸纱露容",
+      "fromForm": "default",
+      "toForm": "lanternFarewell",
+      "enterAction": "revealVeil",
+      "residentActions": [
+        {
+          "action": "zhengPhrase",
+          "weight": 45
+        },
+        {
+          "action": "passVial",
+          "weight": 30
+        },
+        {
+          "action": "farewellLook",
+          "weight": 25
+        }
+      ],
+      "exitAction": "exitFarewell",
+      "minDurationMs": 24000,
+      "maxDurationMs": 48000,
+      "avoidResidentRepeat": true,
+      "showInMenu": true,
+      "autoplay": {
+        "bucket": "form",
+        "weight": 12,
+        "minDelayMs": 45000,
+        "maxDelayMs": 120000,
+        "cooldownGroups": [
+          "formSwitch"
+        ]
+      }
+    },
+    "toTiannan": {
+      "label": "天南重逢",
+      "fromForm": "default",
+      "toForm": "tiannan",
+      "enterAction": "enterTiannan",
+      "residentActions": [
+        {
+          "action": "serveTea",
+          "weight": 55
+        },
+        {
+          "action": "tiannanSmile",
+          "weight": 45
+        }
+      ],
+      "exitAction": "exitTiannan",
+      "minDurationMs": 20000,
+      "maxDurationMs": 42000,
+      "avoidResidentRepeat": true,
+      "showInMenu": true,
+      "autoplay": {
+        "bucket": "form",
+        "weight": 10,
+        "minDelayMs": 45000,
+        "maxDelayMs": 120000,
+        "cooldownGroups": [
+          "formSwitch"
+        ]
+      }
+    },
+    "toGlamour": {
+      "label": "霓裳紫魅",
+      "fromForm": "default",
+      "toForm": "amethystDance",
+      "enterAction": "enterGlamour",
+      "residentActions": [
+        {
+          "action": "silkRibbonDance",
+          "weight": 25
+        },
+        {
+          "action": "ankletStep",
+          "weight": 22
+        },
+        {
+          "action": "waistSway",
+          "weight": 18
+        },
+        {
+          "action": "charmWink",
+          "weight": 18
+        },
+        {
+          "action": "lotusTiptoe",
+          "weight": 17
+        }
+      ],
+      "exitAction": "exitGlamour",
+      "minDurationMs": 26000,
+      "maxDurationMs": 52000,
+      "avoidResidentRepeat": true,
+      "showInMenu": true,
+      "autoplay": {
+        "bucket": "form",
+        "weight": 15,
+        "minDelayMs": 45000,
+        "maxDelayMs": 120000,
+        "cooldownGroups": [
+          "formSwitch"
+        ]
+      }
+    }
+  },
+  "sequences": {
+    "flightSortie": {
+      "label": "御风起落巡游",
+      "showInMenu": true,
+      "currentFormAction": "moveRight",
+      "repeatCount": 2
+    },
+    "dunguangDash": {
+      "label": "化虹遁光",
+      "showInMenu": true,
+      "currentFormAction": "burstRight"
+    },
+    "lanternReveal": {
+      "label": "灯影抚筝辞别",
+      "showInMenu": true,
+      "steps": [
+        {
+          "action": "revealVeil",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "zhengPhrase",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "passVial",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "exitFarewell",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": true
+        }
+      ]
+    },
+    "pavilionTea": {
+      "label": "天南重逢奉茶",
+      "showInMenu": true,
+      "steps": [
+        {
+          "action": "enterTiannan",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "serveTea",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "tiannanSmile",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "exitTiannan",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": true
+        }
+      ]
+    },
+    "amethystDanceShow": {
+      "label": "霓裳惊鸿独舞",
+      "showInMenu": true,
+      "steps": [
+        {
+          "action": "enterGlamour",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "silkRibbonDance",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "waistSway",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "ankletStep",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "exitGlamour",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": true
+        }
+      ]
+    },
+    "lotusCharmShow": {
+      "label": "步莲魅影",
+      "showInMenu": true,
+      "steps": [
+        {
+          "action": "enterGlamour",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "lotusTiptoe",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "charmWink",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": false
+        },
+        {
+          "action": "exitGlamour",
+          "repeatCount": 1,
+          "holdMs": 0,
+          "safeStopAfter": true
+        }
+      ]
+    }
+  },
+  "cooldownGroups": {
+    "formSwitch": {
+      "cooldownMs": 30000
+    }
   }
 }

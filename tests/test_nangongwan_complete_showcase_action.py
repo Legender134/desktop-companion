@@ -6,8 +6,13 @@ import shutil
 from PIL import Image
 import pytest
 
-from tools import build_nangongwan_complete_showcase_action as builder
-from tools.render_nangongwan_action_showcase_v2 import build_showcase_plan
+from nangongwan_test_assets import (
+    ARCHIVED_PET_MANIFEST,
+    historical_showcase_background_and_sources,
+)
+
+from tools.archives.nangongwan import build_nangongwan_complete_showcase_action as builder
+from tools.archives.nangongwan.render_nangongwan_action_showcase_v2 import build_showcase_plan
 
 
 def test_collapse_indices_preserves_order_and_exact_global_30fps_boundaries():
@@ -67,14 +72,11 @@ def test_manifest_action_is_manual_only_and_uses_compiled_durations():
     }
 
 
-def test_real_showcase_plan_compiles_to_448_frames_and_82433_ms(repo_root: Path):
-    background = (
-        repo_root
-        / "work"
-        / "nangongwan-action-showcase-450px"
-        / "background.png"
-    )
-    plan = build_showcase_plan(repo_root, background)
+@pytest.mark.historical_assets
+def test_real_showcase_plan_compiles_to_448_frames_and_82433_ms(
+    historical_showcase_background_and_sources: tuple[Path, Path],
+):
+    plan = build_showcase_plan(*historical_showcase_background_and_sources)
 
     compiled = builder.compile_showcase_action(plan)
 
@@ -165,7 +167,7 @@ def test_build_rejects_unapproved_active_atlas_before_writing(
     pet_directory.mkdir()
     (pet_directory / "spritesheet.webp").write_bytes(b"not-the-approved-atlas")
     shutil.copy2(
-        repo_root / "src/shiyi_desktop_pet/resources/pets/nangongwan/pet.json",
+        ARCHIVED_PET_MANIFEST,
         pet_directory / "pet.json",
     )
 
@@ -213,28 +215,19 @@ def test_archive_write_failure_leaves_no_partial_directory(
 
 
 @pytest.fixture(scope="module")
-def built_complete_showcase_pack(tmp_path_factory):
-    repo_root = Path(__file__).resolve().parents[1]
+def built_complete_showcase_pack(tmp_path_factory, historical_showcase_background_and_sources):
     output_root = tmp_path_factory.mktemp("complete-showcase-pack")
     pet_directory = output_root / "nangongwan"
     pet_directory.mkdir()
-    source_pet = (
-        repo_root
-        / "tools"
-        / "archives"
-        / "nangongwan-complete-showcase-v2.4.6"
-    )
-    if not source_pet.is_dir():
-        source_pet = repo_root / "src/shiyi_desktop_pet/resources/pets/nangongwan"
-    shutil.copy2(source_pet / "spritesheet.webp", pet_directory / "spritesheet.webp")
-    shutil.copy2(source_pet / "pet.json", pet_directory / "pet.json")
+    shutil.copy2(ARCHIVED_PET_MANIFEST.with_name("spritesheet.webp"), pet_directory / "spritesheet.webp")
+    shutil.copy2(ARCHIVED_PET_MANIFEST, pet_directory / "pet.json")
     archive_directory = output_root / "archive"
     review_directory = output_root / "review"
+    history_root, background = historical_showcase_background_and_sources
 
     result = builder.build_complete_showcase(
-        root=repo_root,
-        background=repo_root
-        / "work/nangongwan-action-showcase-450px/background.png",
+        root=history_root,
+        background=background,
         pet_directory=pet_directory,
         archive_directory=archive_directory,
         review_directory=review_directory,
@@ -242,6 +235,7 @@ def built_complete_showcase_pack(tmp_path_factory):
     return result, pet_directory, archive_directory, review_directory
 
 
+@pytest.mark.historical_assets
 def test_build_publishes_expected_atlas_manifest_archive_and_review(
     built_complete_showcase_pack,
 ):
@@ -281,10 +275,12 @@ def test_build_publishes_expected_atlas_manifest_archive_and_review(
     assert len(tuple((review_directory / "segment-boundaries").glob("*.png"))) == 30
 
 
+@pytest.mark.historical_assets
 def test_build_is_idempotent_and_validate_only_does_not_rewrite(
     built_complete_showcase_pack,
+    historical_showcase_background_and_sources,
 ):
-    repo_root = Path(__file__).resolve().parents[1]
+    history_root, background = historical_showcase_background_and_sources
     _, pet_directory, archive_directory, review_directory = built_complete_showcase_pack
     atlas = pet_directory / "spritesheet.webp"
     manifest = pet_directory / "pet.json"
@@ -296,9 +292,8 @@ def test_build_is_idempotent_and_validate_only_does_not_rewrite(
     )
 
     result = builder.build_complete_showcase(
-        root=repo_root,
-        background=repo_root
-        / "work/nangongwan-action-showcase-450px/background.png",
+        root=history_root,
+        background=background,
         pet_directory=pet_directory,
         archive_directory=archive_directory,
         review_directory=review_directory,
@@ -315,12 +310,14 @@ def test_build_is_idempotent_and_validate_only_does_not_rewrite(
     assert after == before
 
 
+@pytest.mark.historical_assets
 def test_review_failure_cannot_publish_the_active_pair(
     tmp_path: Path,
     monkeypatch,
     built_complete_showcase_pack,
+    historical_showcase_background_and_sources,
 ):
-    repo_root = Path(__file__).resolve().parents[1]
+    history_root, background = historical_showcase_background_and_sources
     _, built_pet, built_archive, _ = built_complete_showcase_pack
     pet_directory = tmp_path / "nangongwan"
     pet_directory.mkdir()
@@ -343,9 +340,8 @@ def test_review_failure_cannot_publish_the_active_pair(
 
     with pytest.raises(OSError, match="injected review failure"):
         builder.build_complete_showcase(
-            root=repo_root,
-            background=repo_root
-            / "work/nangongwan-action-showcase-450px/background.png",
+            root=history_root,
+            background=background,
             pet_directory=pet_directory,
             archive_directory=tmp_path / "archive",
             review_directory=tmp_path / "review",

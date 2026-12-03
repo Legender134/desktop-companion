@@ -21,7 +21,7 @@
 ## 资源与自动验证
 
 - 关键帧源：`tools/assets/nangongwan-moonlit-chestnut-keyframes.png`，4×2 分镜，空白区域已转换为透明通道。
-- 可复现构建：`tools/build_nangongwan_moonlit_chestnut.py`，生成 36 张 192×208 RGBA 帧、6×6 棋盘格审图和扩展后的无损 WebP。
+- 可复现构建：`tools/archives/nangongwan/build_nangongwan_moonlit_chestnut.py`，生成 36 张 192×208 RGBA 帧、6×6 棋盘格审图和扩展后的无损 WebP。
 - 图集尺寸：3072×5408；第 24–26 行（零基行 23–25）依次存放 36 帧，最后 12 个单元格保持全透明。
 - 36 个画面逐像素哈希均不同，相邻画面没有完全重复帧。
 - 精确时长数组共 36 项，总和 9100 毫秒；第 36 帧只到达一次，随后回到待机，不循环、不越界。

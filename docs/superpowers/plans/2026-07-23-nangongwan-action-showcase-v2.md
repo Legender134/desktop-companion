@@ -24,8 +24,8 @@
 
 ## File Structure
 
-- Create: `tools/nangongwan_action_showcase_v2.py` — 数据模型、源动作装配、眨眼、重采样、固定背景合成、片段编码、拼接与验证。
-- Create: `tools/render_nangongwan_action_showcase_v2.py` — 精确素材定位、背景固化、15段构建、CLI与审片工件。
+- Create: `tools/archives/nangongwan/nangongwan_action_showcase_v2.py` — 数据模型、源动作装配、眨眼、重采样、固定背景合成、片段编码、拼接与验证。
+- Create: `tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py` — 精确素材定位、背景固化、15段构建、CLI与审片工件。
 - Create: `tests/test_nangongwan_action_showcase_v2.py` — 顺序、帧数、时序、中心坐标、背景完整性、编码和隐私测试。
 - Create locally: `work/nangongwan-action-showcase-v2/background.png` — 用户截图的SHA-256固定副本。
 - Create locally: `work/nangongwan-action-showcase-v2/clips/*.mp4` — 15段无音频中间片段。
@@ -37,13 +37,13 @@
 ### Task 1: 固定背景、素材与15段顺序契约
 
 **Files:**
-- Create: `tools/nangongwan_action_showcase_v2.py`
-- Create: `tools/render_nangongwan_action_showcase_v2.py`
+- Create: `tools/archives/nangongwan/nangongwan_action_showcase_v2.py`
+- Create: `tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py`
 - Create: `tests/test_nangongwan_action_showcase_v2.py`
 
 **Interfaces:**
 - Produces: `ShowcaseSource`, `ShowcaseSegment`, `ShowcasePlan`, `build_showcase_plan(root: Path, background_source: Path) -> ShowcasePlan`, `copy_verified_background(source: Path, output: Path) -> str`。
-- Consumes: `ActionSource` from `tools.nangongwan_rooftop_making_of` and `work/nangongwan-moonlit-rooftop-history/`。
+- Consumes: `ActionSource` from `tools.archives.nangongwan.nangongwan_rooftop_making_of` and `work/nangongwan-moonlit-rooftop-history/`。
 
 - [ ] **Step 1: 写入背景与顺序失败测试**
 
@@ -53,8 +53,8 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from tools.render_nangongwan_action_showcase_v2 import build_showcase_plan
-from tools.nangongwan_action_showcase_v2 import copy_verified_background
+from tools.archives.nangongwan.render_nangongwan_action_showcase_v2 import build_showcase_plan
+from tools.archives.nangongwan.nangongwan_action_showcase_v2 import copy_verified_background
 
 ROOT = Path(__file__).resolve().parents[1]
 BACKGROUND = Path(r"C:\Users\23644\AppData\Local\Temp\codex-clipboard-fa2f4101-2de0-4c4a-a1c9-01fc1c2a4412.png")
@@ -89,14 +89,14 @@ Expected: collection fails because the two new modules do not exist.
 
 - [ ] **Step 3: 建立数据模型和精确素材映射**
 
-In `tools/nangongwan_action_showcase_v2.py`:
+In `tools/archives/nangongwan/nangongwan_action_showcase_v2.py`:
 
 ```python
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from tools.nangongwan_rooftop_making_of import ActionSource
+from tools.archives.nangongwan.nangongwan_rooftop_making_of import ActionSource
 
 FPS = 30
 FRAME_SIZE = (1600, 900)
@@ -154,26 +154,26 @@ Expected: 2 passed.
 - [ ] **Step 5: 提交契约**
 
 ```powershell
-git add tools/nangongwan_action_showcase_v2.py tools/render_nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
+git add tools/archives/nangongwan/nangongwan_action_showcase_v2.py tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
 git commit -m "test: define simple action showcase contract"
 ```
 
 ### Task 2: 实现眨眼、动作重采样和固定中心合成
 
 **Files:**
-- Modify: `tools/nangongwan_action_showcase_v2.py`
+- Modify: `tools/archives/nangongwan/nangongwan_action_showcase_v2.py`
 - Modify: `tests/test_nangongwan_action_showcase_v2.py`
 
 **Interfaces:**
 - Produces: `SegmentFrames`, `make_blink(idle: TimedFrames) -> SegmentFrames`, `resample_action(timed: TimedFrames, output_frames: int) -> SegmentFrames`, `compose_frame(background: Image.Image, sprite: Image.Image) -> Image.Image`, `build_segment_frames(segment: ShowcaseSegment, background: Image.Image) -> SegmentFrames`。
-- Consumes: `TimedFrames`, `read_action()` from `tools.nangongwan_rooftop_making_of`。
+- Consumes: `TimedFrames`, `read_action()` from `tools.archives.nangongwan.nangongwan_rooftop_making_of`。
 
 - [ ] **Step 1: 写入眨眼与中心像素失败测试**
 
 ```python
 from PIL import Image, ImageChops
 
-from tools.nangongwan_action_showcase_v2 import compose_frame, make_blink
+from tools.archives.nangongwan.nangongwan_action_showcase_v2 import compose_frame, make_blink
 
 
 def test_blink_is_exactly_fifteen_frames_and_returns_to_open_pose(idle_frames):
@@ -243,15 +243,15 @@ Expected: all Task1-2 tests pass.
 - [ ] **Step 5: 提交帧合成器**
 
 ```powershell
-git add tools/nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
+git add tools/archives/nangongwan/nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
 git commit -m "feat: compose centered showcase frames"
 ```
 
 ### Task 3: 编码15段并生成无文字完整视频
 
 **Files:**
-- Modify: `tools/nangongwan_action_showcase_v2.py`
-- Modify: `tools/render_nangongwan_action_showcase_v2.py`
+- Modify: `tools/archives/nangongwan/nangongwan_action_showcase_v2.py`
+- Modify: `tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py`
 - Modify: `tests/test_nangongwan_action_showcase_v2.py`
 
 **Interfaces:**
@@ -305,7 +305,7 @@ CLI arguments:
 Run:
 
 ```powershell
-& .\.venv\Scripts\python.exe tools\render_nangongwan_action_showcase_v2.py --build-all
+& .\.venv\Scripts\python.exe tools\archives\nangongwan\render_nangongwan_action_showcase_v2.py --build-all
 ```
 
 Expected: final MP4 plus15 clips and timeline under `work/nangongwan-action-showcase-v2/`; no `.ass`, subtitle stream or old blue-background file.
@@ -313,15 +313,15 @@ Expected: final MP4 plus15 clips and timeline under `work/nangongwan-action-show
 - [ ] **Step 5: 提交编码器**
 
 ```powershell
-git add tools/nangongwan_action_showcase_v2.py tools/render_nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
+git add tools/archives/nangongwan/nangongwan_action_showcase_v2.py tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
 git commit -m "feat: render simple Nangong Wan showcase"
 ```
 
 ### Task 4: 验证背景、中心、顺序和最终媒体
 
 **Files:**
-- Modify: `tools/nangongwan_action_showcase_v2.py`
-- Modify: `tools/render_nangongwan_action_showcase_v2.py`
+- Modify: `tools/archives/nangongwan/nangongwan_action_showcase_v2.py`
+- Modify: `tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py`
 - Modify: `tests/test_nangongwan_action_showcase_v2.py`
 - Create locally: `work/nangongwan-action-showcase-v2/review/contact-sheet.jpg`
 - Create locally: `work/nangongwan-action-showcase-v2/validation-report.json`
@@ -378,7 +378,7 @@ For encoded background fidelity, decode one blink frame and each main segment mi
 ```powershell
 & .\.venv\Scripts\python.exe -m pytest tests\test_nangongwan_action_showcase_v2.py -q
 & .\.venv\Scripts\python.exe -m pytest -q --ignore=tests/integration/test_frozen_smoke.py
-& .\.venv\Scripts\python.exe tools\render_nangongwan_action_showcase_v2.py --validate-only
+& .\.venv\Scripts\python.exe tools\archives\nangongwan\render_nangongwan_action_showcase_v2.py --validate-only
 ```
 
 Expected: focused and full tests pass; validator exit0 and `allPassed=true`. Inspect the original-size first/middle/last frame set and contact sheet for exact background, strict center, 100% scale, visible blink, no text/black/checkerboard, complete V9 and three distinct moon backgrounds.
@@ -386,7 +386,7 @@ Expected: focused and full tests pass; validator exit0 and `allPassed=true`. Ins
 - [ ] **Step 5: 提交验证逻辑并停止在用户审片门**
 
 ```powershell
-git add tools/nangongwan_action_showcase_v2.py tools/render_nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
+git add tools/archives/nangongwan/nangongwan_action_showcase_v2.py tools/archives/nangongwan/render_nangongwan_action_showcase_v2.py tests/test_nangongwan_action_showcase_v2.py
 git commit -m "test: validate simple action showcase"
 ```
 

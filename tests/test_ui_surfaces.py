@@ -1,0 +1,463 @@
+from dataclasses import replace
+import gc
+from pathlib import Path
+import weakref
+
+import pytest
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QSize, Qt, QTimer
+from PySide6.QtGui import QImageReader, QMouseEvent
+from PySide6.QtWidgets import QAbstractButton, QLabel, QWidget
+
+from app_support import _controller
+from shiyi_desktop_pet import _animation_atlas
+from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.menu_controller import MenuCommand
+from shiyi_desktop_pet.pet_registry import PetLoadIssue, PetRegistry
+from shiyi_desktop_pet.resource_locator import resource_root
+from shiyi_desktop_pet.settings import AppSettings
+from shiyi_desktop_pet.ui.gaze_compass import GazeCompassWidget
+from shiyi_desktop_pet.ui.slim_tray_menu import SlimTrayMenu
+from shiyi_desktop_pet.ui.theme import platform_hints
+from shiyi_desktop_pet.ui.widgets import SpiritPillButton
+
+
+class PublishedRegistry:
+    """Tests share immutable pack metadata, but each controller has its own live catalog."""
+    user_root = None
+
+    def __init__(self, snapshot):
+        self.snapshot = snapshot
+
+    def refresh(self):
+        return self.snapshot
+
+
+@pytest.fixture(scope="module")
+def library(qapp):
+    return PetRegistry(resource_root() / "pets", None, validator=AnimationCatalog.load_definition).refresh()
+
+
+@pytest.fixture
+def make_app(qapp, qtbot, library):
+    controllers = []
+
+    def build(pet="shiyi", *, snapshot=library, **preferences):
+        controller, *_ = _controller(qapp, settings=AppSettings(pet_id=pet, **preferences),
+                                      pet_registry=PublishedRegistry(snapshot))
+        controllers.append(controller)
+        return controller
+
+    yield build
+    for controller in controllers:
+        controller.shutdown()
+        controller.window.close()
+    collect_qt(qapp)
+
+
+def collect_qt(qapp):
+    qapp.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    gc.collect()
+
+
+def quick(c):
+    c.window.menu_requested.emit(c.window.body_global_rect().center().toPoint())
+    assert c.ui.popover.isVisible()
+    return c.ui.popover
+
+
+def button(root, name):
+    item = root.findChild(QAbstractButton, name)
+    assert item is not None, name
+    return item
+
+
+def click(root, name, qtbot):
+    qtbot.mouseClick(button(root, name), Qt.MouseButton.LeftButton)
+
+
+def test_registry_stages_all_previews_without_a_second_atlas_decode(qapp, monkeypatch):
+    calls = []
+    original = _animation_atlas._decode_atlas_image
+
+    def record(atlas, dimensions):
+        calls.append((atlas.path.parent.name, atlas.path.name))
+        return original(atlas, dimensions)
+
+    monkeypatch.setattr(_animation_atlas, "_decode_atlas_image", record)
+    registry = PetRegistry(resource_root() / "pets", None, validator=AnimationCatalog.load_definition)
+    staged, selected = registry.refresh_with_selected(("songyu",), publish=False)
+    assert selected.pet_id == "songyu"
+    assert sorted(calls) == [
+        ("nangongwan", "spritesheet.webp"),
+        ("shiyi", "spritesheet.webp"),
+        ("songyu", "spritesheet.webp"),
+        ("ziling", "spritesheet.webp"),
+    ]
+    assert registry.snapshot.previews.byte_count == 0
+    registry.publish_snapshot(staged)
+    store = registry.snapshot.previews
+    assert 0 < store.byte_count < 500_000
+    for pet in staged.pets:
+        preview = store.get(pet.pet_id)
+        assert not preview.figure.isNull() and not preview.avatar.isNull()
+        assert preview.avatar.width() <= 72 and preview.avatar.height() <= 72
+        assert preview.figure.width() * preview.figure.height() <= 26_000
+
+
+def test_open_browse_reopen_reads_only_thumbnails_and_destroys_windows(make_app, qapp, qtbot, monkeypatch):
+    c = make_app()
+    ui = c.ui
+    assert ui.hub is ui.popover is c._body_menu is None
+    assert not ui.findChildren(QTimer)
+    def forbidden(*args):
+        pytest.fail("a UI preview tried to decode an atlas")
+    monkeypatch.setattr(AnimationCatalog, "__init__", forbidden)
+    monkeypatch.setattr(AnimationCatalog, "icon_image", forbidden)
+    monkeypatch.setattr(QImageReader, "read", forbidden)
+    monkeypatch.setattr(_animation_atlas, "_decode_atlas_image", forbidden)
+    pop = quick(c)
+    hub = ui.open_hub()
+    assert not pop.isVisible()
+    assert hub is ui.open_hub()
+    assert hub.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    assert hub.minimumSize() == QSize(700, 480) and hub.size() == QSize(860, 580)
+    for pet in c._pet_snapshot.pets:
+        click(hub.page, "pet_"+pet.pet_id, qtbot)
+        assert hub.page.findChild(QLabel, "biography").text() == pet.description
+        assert c.catalog.pet_id == "shiyi"
+    for page in ("actions", "behavior", "display", "gallery"):
+        click(hub, "nav_"+page, qtbot)
+        assert hub.page_key == page
+    hub_ref = weakref.ref(hub)
+    hub.close()
+    collect_qt(qapp)
+    assert ui.hub is ui.popover is None
+    assert not shiboken6.isValid(hub) and not shiboken6.isValid(pop)
+    del hub
+    gc.collect()
+    assert hub_ref() is None
+    assert not ui.findChildren(QTimer)
+    assert ui.open_hub().isVisible()
+
+
+@pytest.mark.parametrize("pet,forms,sequences,sound,gaze", [
+    ("songyu", 2, 3, True, False), ("shiyi", 0, 0, False, True),
+    ("nangongwan", 1, 0, False, True), ("ziling", 4, 6, True, False),
+])
+def test_quick_controls_are_scoped_to_each_pack(make_app, qtbot, pet, forms, sequences, sound, gaze):
+    c = make_app(pet)
+    p = quick(c)
+    def names():
+        return [b.objectName() for b in p.scroll.widget().findChildren(QAbstractButton)]
+    assert sum(k.startswith("transformation_") for k in names()) == forms
+    assert sum(k.startswith("sequence_") for k in names()) == sequences
+    assert ("sound" in names(), "gaze" in names()) == (sound, gaze)
+    assert "quit" not in names()
+    assert len([n for n in names() if n.startswith("act_")]) <= 6
+    if pet == "nangongwan":
+        click(p, "more_actions", qtbot)
+        assert len([n for n in names() if n.startswith("act_")]) > 6
+        click(p, "more_actions", qtbot)
+    assert sum(n.startswith("move_") for n in names()) == (3 if pet == "shiyi" else 5)
+    if forms:
+        click(p, "form_lock", qtbot)
+        assert not c.settings.auto_form_switch_enabled and p.isVisible()
+
+
+def test_opening_release_is_consumed_before_target_even_if_delivered_to_pet(make_app, qtbot, qapp):
+    c = make_app()
+    p = quick(c)
+    release = QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(3, 3), QPointF(200, 120),
+                          Qt.MouseButton.RightButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+    release.ignore()
+    qapp.sendEvent(c.window, release)
+    assert release.isAccepted() and not p._first_release and p.isVisible()
+    original = c.settings.scale_percent
+    click(p, "scale_125", qtbot)
+    click(p, "act_waving", qtbot)
+    click(p, "wander", qtbot)
+    assert original == 100 and c.settings.scale_percent == 125 and c.settings.wander_enabled
+    assert p is c.ui.popover and p.isVisible()
+    assert button(p.scroll.widget(), "scale_125").isChecked()
+    assert c.current_action == "waving"
+    qtbot.keyClick(p, Qt.Key.Key_Escape)
+    assert c.ui.popover is None
+
+
+def test_hint_changes_without_delay_and_details_persist(make_app, qtbot, qapp):
+    c = make_app("songyu")
+    p = quick(c)
+    act = button(p, "act_blowTea")
+    qapp.processEvents()
+    qtbot.mouseMove(act, act.rect().center())
+    assert "端盏吹茶" in p.whisper.summary.text()
+    # Focus-in is also immediate, including for a keyboard-only user.
+    act.setFocus(Qt.FocusReason.TabFocusReason)
+    assert "端盏吹茶" in p.whisper.summary.text()
+    click(p, "details", qtbot)
+    assert c.settings_store.saved[-1].menu_details_enabled
+    assert p.whisper.details_area.isVisible()
+    act = button(p.scroll.widget(), "act_blowTea")
+    qapp.sendEvent(act, QEvent(QEvent.Type.FocusIn))
+    assert all(word in p.whisper.technical.text() for word in ("帧", "秒", "音量"))
+    p.close()
+    assert quick(c).whisper.expanded
+
+
+@pytest.mark.parametrize("dismiss", ["outside", "drag", "deactivate"])
+def test_popover_dismissal(make_app, qtbot, qapp, dismiss):
+    c = make_app()
+    p = quick(c)
+    if dismiss == "outside":
+        other = QWidget()
+        qtbot.addWidget(other)
+        qtbot.mousePress(other, Qt.MouseButton.LeftButton)
+    elif dismiss == "drag":
+        c.window.drag_started.emit()
+    else:
+        qapp.sendEvent(p, QEvent(QEvent.Type.WindowDeactivate))
+    assert c.ui.popover is None
+
+
+def test_pet_switch_keeps_old_selection_on_failure_and_blocks_reentry(make_app, qtbot, monkeypatch):
+    c = make_app()
+    p = quick(c)
+    attempts = []
+    def failing(definition):
+        attempts.append(definition.pet_id)
+        c.ui.run(MenuCommand("pet", definition.pet_id))
+        raise OSError("预览测试：文件占用")
+    monkeypatch.setattr(c, "_catalog_loader", failing)
+    click(p, "pet_songyu", qtbot)
+    assert attempts == ["songyu"]
+    assert c.catalog.pet_id == "shiyi"
+    assert button(p.scroll.widget(), "pet_shiyi").isChecked()
+    assert not button(p.scroll.widget(), "pet_songyu").isChecked()
+    assert "文件占用" in p.whisper.summary.text()
+
+
+def test_gallery_use_button_commits_then_marks_active_and_diagnostics_expand(make_app, library, qtbot):
+    issue = PetLoadIssue(Path("broken"), "invalid manifest")
+    c = make_app(snapshot=replace(library, issues=(issue,)))
+    hub = c.ui.open_hub()
+    click(hub.page, "pet_ziling", qtbot)
+    assert c.catalog.pet_id == "shiyi" and hub.browsing == "ziling"
+    click(hub.page, "usePet", qtbot)
+    assert c.catalog.pet_id == "ziling" and not button(hub.page, "usePet").isEnabled()
+    click(hub.page, "issues", qtbot)
+    assert any("broken" in line.text() and "invalid manifest" in line.text()
+               for line in hub.page.findChildren(QLabel))
+
+
+@pytest.mark.parametrize("pet,count", [("shiyi", 16), ("nangongwan", 64), ("ziling", 0), ("songyu", 0)])
+def test_compass_dispatches_real_atlas_steps_and_releases_gaze(make_app, qtbot, qapp, pet, count):
+    c = make_app(pet)
+    hub = c.ui.open_hub("actions")
+    dial = hub.page.findChild(GazeCompassWidget)
+    if not count:
+        assert dial is None
+        return
+    assert len(dial.angles) == count
+    center = dial.rect().center()
+    qtbot.mousePress(dial, Qt.MouseButton.LeftButton, pos=QPoint(dial.width()-8, center.y()))
+    assert c._fixed_look_degrees == 90
+    end = QPointF(center.x(), dial.height()-5)
+    drag = QMouseEvent(QEvent.Type.MouseMove, end, dial.mapToGlobal(end), Qt.MouseButton.NoButton,
+                       Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    qapp.sendEvent(dial, drag)
+    qtbot.mouseRelease(dial, Qt.MouseButton.LeftButton, pos=end.toPoint())
+    assert c._fixed_look_degrees == 180
+    qtbot.keyClick(dial, Qt.Key.Key_Right)
+    assert c._fixed_look_degrees == 180 + 360/count
+    click(hub.page, "freeLook", qtbot)
+    assert c._fixed_look_degrees is None
+
+
+def test_form_completion_changes_controls_without_a_ui_timer(make_app, qtbot, qapp):
+    c = make_app("songyu", auto_form_switch_enabled=False)
+    p = quick(c)
+    click(p, "transformation_enterGuzheng", qtbot)
+    command = c.multiform.action_finished(c._now_ms())
+    c._execute_runtime_command(command)
+    qtbot.waitUntil(lambda: c.ui.state.form == "guzheng" and p.theme.raw_accent == "#DFB072")
+    assert button(p.scroll.widget(), "restore").isEnabled()
+    assert button(p.scroll.widget(), "act_guzhengPlay").isVisible()
+    assert any("此形态暂停" in line.text() for line in p.scroll.widget().findChildren(QLabel))
+    click(p, "restore", qtbot)
+    c._execute_runtime_command(c.multiform.action_finished(c._now_ms()))
+    qtbot.waitUntil(lambda: p.theme.raw_accent == "#4FD1C5")
+
+
+def test_focus_bypasses_hook_on_its_thread_and_restores_session_preferences(make_app, qapp, qtbot, monkeypatch):
+    c = make_app()
+    # Isolate keyboard ownership from the independent pixel/position hit test.
+    monkeypatch.setattr(type(c.hover_snapshot), "hit_test", lambda self: True)
+    assert c._hook_hit_test()
+    p = quick(c)
+    qtbot.waitUntil(lambda: c.ui.focus_blocks_digits)
+    assert not c._hook_hit_test() and c.hook.enabled
+    p.close()
+    qtbot.waitUntil(lambda: not c.ui.focus_blocks_digits)
+    assert c._hook_hit_test()
+    hub = c.ui.open_hub("behavior")
+    qtbot.waitUntil(lambda: c.ui.focus_blocks_digits)
+    click(hub.page, "hover_digits_enabled", qtbot)
+    assert not c.hook.enabled
+    hub.close()
+    qtbot.waitUntil(lambda: not c.ui.focus_blocks_digits)
+    assert not c.hook.enabled and not c.settings.hover_digits_enabled
+
+
+def test_tray_shortcuts_and_live_checked_state(make_app, qtbot):
+    c = make_app()
+    menu = SlimTrayMenu(c.ui, c.window)
+    assert menu.center.text() == "回到屏幕中央"
+    assert not menu.switches["sound_enabled"].isVisible()
+    assert len([a for a in menu.actions() if a.isEnabled() and a.isVisible() and not a.isSeparator()]) == 6
+    assert len(menu.pet_menu.actions()) == 4
+    assert all(not a.icon().isNull() for a in menu.pet_menu.actions())
+    menu.open_hub.trigger()
+    assert c.ui.hub.isVisible()
+    menu.switches["wander_enabled"].trigger()
+    assert c.settings.wander_enabled
+    next(a for a in menu.pet_menu.actions() if a.text() == "宋玉").trigger()
+    menu.aboutToShow.emit()
+    assert menu.switches["sound_enabled"].isVisible() and "宋玉" in menu.header.text()
+    assert len([a for a in menu.actions() if a.isEnabled() and a.isVisible() and not a.isSeparator()]) == 7
+
+
+def test_behavior_preferences_keep_child_values_and_report_failed_hook(make_app, qtbot):
+    c = make_app(wander_enabled=True, wander_intensity="active", gaze_mode="always")
+    hub = c.ui.open_hub("behavior")
+    assert any("始终注视时暂停" in line.text() for line in hub.page.findChildren(QLabel))
+    assert not button(hub.page, "wander_intensity_active").isEnabled()
+    click(hub.page, "gaze_enabled", qtbot)
+    assert not button(hub.page, "gaze_mode_always").isEnabled()
+    assert button(hub.page, "wander_intensity_active").isEnabled()
+    assert c.settings.gaze_mode == "always" and c.settings.wander_intensity == "active"
+    assert all(hub.page.findChild(QWidget, f"keycap{n}") is not None for n in range(10))
+    c._hook_failed("test")
+    assert "不可用" in hub.page.hook_status.text()
+
+
+def test_display_about_system_switch_and_real_pixel_sizes(make_app, qtbot, monkeypatch):
+    c = make_app("songyu")
+    c.dispatch_menu(MenuCommand("about"))
+    h = c.ui.hub
+    assert h.page_key == "display" and h.page.findChild(QWidget, "aboutCard") is not None
+    assert "222×286" in button(h.page, "scale_75").text()
+    assert "444×573" in button(h.page, "scale_150").text()
+    click(h.page, "ui_theme_light", qtbot)
+    assert not h.theme.dark and c.settings_store.saved[-1].ui_theme == "light"
+    click(h.page, "ui_theme_dark", qtbot)
+    assert h.theme.dark and c.settings_store.saved[-1].ui_theme == "dark"
+    monkeypatch.setattr("shiyi_desktop_pet.ui.theme.system_is_dark", lambda: False)
+    click(h.page, "ui_theme_system", qtbot)
+    assert not h.theme.dark
+    monkeypatch.setattr("shiyi_desktop_pet.ui.theme.system_is_dark", lambda: True)
+    platform_hints().colorSchemeChanged.emit(Qt.ColorScheme.Dark)
+    assert h.theme.dark
+    c.dispatch_menu(MenuCommand("pet", "shiyi"))
+    assert "144×156" in button(h.page, "scale_75").text()
+    assert "288×312" in button(h.page, "scale_150").text()
+    assert h.page.findChild(SpiritPillButton, "effects_quality_full") is None
+
+
+def test_controls_fit_minimum_window_without_horizontal_clipping(make_app, qapp):
+    hub = make_app("songyu").ui.open_hub()
+    hub.resize(hub.minimumSize())
+    for page in ("display", "behavior", "actions", "gallery"):
+        hub.show_page(page)
+        qapp.processEvents()
+        assert hub.scroll.horizontalScrollBar().maximum() == 0, page
+        assert hub.page.width() <= hub.scroll.viewport().width()
+
+
+@pytest.mark.parametrize(("command", "field", "original"), [
+    (MenuCommand("ui_theme", "dark"), "ui_theme", "system"),
+    (MenuCommand("toggle", True, "menu_details_enabled"), "menu_details_enabled", False),
+])
+def test_failed_ui_settings_write_keeps_effective_preference(make_app, monkeypatch, command, field, original):
+    c = make_app()
+    hub = c.ui.open_hub("display")
+    def fail(settings):
+        raise OSError("只读设置")
+    monkeypatch.setattr(c.settings_store, "save", fail)
+    c.ui.run(command)
+    assert getattr(c.settings, field) == original
+    assert "只读设置" in hub.status.text()
+
+
+def test_quick_center_and_scale_update_placement_while_actions_keep_it_stable(make_app, qtbot):
+    c = make_app()
+    c.window.move(8, 12)
+    p = quick(c)
+    original = p.geometry()
+    click(p, "act_jumping", qtbot)
+    assert p.geometry() == original
+    click(p.scroll.widget(), "center", qtbot)
+    assert p._body == c.window.body_global_rect().toAlignedRect()
+    click(p.scroll.widget(), "scale_150", qtbot)
+    assert p._body == c.window.body_global_rect().toAlignedRect()
+    assert p.isVisible()
+
+
+def test_resident_drag_cancellation_refreshes_open_hub_and_restores_gaze(make_app, qtbot):
+    c = make_app("nangongwan", gaze_mode="always", form_switch_mode="transition")
+    hub = c.ui.open_hub("actions")
+    assert hub.page.compass is not None
+    click(hub.page, "transformation_moonlitRooftop", qtbot)
+    c._execute_runtime_command(c.multiform.action_finished(c._now_ms(), lambda _: 100))
+    qtbot.waitUntil(lambda: hub.page.compass is None)
+    assert c.ui.state.form == "moonlitRooftop" and c.ui.state.any_gaze
+    c.window.drag_started.emit()
+    qtbot.waitUntil(lambda: hub.page.compass is not None)
+    assert c.ui.state.form == "default"
+
+
+def test_public_action_outside_all_form_pools_can_be_played(make_app, qtbot, monkeypatch):
+    c = make_app()
+    original_forms = c.catalog.forms
+    # Model a valid third-party manifest that exposes a manual-only action.
+    form = replace(original_forms[0], interaction_actions=tuple(a for a in original_forms[0].interaction_actions
+                                                                if a != "waving"))
+    monkeypatch.setattr(c.catalog, "forms", (form,))
+    monkeypatch.setitem(c.catalog._form_map, form.key, form)
+    hub = c.ui.open_hub("actions")
+    click(hub.page, "category_other", qtbot)
+    assert hub.page.action_list.currentItem().text() == "抬爪招呼"
+    click(hub.page, "playAction", qtbot)
+    assert c.current_action == "waving"
+    click(hub.page, "actionDetails", qtbot)
+    assert c.settings.menu_details_enabled and "每帧" in hub.page.detail.text()
+
+
+def test_sequence_and_pin_keep_active_popup_and_keyboard_focus(make_app, qapp, qtbot):
+    c = make_app("songyu")
+    c.start()
+    p = quick(c)
+    click(p.scroll.widget(), "pin", qtbot)
+    qapp.processEvents()
+    assert p.isVisible() and not c.settings.always_on_top
+    qtbot.waitUntil(lambda: c.ui.focus_blocks_digits)
+    click(p.scroll.widget(), "sequence_flightSortie", qtbot)
+    assert c.multiform.engaged and p.isVisible()
+    assert button(p.scroll.widget(), "restore").isVisible()
+
+
+def test_optional_effects_and_packaged_notices_are_reachable(make_app, qtbot, monkeypatch, tmp_path):
+    from shiyi_desktop_pet.ui import coordinator
+    c = make_app()
+    monkeypatch.setattr(AnimationCatalog, "has_optional_effects", property(lambda self: True))
+    hub = c.ui.open_hub("display")
+    click(hub.page, "effects_quality_simplified", qtbot)
+    assert c.settings.effects_quality == "simplified"
+    notice = tmp_path / "THIRD_PARTY_NOTICES.md"
+    notice.write_text("License notices", encoding="utf-8")
+    opened = []
+    monkeypatch.setattr(coordinator.sys, "_MEIPASS", str(tmp_path), raising=False)
+    monkeypatch.setattr(coordinator.QDesktopServices, "openUrl", lambda url: opened.append(url) or True)
+    click(hub.page, "notices", qtbot)
+    assert Path(opened[0].toLocalFile()) == notice

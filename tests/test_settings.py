@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from shiyi_desktop_pet.settings import AppSettings, SettingsStore
+from shiyi_desktop_pet.settings import AppSettings, CURRENT_SCHEMA_VERSION, SettingsStore
 
 
 class FakeLogger:
@@ -17,10 +17,10 @@ class FakeLogger:
 def test_first_launch_defaults_match_approved_design(tmp_path: Path):
     settings = SettingsStore(tmp_path / "settings.ini").load()
     assert settings == AppSettings(
-        schema_version=7, pet_id="shiyi", wander_enabled=False,
+        schema_version=CURRENT_SCHEMA_VERSION, pet_id="shiyi", wander_enabled=False,
         wander_intensity="standard", gaze_enabled=True, gaze_mode="active",
         autonomous_actions_enabled=True,
-        hover_digits_enabled=True, always_on_top=True, menu_details_enabled=False,
+        hover_digits_enabled=True, always_on_top=True, sound_enabled=True, menu_details_enabled=False,
         scale_percent=100, animation_speed="normal", movement_speed="normal",
         effects_quality="full",
         screen_name="", relative_x=0.85, relative_y=0.75,
@@ -49,7 +49,7 @@ def test_older_schema_is_migrated_with_new_defaults(tmp_path: Path):
     path = tmp_path / "settings.ini"
     path.write_text("[settings]\nschema_version=0\nwander_enabled=true\n", encoding="utf-8")
     loaded = SettingsStore(path).load()
-    assert loaded.schema_version == 7
+    assert loaded.schema_version == CURRENT_SCHEMA_VERSION
     assert loaded.autonomous_actions_enabled is True
     assert loaded.pet_id == "shiyi"
     assert loaded.wander_enabled is True
@@ -99,7 +99,7 @@ def test_invalid_values_are_normalized_and_future_schema_falls_back(tmp_path: Pa
     assert settings.wander_intensity == "standard"
     assert (settings.relative_x, settings.relative_y) == (1.0, 0.0)
 
-    path.write_text("[settings]\nschema_version=8\n", encoding="utf-8")
+    path.write_text("[settings]\nschema_version=9\nwander_enabled=true\n", encoding="utf-8")
     assert SettingsStore(path).load() == AppSettings()
 
 

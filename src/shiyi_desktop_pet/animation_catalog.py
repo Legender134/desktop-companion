@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, Qt
+from collections import Counter, OrderedDict
+from types import MappingProxyType
+from typing import ClassVar
+
+from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QImage, QPainter
 
-from .constants import (
-    ACTION_SPECS,
-    CELL_HEIGHT,
-    CELL_WIDTH,
-    DEFAULT_PET_ACTIONS,
-    KEY_TO_ACTION,
-    LOOK_DEGREES,
+from ._animation_atlas import AtlasFrameError, _AtlasCache, _AtlasInspection, _frame_angles
+from ._animation_layers import (
+    _LayeredAnimationFrames, _layer_position, _local_frame_index, _scaled_layer_size,
 )
+from ._pet_pack_files import _MAX_ATLAS_DIMENSION, _MAX_ATLAS_PIXELS
+from .constants import KEY_TO_ACTION
 from .models import (
     ActionId,
     ActionKey,
@@ -18,22 +20,18 @@ from .models import (
     AnimationSpec,
     FrameAsset,
     PetActionDefinition,
-    PetActionLayerDefinition,
-    PetAtlasDefinition,
     PetFormDefinition,
+    PetTransformationDefinition,
     RenderedFrame,
-    PetStateDefinition,
 )
 from .pet_registry import PetDefinition, PetRegistry
 from .resource_locator import resource_root
 
 
-def _has_visible_pixel(image: QImage) -> bool:
-    return any(
-        image.pixelColor(x, y).alpha() > 0
-        for y in range(image.height())
-        for x in range(image.width())
-    )
+_RENDERED_ACTION_CACHE_LIMIT = 4
+_RENDERED_ACTION_CACHE_PIXELS = 32_000_000
+_RENDERED_FRAME_CACHE_LIMIT = 64
+_RENDERED_FRAME_CACHE_PIXELS = 8_000_000
 
 
 def _seconds(milliseconds: int) -> str:
@@ -74,163 +72,89 @@ def _nominal_weight_text(weight: int, total: int, pool_name: str) -> str:
     )
 
 
-class AnimationCatalog:
-    """Validated atlas and semantic action catalog for v2 and dynamic v3 pets."""
+def _frame_pixels(frame: RenderedFrame) -> int:
+    pixels = frame.image.width() * frame.image.height()
+    if frame.body_image is not frame.image:
+        pixels += frame.body_image.width() * frame.body_image.height()
+    return pixels
+
+
+def _rendered_pixels(frames: tuple[RenderedFrame, ...]) -> int:
+    return sum(_frame_pixels(frame) for frame in frames)
+
+
+class AnimationCatalog(_LayeredAnimationFrames):
+    """Validated frames and semantic actions from a desktop-pet pack."""
+
+    sprite_version: ClassVar[int] = PetDefinition.sprite_version
 
     def __init__(
-        self,
-        atlas: QImage,
-        *,
-        pet_id: str = "custom",
-        display_name: str = "",
-        icon_frame: tuple[int, int] = (0, 0),
-        actions: tuple[PetActionDefinition, ...] = DEFAULT_PET_ACTIONS,
-        states: tuple[PetStateDefinition, ...] = (),
-        sprite_version: int = 2,
+        self, definition: PetDefinition, *, inspected_atlases: _AtlasInspection | None = None
     ):
-        if atlas.isNull():
-            raise ValueError("spritesheet could not be decoded")
-        if not atlas.hasAlphaChannel():
-            raise ValueError("spritesheet must have alpha")
-        if sprite_version == 2:
-            if (atlas.width(), atlas.height()) != (1536, 2288):
-                raise ValueError("spritesheet must be 1536x2288")
-        elif sprite_version == 3:
-            if (
-                atlas.width() % CELL_WIDTH
-                or atlas.height() % CELL_HEIGHT
-                or atlas.width() <= 0
-                or atlas.height() <= 0
-            ):
-                raise ValueError("v3 spritesheet dimensions must be cell-size multiples")
-            cell_total = (atlas.width() // CELL_WIDTH) * (
-                atlas.height() // CELL_HEIGHT
-            )
-            if cell_total > 2_048 or atlas.width() * atlas.height() > 50_000_000:
-                raise ValueError("v3 spritesheet grid is too large")
-        else:
-            raise ValueError("unsupported sprite version")
+        if not definition.atlases:
+            raise ValueError("pet pack must define at least one atlas")
+        first_atlas = definition.atlases[0]
+        self.icon_atlas = definition.icon_atlas or first_atlas.key
+        self._atlas_cache = _AtlasCache(
+            definition, self.icon_atlas, inspected_atlases=inspected_atlases
+        )
+        self._atlas_dimensions = self._atlas_cache.dimensions
+        self._atlas_definitions = self._atlas_cache.definitions
+        self._icon_image = self._atlas_cache.icon()
+        self._atlas_size = self._atlas_dimensions[first_atlas.key]
+        self.columns = self._atlas_size[0] // first_atlas.cell_width
+        self.rows = self._atlas_size[1] // first_atlas.cell_height
 
-        self.pet_id = pet_id
-        self.display_name = display_name
-        self.sprite_version = sprite_version
-        self.icon_atlas = None
-        self._atlas = atlas.convertToFormat(QImage.Format.Format_RGBA8888)
-        self.columns = self._atlas.width() // CELL_WIDTH
-        self.rows = self._atlas.height() // CELL_HEIGHT
-        if (
-            not isinstance(icon_frame, tuple)
-            or len(icon_frame) != 2
-            or any(
-                not isinstance(value, int) or isinstance(value, bool)
-                for value in icon_frame
-            )
-            or not 0 <= icon_frame[0] < self.rows
-            or not 0 <= icon_frame[1] < self.columns
-        ):
-            raise ValueError("iconFrame is outside the atlas")
-        self.icon_frame = icon_frame
-
-        action_map = {definition.action_id: definition for definition in actions}
-        if len(action_map) != len(actions):
-            raise ValueError("action ids must be unique")
-        if sprite_version == 2 and set(action_map) != set(ACTION_SPECS):
-            raise ValueError("actions must define every v2 atlas action exactly once")
-        if sprite_version == 3:
-            if not any(item.role is ActionRole.IDLE for item in actions):
-                raise ValueError("v3 actions must define idle")
-            if any(item.spec is None for item in actions):
-                raise ValueError("v3 actions must define animation timing")
-
-        self._action_definitions = tuple(actions)
-        self._action_map = action_map
-        self._state_definitions = tuple(states)
-        self._state_map = {state.key: state for state in states}
-        self._state_by_enter_action = {
-            state.enter_action: state for state in states
+        self.pet_id = definition.pet_id
+        self.display_name = definition.display_name
+        self.icon_frame = definition.icon_frame
+        self.gaze_anchor_ratio = definition.gaze_anchor_ratio
+        self.default_form = definition.default_form
+        self.form_rotation_mode = definition.form_rotation_mode
+        self.burst_footprint_width = definition.burst_footprint_width
+        self.form_transition_effect = definition.form_transition_effect
+        self._overlay_action = self.form_transition_effect.action if self.form_transition_effect else None
+        self._last_transition_frame: RenderedFrame | None = None
+        self.forms = definition.forms
+        self.has_form_bursts = any(form.burst_right_action or form.burst_left_action for form in self.forms)
+        self.transformations = definition.transformations
+        self.sequences = definition.sequences
+        self.cooldown_groups = definition.cooldown_groups
+        self._form_map = {form.key: form for form in self.forms}
+        entrance_counts = Counter(item.enter_action for item in self.transformations)
+        self._transformation_by_enter_action = {
+            item.enter_action: item
+            for item in self.transformations
+            if entrance_counts[item.enter_action] == 1
         }
-        if len(self._state_map) != len(states) or len(
-            self._state_by_enter_action
-        ) != len(states):
-            raise ValueError("state ids and enter actions must be unique")
-        if any(
-            action_id not in action_map
-            for state in states
-            for action_id in (
-                state.enter_action,
-                *(choice.action_id for choice in state.resident_actions),
-                state.exit_action,
-            )
-        ):
-            raise ValueError("state references an unknown action")
-        self._specs: dict[ActionKey, AnimationSpec] = {}
-        self._actions: dict[ActionKey, tuple[FrameAsset, ...]] = {}
-        self._rendered_actions: dict[
+        self._action_map = {action.action_id: action for action in definition.actions}
+        self._action_definitions = definition.actions
+        self._validate_transition_canvases()
+        self._forms_by_action = self._collect_action_forms()
+        self._rendered_actions: OrderedDict[
             tuple[ActionKey, str], tuple[RenderedFrame, ...]
-        ] = {}
-        self.default_form = "default"
-        self._form_map: dict[str, PetFormDefinition] = {}
+        ] = OrderedDict()
+        self._rendered_frame_cache: OrderedDict[
+            tuple[ActionKey, str, int], RenderedFrame
+        ] = OrderedDict()
+        self._rendered_frame_pixels = 0
 
-        if sprite_version == 2:
-            used_counts = (7, 8, 8, 4, 5, 8, 6, 6, 6, 8, 8)
-            for row, used in enumerate(used_counts):
-                for column in range(8):
-                    visible = _has_visible_pixel(self._cell(row, column))
-                    if visible is not (column < used):
-                        raise ValueError(
-                            f"unexpected occupancy at row {row} column {column}"
-                        )
-
-        for definition in actions:
-            spec = definition.spec
-            if spec is None:
-                spec = ACTION_SPECS[definition.action_id]
-            self._specs[definition.action_id] = spec
-            coordinates = self._frame_coordinates(spec)
-            frames: list[FrameAsset] = []
-            for row, column in coordinates:
-                image = self._cell(row, column)
-                variant = ""
-                if definition.mirror_of is not None:
-                    image = image.flipped(Qt.Orientation.Horizontal)
-                    variant = f"mirror:{definition.action_id}"
-                if not _has_visible_pixel(image):
-                    raise ValueError(
-                        f"action {definition.key} uses empty cell at row {row} column {column}"
-                    )
-                frames.append(FrameAsset(image, row, column, variant))
-            self._actions[definition.action_id] = tuple(frames)
-
-        self._idle_action = next(
-            definition.action_id
-            for definition in actions
-            if definition.role is ActionRole.IDLE
-        )
-        gaze = next(
-            (item for item in actions if item.role is ActionRole.GAZE), None
-        )
-        self._gaze_action = gaze.action_id if gaze is not None else None
-        if sprite_version == 2:
-            self.look_degrees = LOOK_DEGREES
-            self._look_frames = tuple(
-                FrameAsset(self._cell(9 + index // 8, index % 8), 9 + index // 8, index % 8)
-                for index in range(16)
-            )
-        elif gaze is not None:
-            self._look_frames = self._actions[gaze.action_id]
-            step = 360.0 / len(self._look_frames)
-            self.look_degrees = tuple(
-                index * step for index in range(len(self._look_frames))
-            )
-        else:
-            self.look_degrees = ()
-            self._look_frames = ()
-        menu_stride = max(1, len(self.look_degrees) // 16)
-        self.manual_look_degrees = self.look_degrees[::menu_stride]
-
-        self._icon_image = self._cell(*self.icon_frame)
-        if not _has_visible_pixel(self._icon_image):
-            raise ValueError("iconFrame must select a visible atlas cell")
+        default_form = self._form_map[self.default_form]
+        first_interaction = next(iter(default_form.interaction_actions), None)
+        shortcuts = dict(definition.digit_shortcuts)
+        fallback = {
+            1: default_form.idle_action,
+            2: default_form.move_right_action,
+            3: default_form.move_left_action,
+            0: ActionId.RANDOM,
+        }
+        for digit, request in KEY_TO_ACTION.items():
+            action = fallback.get(digit, first_interaction)
+            if digit not in fallback and request in self._action_map:
+                action = request
+            if action is not None:
+                shortcuts.setdefault(digit, action)
+        self.digit_shortcuts = MappingProxyType(shortcuts)
 
     @classmethod
     def load_default(cls) -> "AnimationCatalog":
@@ -245,205 +169,194 @@ class AnimationCatalog:
         return cls.load_definition(definition)
 
     @classmethod
-    def load_definition(cls, definition: PetDefinition) -> "AnimationCatalog":
-        if definition.sprite_version == 4:
-            return cls._load_v4_definition(definition)
-        return cls(
-            QImage(str(definition.spritesheet_path)),
-            pet_id=definition.pet_id,
-            display_name=definition.display_name,
-            icon_frame=definition.icon_frame,
-            actions=definition.actions,
-            states=definition.states,
-            sprite_version=definition.sprite_version,
-        )
-
-    @classmethod
-    def _load_v4_definition(cls, definition: PetDefinition) -> "AnimationCatalog":
-        atlases: dict[str, QImage] = {}
-        atlas_definitions = {item.key: item for item in definition.atlases}
-        decoded_pixels = 0
-        for atlas_definition in definition.atlases:
-            image = QImage(str(atlas_definition.path))
-            if image.isNull():
-                raise ValueError(
-                    f"v4 atlas {atlas_definition.key} could not be decoded"
-                )
-            if not image.hasAlphaChannel():
-                raise ValueError(
-                    f"v4 atlas {atlas_definition.key} must have alpha"
-                )
-            if (
-                image.width() <= 0
-                or image.height() <= 0
-                or image.width() % atlas_definition.cell_width
-                or image.height() % atlas_definition.cell_height
-            ):
-                raise ValueError(
-                    f"v4 atlas {atlas_definition.key} dimensions must be cell-size multiples"
-                )
-            decoded_pixels += image.width() * image.height()
-            if decoded_pixels > 50_000_000:
-                raise ValueError(
-                    "v4 atlases may contain at most 50,000,000 decoded pixels"
-                )
-            atlases[atlas_definition.key] = image.convertToFormat(
-                QImage.Format.Format_RGBA8888
-            )
-
-        catalog = cls.__new__(cls)
-        catalog.pet_id = definition.pet_id
-        catalog.display_name = definition.display_name
-        catalog.sprite_version = 4
-        catalog._atlas_definitions = atlas_definitions
-        catalog._atlases = atlases
-        first_atlas = definition.atlases[0]
-        catalog._atlas = atlases[first_atlas.key]
-        catalog.columns = catalog._atlas.width() // first_atlas.cell_width
-        catalog.rows = catalog._atlas.height() // first_atlas.cell_height
-        catalog.icon_frame = definition.icon_frame
-        catalog.icon_atlas = definition.icon_atlas or first_atlas.key
-        catalog._action_definitions = tuple(definition.actions)
-        catalog._action_map = {
-            action.action_id: action for action in definition.actions
-        }
-        catalog._state_definitions = tuple(definition.states)
-        catalog._state_map = {state.key: state for state in definition.states}
-        catalog._state_by_enter_action = {
-            state.enter_action: state for state in definition.states
-        }
-        catalog._specs = {
-            action.action_id: action.spec
-            for action in definition.actions
-            if action.spec is not None
-        }
-        catalog._actions = {}
-        catalog._rendered_actions = {}
-        catalog.default_form = definition.default_form
-        catalog._form_map = {form.key: form for form in definition.forms}
-        catalog._idle_action = catalog.idle_action_for(catalog.default_form)
-        default_form = catalog._form_map[catalog.default_form]
-        catalog._gaze_action = default_form.gaze_action
-        if catalog._gaze_action is not None:
-            gaze_spec = catalog.spec(catalog._gaze_action)
-            step = 360.0 / gaze_spec.frame_count
-            catalog.look_degrees = tuple(
-                index * step for index in range(gaze_spec.frame_count)
-            )
-        else:
-            catalog.look_degrees = ()
-        catalog._look_frames = ()
-        menu_stride = max(1, len(catalog.look_degrees) // 16)
-        catalog.manual_look_degrees = catalog.look_degrees[::menu_stride]
-
-        for action in definition.actions:
-            spec = action.spec
-            if spec is None:
-                raise ValueError(f"action {action.key} has no animation timing")
-            for layer in action.layers:
-                local_indices = (
-                    tuple(
-                        index for index in layer.frame_map if index is not None
-                    )
-                    if layer.frame_map is not None
-                    else tuple(range(spec.frame_count))
-                )
-                for local_index in local_indices:
-                    catalog._v4_cell_coordinates(layer, local_index)
-
-        icon_atlas_definition = atlas_definitions[catalog.icon_atlas]
-        icon_atlas = atlases[catalog.icon_atlas]
-        icon_row, icon_column = definition.icon_frame
-        if (
-            not 0 <= icon_row
-            < icon_atlas.height() // icon_atlas_definition.cell_height
-            or not 0 <= icon_column
-            < icon_atlas.width() // icon_atlas_definition.cell_width
-        ):
-            raise ValueError("iconFrame is outside the atlas")
-        catalog._icon_image = icon_atlas.copy(
-            icon_column * icon_atlas_definition.cell_width,
-            icon_row * icon_atlas_definition.cell_height,
-            icon_atlas_definition.cell_width,
-            icon_atlas_definition.cell_height,
-        )
-        if not _has_visible_pixel(catalog._icon_image):
-            raise ValueError("iconFrame must select a visible atlas cell")
-        return catalog
+    def load_definition(
+        cls, definition: PetDefinition, *, inspected_atlases: _AtlasInspection | None = None
+    ) -> "AnimationCatalog":
+        return cls(definition, inspected_atlases=inspected_atlases)
 
     @property
     def idle_action(self) -> ActionKey:
-        return self._idle_action
+        return self.idle_action_for(self.default_form)
 
     @property
     def supports_gaze(self) -> bool:
-        if self.sprite_version == 4:
-            return self.supports_gaze_for(self.default_form)
-        return bool(self._look_frames)
+        return self.supports_gaze_for(self.default_form)
+
+    @property
+    def has_transformations(self) -> bool:
+        return bool(self.transformations)
+
+    @property
+    def has_sequences(self) -> bool:
+        return bool(self.sequences)
+
+    @property
+    def has_optional_effects(self) -> bool:
+        return any(
+            layer.optional_in_simplified
+            for action in self._action_definitions
+            for layer in action.layers
+        )
+
+    @property
+    def has_audio(self) -> bool:
+        return any(
+            action.audio_path is not None for action in self._action_definitions
+        )
 
     @property
     def form_keys(self) -> tuple[str, ...]:
-        if self.sprite_version == 4:
-            return tuple(self._form_map)
-        return ("default",)
+        return tuple(self._form_map)
 
-    def _form_definition(self, form_key: str) -> PetFormDefinition | None:
-        if self.sprite_version != 4:
-            if form_key != "default":
-                raise ValueError(f"unknown form: {form_key}")
-            return None
+    def _form_definition(self, form_key: str) -> PetFormDefinition:
         try:
             return self._form_map[form_key]
         except KeyError as error:
             raise ValueError(f"unknown form: {form_key}") from error
 
     def idle_action_for(self, form_key: str) -> ActionKey:
-        form = self._form_definition(form_key)
-        return self._idle_action if form is None else form.idle_action
+        return self._form_definition(form_key).idle_action
+
+    def base_body_size(self, form_key: str) -> tuple[int, int]:
+        """Return the idle body cell size in pixels for the given form."""
+        idle = self.idle_action_for(form_key)
+        layer = next(layer for layer in self.definition(idle).layers if layer.hit_test)
+        atlas = self._atlas_definitions[layer.atlas_id]
+        return _scaled_layer_size(atlas.cell_width, atlas.cell_height, layer.scale_percent)
 
     def supports_gaze_for(self, form_key: str) -> bool:
-        form = self._form_definition(form_key)
-        return bool(self._look_frames) if form is None else form.gaze_action is not None
+        return self._form_definition(form_key).gaze_action is not None
 
-    def look_frame_for(self, form_key: str, degrees: float) -> RenderedFrame:
-        form = self._form_definition(form_key)
-        if form is None:
-            if not self.supports_gaze_for(form_key):
-                raise ValueError("direction must be a supported gaze step")
-            frame = self.look_frame(degrees)
-            return self._render_legacy_frame("gaze", frame, "full")
+    @property
+    def look_degrees(self) -> tuple[float, ...]:
+        return self.look_degrees_for(self.default_form)
 
-        gaze_action = form.gaze_action
-        frames = self.rendered_frames(gaze_action, "full") if gaze_action else ()
-        step = 360.0 / len(frames) if frames else 0.0
-        index = round(degrees / step) if step else 0
-        if (
-            not frames
-            or not 0.0 <= degrees < 360.0
-            or abs(degrees - index * step) > 1e-6
-        ):
+    def look_degrees_for(self, form_key: str) -> tuple[float, ...]:
+        action = self._form_definition(form_key).gaze_action
+        return _frame_angles(self.spec(action).frame_count) if action is not None else ()
+
+    @property
+    def manual_look_degrees(self) -> tuple[float, ...]:
+        return self.manual_look_degrees_for(self.default_form)
+
+    def manual_look_degrees_for(self, form_key: str) -> tuple[float, ...]:
+        degrees = self.look_degrees_for(form_key)
+        return degrees[::max(1, len(degrees) // 16)]
+
+    def look_frame_for(
+        self, form_key: str, degrees: float, effects_quality: str = "full"
+    ) -> RenderedFrame:
+        action = self._form_definition(form_key).gaze_action
+        if action is None:
             raise ValueError("direction must be a supported gaze step")
-        return frames[index % len(frames)]
+        angles = self.look_degrees_for(form_key)
+        index = self._look_index(angles, degrees)
+        return self.rendered_frame(action, index, effects_quality)
+
+    @staticmethod
+    def _look_index(angles: tuple[float, ...], degrees: float) -> int:
+        if not angles or not 0.0 <= degrees < 360.0:
+            raise ValueError("direction must be a supported gaze step")
+        step = 360.0 / len(angles)
+        index = round(degrees / step)
+        if abs(degrees - index * step) > 1e-6:
+            raise ValueError("direction must be a supported gaze step")
+        return index % len(angles)
+
+    def bound_burst_for(self, form_key: str, direction: int) -> ActionKey | None:
+        form = self._form_definition(form_key)
+        if direction == 1:
+            return form.burst_right_action
+        if direction == -1:
+            return form.burst_left_action
+        return None
 
     def movement_actions_for(
-        self, form_key: str, direction: int
+        self, form_key: str, direction: int, *, include_burst: bool = True
     ) -> tuple[PetActionDefinition, ...]:
         form = self._form_definition(form_key)
-        if form is None:
-            return self.movement_actions(direction)
         if direction == 1:
-            return (self.definition(form.move_right_action),)
-        if direction == -1:
-            return (self.definition(form.move_left_action),)
-        return ()
+            action = form.move_right_action
+        elif direction == -1:
+            action = form.move_left_action
+        else:
+            return ()
+        primary = (self.definition(action),) if action is not None else ()
+        if not include_burst:
+            return primary
+        if self.has_form_bursts:
+            burst = self.bound_burst_for(form_key, direction)
+            return (*primary, self.definition(burst)) if burst is not None else primary
+        if not primary or primary[0].autoplay_weight <= 0:
+            return primary
+        return (
+            *primary,
+            *(
+                definition
+                for definition in self._action_definitions
+                if definition.role is ActionRole.BURST_MOVE and definition.direction == direction
+            ),
+        )
+
+    def allows_wander_for(self, form_key: str) -> bool:
+        form = self._form_definition(form_key)
+        if form.allow_wander is not None:
+            return form.allow_wander
+        return any(
+            self.definition(action).autoplay_weight > 0
+            for action in (
+                form.move_left_action, form.move_right_action,
+                form.burst_left_action, form.burst_right_action,
+            )
+            if action is not None
+        )
 
     def interaction_actions_for(self, form_key: str) -> tuple[ActionKey, ...]:
-        form = self._form_definition(form_key)
-        return self.interaction_actions() if form is None else form.interaction_actions
+        actions = self._form_definition(form_key).interaction_actions
+        return tuple(action for action in actions if action != self._overlay_action)
 
     def representative_action_for(self, form_key: str) -> ActionKey:
-        form = self._form_definition(form_key)
-        return self.idle_action if form is None else form.representative_action
+        return self._form_definition(form_key).representative_action
+
+    def _collect_action_forms(self) -> dict[ActionKey, tuple[str, ...]]:
+        owners: dict[ActionKey, list[str]] = {}
+        for form in self.forms:
+            actions = {
+                form.idle_action,
+                form.gaze_action,
+                form.representative_action,
+                *form.interaction_actions,
+            }
+            for direction in (-1, 1):
+                for movement in self.movement_actions_for(form.key, direction):
+                    actions.update((movement.action_id, movement.takeoff_action, movement.land_action))
+            for transformation in self.transformations:
+                if transformation.from_form == form.key:
+                    actions.add(transformation.enter_action)
+                if transformation.to_form == form.key:
+                    actions.update(choice.action_id for choice in transformation.resident_actions)
+                    actions.add(transformation.exit_action)
+            for action in actions - {None}:
+                owners.setdefault(action, []).append(form.key)
+
+        for definition in self._action_definitions:
+            if not self.has_form_bursts and definition.role is ActionRole.BURST_MOVE:
+                owners.setdefault(definition.action_id, [self.default_form])
+        return {action: tuple(forms) for action, forms in owners.items()}
+
+    def form_for_action(
+        self, action: ActionKey, current_form: str | None = None
+    ) -> str | None:
+        """Use the active form when the pack shares an action across forms."""
+        owners = self.forms_for_action(action)
+        if current_form in owners:
+            return current_form
+        if self.default_form in owners:
+            return self.default_form
+        return next(iter(owners), None)
+
+    def forms_for_action(self, action: ActionKey) -> tuple[str, ...]:
+        return self._forms_by_action.get(action, ())
 
     @property
     def action_ids(self) -> tuple[ActionKey, ...]:
@@ -451,262 +364,215 @@ class AnimationCatalog:
 
     @property
     def atlas_size(self) -> tuple[int, int]:
-        return self._atlas.width(), self._atlas.height()
-
-    def _cell(self, row: int, column: int) -> QImage:
-        return self._atlas.copy(
-            column * CELL_WIDTH, row * CELL_HEIGHT, CELL_WIDTH, CELL_HEIGHT
-        )
-
-    def _frame_coordinates(self, spec: AnimationSpec) -> tuple[tuple[int, int], ...]:
-        start = spec.row * self.columns + spec.start_column
-        coordinates = tuple(
-            divmod(start + offset, self.columns)
-            for offset in range(spec.frame_count)
-        )
-        if not coordinates or coordinates[-1][0] >= self.rows:
-            raise ValueError("action frames extend outside the spritesheet")
-        return coordinates
+        return self._atlas_size
 
     def frames(self, action: ActionKey) -> tuple[FrameAsset, ...]:
-        return self._actions[action]
+        rendered = self.rendered_frames(action)
+        return tuple(
+            self._frame_asset(action, index, frame)
+            for index, frame in enumerate(rendered)
+        )
+
+    def _frame_asset(self, action: ActionKey, index: int, frame: RenderedFrame) -> FrameAsset:
+        definition = self.definition(action)
+        body = next(layer for layer in definition.layers if layer.hit_test)
+        local_index = body.frame_map[index] if body.frame_map is not None else index
+        row, column = (
+            self._cell_coordinates(body, local_index)
+            if local_index is not None
+            else (body.row, body.start_column)
+        )
+        variant = f"mirror:{action}" if definition.mirror_of is not None else ""
+        return FrameAsset(frame.body_image, row, column, variant)
+
+    @staticmethod
+    def _check_effects_quality(effects_quality: str) -> None:
+        if effects_quality not in {"full", "simplified"}:
+            raise ValueError("effects quality must be full or simplified")
+
+    def rendered_frame(
+        self, action: ActionKey, index: int, effects_quality: str = "full"
+    ) -> RenderedFrame:
+        """Compose a single frame for playback, with a bounded cache of recent frames."""
+        self._check_effects_quality(effects_quality)
+        if type(index) is not int or not 0 <= index < self.spec(action).frame_count:
+            raise IndexError(f"frame {index} is outside action {action}")
+        action_key = (action, effects_quality)
+        cached_action = self._rendered_actions.get(action_key)
+        if cached_action is not None:
+            self._rendered_actions.move_to_end(action_key)
+            return cached_action[index]
+
+        key = (action, effects_quality, index)
+        frame = self._rendered_frame_cache.get(key)
+        if frame is not None:
+            self._rendered_frame_cache.move_to_end(key)
+            return frame
+
+        frame = self._compose_frame(action, index, effects_quality)
+        pixels = _frame_pixels(frame)
+        if pixels <= _RENDERED_FRAME_CACHE_PIXELS:
+            while self._rendered_frame_cache and (
+                len(self._rendered_frame_cache) >= _RENDERED_FRAME_CACHE_LIMIT
+                or self._rendered_frame_pixels + pixels > _RENDERED_FRAME_CACHE_PIXELS
+            ):
+                _, oldest = self._rendered_frame_cache.popitem(last=False)
+                self._rendered_frame_pixels -= _frame_pixels(oldest)
+            self._rendered_frame_cache[key] = frame
+            self._rendered_frame_pixels += pixels
+        return frame
 
     def rendered_frames(
         self, action: ActionKey, effects_quality: str = "full"
     ) -> tuple[RenderedFrame, ...]:
-        """Return cached, anchor-aligned frames for legacy or layered actions."""
-        if effects_quality not in {"full", "simplified"}:
-            raise ValueError("effects quality must be full or simplified")
+        """Materialize an action's complete, anchor-aligned frame tuple."""
+        self._check_effects_quality(effects_quality)
         cache_key = (action, effects_quality)
-        cached = self._rendered_actions.get(cache_key)
-        if cached is not None:
-            return cached
-        if self.sprite_version != 4:
-            rendered = tuple(
-                self._render_legacy_frame(action, frame, effects_quality)
-                for frame in self.frames(action)
+        if cache_key in self._rendered_actions:
+            self._rendered_actions.move_to_end(cache_key)
+            return self._rendered_actions[cache_key]
+        rendered = self._compose_frames(action, effects_quality)
+        pixels = _rendered_pixels(rendered)
+        if pixels <= _RENDERED_ACTION_CACHE_PIXELS:
+            cached_pixels = sum(
+                _rendered_pixels(frames) for frames in self._rendered_actions.values()
             )
-        else:
-            rendered = self._compose_v4_frames(action, effects_quality)
-        self._rendered_actions[cache_key] = rendered
+            while self._rendered_actions and (
+                len(self._rendered_actions) >= _RENDERED_ACTION_CACHE_LIMIT
+                or cached_pixels + pixels > _RENDERED_ACTION_CACHE_PIXELS
+            ):
+                _, oldest = self._rendered_actions.popitem(last=False)
+                cached_pixels -= _rendered_pixels(oldest)
+            self._rendered_actions[cache_key] = rendered
         return rendered
 
-    def _render_legacy_frame(
-        self, action: ActionKey, frame: FrameAsset, effects_quality: str
-    ) -> RenderedFrame:
-        image = frame.image
-        return RenderedFrame(
-            image,
-            image,
-            QRect(0, 0, image.width(), image.height()),
-            QPoint(image.width() // 2, image.height()),
-            (
-                self.pet_id,
-                action,
-                effects_quality,
-                frame.row,
-                frame.column,
-                frame.variant,
-            ),
-        )
-
-    def _compose_v4_frames(
-        self, action: ActionKey, effects_quality: str
-    ) -> tuple[RenderedFrame, ...]:
-        definition = self._action_map[action]
-        spec = definition.spec
-        if spec is None:
-            raise ValueError(f"action {definition.key} has no animation timing")
-        body_layer = next(layer for layer in definition.layers if layer.hit_test)
-        frames: list[RenderedFrame] = []
-        for frame_index in range(spec.frame_count):
-            drawn_layers: list[tuple[PetActionLayerDefinition, int, QRect, QImage]] = []
-            body_rect: QRect | None = None
-            body_image: QImage | None = None
-            for layer in definition.layers:
-                local_index = (
-                    layer.frame_map[frame_index]
-                    if layer.frame_map is not None
-                    else frame_index
-                )
-                if local_index is None:
-                    continue
-                layer_image = self._v4_layer_image(layer, local_index)
-                left = layer.offset_x - round(
-                    layer.anchor_x * layer.scale_percent / 100
-                )
-                top = layer.offset_y - round(
-                    layer.anchor_y * layer.scale_percent / 100
-                )
-                rect = QRect(left, top, layer_image.width(), layer_image.height())
-                if layer is body_layer:
-                    body_rect = rect
-                    body_image = self._image_with_opacity(
-                        layer_image, layer.opacity_percent
-                    )
-                if (
-                    effects_quality == "simplified"
-                    and layer.optional_in_simplified
-                ):
-                    continue
-                drawn_layers.append((layer, local_index, rect, layer_image))
-
-            if not drawn_layers:
-                raise ValueError(f"action {definition.key} frame has no rendered layers")
-            union = QRect(drawn_layers[0][2])
-            for _, _, rect, _ in drawn_layers[1:]:
-                union = union.united(rect)
-            composed = QImage(
-                union.width(), union.height(), QImage.Format.Format_RGBA8888
-            )
-            composed.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(composed)
-            for layer, _, rect, layer_image in drawn_layers:
-                painter.setOpacity(layer.opacity_percent / 100)
-                painter.drawImage(rect.topLeft() - union.topLeft(), layer_image)
-            painter.end()
-
-            if body_rect is None or body_image is None:
-                body_image = self._transparent_body_image(body_layer)
-                body_rect = self._v4_layer_rect(body_layer, body_image)
-            translated_body = body_rect.translated(-union.left(), -union.top())
-            anchor = QPoint(-union.left(), -union.top())
-            if definition.mirror_of is not None:
-                composed = composed.flipped(Qt.Orientation.Horizontal)
-                body_image = body_image.flipped(Qt.Orientation.Horizontal)
-                translated_body = QRect(
-                    composed.width()
-                    - translated_body.x()
-                    - translated_body.width(),
-                    translated_body.y(),
-                    translated_body.width(),
-                    translated_body.height(),
-                )
-                anchor = QPoint(composed.width() - anchor.x(), anchor.y())
-            identity = (
-                self.pet_id,
-                action,
-                effects_quality,
-                frame_index,
-                tuple(
-                    (layer.atlas_id, local_index)
-                    for layer, local_index, _, _ in drawn_layers
-                ),
-            )
-            frames.append(
-                RenderedFrame(
-                    composed,
-                    body_image,
-                    translated_body,
-                    anchor,
-                    identity,
-                )
-            )
-        return tuple(frames)
-
-    def _v4_layer_image(
-        self,
-        layer: PetActionLayerDefinition,
-        local_index: int,
-    ) -> QImage:
-        atlas_definition: PetAtlasDefinition = self._atlas_definitions[
-            layer.atlas_id
-        ]
-        atlas = self._atlases[layer.atlas_id]
-        row, column = self._v4_cell_coordinates(layer, local_index)
-        image = atlas.copy(
-            column * atlas_definition.cell_width,
-            row * atlas_definition.cell_height,
-            atlas_definition.cell_width,
-            atlas_definition.cell_height,
-        )
-        if layer.scale_percent != 100:
-            image = image.scaled(
-                round(image.width() * layer.scale_percent / 100),
-                round(image.height() * layer.scale_percent / 100),
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        return image
-
-    def _v4_cell_coordinates(
-        self, layer: PetActionLayerDefinition, local_index: int
-    ) -> tuple[int, int]:
-        atlas_definition: PetAtlasDefinition = self._atlas_definitions[
-            layer.atlas_id
-        ]
-        atlas = self._atlases[layer.atlas_id]
-        columns = atlas.width() // atlas_definition.cell_width
-        start = layer.row * columns + layer.start_column
-        row, column = divmod(start + local_index, columns)
-        if row >= atlas.height() // atlas_definition.cell_height:
+    @staticmethod
+    def _check_transition_canvas(width: int, height: int) -> None:
+        if not (
+            0 < width <= _MAX_ATLAS_DIMENSION
+            and 0 < height <= _MAX_ATLAS_DIMENSION
+            and width * height <= _MAX_ATLAS_PIXELS
+        ):
             raise ValueError(
-                f"action layer references an unavailable {layer.atlas_id} atlas cell"
+                f"formTransitionEffect canvas {width:,} × {height:,} exceeds supported dimensions"
             )
-        return row, column
 
-    @staticmethod
-    def _image_with_opacity(image: QImage, opacity_percent: int) -> QImage:
-        if opacity_percent == 100:
-            return image
-        result = QImage(image.size(), QImage.Format.Format_RGBA8888)
-        result.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(result)
-        painter.setOpacity(opacity_percent / 100)
-        painter.drawImage(0, 0, image)
-        painter.end()
-        return result
+    def _transition_action_bounds(self, action: ActionKey, index: int) -> tuple[int, int, int, int]:
+        definition = self.definition(action)
+        rects = []
+        for layer in definition.layers:
+            if _local_frame_index(layer, index) is None:
+                continue
+            atlas = self._atlas_definitions[layer.atlas_id]
+            width, height = _scaled_layer_size(atlas.cell_width, atlas.cell_height, layer.scale_percent)
+            self._check_transition_canvas(width, height)
+            x, y = _layer_position(layer)
+            rects.append((x, y, x + width, y + height))
+        if not rects:
+            raise ValueError(f"formTransitionEffect action {action} frame {index} has no rendered layers")
+        left = min(rect[0] for rect in rects)
+        top = min(rect[1] for rect in rects)
+        right = max(rect[2] for rect in rects)
+        bottom = max(rect[3] for rect in rects)
+        if any(abs(bound) > 2**31 - 1 for bound in (left, top, right, bottom)):
+            raise ValueError(f"formTransitionEffect action {action} exceeds Qt's coordinate range")
+        if definition.mirror_of is not None:
+            left, right = -right, -left
+        return left, top, right, bottom
 
-    def _transparent_body_image(self, layer: PetActionLayerDefinition) -> QImage:
-        atlas_definition: PetAtlasDefinition = self._atlas_definitions[
-            layer.atlas_id
-        ]
-        image = QImage(
-            round(atlas_definition.cell_width * layer.scale_percent / 100),
-            round(atlas_definition.cell_height * layer.scale_percent / 100),
-            QImage.Format.Format_RGBA8888,
-        )
+    def _validate_transition_canvases(self) -> None:
+        effect = self.form_transition_effect
+        if effect is None or len(self.forms) < 2:
+            return
+        idle_bounds = {
+            self._transition_action_bounds(form.idle_action, 0) for form in self.forms
+        }
+        # Simplified quality drops layers, so its bounds fit inside full quality.
+        for index in range(self.spec(effect.action).frame_count):
+            left, top, right, bottom = self._transition_action_bounds(effect.action, index)
+            for idle_left, idle_top, idle_right, idle_bottom in idle_bounds:
+                self._check_transition_canvas(
+                    max(right, idle_right) - min(left, idle_left),
+                    max(bottom, idle_bottom) - min(top, idle_top),
+                )
+
+    def transition_frame(
+        self, from_form: str, to_form: str, index: int, effects_quality: str = "full"
+    ) -> RenderedFrame:
+        """Draw the authored effect over idle frame zero, sharing one world anchor."""
+        effect = self.form_transition_effect
+        if effect is None or not 0 <= index < self.spec(effect.action).frame_count:
+            raise ValueError("transition frame is outside the configured formTransitionEffect")
+        identity = (self.pet_id, "formTransitionEffect", from_form, to_form, effect.action, index, effects_quality)
+        if self._last_transition_frame is not None and self._last_transition_frame.identity == identity:
+            return self._last_transition_frame
+        form = from_form if index < effect.swap_frame else to_form
+        idle = self.rendered_frame(self.idle_action_for(form), 0, effects_quality)
+        overlay = self.rendered_frame(effect.action, index, effects_quality)
+        idle_rect = QRect(-idle.anchor, idle.image.size())
+        overlay_rect = QRect(-overlay.anchor, overlay.image.size())
+        bounds = idle_rect.united(overlay_rect)
+        origin = bounds.topLeft()
+        try:
+            self._check_transition_canvas(bounds.width(), bounds.height())
+            image = QImage(bounds.size(), QImage.Format.Format_RGBA8888)
+            if image.isNull():
+                raise ValueError("could not allocate the formTransitionEffect canvas")
+        except ValueError as error:
+            atlas_id = self.definition(effect.action).layers[0].atlas_id
+            raise AtlasFrameError(atlas_id, error) from error
         image.fill(Qt.GlobalColor.transparent)
-        return image
-
-    @staticmethod
-    def _v4_layer_rect(
-        layer: PetActionLayerDefinition, image: QImage
-    ) -> QRect:
-        return QRect(
-            layer.offset_x - round(layer.anchor_x * layer.scale_percent / 100),
-            layer.offset_y - round(layer.anchor_y * layer.scale_percent / 100),
-            image.width(),
-            image.height(),
+        with QPainter(image) as painter:
+            painter.drawImage(idle_rect.topLeft() - origin, idle.image)
+            painter.drawImage(overlay_rect.topLeft() - origin, overlay.image)
+        frame = RenderedFrame(
+            image, idle.body_image, idle.body_rect.translated(idle_rect.topLeft() - origin),
+            -origin, identity,
         )
+        self._last_transition_frame = frame
+        return frame
 
     def spec(self, action: ActionKey) -> AnimationSpec:
-        return self._specs[action]
+        definition = self.definition(action)
+        if definition.spec is None:
+            raise ValueError(f"action {definition.key} has no animation timing")
+        return definition.spec
 
     def definition(self, action: ActionKey) -> PetActionDefinition:
         return self._action_map[action]
 
-    @property
-    def states(self) -> tuple[PetStateDefinition, ...]:
-        return self._state_definitions
-
-    def state_for_enter_action(
+    def transformation_for_enter_action(
         self, action: ActionKey
-    ) -> PetStateDefinition | None:
-        return self._state_by_enter_action.get(action)
+    ) -> PetTransformationDefinition | None:
+        return self._transformation_by_enter_action.get(action)
 
-    def state_definition(self, key: str) -> PetStateDefinition:
-        return self._state_map[key]
+    def clear_frame_cache(self) -> None:
+        """Release animation data while keeping the copied icon available."""
+        self._atlas_cache.clear()
+        self._rendered_actions.clear()
+        self._rendered_frame_cache.clear()
+        self._rendered_frame_pixels = 0
+        self._prefetched_chunk = None
+        self._last_transition_frame = None
+
+    def validate_atlases(self) -> None:
+        """Fully check every atlas, including unused atlases, one image at a time."""
+        self._atlas_cache.validate()
 
     def icon_image(self) -> QImage:
         return self._icon_image.copy()
 
-    def action_menu_items(self) -> tuple[tuple[str, ActionKey], ...]:
-        return tuple(
-            (definition.label, definition.action_id)
-            for definition in self._action_definitions
-            if definition.show_in_menu and definition.role is not ActionRole.GAZE
-        )
+    def action_menu_items(self, form_key: str | None = None) -> tuple[tuple[str, ActionKey], ...]:
+        items = []
+        for action in self._action_definitions:
+            if not action.show_in_menu or action.role is ActionRole.GAZE or action.action_id == self._overlay_action:
+                continue
+            if self.has_form_bursts and action.role is ActionRole.BURST_MOVE:
+                owners = self.forms_for_action(action.action_id)
+                if not owners or (form_key is not None and form_key not in owners):
+                    continue
+            items.append((action.label, action.action_id))
+        return tuple(items)
 
     def action_menu_details(self) -> dict[ActionKey, str]:
         """Build precise, pet-specific help text from validated action metadata."""
@@ -775,33 +641,34 @@ class AnimationCatalog:
                     f" {_seconds(definition.cooldown_ms)} 秒。"
                 )
             else:
-                state = self.state_for_enter_action(definition.action_id)
+                transformation = self.transformation_for_enter_action(definition.action_id)
                 weight = _nominal_weight_text(
                     definition.autoplay_weight,
                     interaction_total,
                     "自主小动作",
                 )
-                if state is None:
-                    behavior = f"{weight}"
+                if transformation is None or transformation.ramp_duration_ms is None:
+                    behavior = weight
                 else:
                     resident_total = sum(
-                        choice.weight for choice in state.resident_actions
+                        choice.weight for choice in transformation.resident_actions
                     )
                     resident_text = "、".join(
                         f"{self.definition(choice.action_id).label}约"
                         f"{choice.weight / resident_total * 100:.0f}%"
-                        for choice in state.resident_actions
+                        for choice in transformation.resident_actions
                     )
-                    ramp_end = state.min_duration_ms + state.ramp_duration_ms
+                    ramp_end = transformation.min_duration_ms + transformation.ramp_duration_ms
                     behavior = (
-                        f"这是“{state.label}”常驻状态的进入动作。坐稳后至少停留"
-                        f" {_seconds(state.min_duration_ms)} 秒；到"
+                        f"这是“{transformation.label}”常驻状态的进入动作。坐稳后至少停留"
+                        f" {_seconds(transformation.min_duration_ms)} 秒；到"
                         f" {_seconds(ramp_end)} 秒后每个坐姿小动作结束时的退出概率提高到"
-                        f" {state.exit_chance_after_ramp}%，最迟"
-                        f" {_seconds(state.max_duration_ms)} 秒强制起身。状态内随机为："
-                        f"{resident_text}；不会连续重复同一小动作。再次选择本项可请求自然结束。"
-                        f"{weight}"
+                        f" {transformation.exit_chance_after_ramp}%，最迟"
+                        f" {_seconds(transformation.max_duration_ms)} 秒强制起身。状态内随机为："
+                        f"{resident_text}。再次选择本项可请求自然结束。{weight}"
                     )
+                    if transformation.avoid_resident_repeat:
+                        behavior += "；不会连续重复同一小动作"
                 if definition.cooldown_ms:
                     behavior += (
                         f"；播放一次后至少冷却 {_seconds(definition.cooldown_ms)} 秒，"
@@ -813,26 +680,24 @@ class AnimationCatalog:
                     )
                 if not definition.include_in_showcase:
                     behavior += (
-                        "；该动作仅供手动播放，不参加通用“动作展示”，"
-                        "也不参加随机动作或自主小动作"
+                        "；该动作不参加通用“动作展示”"
                     )
                 behavior += "。"
             details[definition.action_id] = f"{timing}。{behavior}{speed_note}"
         return details
 
+    def hotkey_action(self, digit: int) -> ActionKey | None:
+        return self.digit_shortcuts.get(digit)
+
     def digit_shortcut_labels(self) -> tuple[tuple[int, str], ...]:
-        """Return the current pet's resolved labels for the fixed 1–9/0 slots."""
+        """Return the current pet's labels for the supported numbered slots."""
         labels: list[tuple[int, str]] = []
         for digit in (*range(1, 10), 0):
-            requested = KEY_TO_ACTION[digit]
-            if requested is ActionId.RANDOM:
+            action = self.hotkey_action(digit)
+            if action is ActionId.RANDOM:
                 labels.append((digit, "按权重随机"))
-                continue
-            try:
-                action = self.resolve_action(requested)
-            except ValueError:
-                continue
-            labels.append((digit, self.definition(action).label))
+            elif action is not None:
+                labels.append((digit, self.definition(action).label))
         return tuple(labels)
 
     def autoplay_actions(self) -> tuple[tuple[ActionKey, int], ...]:
@@ -840,6 +705,7 @@ class AnimationCatalog:
             (definition.action_id, definition.autoplay_weight)
             for definition in self._action_definitions
             if definition.role is ActionRole.INTERACTION
+            and definition.action_id != self._overlay_action
             and definition.autoplay_weight > 0
         )
 
@@ -851,13 +717,18 @@ class AnimationCatalog:
         )
 
     def showcase_actions(self) -> tuple[ActionKey, ...]:
+        resident_entries = {
+            change.enter_action for change in self.transformations
+            if change.ramp_duration_ms is not None
+        }
         return tuple(
             definition.action_id
             for definition in self._action_definitions
             if definition.role is ActionRole.INTERACTION
+            and definition.action_id != self._overlay_action
             and (definition.show_in_menu or definition.autoplay_weight > 0)
             and definition.include_in_showcase
-            and definition.action_id not in self._state_by_enter_action
+            and definition.action_id not in resident_entries
         )
 
     def movement_actions(
@@ -877,59 +748,38 @@ class AnimationCatalog:
     def resolve_action(self, requested: ActionKey) -> ActionKey:
         if requested in self._action_map:
             return self._action_map[requested].action_id
-        if requested is ActionId.IDLE:
-            return self.idle_action
-        if requested in {ActionId.RUN_LEFT, ActionId.RUN_RIGHT}:
-            direction = -1 if requested is ActionId.RUN_LEFT else 1
-            candidates = self.movement_actions(direction, include_burst=False)
-            if candidates:
-                return candidates[0].action_id
-        preferred_keys = {
-            ActionId.WAVE: "greet",
-            ActionId.JUMP: "jump",
-            ActionId.BELLY_FLOP: "special",
-            ActionId.EXPECT: "wait",
-            ActionId.PATROL: "observe",
-            ActionId.CURIOUS: "curious",
-        }
-        preferred = preferred_keys.get(requested)
-        if preferred in self._actions:
-            return self._action_map[preferred].action_id
-        if not isinstance(requested, ActionId):
-            raise ValueError(f"unsupported action: {requested}")
-        interactions = self.interaction_actions()
-        if interactions:
-            return interactions[0]
+        if isinstance(requested, ActionId):
+            for digit, command in KEY_TO_ACTION.items():
+                if command is requested:
+                    action = self.hotkey_action(digit)
+                    if action is not None and action is not ActionId.RANDOM:
+                        return action
+                    break
         raise ValueError(f"unsupported action: {requested}")
 
     def look_frame(self, degrees: float) -> FrameAsset:
-        step = 360.0 / len(self._look_frames) if self._look_frames else 0.0
-        index = round(degrees / step) if step else 0
-        if (
-            not self.supports_gaze
-            or not 0.0 <= degrees < 360.0
-            or abs(degrees - index * step) > 1e-6
-        ):
-            raise ValueError("direction must be a supported gaze step")
-        return self._look_frames[index % len(self._look_frames)]
+        action = self._form_definition(self.default_form).gaze_action
+        index = self._look_index(self.look_degrees, degrees)
+        frame = self.rendered_frame(action, index)
+        return self._frame_asset(action, index, frame)
 
     def nearest_look_frame(self, degrees: float) -> FrameAsset:
         """Return the nearest clear gaze keyframe for an arbitrary angle."""
+        angles = self.look_degrees
         if (
-            not self.supports_gaze
+            not angles
             or not isinstance(degrees, (int, float))
             or isinstance(degrees, bool)
-            or not 0.0 <= float(degrees) < 360.0
+            or not 0.0 <= degrees < 360.0
         ):
             raise ValueError("direction must be between 0 and 360 degrees")
-        step = 360.0 / len(self._look_frames)
-        index = round(float(degrees) / step) % len(self._look_frames)
-        return self._look_frames[index]
+        step = 360.0 / len(angles)
+        return self.look_frame(angles[round(degrees / step) % len(angles)])
 
     def hit_test(self, frame: FrameAsset, x: float, y: float, scale: float) -> bool:
         if scale <= 0 or x < 0 or y < 0:
             return False
         source_x, source_y = int(x / scale), int(y / scale)
-        if not 0 <= source_x < CELL_WIDTH or not 0 <= source_y < CELL_HEIGHT:
+        if source_x >= frame.image.width() or source_y >= frame.image.height():
             return False
         return frame.image.pixelColor(source_x, source_y).alpha() > 0

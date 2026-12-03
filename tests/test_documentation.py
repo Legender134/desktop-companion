@@ -1,6 +1,10 @@
 import json
 from pathlib import Path
+
+from pack_support import write_fixture_atlases
 import re
+
+from jsonschema import Draft202012Validator
 
 from shiyi_desktop_pet.models import ActionRole
 from shiyi_desktop_pet.pet_registry import PetRegistry
@@ -12,12 +16,11 @@ _MARKDOWN_LINK = re.compile(r"\[[^]]+\]\(([^)]+)\)")
 def test_beginner_readme_names_the_installer_and_routes_each_audience(repo_root: Path):
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
 
-    assert "DesktopCompanion-2.4.7-setup.exe" in readme
+    assert "DesktopCompanion-3.0.0-setup.exe" in readme
     assert "普通用户只需要下载" in readme
     assert "docs/新手使用指南.md" in readme
     assert "docs/添加新宠物指南.md" in readme
-    assert "docs/pet-pack-format-v3.md" in readme
-    assert "docs/pet-pack-format-v2.md" in readme
+    assert "docs/pet-pack-format.md" in readme
 
 
 def test_documentation_local_links_point_to_existing_files(repo_root: Path):
@@ -25,9 +28,9 @@ def test_documentation_local_links_point_to_existing_files(repo_root: Path):
         repo_root / "README.md",
         repo_root / "docs" / "新手使用指南.md",
         repo_root / "docs" / "添加新宠物指南.md",
-        repo_root / "docs" / "pet-pack-format-v4.md",
-        repo_root / "docs" / "pet-pack-format-v3.md",
-        repo_root / "docs" / "pet-pack-format-v2.md",
+        repo_root / "docs" / "pet-pack-format.md",
+        repo_root / "docs" / "development-pet-toolchain.md",
+        repo_root / "tools" / "archives" / "README.md",
         repo_root / "examples" / "pet-pack-template" / "README.md",
     )
 
@@ -43,10 +46,10 @@ def test_documentation_local_links_point_to_existing_files(repo_root: Path):
     assert missing == []
 
 
-def test_v4_documentation_explains_renderability_and_zero_value_role_exceptions(
+def test_pack_documentation_explains_renderability_and_zero_value_role_exceptions(
     repo_root: Path,
 ):
-    format_guide = (repo_root / "docs" / "pet-pack-format-v4.md").read_text(
+    format_guide = (repo_root / "docs" / "pet-pack-format.md").read_text(
         encoding="utf-8"
     )
     new_pet_guide = (repo_root / "docs" / "添加新宠物指南.md").read_text(
@@ -70,7 +73,7 @@ def test_v4_documentation_explains_renderability_and_zero_value_role_exceptions(
     assert "`frameMap: null` 的身体帧" not in format_guide
     assert "所有 layer 的 `frameMap` 都是 `null`" not in format_guide
     assert "上面的 pytest 命令只验证仓库自带 fixture" in new_pet_guide
-    assert "自己的 v4 包" in new_pet_guide
+    assert "用 Schema 校验自己的包" in new_pet_guide
 
 
 def test_pet_pack_template_matches_runtime_manifest_contract(
@@ -83,17 +86,17 @@ def test_pet_pack_template_matches_runtime_manifest_contract(
     (pet_directory / "pet.json").write_text(
         json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
     )
-    (pet_directory / "spritesheet.webp").write_bytes(b"documented-template")
+    write_fixture_atlases(pet_directory, manifest)
     bundled_root = tmp_path / "bundled"
     bundled_root.mkdir()
 
     snapshot = PetRegistry(bundled_root, tmp_path / "pets").refresh()
-    definition = snapshot.by_id("my_pet")
+    definition = snapshot.by_id("myPet")
     actions = {item.action_id: item for item in definition.actions}
 
     assert snapshot.issues == ()
     assert definition.display_name == "我的宠物"
-    assert definition.sprite_version == 3
+    assert definition.sprite_version == 4
     assert actions["greet"].label == "打个招呼"
     assert actions["greet"].autoplay_weight == 3
     assert actions["greet"].role is ActionRole.INTERACTION
@@ -102,41 +105,42 @@ def test_pet_pack_template_matches_runtime_manifest_contract(
     assert actions["dashRight"].role is ActionRole.BURST_MOVE
 
 
-def test_pet_pack_v3_schema_and_template_describe_dynamic_actions(repo_root: Path):
+def test_pet_pack_schema_and_template_describe_dynamic_actions(repo_root: Path):
+    schema_directory = repo_root / "schemas"
+    assert sorted(path.name for path in schema_directory.glob("pet-pack*.schema.json")) == [
+        "pet-pack.schema.json"
+    ]
     schema = json.loads(
-        (repo_root / "schemas" / "pet-pack-v3.schema.json").read_text(
-            encoding="utf-8"
-        )
+        (schema_directory / "pet-pack.schema.json").read_text(encoding="utf-8")
     )
     template = json.loads(
         (repo_root / "examples" / "pet-pack-template" / "pet.json").read_text(
             encoding="utf-8"
         )
     )
-    format_guide = (repo_root / "docs" / "pet-pack-format-v3.md").read_text(
-        encoding="utf-8"
-    )
+    format_guide = (repo_root / "docs" / "pet-pack-format.md").read_text(encoding="utf-8")
 
-    action_schema = schema["properties"]["actions"]
-    common = schema["$defs"]["common"]["properties"]
-    direct = schema["$defs"]["direct"]["allOf"][1]["properties"]
-    assert action_schema["minProperties"] == 3
-    assert action_schema["maxProperties"] == 64
-    assert schema["properties"]["spriteVersionNumber"]["const"] == 3
-    assert schema["properties"]["spritesheetPath"]["const"] == "spritesheet.webp"
-    assert "autoplayGroup" in schema["$defs"]["common"]["properties"]
-    assert common["includeInShowcase"] == {"type": "boolean"}
-    assert direct["frameCount"]["maximum"] == 512
-    assert direct["frameDurations"]["maxItems"] == 512
-    assert direct["travelStartFrame"]["maximum"] == 511
-    assert direct["travelEndFrame"]["maximum"] == 511
-    assert schema["$defs"]["direct"]["allOf"][2]["then"]["properties"][
-        "frameCount"
-    ]["enum"] == [16, 32, 64]
+    Draft202012Validator.check_schema(schema)
+    Draft202012Validator(schema).validate(template)
+    action_set = schema["$defs"]["actions"]
+    action = schema["$defs"]["action"]["properties"]
+    assert (action_set["minProperties"], action_set["maxProperties"]) == (1, 128)
+    assert schema["properties"]["spriteVersionNumber"]["const"] == 4
+    assert "atlases" in schema["required"]
+    assert "spritesheetPath" not in schema["properties"]
+    assert "states" not in schema["properties"]
+    assert "autoplayGroup" in action
+    assert action["includeInShowcase"] == {"type": "boolean"}
+    assert action["frameCount"]["maximum"] == 512
+    assert action["frameDurations"]["maxItems"] == 512
+    assert action["travelStartFrame"]["maximum"] == 511
+    assert action["travelEndFrame"]["maximum"] == 511
     assert "includeInShowcase" in format_guide
     assert "1–512" in format_guide
     assert "16、32 或 64" in format_guide
-    assert template["spriteVersionNumber"] == 3
+    assert "gazeAnchorRatio" in format_guide
+    assert "avoidResidentRepeat" in format_guide
+    assert template["spriteVersionNumber"] == 4
     assert {entry["role"] for entry in template["actions"].values()} >= {
         "idle",
         "move",
@@ -145,22 +149,13 @@ def test_pet_pack_v3_schema_and_template_describe_dynamic_actions(repo_root: Pat
     }
 
 
-def test_legacy_v2_schema_remains_available(repo_root: Path):
-    schema = json.loads(
-        (repo_root / "schemas" / "pet-pack-v2.schema.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    assert schema["properties"]["spriteVersionNumber"]["const"] == 2
-
-
 def test_v246_rooftop_timing_documentation_matches_resource_contract(repo_root: Path):
     expected = "最短 25 秒、渐变 20 秒、最长 60 秒"
     manual_qa = (repo_root / "docs" / "manual-qa-v2.4.6.md").read_text(
         encoding="utf-8"
     )
     changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
-    format_guide = (repo_root / "docs" / "pet-pack-format-v3.md").read_text(
+    format_guide = (repo_root / "docs" / "pet-pack-format.md").read_text(
         encoding="utf-8"
     )
 

@@ -9,14 +9,14 @@ import sys
 import pytest
 from PIL import Image, ImageChops, ImageDraw, ImageStat
 
-import tools.nangongwan_action_showcase_v2 as showcase_module
-import tools.render_nangongwan_action_showcase_v2 as render_module
-from tools.render_nangongwan_action_showcase_v2 import (
+import tools.archives.nangongwan.nangongwan_action_showcase_v2 as showcase_module
+import tools.archives.nangongwan.render_nangongwan_action_showcase_v2 as render_module
+from tools.archives.nangongwan.render_nangongwan_action_showcase_v2 import (
     _timeline_document,
     build_showcase,
     build_showcase_plan,
 )
-from tools.nangongwan_action_showcase_v2 import (
+from tools.archives.nangongwan.nangongwan_action_showcase_v2 import (
     AudioProbe,
     BACKGROUND_SHA256,
     MediaProbe,
@@ -31,24 +31,28 @@ from tools.nangongwan_action_showcase_v2 import (
     validate_showcase,
     write_silent_video,
 )
-from tools.nangongwan_rooftop_making_of import TimedFrames, read_action
+from tools.archives.nangongwan.nangongwan_rooftop_making_of import TimedFrames, read_action
+
+from nangongwan_test_assets import (
+    historical_showcase_background_and_sources,
+    synthetic_showcase_files,
+    synthetic_showcase_inputs,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BACKGROUND = Path(
-    r"C:\Users\23644\AppData\Local\Temp\codex-clipboard-fa2f4101-2de0-4c4a-a1c9-01fc1c2a4412.png"
-)
 REAL_ENCODED_CENTER_SEQUENCE = showcase_module._encoded_center_sequence
 
 
 @pytest.fixture
-def showcase_plan():
-    return build_showcase_plan(ROOT, BACKGROUND)
+def showcase_plan(synthetic_showcase_inputs):
+    return build_showcase_plan(*synthetic_showcase_inputs)
 
 
 @pytest.fixture
-def background_image():
-    with Image.open(BACKGROUND) as source:
+def background_image(synthetic_showcase_inputs):
+    _, background = synthetic_showcase_inputs
+    with Image.open(background) as source:
         return source.convert("RGB")
 
 
@@ -146,10 +150,10 @@ def test_two_segment_encode_has_exact_frames_and_no_subtitle_stream(
 
 
 def test_450px_timeline_records_source_and_render_geometry(showcase_plan):
-    timeline = _timeline_document(showcase_plan, BACKGROUND_SHA256)
+    timeline = _timeline_document(showcase_plan, showcase_module.BACKGROUND_SHA256)
 
     assert timeline["schemaVersion"] == 2
-    assert timeline["backgroundSha256"] == BACKGROUND_SHA256
+    assert timeline["backgroundSha256"] == showcase_module.BACKGROUND_SHA256
     assert timeline["frameSize"] == [1600, 900]
     assert timeline["sourceSpriteSize"] == [192, 208]
     assert timeline["renderedSpriteRectangle"] == {
@@ -267,11 +271,11 @@ def test_build_showcase_directory_writes_only_background_clips_timeline_and_mast
     encoded_clips = []
 
     monkeypatch.setattr(
-        "tools.render_nangongwan_action_showcase_v2.build_showcase_plan",
+        "tools.archives.nangongwan.render_nangongwan_action_showcase_v2.build_showcase_plan",
         lambda root, background_source: showcase_plan,
     )
     monkeypatch.setattr(
-        "tools.render_nangongwan_action_showcase_v2.iter_segment_frames",
+        "tools.archives.nangongwan.render_nangongwan_action_showcase_v2.iter_segment_frames",
         lambda segment, background: iter((background.copy(),) * segment.output_frames),
     )
 
@@ -281,25 +285,26 @@ def test_build_showcase_directory_writes_only_background_clips_timeline_and_mast
         encoded_clips.append((output.name, expected_frames))
 
     monkeypatch.setattr(
-        "tools.render_nangongwan_action_showcase_v2.write_silent_video", fake_encode
+        "tools.archives.nangongwan.render_nangongwan_action_showcase_v2.write_silent_video", fake_encode
     )
     monkeypatch.setattr(
-        "tools.render_nangongwan_action_showcase_v2.concat_clips",
+        "tools.archives.nangongwan.render_nangongwan_action_showcase_v2.concat_clips",
         lambda clips, output: output.write_bytes(b"joined"),
     )
     monkeypatch.setattr(
-        "tools.render_nangongwan_action_showcase_v2.add_silent_aac",
+        "tools.archives.nangongwan.render_nangongwan_action_showcase_v2.add_silent_aac",
         lambda video, output, expected_frames: output.write_bytes(b"final"),
     )
 
     output = tmp_path / "isolated-build"
-    master = render_module._build_showcase_directory(tmp_path, BACKGROUND, output)
+    background = showcase_plan.background_source
+    master = render_module._build_showcase_directory(tmp_path, background, output)
     assert master == output / render_module._MASTER_NAME
     assert len(encoded_clips) == 15
     assert [frame_count for _, frame_count in encoded_clips] == [
         segment.output_frames for segment in showcase_plan.segments
     ]
-    assert (output / "background.png").read_bytes() == BACKGROUND.read_bytes()
+    assert (output / "background.png").read_bytes() == background.read_bytes()
     assert (output / "timeline.json").is_file()
     assert not tuple(output.rglob("*.ass"))
     assert not (output / "review").exists()
@@ -309,7 +314,7 @@ def test_render_cli_can_run_directly_from_the_repository_root():
     completed = subprocess.run(
         [
             sys.executable,
-            str(ROOT / "tools" / "render_nangongwan_action_showcase_v2.py"),
+            str(ROOT / "tools" / "archives" / "nangongwan" / "render_nangongwan_action_showcase_v2.py"),
             "--help",
         ],
         cwd=ROOT,
@@ -360,7 +365,7 @@ def valid_showcase_fixture(tmp_path, monkeypatch, showcase_plan):
     master.write_bytes(b"synthetic master")
     timeline = output / "timeline.json"
     timeline.write_text(
-        json.dumps(_timeline_document(showcase_plan, BACKGROUND_SHA256)),
+        json.dumps(_timeline_document(showcase_plan, showcase_module.BACKGROUND_SHA256)),
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -510,7 +515,7 @@ def test_validation_checks_privacy_before_reading_any_forbidden_source(
     )
     timeline = tmp_path / "timeline.json"
     timeline.write_text(
-        json.dumps(_timeline_document(showcase_plan, BACKGROUND_SHA256)),
+        json.dumps(_timeline_document(showcase_plan, showcase_module.BACKGROUND_SHA256)),
         encoding="utf-8",
     )
     master = tmp_path / "master.mp4"
@@ -667,7 +672,7 @@ def test_extract_review_frames_uses_every_segment_boundary_and_builds_15_by_3_sh
     tmp_path, monkeypatch, showcase_plan
 ):
     timeline = tmp_path / "timeline.json"
-    timeline_document = _timeline_document(showcase_plan, BACKGROUND_SHA256)
+    timeline_document = _timeline_document(showcase_plan, showcase_module.BACKGROUND_SHA256)
     timeline.write_text(json.dumps(timeline_document), encoding="utf-8")
     extracted_indices = []
 
@@ -728,9 +733,9 @@ def existing_validation_output(tmp_path, monkeypatch, showcase_plan):
     output = tmp_path / render_module._OUTPUT_DIRECTORY
     clips_directory = output / "clips"
     clips_directory.mkdir(parents=True)
-    copy_verified_background(BACKGROUND, output / "background.png")
+    copy_verified_background(showcase_plan.background_source, output / "background.png")
     (output / "timeline.json").write_text(
-        json.dumps(_timeline_document(showcase_plan, BACKGROUND_SHA256)),
+        json.dumps(_timeline_document(showcase_plan, showcase_module.BACKGROUND_SHA256)),
         encoding="utf-8",
     )
     clips = tuple(
@@ -767,6 +772,7 @@ def existing_validation_output(tmp_path, monkeypatch, showcase_plan):
     return {
         "root": tmp_path,
         "output": output,
+        "background": showcase_plan.background_source,
         "clips": clips,
         "clip_probes": clip_probes,
     }
@@ -784,14 +790,18 @@ def test_validate_existing_rejects_a_clip_with_wrong_frames_or_stream(
     existing_validation_output["clip_probes"][clip] = MediaProbe(video, None, 0, 0)
 
     with pytest.raises(ValueError, match="clip"):
-        render_module._validate_existing(existing_validation_output["root"], BACKGROUND)
+        render_module._validate_existing(
+            existing_validation_output["root"], existing_validation_output["background"]
+        )
 
 
 def test_validate_existing_rejects_an_extra_mp4_clip(existing_validation_output):
     (existing_validation_output["output"] / "clips" / "stale.mp4").write_bytes(b"stale")
 
     with pytest.raises(ValueError, match="clip"):
-        render_module._validate_existing(existing_validation_output["root"], BACKGROUND)
+        render_module._validate_existing(
+            existing_validation_output["root"], existing_validation_output["background"]
+        )
 
 
 def test_validate_existing_rejects_any_subtitle_sidecar(existing_validation_output):
@@ -800,7 +810,9 @@ def test_validate_existing_rejects_any_subtitle_sidecar(existing_validation_outp
     (review / "stale.srt").write_text("subtitle", encoding="utf-8")
 
     with pytest.raises(ValueError, match="subtitle"):
-        render_module._validate_existing(existing_validation_output["root"], BACKGROUND)
+        render_module._validate_existing(
+            existing_validation_output["root"], existing_validation_output["background"]
+        )
 
 
 def test_blink_is_exactly_fifteen_frames_and_returns_to_open_pose(idle_frames):
@@ -962,8 +974,8 @@ def test_all_segment_frame_counts_and_moon_mapping_are_exact(
     )
 
 
-def test_showcase_plan_has_exact_fifteen_segments_and_output_frames():
-    plan = build_showcase_plan(ROOT, BACKGROUND)
+def test_showcase_plan_has_exact_fifteen_segments_and_output_frames(showcase_plan):
+    plan = showcase_plan
 
     assert [segment.id for segment in plan.segments] == [
         "blink-00",
@@ -1011,15 +1023,16 @@ def test_copy_verified_background_rejects_wrong_pixels(tmp_path):
 
 
 def test_copy_verified_background_uses_only_its_initial_source_byte_snapshot(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, synthetic_showcase_inputs
 ):
+    _, background = synthetic_showcase_inputs
     original_read_bytes = Path.read_bytes
     original_open = showcase_module.Image.open
     source_reads = 0
 
     def read_bytes_once(path: Path) -> bytes:
         nonlocal source_reads
-        if path == BACKGROUND:
+        if path == background:
             source_reads += 1
             if source_reads > 1:
                 return b"replacement bytes"
@@ -1034,14 +1047,12 @@ def test_copy_verified_background_uses_only_its_initial_source_byte_snapshot(
     monkeypatch.setattr(showcase_module.Image, "open", open_verified_bytes)
 
     output = tmp_path / "background.png"
-    assert copy_verified_background(BACKGROUND, output).lower() == (
-        "1bca26d93bf3126b3c8be30e2b5f944b4912a4032ac55990b72cfb3d99ba745a"
-    )
-    assert output.read_bytes() == original_read_bytes(BACKGROUND)
+    assert copy_verified_background(background, output) == showcase_module.BACKGROUND_SHA256
+    assert output.read_bytes() == original_read_bytes(background)
     assert source_reads == 1
 
 
-def test_showcase_plan_rejects_a_private_resolved_v9_preview_path(monkeypatch):
+def test_showcase_plan_rejects_a_private_resolved_v9_preview_path(monkeypatch, synthetic_showcase_inputs):
     original_resolve = Path.resolve
     original_verified_background_pixels = render_module._verified_background_pixels
     background_reads = []
@@ -1064,12 +1075,12 @@ def test_showcase_plan_rejects_a_private_resolved_v9_preview_path(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="showcase source is not public"):
-        build_showcase_plan(ROOT, BACKGROUND)
+        build_showcase_plan(*synthetic_showcase_inputs)
     assert background_reads == []
 
 
 def test_showcase_plan_rejects_changed_moon_manifest_hash(
-    monkeypatch,
+    monkeypatch, synthetic_showcase_inputs
 ):
     original_read_bytes = Path.read_bytes
 
@@ -1086,16 +1097,19 @@ def test_showcase_plan_rejects_changed_moon_manifest_hash(
     monkeypatch.setattr(Path, "read_bytes", read_one_changed_moon_manifest)
 
     with pytest.raises(ValueError, match="source SHA-256"):
-        build_showcase_plan(ROOT, BACKGROUND)
+        build_showcase_plan(*synthetic_showcase_inputs)
 
 
+@pytest.mark.historical_assets
 def test_showcase_plan_binds_every_approved_input_to_fixed_sha256_inventory(
-    showcase_plan,
+    historical_showcase_background_and_sources,
 ):
+    root, background = historical_showcase_background_and_sources
+    showcase_plan = build_showcase_plan(root, background)
     relative_inventory = {
-        asset.path.relative_to(ROOT).as_posix(): asset.sha256
+        asset.path.relative_to(root).as_posix(): asset.sha256
         for asset in showcase_plan.source_inventory
-        if asset.path != BACKGROUND
+        if asset.path != background
     }
 
     assert relative_inventory == {
@@ -1118,13 +1132,16 @@ def test_showcase_plan_binds_every_approved_input_to_fixed_sha256_inventory(
     assert next(
         asset.sha256
         for asset in showcase_plan.source_inventory
-        if asset.path == BACKGROUND
+        if asset.path == background
     ) == BACKGROUND_SHA256
 
 
-def test_showcase_plan_rejects_changed_source_hash_before_parsing_sources(monkeypatch):
+def test_showcase_plan_rejects_changed_source_hash_before_parsing_sources(
+    monkeypatch, synthetic_showcase_inputs
+):
+    root, _ = synthetic_showcase_inputs
     target = (
-        ROOT
+        root
         / "work"
         / "nangongwan-moonlit-rooftop-history"
         / "04-moon-background-variants"
@@ -1147,7 +1164,7 @@ def test_showcase_plan_rejects_changed_source_hash_before_parsing_sources(monkey
     monkeypatch.setattr(render_module.json, "loads", record_parse)
 
     with pytest.raises(ValueError, match="source SHA-256"):
-        build_showcase_plan(ROOT, BACKGROUND)
+        build_showcase_plan(*synthetic_showcase_inputs)
     assert parse_calls == []
 
 
@@ -1174,10 +1191,9 @@ def test_validation_rejects_a_source_changed_after_plan_binding(
 
 
 def test_encoded_background_fidelity_checks_every_frame_and_catches_one_frame_overlay(
-    tmp_path,
+    tmp_path, background_image,
 ):
-    with Image.open(BACKGROUND) as source:
-        background = source.convert("RGB")
+    background = background_image
     background_path = tmp_path / "background.png"
     background.save(background_path)
     clean = tmp_path / "clean.mp4"
@@ -1209,9 +1225,11 @@ def test_encoded_background_fidelity_checks_every_frame_and_catches_one_frame_ov
     assert altered_result["firstFailedFrame"] == 1
 
 
+@pytest.mark.historical_assets
 def test_center_validation_rejects_real_adjacent_frame_repetition(
-    showcase_plan, monkeypatch
+    historical_showcase_background_and_sources, monkeypatch
 ):
+    showcase_plan = build_showcase_plan(*historical_showcase_background_and_sources)
     previous = None
     repeated_frame = None
     repeated_index = None
@@ -1427,7 +1445,7 @@ def test_failed_rebuild_invalidates_acceptance_but_preserves_previous_publicatio
     monkeypatch.setattr(render_module, "_build_showcase_directory", fail_build, raising=False)
 
     with pytest.raises(RuntimeError, match="interrupted"):
-        build_showcase(tmp_path, BACKGROUND)
+        build_showcase(tmp_path, tmp_path / "background.png")
 
     assert (output / render_module._MASTER_NAME).read_bytes() == b"old master"
     assert (output / "timeline.json").read_text(encoding="utf-8") == "old timeline"
@@ -1465,7 +1483,7 @@ def test_failed_staging_validation_never_publishes_mixed_outputs(
     monkeypatch.setattr(render_module, "_validate_final_showcase", failed_validation)
 
     with pytest.raises(ValueError, match="staging validation failed"):
-        build_showcase(tmp_path, BACKGROUND)
+        build_showcase(tmp_path, tmp_path / "background.png")
 
     assert (output / render_module._MASTER_NAME).read_bytes() == b"old master"
     assert not (output / "validation-report.json").exists()
@@ -1641,8 +1659,8 @@ def test_probe_media_reports_exact_video_time_base_and_duration(tmp_path, monkey
 
 
 def test_retained_moonlit_clis_default_to_archive_and_never_write_it():
-    import tools.build_nangongwan_moonlit_chestnut as builder
-    import tools.preview_nangongwan_moonlit_chestnut as previewer
+    import tools.archives.nangongwan.build_nangongwan_moonlit_chestnut as builder
+    import tools.archives.nangongwan.preview_nangongwan_moonlit_chestnut as previewer
 
     archive = ROOT / "tools" / "archives" / "nangongwan-moonlit-chestnut-anchored-v1"
     assert previewer.ATLAS_PATH == archive / "spritesheet.webp"
@@ -1658,8 +1676,8 @@ def test_retained_moonlit_clis_default_to_archive_and_never_write_it():
 @pytest.mark.parametrize(
     "script",
     (
-        "tools/build_nangongwan_moonlit_chestnut.py",
-        "tools/preview_nangongwan_moonlit_chestnut.py",
+        "tools/archives/nangongwan/build_nangongwan_moonlit_chestnut.py",
+        "tools/archives/nangongwan/preview_nangongwan_moonlit_chestnut.py",
     ),
 )
 def test_retained_moonlit_clis_run_directly_from_the_repository_root(script):
@@ -1679,8 +1697,8 @@ def test_retained_moonlit_clis_run_directly_from_the_repository_root(script):
 def test_retained_moonlit_clis_reject_any_output_inside_protected_trees(
     tmp_path, protected_kind
 ):
-    import tools.build_nangongwan_moonlit_chestnut as builder
-    import tools.preview_nangongwan_moonlit_chestnut as previewer
+    import tools.archives.nangongwan.build_nangongwan_moonlit_chestnut as builder
+    import tools.archives.nangongwan.preview_nangongwan_moonlit_chestnut as previewer
 
     protected_root = (
         builder.ARCHIVE_ROOT
@@ -1705,7 +1723,7 @@ def test_retained_moonlit_clis_reject_any_output_inside_protected_trees(
 def test_retained_preview_rejects_transition_report_input_collision_before_writes(
     tmp_path, monkeypatch, input_kind
 ):
-    import tools.preview_nangongwan_moonlit_chestnut as previewer
+    import tools.archives.nangongwan.preview_nangongwan_moonlit_chestnut as previewer
 
     output = tmp_path / "preview"
     output.mkdir()
@@ -1745,7 +1763,7 @@ def test_retained_preview_rejects_transition_report_input_collision_before_write
 def test_retained_builder_rejects_secondary_output_input_collision_before_writes(
     tmp_path, monkeypatch, input_kind, collision_relative
 ):
-    import tools.build_nangongwan_moonlit_chestnut as builder
+    import tools.archives.nangongwan.build_nangongwan_moonlit_chestnut as builder
 
     output_directory = tmp_path / "builder"
     collision = output_directory / collision_relative
@@ -1794,17 +1812,16 @@ def test_live_rooftop_user_text_matches_final_duration_and_resident_count():
             / "pet.json"
         ).read_text(encoding="utf-8")
     )
-    menu_source = (ROOT / "src" / "shiyi_desktop_pet" / "menu_controller.py").read_text(
-        encoding="utf-8"
-    )
+    rooftop = manifest["transformations"]["moonlitRooftop"]
 
     assert "二十五至六十秒" in manifest["description"]
     assert "九种坐姿小动作" in manifest["description"]
-    assert "25–60 秒的常驻状态" in menu_source
+    assert (rooftop["minDurationMs"], rooftop["maxDurationMs"]) == (25_000, 60_000)
+    assert len(rooftop["residentActions"]) == 9
 
 
 def test_making_of_concat_handles_an_apostrophe_in_the_output_path(tmp_path):
-    import tools.nangongwan_rooftop_making_of as making_of
+    import tools.archives.nangongwan.nangongwan_rooftop_making_of as making_of
 
     directory = tmp_path / "reviewer's-cut"
     first = directory / "first.mp4"
@@ -1830,8 +1847,8 @@ def test_making_of_concat_handles_an_apostrophe_in_the_output_path(tmp_path):
 def test_making_of_render_shot_directly_covers_an_action_source(
     tmp_path, monkeypatch
 ):
-    import tools.nangongwan_rooftop_making_of as making_of
-    from tools.nangongwan_rooftop_making_of import ActionSource, ShotSpec
+    import tools.archives.nangongwan.nangongwan_rooftop_making_of as making_of
+    from tools.archives.nangongwan.nangongwan_rooftop_making_of import ActionSource, ShotSpec
 
     source = ActionSource(
         tmp_path / "atlas.webp", tmp_path / "pet.json", "directAction"

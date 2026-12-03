@@ -12,5 +12,11 @@ work/
 .coverage
 .superpowers/
 
-# Copyrighted visual references kept for local study only.
+# Local scratch, temporary test runs, and copyrighted visual references kept for local study only.
 private-reference/
+tmp/
+scratch/
+out/
+tools/assets/ziling-research/
+workspacedesktop-companion*/
+zpqfa7p6v/

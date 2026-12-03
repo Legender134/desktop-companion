@@ -4,42 +4,32 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QObject, QPoint
 from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
-from PySide6.QtWidgets import QSystemTrayIcon, QWidget
+from PySide6.QtWidgets import QMenu, QSystemTrayIcon, QWidget
 
 from .menu_controller import MenuController
 from .product import PRODUCT_NAME
 from .resource_locator import resource_path
+from .ui.previews import _ink_bounds
 
 
 def _icon_from_companion_image(image: QImage) -> QIcon:
     if image.isNull() or not image.hasAlphaChannel():
         return QIcon()
-    left, top = image.width(), image.height()
-    right = bottom = 0
-    found_visible = False
-    for y in range(image.height()):
-        for x in range(image.width()):
-            if image.pixelColor(x, y).alpha() == 0:
-                continue
-            found_visible = True
-            left = min(left, x)
-            top = min(top, y)
-            right = max(right, x + 1)
-            bottom = max(bottom, y + 1)
-    if not found_visible:
+    rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
+    bounds = _ink_bounds(rgba)
+    if bounds.isEmpty():
         return QIcon()
-    trimmed = image.copy(left, top, right - left, bottom - top)
-    square_size = math.ceil(max(trimmed.width(), trimmed.height()) / 0.84)
-    canvas = QImage(square_size, square_size, QImage.Format.Format_RGBA8888)
+    square_size = math.ceil(max(bounds.width(), bounds.height()) / 0.84)
+    canvas = QImage(square_size, square_size, QImage.Format.Format_ARGB32_Premultiplied)
     canvas.fill(0)
     painter = QPainter(canvas)
     try:
         painter.drawImage(
-            (square_size - trimmed.width()) // 2,
-            (square_size - trimmed.height()) // 2,
-            trimmed,
+            QPoint((square_size - bounds.width()) // 2, (square_size - bounds.height()) // 2),
+            image,
+            bounds,
         )
     finally:
         painter.end()
@@ -55,10 +45,12 @@ class TrayController(QObject):
         menu_controller: MenuController,
         icon: QIcon | None = None,
         parent: QObject | None = None,
+        *,
+        menu: QMenu | None = None,
     ) -> None:
         super().__init__(parent)
         self._pet_window = pet_window
-        self.menu = menu_controller.create_menu()
+        self.menu = menu if menu is not None else menu_controller.create_menu()
         self.available = bool(QSystemTrayIcon.isSystemTrayAvailable())
         self.tray_icon: QSystemTrayIcon | None = None
 

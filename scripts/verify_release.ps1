@@ -1441,6 +1441,11 @@ function Invoke-FrozenSelfTest {
     if (-not $report.ok -or -not $report.webp_plugin) {
         throw "Installed self-test reported failure: $($result.Stdout)"
     }
+    $releasePets = Get-Content -LiteralPath (Join-Path $repoRoot 'packaging\bundled-pets.json') -Raw | ConvertFrom-Json
+    $expectedIds = @($releasePets.PSObject.Properties.Name | Sort-Object)
+    if (($report.pets -join ',') -cne ($expectedIds -join ',')) {
+        throw "Installed self-test returned an unexpected pet inventory: $($result.Stdout)"
+    }
     Write-Output "SELF-TEST: $($result.Stdout)"
 }
 
