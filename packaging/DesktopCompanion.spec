@@ -46,6 +46,15 @@ excluded_qt_library_prefixes = (
     "avutil",
     "swscale",
     "swresample",
+    "libcrypto",
+    "libssl",
+    "_ssl",
+    "_hashlib",
+    "_decimal",
+    "_lzma",
+    "_bz2",
+    "unicodedata",
+    "pyexpat",
 )
 
 
@@ -114,8 +123,9 @@ a = Analysis(
     optimize=0,
 )
 
-# The standard PySide6 hooks collect every plugin in a plugin category. Keep
-# the runtime deliberately narrow after hook processing.
+# The standard PySide6 hooks collect every plugin and translation. Keep the
+# runtime deliberately narrow after hook processing (the app makes no network
+# requests and ships Simplified Chinese UI).
 a.binaries = type(a.binaries)(
     item
     for item in a.binaries
@@ -125,6 +135,14 @@ a.binaries = type(a.binaries)(
             or Path(item[0]).name.lower() in required_plugin_names
         )
         and not Path(item[0]).name.lower().startswith(excluded_qt_library_prefixes)
+    )
+)
+a.datas = type(a.datas)(
+    item
+    for item in a.datas
+    if (
+        "PySide6/translations/" not in item[0].replace("\\", "/")
+        or "zh_cn" in Path(item[0]).name.lower()
     )
 )
 
