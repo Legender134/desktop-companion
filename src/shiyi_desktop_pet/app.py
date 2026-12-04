@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import logging
-import sys
 from pathlib import Path
 from random import Random
 import sys
