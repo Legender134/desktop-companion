@@ -86,6 +86,10 @@ class UpdatesFeedbackPage(HubPage):
         self.release_notes.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         rel_layout.addWidget(self.release_notes)
 
+        self.update_download_details = label("", "caption", wrap=True)
+        self.update_download_details.setObjectName("updateDownloadDetails")
+        rel_layout.addWidget(self.update_download_details)
+
         self.download_progress = QProgressBar()
         self.download_progress.setObjectName("downloadProgress")
         self.download_progress.setRange(0, 100)
@@ -94,7 +98,7 @@ class UpdatesFeedbackPage(HubPage):
 
         actions = row(gap=8)
         self.download_btn = self.button(
-            "下载并安装",
+            "下载更新",
             self._download_update,
             name="downloadUpdateButton",
             symbol="download",
@@ -330,7 +334,8 @@ class UpdatesFeedbackPage(HubPage):
         }
         self.update_status_tag.setText(tag_map.get(snap.phase, snap.phase))
         self.checked_at_label.setText(f"上次检查 {snap.checked_at}" if snap.checked_at else "")
-        self.check_btn.setEnabled(snap.phase not in {"checking", "downloading"})
+        delta = snap.update_mode == "delta"
+        self.check_btn.setEnabled(snap.phase not in {"checking", "downloading"} and not (delta and snap.phase == "ready"))
 
         if snap.message:
             self.update_message.setText(snap.message)
@@ -358,6 +363,17 @@ class UpdatesFeedbackPage(HubPage):
         self.release_meta.setText(" · ".join(meta_parts))
         self.release_notes.setText(release.notes or "暂无更新说明。")
 
+        if delta:
+            download_size = format_size(snap.delta_download_bytes) or "0 B"
+            details = f"增量更新 · 预计下载 {download_size}"
+            saved = release.size_bytes - snap.delta_download_bytes
+            if saved > 0:
+                details += f"（相比完整包 {format_size(release.size_bytes)} 节省约 {format_size(saved)}）"
+            details += "。更新后自动清理旧文件和缓存。"
+        else:
+            details = "通过应用下载的安装包将在安装程序退出后自动清理。"
+        self.update_download_details.setText(details)
+
         if snap.phase == "downloading":
             self.download_progress.show()
             if snap.bytes_total > 0:
@@ -369,7 +385,9 @@ class UpdatesFeedbackPage(HubPage):
             self.download_progress.hide()
 
         has_url = bool(release.download_url)
-        self.download_btn.setVisible(snap.phase in {"available", "error"} and has_url)
+        self.download_btn.setText("下载增量更新" if delta else "下载更新")
+        self.install_btn.setText("立即应用增量更新并重启" if delta else "立即安装更新")
+        self.download_btn.setVisible(snap.phase in {"available", "error"} and (delta or has_url))
         self.cancel_download_btn.setVisible(snap.phase == "downloading")
         self.install_btn.setVisible(snap.phase == "ready")
         self.open_folder_btn.setVisible(snap.phase == "ready")
