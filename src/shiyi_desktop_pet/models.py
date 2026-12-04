@@ -239,6 +239,23 @@ class AnimationSpec:
                 return index
         return self.frame_count - 1
 
+    def ms_until_next_frame(self, elapsed_ms: int) -> int:
+        """Return milliseconds remaining from *elapsed_ms* until the next frame boundary."""
+        cycle = self.cycle_ms
+        if cycle <= 0:
+            return max(1, self.frame_ms)
+        if self.frame_durations is None:
+            step = max(1, self.frame_ms)
+            rem = step - (max(0, elapsed_ms) % step)
+            return rem if rem > 0 else step
+        offset = max(0, elapsed_ms) % cycle
+        boundary = 0
+        for duration in self.durations:
+            boundary += duration
+            if offset < boundary:
+                return max(1, boundary - offset)
+        return max(1, self.durations[-1])
+
 
 @dataclass(frozen=True)
 class FrameAsset:

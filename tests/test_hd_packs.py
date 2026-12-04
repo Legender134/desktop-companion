@@ -221,3 +221,72 @@ def test_hd_pack_download_live_switch_hidpi_and_delete(qapp, qtbot, local_hd_bac
     finally:
         app.shutdown()
         app.window.close()
+
+
+def test_transition_frame_preserves_hidpi_pixel_ratio(qapp, tmp_path: Path):
+    """Form transition overlays must inherit pixel_ratio so logical size stays stable."""
+    src_ziling = resource_root() / "pets" / "ziling"
+    hd_ziling = tmp_path / "ziling"
+    shutil.copytree(src_ziling, hd_ziling)
+    manifest_path = hd_ziling / "pet.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["pixelRatio"] = 1.5
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    snap = PetRegistry(tmp_path, None, validator=AnimationCatalog.load_definition).refresh()
+    defn = snap.by_id("ziling")
+    assert defn is not None
+    catalog = AnimationCatalog.load_definition(defn)
+    expected_size = catalog.base_body_size("default")
+    tf = catalog.transition_frame("default", "whiteForm", 0)
+    assert abs(tf.pixel_ratio - 1.5) < 1e-4
+    from PySide6.QtGui import QImage
+    from shiyi_desktop_pet.pet_window import PetWindow
+
+    win = PetWindow(catalog, use_window_mask=False)
+    try:
+        win.set_frame(tf, 100)
+        assert (win.width(), win.height()) == expected_size
+        assert win.mask().isEmpty()
+        assert win._scaled_image.format() == QImage.Format.Format_ARGB32_Premultiplied
+    finally:
+        win.close()
+
+
+def test_animation_spec_ms_until_next_frame_exact_24fps_pacing():
+    from shiyi_desktop_pet.models import AnimationSpec
+
+    spec = AnimationSpec(row=0, frame_count=73, frame_ms=42, loops=None)
+    assert spec.ms_until_next_frame(0) == 42
+    assert spec.ms_until_next_frame(10) == 32
+    assert spec.ms_until_next_frame(41) == 1
+    assert spec.ms_until_next_frame(42) == 42
+
+    var_spec = AnimationSpec(row=0, frame_count=3, frame_ms=40, loops=1, frame_durations=(30, 50, 70))
+    assert var_spec.ms_until_next_frame(0) == 30
+    assert var_spec.ms_until_next_frame(29) == 1
+    assert var_spec.ms_until_next_frame(30) == 50
+    assert var_spec.ms_until_next_frame(80) == 70
+
+
+def test_async_atlas_preloader_runs_off_thread_and_cancels_stale(qapp, qtbot):
+    import threading
+    from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader
+
+    preloader = AsyncAtlasPreloader()
+    completed: list[tuple[int, object, object]] = []
+    worker_threads: list[int] = []
+    main_tid = threading.get_ident()
+    gate = threading.Event()
+
+    preloader.preloadFinished.connect(lambda gen, payload, err: completed.append((gen, payload, err)))
+    try:
+        gen1 = preloader.request(lambda: (gate.wait(2.0), worker_threads.append(threading.get_ident())), "stale")
+        gen2 = preloader.request(lambda: worker_threads.append(threading.get_ident()), "fresh")
+        gate.set()
+        qtbot.waitUntil(lambda: len(completed) == 1, timeout=3000)
+        assert completed == [(gen2, "fresh", None)]
+        assert gen2 > gen1
+        assert all(tid != main_tid for tid in worker_threads)
+    finally:
+        preloader.shutdown()

@@ -98,7 +98,7 @@ def restore_window_position(
 class BodyAlphaCache(MutableMapping[tuple[object, ...], tuple[bytes, int]]):
     """Keep recently used immutable alpha buffers within two independent limits."""
 
-    def __init__(self, *, max_entries: int = 256, max_bytes: int = 8 * 1024 * 1024):
+    def __init__(self, *, max_entries: int = 256, max_bytes: int = 48 * 1024 * 1024):
         if max_entries < 0 or max_bytes < 0:
             raise ValueError("alpha cache limits must be nonnegative")
         self.max_entries = max_entries
@@ -152,11 +152,12 @@ class PetPresentation:
     def __init__(self, window: PetWindow) -> None:
         self.window = window
         self.alpha_cache = BodyAlphaCache()
-        self.displayed_frame: tuple[tuple[object, ...], int] | None = None
+        self.displayed_frame: tuple[tuple[object, ...], int, int] | None = None
         self.hover_snapshot = _EMPTY_HOVER_SNAPSHOT
 
     def show_frame(self, frame: RenderedFrame, scale_percent: int) -> None:
-        identity = (frame.identity, scale_percent)
+        dpr_key = round(max(1.0, float(self.window.devicePixelRatioF())) * 1000)
+        identity = (frame.identity, scale_percent, dpr_key)
         if self.displayed_frame != identity:
             self.window.set_frame(frame, scale_percent)
             self.displayed_frame = identity

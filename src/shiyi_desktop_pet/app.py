@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
 from random import Random
+import sys
 from collections.abc import Callable, Iterator
 
 from PySide6.QtCore import (
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from ._animation_atlas import AtlasFrameError
 from .animation_catalog import AnimationCatalog
 from .animation_player import AnimationTimeline
+from .async_preloader import AsyncAtlasPreloader
 from .app_cli import (
     _default_data_root,
     _default_preview_cache_dir,
@@ -190,7 +192,12 @@ class DesktopPetApplication:
         self._motion = WanderMotion(WanderPlanner(self._rng))
         self.wander_planner = self._motion.planner
         self.gaze_smoother = self._playback.gaze_smoother
-        self.window = window_factory(self.catalog)
+        if window_factory is PetWindow and sys.platform == "win32":
+            self.window = PetWindow(self.catalog, use_window_mask=False)
+        else:
+            self.window = window_factory(self.catalog)
+        self._preloader = AsyncAtlasPreloader(parent=self.window)
+        self._preloader.preloadFinished.connect(self._on_preload_finished)
         self._audio_player = audio_player or ActionAudioPlayer(
             self.window,
             enabled=self._settings.sound_enabled,
@@ -880,6 +887,7 @@ class DesktopPetApplication:
         else:
             self._hide_for_shutdown(self.ui.shutdown)
         self._hard_cancel_runtime(show_cleanup=False)
+        self._preloader.shutdown()
         self.updater.shutdown()
         self.feedback_client.shutdown()
         self.hd_packs.shutdown()
@@ -1282,6 +1290,7 @@ class DesktopPetApplication:
         raise ValueError(f"unsupported menu command: {kind}")
 
     def _switch_pet(self, pet_id: str, *, force: bool = False) -> None:
+        self._preloader.cancel()
         definition = self._pet_snapshot.by_id(pet_id)
         if definition is None:
             raise ValueError(f"unknown pet: {pet_id}")
@@ -1576,6 +1585,7 @@ class DesktopPetApplication:
             self._pause_failed_playback(error)
 
     def _pause_failed_playback(self, error: AtlasFrameError) -> None:
+        self._preloader.cancel()
         now_ms = self._now_ms()
         self.logger.warning("Cannot play pet %s, atlas %s: %s", self.catalog.pet_id, error.atlas_id, error)
         self.animation_timer.stop()
@@ -1620,6 +1630,87 @@ class DesktopPetApplication:
         if self._paused_idle_frame is None:
             with self._recover_atlas_errors():
                 self._playback.tick(self)
+                self._sync_animation_timer_pacing()
+
+    def _sync_animation_timer_pacing(self) -> None:
+        if not self.animation_timer.isActive() or self._paused_idle_frame is not None:
+            return
+        delay = self._playback.next_frame_delay_ms(self, self._now_ms())
+        if self.animation_timer.interval() != delay:
+            self.animation_timer.setInterval(delay)
+
+    def _request_async_action_preload(
+        self, action: ActionKey, *, defer_autonomous: bool, preview: bool
+    ) -> bool:
+        if self._shut_down or self._paused_idle_frame is not None:
+            return False
+        quality = self._effects_quality()
+        if not self.catalog.needs_async_preload(action, quality):
+            return False
+        catalog = self.catalog
+        self._preloader.request(
+            lambda: catalog.preload_action_atlases(action, quality),
+            ("manual", catalog, action, defer_autonomous, preview),
+        )
+        return True
+
+    def _request_async_runtime_preload(self, command: RuntimeCommand) -> bool:
+        if self._shut_down or self._paused_idle_frame is not None or command.action is None:
+            return False
+        quality = self._effects_quality()
+        catalog = self.catalog
+        overlay = self.multiform.transition_overlay
+        if overlay is not None:
+            if not catalog.needs_async_transition_preload(overlay[0], overlay[1], quality):
+                return False
+            self._preloader.request(
+                lambda: catalog.preload_transition_atlases(overlay[0], overlay[1], quality),
+                ("runtime", catalog, command),
+            )
+            return True
+        if not catalog.needs_async_preload(command.action, quality):
+            return False
+        self._preloader.request(
+            lambda: catalog.preload_action_atlases(command.action, quality),
+            ("runtime", catalog, command),
+        )
+        return True
+
+    def _on_preload_finished(
+        self, generation: int, payload: object, error: object
+    ) -> None:
+        if (
+            self._shut_down
+            or self._paused_idle_frame is not None
+            or generation != self._preloader.generation
+        ):
+            return
+        if not isinstance(payload, tuple) or len(payload) < 3:
+            return
+        kind = payload[0]
+        catalog = payload[1]
+        if catalog is not self.catalog:
+            return
+        if isinstance(error, AtlasFrameError):
+            self._pause_failed_playback(error)
+            return
+        if error is not None:
+            self.logger.warning("Async atlas preload failed: %s", error)
+            return
+        if self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}:
+            return
+        with self._recover_atlas_errors():
+            if kind == "manual":
+                _, _, action, defer_autonomous, preview = payload
+                self._playback.play_action(
+                    self, action, defer_autonomous=defer_autonomous, preview=preview
+                )
+            elif kind == "runtime":
+                _, _, command = payload
+                self._playback.execute_runtime_command(self, command)
+            if self.animation_timer.isActive():
+                self.animation_timer.setInterval(16)
+            self._animation_tick()
 
     def _advance_manual(self, now_ms: int) -> None:
         self._playback.advance_manual(self, now_ms)
@@ -1711,6 +1802,7 @@ class DesktopPetApplication:
         return self._playback.interrupt_wander(self, reschedule=reschedule)
 
     def _begin_drag(self) -> None:
+        self._preloader.cancel()
         self._audio_player.stop()
         self._interrupt_wander(reschedule=False)
         self.autonomous_timer.stop()

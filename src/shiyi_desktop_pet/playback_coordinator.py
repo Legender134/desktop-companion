@@ -104,6 +104,12 @@ class PlaybackCoordinator:
     def execute_runtime_command(
         self, app: DesktopPetApplication, command: RuntimeCommand
     ) -> None:
+        if (
+            command.kind not in {RuntimeCommandKind.CLEANUP, RuntimeCommandKind.FINISH}
+            and command.action is not None
+            and app._request_async_runtime_preload(command)
+        ):
+            return
         self._reset_runtime_movement(app)
         app._record_runtime_started(command)
         if command.kind is RuntimeCommandKind.CLEANUP:
@@ -182,6 +188,10 @@ class PlaybackCoordinator:
                     preview: bool = False) -> None:
         if action not in app.catalog.action_ids:
             raise ValueError(f"unsupported action: {action}")
+        if app._request_async_action_preload(
+            action, defer_autonomous=defer_autonomous, preview=preview
+        ):
+            return
         definition = app.catalog.definition(action)
         if (
             definition.role is ActionRole.BURST_MOVE
@@ -255,6 +265,53 @@ class PlaybackCoordinator:
             self.advance_wander(app, now_ms, delta_seconds)
         else:
             self.render_base(app, now_ms)
+
+    def next_frame_delay_ms(self, app: DesktopPetApplication, now_ms: int) -> int:
+        """Compute exact ms until the next frame boundary (16ms while translating)."""
+        fixed_look = self.fixed_look_degrees
+        owner = self.frame_owner(
+            self.behavior.mode,
+            fixed_look=(
+                fixed_look is not None
+                and app.catalog.supports_gaze_for(app._current_form())
+            ),
+            wander_target=app.wander_target is not None,
+        )
+        if owner in {PlaybackOwner.SUSPENDED, PlaybackOwner.WANDER, PlaybackOwner.FIXED_LOOK}:
+            return 16
+        action: ActionKey | None = None
+        spec: AnimationSpec | None = None
+        if owner is PlaybackOwner.BASE:
+            if self.live_gaze_active:
+                return 16
+            action = app.catalog.idle_action_for(app._current_form())
+            spec = app.catalog.spec(action)
+        elif owner is PlaybackOwner.MANUAL:
+            action = self.behavior.current_action
+            if action is None:
+                return 16
+            definition = app.catalog.definition(action)
+            if definition.role in {ActionRole.MOVE, ActionRole.BURST_MOVE}:
+                return 16
+            spec = app.catalog.spec(action)
+        elif owner is PlaybackOwner.SCRIPTED:
+            action = self.behavior.current_action
+            if action is None or app._runtime_hold_until_ms is not None:
+                return 16
+            definition = app.catalog.definition(action)
+            if (
+                app.multiform.transition_overlay is None
+                and definition.role in {ActionRole.MOVE, ActionRole.BURST_MOVE}
+            ):
+                return 16
+            spec = _scripted_spec(app.catalog.spec(self.timeline.action), app.multiform)
+        if spec is None:
+            return 16
+        adjusted_now = self.adjusted_time(app, now_ms)
+        elapsed = max(0, adjusted_now - self.timeline.started_ms)
+        rem_source = spec.ms_until_next_frame(elapsed)
+        delay = round(rem_source * self.speed_multiplier(app))
+        return max(4, min(50, delay))
 
     def _can_wander(self, app: DesktopPetApplication) -> bool:
         return (

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import math
+
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSizeF, QTimer, Qt, Signal
 from PySide6.QtGui import (
     QBitmap,
@@ -17,6 +20,15 @@ from .animation_catalog import AnimationCatalog
 from .models import ActionId, RenderedFrame
 
 
+_SURFACE_CACHE_LIMIT = 160
+_SURFACE_CACHE_BYTES = 224 * 1024 * 1024
+
+
+def _qt_round(value: float) -> int:
+    """Match Qt's qRound() half-away-from-zero behavior for positive pixel sizes."""
+    return int(math.floor(value + 0.5))
+
+
 class PetWindow(QWidget):
     """Render frames and publish user intent without making behavior decisions."""
 
@@ -26,13 +38,22 @@ class PetWindow(QWidget):
     drag_moved = Signal(QPoint)
     drag_finished = Signal(QPoint)
 
-    def __init__(self, catalog: AnimationCatalog, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        catalog: AnimationCatalog,
+        parent: QWidget | None = None,
+        *,
+        use_window_mask: bool = True,
+    ) -> None:
         super().__init__(parent)
         self._catalog = catalog
+        self._use_window_mask = bool(use_window_mask)
         self._current_frame: RenderedFrame | None = None
         self._scaled_image = QImage()
         self._scaled_body_rect = QRectF()
         self._scale_percent = 100
+        self._surface_cache: OrderedDict[tuple[object, int, int], QImage] = OrderedDict()
+        self._surface_cache_bytes = 0
         self._pending_press_offset: QPointF | None = None
         self._pending_press_position: QPointF | None = None
         self._drag_active = False
@@ -61,8 +82,56 @@ class PetWindow(QWidget):
         """Release the hidden window's composited pixels without scheduling a paint."""
         self._single_click_timer.stop()
         self._scaled_image = QImage()
+        self._clear_surface_cache()
         if self._current_frame is not None:
             self._current_frame = self._current_frame.body_only()
+
+    def _clear_surface_cache(self) -> None:
+        self._surface_cache.clear()
+        self._surface_cache_bytes = 0
+
+    def _scaled_surface(
+        self,
+        frame: RenderedFrame,
+        scale_percent: int,
+        screen_dpr: float,
+        phys_width: int,
+        phys_height: int,
+    ) -> QImage:
+        dpr_key = round(screen_dpr * 1000)
+        cache_key = (frame.identity, scale_percent, dpr_key)
+        cached = self._surface_cache.get(cache_key)
+        if cached is not None:
+            self._surface_cache.move_to_end(cache_key)
+            return cached
+
+        if frame.image.width() == phys_width and frame.image.height() == phys_height:
+            scaled = frame.image
+        else:
+            scaled = frame.image.scaled(
+                phys_width,
+                phys_height,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        if scaled.format() != QImage.Format.Format_ARGB32_Premultiplied:
+            scaled = scaled.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+        elif scaled is frame.image and screen_dpr != 1.0:
+            scaled = QImage(scaled)
+        if screen_dpr != 1.0:
+            scaled.setDevicePixelRatio(screen_dpr)
+
+        byte_size = scaled.sizeInBytes()
+        if byte_size <= _SURFACE_CACHE_BYTES:
+            while self._surface_cache and (
+                len(self._surface_cache) >= _SURFACE_CACHE_LIMIT
+                or self._surface_cache_bytes + byte_size > _SURFACE_CACHE_BYTES
+            ):
+                _, oldest = self._surface_cache.popitem(last=False)
+                self._surface_cache_bytes -= oldest.sizeInBytes()
+            self._surface_cache[cache_key] = scaled
+            self._surface_cache_bytes += byte_size
+        return scaled
 
     def set_frame(
         self,
@@ -86,44 +155,40 @@ class PetWindow(QWidget):
         width = max(1, round(frame.image.width() * logical_scale))
         height = max(1, round(frame.image.height() * logical_scale))
         screen_dpr = max(1.0, float(self.devicePixelRatioF()))
-        phys_width = max(1, round(width * screen_dpr))
-        phys_height = max(1, round(height * screen_dpr))
-        if frame.image.width() == phys_width and frame.image.height() == phys_height:
-            scaled = frame.image if screen_dpr == 1.0 else QImage(frame.image)
-        else:
-            scaled = frame.image.scaled(
-                phys_width,
-                phys_height,
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-        if screen_dpr != 1.0:
-            scaled.setDevicePixelRatio(screen_dpr)
-        self._scaled_image = scaled
+        phys_width = max(1, _qt_round(width * screen_dpr))
+        phys_height = max(1, _qt_round(height * screen_dpr))
+        self._scaled_image = self._scaled_surface(
+            frame, scale_percent, screen_dpr, phys_width, phys_height
+        )
         self._scaled_body_rect = QRectF(
             frame.body_rect.x() * logical_scale,
             frame.body_rect.y() * logical_scale,
             frame.body_rect.width() * logical_scale,
             frame.body_rect.height() * logical_scale,
         )
-        self.resize(width, height)
+        if self.width() != width or self.height() != height:
+            self.resize(width, height)
 
-        if phys_width == width and phys_height == height:
-            mask_source = self._scaled_image
-        else:
-            mask_source = frame.image.scaled(
-                width,
-                height,
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.FastTransformation,
-            )
-        self.setMask(QBitmap.fromImage(mask_source.createAlphaMask()))
+        if self._use_window_mask:
+            if phys_width == width and phys_height == height:
+                mask_source = self._scaled_image
+            else:
+                mask_source = frame.image.scaled(
+                    width,
+                    height,
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.FastTransformation,
+                )
+            self.setMask(QBitmap.fromImage(mask_source.createAlphaMask()))
+        elif not self.mask().isEmpty():
+            self.clearMask()
+
         if anchor_global is not None:
             scaled_anchor = self._scaled_anchor()
-            self.move(
-                anchor_global.x() - scaled_anchor.x(),
-                anchor_global.y() - scaled_anchor.y(),
-            )
+            target_x = anchor_global.x() - scaled_anchor.x()
+            target_y = anchor_global.y() - scaled_anchor.y()
+            if self.x() != target_x or self.y() != target_y:
+                self.move(target_x, target_y)
         self.update()
 
     def pet_position(self) -> QPointF:
@@ -162,6 +227,7 @@ class PetWindow(QWidget):
     def set_catalog(self, catalog: AnimationCatalog) -> None:
         """Replace the active catalog without recreating the window."""
         self._catalog = catalog
+        self._clear_surface_cache()
 
     def paintEvent(self, event: QPaintEvent) -> None:
         del event
