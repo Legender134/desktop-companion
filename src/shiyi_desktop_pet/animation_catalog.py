@@ -29,9 +29,9 @@ from .resource_locator import resource_root
 
 
 _RENDERED_ACTION_CACHE_LIMIT = 4
-_RENDERED_ACTION_CACHE_PIXELS = 32_000_000
+_RENDERED_ACTION_CACHE_PIXELS = 48_000_000
 _RENDERED_FRAME_CACHE_LIMIT = 64
-_RENDERED_FRAME_CACHE_PIXELS = 8_000_000
+_RENDERED_FRAME_CACHE_PIXELS = 24_000_000
 
 
 def _seconds(milliseconds: int) -> str:
@@ -87,6 +87,8 @@ class AnimationCatalog(_LayeredAnimationFrames):
     """Validated frames and semantic actions from a desktop-pet pack."""
 
     sprite_version: ClassVar[int] = PetDefinition.sprite_version
+    pixel_ratio: float = 1.0
+    is_hd_pack: bool = False
 
     def __init__(
         self, definition: PetDefinition, *, inspected_atlases: _AtlasInspection | None = None
@@ -112,6 +114,8 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self.default_form = definition.default_form
         self.form_rotation_mode = definition.form_rotation_mode
         self.burst_footprint_width = definition.burst_footprint_width
+        self.pixel_ratio = max(1.0, float(definition.pixel_ratio))
+        self.is_hd_pack = bool(definition.is_hd_pack)
         self.form_transition_effect = definition.form_transition_effect
         self._overlay_action = self.form_transition_effect.action if self.form_transition_effect else None
         self._last_transition_frame: RenderedFrame | None = None
@@ -218,11 +222,14 @@ class AnimationCatalog(_LayeredAnimationFrames):
         return self._form_definition(form_key).idle_action
 
     def base_body_size(self, form_key: str) -> tuple[int, int]:
-        """Return the idle body cell size in pixels for the given form."""
+        """Return the logical idle body size in pixels for the given form."""
         idle = self.idle_action_for(form_key)
         layer = next(layer for layer in self.definition(idle).layers if layer.hit_test)
         atlas = self._atlas_definitions[layer.atlas_id]
-        return _scaled_layer_size(atlas.cell_width, atlas.cell_height, layer.scale_percent)
+        width, height = _scaled_layer_size(atlas.cell_width, atlas.cell_height, layer.scale_percent)
+        if self.pixel_ratio == 1.0:
+            return width, height
+        return max(1, round(width / self.pixel_ratio)), max(1, round(height / self.pixel_ratio))
 
     def supports_gaze_for(self, form_key: str) -> bool:
         return self._form_definition(form_key).gaze_action is not None

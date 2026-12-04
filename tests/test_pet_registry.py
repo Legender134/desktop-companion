@@ -406,22 +406,22 @@ def _remove_character_atlas(directory: Path) -> None:
 
 def _make_atlas_total_too_large(directory: Path) -> None:
     with directory.joinpath("character.webp").open("wb") as stream:
-        stream.seek(512 * 1024 * 1024)
+        stream.seek(1024 * 1024 * 1024)
         stream.write(b"x")
 
 
-def test_registry_accepts_manifest_up_to_256_kib(tmp_path):
+def test_registry_accepts_manifest_up_to_1024_kib(tmp_path):
     pack = _write_pack(tmp_path, "largeManifest")
     manifest = pack / "pet.json"
     with manifest.open("ab") as stream:
-        stream.write(b" " * (256 * 1024 - stream.tell()))
+        stream.write(b" " * (1024 * 1024 - stream.tell()))
 
     definition = PetRegistry._load_definition(pack, is_bundled=False)
     assert definition.pet_id == "largeManifest"
 
     with manifest.open("ab") as stream:
         stream.write(b" ")
-    with pytest.raises(ValueError, match="maximum 256 KiB"):
+    with pytest.raises(ValueError, match="maximum 1024 KiB"):
         PetRegistry._load_definition(pack, is_bundled=False)
 
 
@@ -560,7 +560,7 @@ def _add_mismatched_sequence_autoplay(pack: dict[str, object]) -> None:
             None,
             "minDurationMs cannot exceed maxDurationMs",
         ),
-        (lambda pack: None, _make_atlas_total_too_large, "512 MiB"),
+        (lambda pack: None, _make_atlas_total_too_large, "1024 MiB"),
         (
             lambda pack: pack.update(description="unsafe\ndescription"),
             None,

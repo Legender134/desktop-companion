@@ -40,6 +40,7 @@ from .constants import KEY_TO_ACTION
 from .feedback_service import FeedbackController
 from .gaze import cursor_angle
 from .geometry import Point, Rect, Size, clamp_position
+from .hd_pack_service import HdPackController
 from .keyboard_hook import LowLevelKeyboardHook
 from .menu_controller import MenuCommand, MenuController
 from .multiform import MultiformController, RuntimeCommand
@@ -125,6 +126,7 @@ class DesktopPetApplication:
         preview_cache_dir: Path | None = None,
         update_controller: UpdateController | None = None,
         feedback_controller: FeedbackController | None = None,
+        hd_pack_controller: HdPackController | None = None,
         server_url: str | None = None,
         auto_check_updates: bool | None = None,
     ) -> None:
@@ -135,15 +137,22 @@ class DesktopPetApplication:
         self._settings = (settings_store.load(defer_pet_validation=True)
                           if isinstance(settings_store, SettingsStore) else settings_store.load())
         self._catalog_loader = catalog_loader or AnimationCatalog.load_definition
+        roaming_data_dir = _default_data_root("APPDATA") / SETTINGS_DIRECTORY
+        hd_root = (
+            hd_pack_controller.hd_root
+            if hd_pack_controller is not None
+            else roaming_data_dir / "hd-packs"
+        )
         if pet_registry is None:
-            data_dir = _default_data_root("APPDATA") / SETTINGS_DIRECTORY
             if (preview_cache_dir is None and isinstance(settings_store, SettingsStore)
-                    and settings_store.path == data_dir / "settings.ini"):
+                    and settings_store.path == roaming_data_dir / "settings.ini"):
                 preview_cache_dir = _default_preview_cache_dir()
             pet_registry = PetRegistry(
-                resource_root() / "pets", data_dir / "pets",
+                resource_root() / "pets", roaming_data_dir / "pets",
                 validator=self._catalog_loader if preview_cache_dir is None else catalog_loader,
                 preview_cache_dir=preview_cache_dir, logger=self.logger,
+                hd_root=hd_root,
+                hd_enabled_supplier=lambda: self._settings.hd_pack_pets,
             )
         self.pet_registry = pet_registry
         requested_pet_id = initial_pet_id or self._settings.pet_id
@@ -242,12 +251,19 @@ class DesktopPetApplication:
             logger=self.logger,
             parent=self.window,
         )
+        self.hd_packs = hd_pack_controller or HdPackController(
+            server_url=server_url,
+            hd_root=hd_root,
+            logger=self.logger,
+            parent=self.window,
+        )
         self._auto_check_updates = (
             QGuiApplication.platformName() != "offscreen"
             if auto_check_updates is None
             else bool(auto_check_updates)
         )
         self.updater.updateAvailable.connect(self._on_update_available)
+        self.hd_packs.packInstalled.connect(self._on_hd_pack_installed)
         self.ui = CompanionUIManager(self)
         self.tuning.saveFailed.connect(self.ui._status)
         if tray_factory is TrayController:
@@ -866,6 +882,7 @@ class DesktopPetApplication:
         self._hard_cancel_runtime(show_cleanup=False)
         self.updater.shutdown()
         self.feedback_client.shutdown()
+        self.hd_packs.shutdown()
         try:
             self.hook.stop()
         except Exception:
@@ -1103,7 +1120,7 @@ class DesktopPetApplication:
     def _dispatch_menu(self, command: MenuCommand) -> None:
         if command.kind in {
             "pet", "refresh_pets", "about", "ui_theme", "form", "form_switch_mode",
-            "open_pets_directory",
+            "open_pets_directory", "hd_pack_mode", "hd_pack_remove",
         } or (
             command.kind == "toggle"
             and command.target in {"menu_details_enabled", "startup_enabled", "auto_update_check_enabled"}
@@ -1206,6 +1223,12 @@ class DesktopPetApplication:
             return
         if kind == "open_pets_directory":
             self._open_user_pet_directory()
+            return
+        if kind == "hd_pack_mode":
+            self._set_hd_pack_mode(str(command.target or ""), bool(command.value))
+            return
+        if kind == "hd_pack_remove":
+            self._remove_hd_pack(str(command.target or ""))
             return
         if kind == "animation_speed":
             self._settings = replace(self._settings, animation_speed=str(command.value))
@@ -1838,10 +1861,48 @@ class DesktopPetApplication:
             action, default_weight
         )
 
-    def _run_auto_update_check(self) -> None:
-        if self._shut_down or not self._settings.auto_update_check_enabled:
+    def _set_hd_pack_mode(self, pet_id: str, enable_hd: bool) -> None:
+        if not pet_id:
+            raise ValueError("pet_id is required")
+        if enable_hd and not self.hd_packs.is_installed(pet_id):
+            raise ValueError("尚未下载该灵伴的高清资源包。")
+        current = set(self._settings.hd_pack_pets)
+        if enable_hd:
+            current.add(pet_id)
+        else:
+            current.discard(pet_id)
+        updated = replace(self._settings, hd_pack_pets=frozenset(current))
+        self._save_settings(updated)
+        self._settings = updated
+        self._refresh_pets(notify=False)
+
+    def _remove_hd_pack(self, pet_id: str) -> None:
+        if not pet_id:
+            raise ValueError("pet_id is required")
+        if pet_id in self._settings.hd_pack_pets:
+            updated = replace(
+                self._settings,
+                hd_pack_pets=frozenset(p for p in self._settings.hd_pack_pets if p != pet_id),
+            )
+            self._save_settings(updated)
+            self._settings = updated
+            self._refresh_pets(notify=False)
+        self.hd_packs.remove_pack(pet_id)
+
+    def _on_hd_pack_installed(self, pet_id: str) -> None:
+        if self._shut_down:
             return
-        self.updater.check_for_updates(silent=True)
+        try:
+            self.dispatch_menu(MenuCommand("hd_pack_mode", True, pet_id))
+        except Exception:
+            self.logger.exception("Could not activate newly installed HD pack for %s", pet_id)
+
+    def _run_auto_update_check(self) -> None:
+        if self._shut_down:
+            return
+        if self._settings.auto_update_check_enabled:
+            self.updater.check_for_updates(silent=True)
+        self.hd_packs.refresh_catalog(silent=True)
 
     def _on_update_available(self, release: object) -> None:
         if self._shut_down or not isinstance(release, ReleaseManifest):

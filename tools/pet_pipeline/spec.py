@@ -51,6 +51,7 @@ class AtlasConfig:
     webp_lossless: bool = False
     highres_preview_size: tuple[int, int] = (320, 480)
     max_rows_per_atlas: int = 30
+    pixel_ratio: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -355,6 +356,7 @@ def load_spec(spec_path: str | Path) -> PetSpec:
         webp_lossless=bool(atlas_raw.get("webp_lossless", False)),
         highres_preview_size=(int(hr[0]), int(hr[1])),
         max_rows_per_atlas=int(atlas_raw.get("max_rows_per_atlas", atlas_defaults.max_rows_per_atlas)),
+        pixel_ratio=float(atlas_raw.get("pixel_ratio", atlas_defaults.pixel_ratio)),
     )
 
     mat_raw = data.get("matting", {})

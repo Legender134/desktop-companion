@@ -3,7 +3,7 @@
 from PySide6.QtCore import QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter
 from PySide6.QtWidgets import (
-    QFrame, QGridLayout, QListWidget, QListWidgetItem, QStyle, QStyledItemDelegate,
+    QFrame, QGridLayout, QListWidget, QListWidgetItem, QProgressBar, QStyle, QStyledItemDelegate,
     QStyleOptionViewItem, QWidget,
 )
 
@@ -11,6 +11,7 @@ from ..menu_controller import MenuCommand
 from ..models import ActionRole
 from ..product import PRODUCT_NAME, PRODUCT_VERSION
 from ..resource_locator import resource_path
+from ..update_service import format_size
 from .gaze_compass import GazeCompassWidget
 from .icons import icon
 from .state import FORM_SWITCH_MODES, INTENSITIES, SCALES, SPEEDS, capabilities
@@ -103,7 +104,14 @@ class GalleryPage(HubPage):
                           name="usePet", role="" if active else "primary",
                           symbol="check" if active else "actions")
         use.setEnabled(not active)
-        bio.addWidget(use, 0, Qt.AlignmentFlag.AlignLeft)
+        action_row = row(gap=8)
+        action_row.addWidget(use)
+        hd_packs = getattr(s.app, "hd_packs", None)
+        if hd_packs is not None:
+            self._add_gallery_hd_controls(bio, action_row, hd_packs, pet)
+        else:
+            action_row.addStretch()
+            bio.addLayout(action_row)
         bio.addStretch(1)
         plate.addLayout(bio, 3)
         self.body.addWidget(exhibit)
@@ -130,6 +138,78 @@ class GalleryPage(HubPage):
                 for issue in s.snapshot.issues:
                     self.body.addWidget(label(f"{issue.pet_directory.name} · {issue.message}", "warning", wrap=True))
         self.body.addStretch()
+
+    def _add_gallery_hd_controls(self, bio, action_row, hd_packs, pet):
+        s = self.state
+        entry = hd_packs.entry_for(pet.pet_id)
+        installed = hd_packs.is_installed(pet.pet_id)
+        task = hd_packs.task_for(pet.pet_id)
+        using_hd = pet.pet_id in s.settings.hd_pack_pets and installed
+
+        if task.phase in {"downloading", "extracting"}:
+            action_row.addStretch()
+            bio.addLayout(action_row)
+            dl_row = row(gap=6)
+            bar = QProgressBar()
+            bar.setObjectName("galleryHdProgress")
+            if task.phase == "downloading" and task.bytes_total > 0:
+                bar.setRange(0, 100)
+                bar.setValue(min(100, int(task.bytes_downloaded * 100 / task.bytes_total)))
+            else:
+                bar.setRange(0, 0)
+            dl_row.addWidget(bar, 1)
+            if task.phase == "downloading":
+                dl_row.addWidget(
+                    self.button(
+                        "取消",
+                        lambda pid=pet.pet_id: hd_packs.cancel_download(pid),
+                        name="galleryHdCancel",
+                        role="quiet",
+                    )
+                )
+            bio.addLayout(dl_row)
+            bio.addWidget(label(task.message, "caption", wrap=True))
+            return
+
+        if installed:
+            action_row.addWidget(
+                self.button(
+                    "删除高清包",
+                    MenuCommand("hd_pack_remove", None, pet.pet_id),
+                    name=f"galleryHdRemove_{pet.pet_id}",
+                    role="quiet",
+                )
+            )
+            action_row.addStretch()
+            bio.addLayout(action_row)
+            switch_row = row(gap=6)
+            switch_row.addWidget(label("资源画质", "caption"))
+            pill = SegmentedPill(
+                (("default", "默认包"), ("hd", "高清 24fps")),
+                "hd" if using_hd else "default",
+                lambda mode, pid=pet.pet_id: self.hub.manager.run(
+                    MenuCommand("hd_pack_mode", mode == "hd", pid)
+                ),
+                key=f"gallery_hd_mode_{pet.pet_id}",
+            )
+            switch_row.addWidget(pill, 1)
+            bio.addLayout(switch_row)
+            return
+
+        if entry is not None:
+            size_hint = f" · {format_size(entry.size_bytes)}" if entry.size_bytes else ""
+            action_row.addWidget(
+                self.button(
+                    f"下载高清包（{entry.fps}fps{size_hint}）",
+                    lambda pid=pet.pet_id: hd_packs.download_pack(pid),
+                    name=f"galleryHdDownload_{pet.pet_id}",
+                    symbol="download",
+                )
+            )
+        action_row.addStretch()
+        bio.addLayout(action_row)
+        if task.phase == "error" and task.message:
+            bio.addWidget(label(task.message, "warning", wrap=True))
 
 
 class ActionsPage(HubPage):

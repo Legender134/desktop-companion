@@ -34,6 +34,7 @@ class CompanionHubWindow(QWidget):
         self.tuning = tuning
         self.updater = getattr(self.state.app, "updater", None)
         self.feedback_client = getattr(self.state.app, "feedback_client", None)
+        self.hd_packs = getattr(self.state.app, "hd_packs", None)
         self.tuning_target = self.state.pet_id
         self.theme = None
         self.setObjectName("hub")
@@ -75,6 +76,14 @@ class CompanionHubWindow(QWidget):
             self.updater.stateChanged.connect(self._services_changed)
         if self.feedback_client is not None:
             self.feedback_client.stateChanged.connect(self._services_changed)
+        if self.hd_packs is not None:
+            self.hd_packs.stateChanged.connect(self._hd_packs_changed)
+            if (
+                not self.hd_packs.catalog_loaded
+                and not self.hd_packs.catalog_loading
+                and getattr(self.state.app, "_auto_check_updates", False)
+            ):
+                self.hd_packs.refresh_catalog(silent=True)
 
     def refresh(self):
         if self._action_pet != self.state.pet_id:
@@ -219,6 +228,12 @@ class CompanionHubWindow(QWidget):
         if isinstance(self.page, UpdatesFeedbackPage):
             self.page.sync()
 
+    def _hd_packs_changed(self):
+        if isinstance(self.page, UpdatesFeedbackPage):
+            self.page.sync()
+        elif isinstance(self.page, GalleryPage):
+            self.show_page("gallery", keep_scroll=True)
+
     def _overrides_changed(self, pet_id):
         if pet_id == self.tuning_target:
             self.update_tuning_badge()
@@ -271,6 +286,11 @@ class CompanionHubWindow(QWidget):
         if self.feedback_client is not None:
             try:
                 self.feedback_client.stateChanged.disconnect(self._services_changed)
+            except (RuntimeError, TypeError):
+                pass
+        if self.hd_packs is not None:
+            try:
+                self.hd_packs.stateChanged.disconnect(self._hd_packs_changed)
             except (RuntimeError, TypeError):
                 pass
         self.dismissed.emit()

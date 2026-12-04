@@ -87,6 +87,7 @@ class AppSettings:
     relative_y: float = 0.75
     ui_theme: str = "system"
     form_switch_mode: str = "transition"
+    hd_pack_pets: frozenset[str] = frozenset()
     pet_overrides: dict[str, PetOverrides] = field(default_factory=dict)
 
     def overrides_for(self, pet_id: str) -> PetOverrides:
@@ -188,8 +189,15 @@ class SettingsStore:
     def save(self, settings: AppSettings) -> None:
         normalized = self._normalize(settings)
         parser = configparser.ConfigParser(interpolation=None)
-        parser["settings"] = {item.name: str(getattr(normalized, item.name))
-                              for item in fields(normalized) if item.name != "pet_overrides"}
+        parser["settings"] = {
+            item.name: (
+                ",".join(sorted(normalized.hd_pack_pets))
+                if item.name == "hd_pack_pets"
+                else str(getattr(normalized, item.name))
+            )
+            for item in fields(normalized)
+            if item.name != "pet_overrides"
+        }
         for pet_id, overrides in sorted(self._validated_overrides(settings).items()):
             values = {}
             for key in ("form_weights", "action_weights"):
@@ -284,6 +292,10 @@ class SettingsStore:
         )
         values["relative_y"] = self._clamp(
             self._read_float(section, "relative_y", defaults.relative_y), defaults.relative_y
+        )
+        raw_hd = section.get("hd_pack_pets", "")
+        values["hd_pack_pets"] = frozenset(
+            item.strip() for item in raw_hd.split(",") if item.strip() and is_valid_pet_id(item.strip())
         )
         overrides = {}
         for name in parser.sections():
@@ -393,6 +405,9 @@ class SettingsStore:
             screen_name=str(settings.screen_name),
             relative_x=SettingsStore._clamp(float(settings.relative_x), AppSettings.relative_x),
             relative_y=SettingsStore._clamp(float(settings.relative_y), AppSettings.relative_y),
+            hd_pack_pets=frozenset(
+                p.strip() for p in settings.hd_pack_pets if isinstance(p, str) and is_valid_pet_id(p.strip())
+            ),
         )
 
     @staticmethod

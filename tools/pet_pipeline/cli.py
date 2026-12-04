@@ -42,6 +42,8 @@ def build_pet(
     *,
     only_action: str | None = None,
     force: bool = False,
+    skip_previews: bool = False,
+    max_extract_height: int | None = None,
 ) -> dict:
     # Step 1: Extract & matte all video-backed actions
     matted_by_action: dict[str, list[Path]] = {}
@@ -61,6 +63,7 @@ def build_pet(
             loop_close=act.loop_close,
             sample_frames=act.sample_frames,
             force=force,
+            max_height=max_extract_height,
         )
         matte_mode = act.overlay_alpha_mode or f"{spec.matting.model_name} + despill"
         print(f"[matte]   {act.name}: {len(raw_frames)} frames ({matte_mode})")
@@ -171,7 +174,7 @@ def build_pet(
 
     # Step 4: Pack atlases and pet.json, then run automated QA and previews.
     print(f"[pack]    building pet pack -> {spec.output_dir / spec.pet_id}")
-    report = pack_and_verify(spec, aligned)
+    report = pack_and_verify(spec, aligned, skip_previews=skip_previews)
 
     print("\n=== PET PIPELINE QA SUMMARY ===")
     print(f"Pet ID       : {report['pet_id']}")

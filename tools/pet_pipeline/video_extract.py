@@ -60,6 +60,7 @@ def extract_video_frames(
     loop_close: bool = True,
     force: bool = False,
     sample_frames: tuple[int, ...] | None = None,
+    max_height: int | None = None,
 ) -> list[Image.Image]:
     if not video_path.is_file():
         raise FileNotFoundError(f"Video not found for action '{action_name}': {video_path}")
@@ -75,6 +76,8 @@ def extract_video_frames(
     }
     if sample_frames is not None:
         recipe["sample_frames"] = validate_sample_frames(sample_frames, frame_count)
+    if max_height is not None:
+        recipe["max_height"] = int(max_height)
     key_payload = json.dumps(recipe, sort_keys=True)
     cache_key = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
     action_cache = cache_dir / "extracted" / f"{action_name}_{cache_key}"
@@ -97,6 +100,8 @@ def extract_video_frames(
     cmd += ["-i", str(video_path)]
     if end > start:
         cmd += ["-t", f"{end - start:.3f}"]
+    if max_height is not None and info.get("height", 0) > max_height:
+        cmd += ["-vf", f"scale=-2:{int(max_height)}:flags=lanczos"]
     cmd += ["-vsync", "0", str(raw_dir / "raw_%05d.png")]
     subprocess.run(cmd, check=True)
 
@@ -122,7 +127,7 @@ def extract_video_frames(
     for out_idx, raw_idx in enumerate(chosen):
         img = Image.open(raw_paths[min(raw_idx, n_raw - 1)]).convert("RGB")
         name = f"frame_{out_idx:03d}.png"
-        img.save(action_cache / name)
+        img.save(action_cache / name, compress_level=1)
         selected_names.append(name)
         frames.append(img)
 

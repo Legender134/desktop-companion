@@ -7,6 +7,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFrame, QLineEdit, QPlainTextEdit, QProgressBar
 
 from ..feedback_service import FEEDBACK_CATEGORIES, MAX_FEEDBACK_CHARS
+from ..menu_controller import MenuCommand
 from ..product import PRODUCT_NAME, PRODUCT_VERSION
 from ..update_service import format_size
 from .hub_pages import HubPage
@@ -14,17 +15,20 @@ from .widgets import SegmentedPill, ToggleSwitch, column, label, row
 
 
 class UpdatesFeedbackPage(HubPage):
-    """Manage automatic/manual updates and submit feedback to the Hangzhou server."""
+    """Manage automatic/manual updates, optional HD packs, and user feedback."""
 
     def __init__(self, hub):
         super().__init__(hub, "更新与反馈")
         self._updater = getattr(self.state.app, "updater", None)
         self._feedback = getattr(self.state.app, "feedback_client", None)
+        self._hd_packs = getattr(self.state.app, "hd_packs", None)
         self._category = getattr(hub, "feedback_category", "bug")
         self._include_diagnostics = getattr(hub, "feedback_include_diagnostics", True)
         self._last_cleared_ticket = None
+        self._hd_signature = None
 
         self._build_update_section()
+        self._build_hd_packs_section()
         self._build_feedback_section()
         self.body.addStretch()
         self.sync()
@@ -133,6 +137,34 @@ class UpdatesFeedbackPage(HubPage):
         self.release_box.hide()
         layout.addWidget(self.release_box)
         self.body.addWidget(card)
+
+    def _build_hd_packs_section(self) -> None:
+        self.refresh_hd_btn = self.button(
+            "刷新列表",
+            self._refresh_hd_packs,
+            name="refreshHdPacksButton",
+            symbol="restore",
+            role="quiet",
+        )
+        card, layout = self.group("高清高帧资源包", gap=8, accessory=self.refresh_hd_btn)
+        card.setObjectName("hdPacksCard")
+        layout.addWidget(
+            label(
+                "高清资源包源自 4K 原片（满帧 24 FPS + HiDPI 超清画质），可按需从杭州服务器选择性下载，随时与默认包自由切换。",
+                "caption",
+                wrap=True,
+            )
+        )
+        self.hd_status_label = label("", "caption", wrap=True)
+        self.hd_status_label.setObjectName("hdPacksStatus")
+        layout.addWidget(self.hd_status_label)
+        self.hd_list_layout = column(gap=8)
+        layout.addLayout(self.hd_list_layout)
+        self.body.addWidget(card)
+
+    def _refresh_hd_packs(self) -> None:
+        if self._hd_packs is not None:
+            self._hd_packs.refresh_catalog(silent=False)
 
     def _build_feedback_section(self) -> None:
         card, layout = self.group("问题与建议反馈", gap=8)
@@ -280,6 +312,7 @@ class UpdatesFeedbackPage(HubPage):
         self.auto_check_switch.setChecked(bool(self.state.settings.auto_update_check_enabled))
         self.diag_switch.setChecked(bool(self._include_diagnostics))
         self._sync_update_section()
+        self._sync_hd_packs_section()
         self._sync_feedback_section()
 
     def _sync_update_section(self) -> None:
@@ -341,6 +374,180 @@ class UpdatesFeedbackPage(HubPage):
         self.install_btn.setVisible(snap.phase == "ready")
         self.open_folder_btn.setVisible(snap.phase == "ready")
         self.browser_download_btn.setVisible(has_url and snap.phase in {"available", "error"})
+
+    def _sync_hd_packs_section(self) -> None:
+        if self._hd_packs is None:
+            return
+        hd = self._hd_packs
+        self.refresh_hd_btn.setEnabled(not hd.catalog_loading)
+        if hd.catalog_loading:
+            self.hd_status_label.setText("正在获取杭州服务器高清资源包清单…")
+            self.hd_status_label.setProperty("role", "caption")
+        elif hd.catalog_error:
+            self.hd_status_label.setText(hd.catalog_error)
+            self.hd_status_label.setProperty("role", "warning")
+        else:
+            self.hd_status_label.setText("")
+            self.hd_status_label.setProperty("role", "caption")
+        self.hd_status_label.setVisible(bool(self.hd_status_label.text()))
+        self.hd_status_label.style().unpolish(self.hd_status_label)
+        self.hd_status_label.style().polish(self.hd_status_label)
+
+        entries_by_id = {entry.pet_id: entry for entry in hd.catalog}
+        # Include any locally installed HD packs even when offline
+        pet_ids = list(entries_by_id.keys())
+        for pet in self.state.snapshot.pets:
+            if pet.pet_id not in entries_by_id and hd.is_installed(pet.pet_id):
+                pet_ids.append(pet.pet_id)
+
+        signature = (
+            self.theme,
+            tuple(
+                (
+                    pid,
+                    entries_by_id.get(pid),
+                    hd.is_installed(pid),
+                    pid in self.state.settings.hd_pack_pets,
+                    hd.task_for(pid),
+                )
+                for pid in pet_ids
+            ),
+            hd.catalog_loaded,
+            hd.catalog_loading,
+        )
+        if signature == self._hd_signature:
+            return
+        self._hd_signature = signature
+
+        while self.hd_list_layout.count():
+            item = self.hd_list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+
+        if not pet_ids:
+            if not hd.catalog_loading and not hd.catalog_error:
+                self.hd_list_layout.addWidget(
+                    label("点击右上角“刷新列表”查看可用的高清高帧资源包。", "caption", wrap=True)
+                )
+            return
+
+        for pid in pet_ids:
+            entry = entries_by_id.get(pid)
+            pet_meta = self.state.snapshot.by_id(pid)
+            display_name = (
+                entry.display_name
+                if entry is not None
+                else (pet_meta.display_name if pet_meta is not None else pid)
+            )
+            installed = hd.is_installed(pid)
+            using_hd = installed and pid in self.state.settings.hd_pack_pets
+            task = hd.task_for(pid)
+
+            box = QFrame()
+            box.setObjectName("releaseBox")
+            inner = column(box, 10, 6)
+
+            head = row(gap=8)
+            head.addWidget(label(display_name, "heading"))
+            status_text = (
+                "下载中…"
+                if task.phase == "downloading"
+                else (
+                    "安装中…"
+                    if task.phase == "extracting"
+                    else ("高清使用中" if using_hd else ("已下载 · 默认中" if installed else "未下载"))
+                )
+            )
+            status_tag = label(status_text, "tag")
+            status_tag.setObjectName(f"hdPackStatus_{pid}")
+            head.addWidget(status_tag)
+
+            spec_parts = []
+            if entry is not None:
+                spec_parts.append(f"{entry.fps} FPS")
+                if entry.resolution:
+                    spec_parts.append(entry.resolution)
+                if entry.size_bytes:
+                    spec_parts.append(format_size(entry.size_bytes))
+            elif installed:
+                local_bytes = hd.installed_size_bytes(pid)
+                if local_bytes:
+                    spec_parts.append(f"本地已安装 {format_size(local_bytes)}")
+            if spec_parts:
+                head.addWidget(label(" · ".join(spec_parts), "caption"))
+            head.addStretch()
+            inner.addLayout(head)
+
+            if entry is not None and entry.description:
+                inner.addWidget(label(entry.description, "caption", wrap=True))
+
+            if task.phase in {"downloading", "extracting"}:
+                bar = QProgressBar()
+                bar.setObjectName(f"hdPackProgress_{pid}")
+                if task.phase == "downloading" and task.bytes_total > 0:
+                    bar.setRange(0, 100)
+                    bar.setValue(min(100, int(task.bytes_downloaded * 100 / task.bytes_total)))
+                else:
+                    bar.setRange(0, 0)
+                inner.addWidget(bar)
+                if task.message:
+                    inner.addWidget(label(task.message, "caption", wrap=True))
+            elif task.phase == "error" and task.message:
+                inner.addWidget(label(task.message, "warning", wrap=True))
+
+            actions = row(gap=8)
+            if task.phase == "downloading":
+                actions.addWidget(
+                    self.button(
+                        "取消下载",
+                        lambda p=pid: hd.cancel_download(p),
+                        name=f"hdPackCancel_{pid}",
+                        role="quiet",
+                    )
+                )
+            elif task.phase != "extracting":
+                if installed:
+                    if using_hd:
+                        actions.addWidget(
+                            self.button(
+                                "切回默认包",
+                                MenuCommand("hd_pack_mode", False, pid),
+                                name=f"hdPackUseDefault_{pid}",
+                            )
+                        )
+                    else:
+                        actions.addWidget(
+                            self.button(
+                                "切换高清版",
+                                MenuCommand("hd_pack_mode", True, pid),
+                                name=f"hdPackUseHd_{pid}",
+                                symbol="check",
+                                role="primary",
+                            )
+                        )
+                    actions.addWidget(
+                        self.button(
+                            "删除高清包",
+                            MenuCommand("hd_pack_remove", None, pid),
+                            name=f"hdPackRemove_{pid}",
+                            role="quiet",
+                        )
+                    )
+                elif entry is not None:
+                    actions.addWidget(
+                        self.button(
+                            "下载高清包",
+                            lambda p=pid: hd.download_pack(p),
+                            name=f"hdPackDownload_{pid}",
+                            symbol="download",
+                            role="primary",
+                        )
+                    )
+            actions.addStretch()
+            inner.addLayout(actions)
+            self.hd_list_layout.addWidget(box)
 
     def _sync_feedback_section(self) -> None:
         if self._feedback is None:

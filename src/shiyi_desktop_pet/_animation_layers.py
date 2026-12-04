@@ -128,7 +128,10 @@ class _LayeredAnimationFrames:
                 for layer, local_index, _, _ in drawn_layers
             ),
         )
-        return RenderedFrame(composed, body_image, translated_body, anchor, identity)
+        return RenderedFrame(
+            composed, body_image, translated_body, anchor, identity,
+            getattr(self, "pixel_ratio", 1.0),
+        )
 
     def _prefetch_layer_cells(
         self,
