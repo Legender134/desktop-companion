@@ -25,16 +25,16 @@ def test_installer_always_creates_desktop_shortcut():
     ) in installer
 
 
-def test_product_and_installer_versions_are_3_0_0():
+def test_product_and_installer_versions_are_3_1_0():
     root = Path(__file__).resolve().parents[1]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     installer = (root / "packaging" / "installer.iss").read_text(encoding="utf-8")
 
-    assert __version__ == "3.0.0"
-    assert PRODUCT_VERSION == "3.0.0"
-    assert project["project"]["version"] == "3.0.0"
-    assert "AppVersion=3.0.0" in installer
-    assert "VersionInfoVersion=3.0.0.0" in installer
+    assert __version__ == "3.1.0"
+    assert PRODUCT_VERSION == "3.1.0"
+    assert project["project"]["version"] == "3.1.0"
+    assert "AppVersion=3.1.0" in installer
+    assert "VersionInfoVersion=3.1.0.0" in installer
 
 
 def test_installer_removes_the_bundled_ziling_directory_on_upgrade(repo_root):

@@ -186,6 +186,7 @@ def stylesheet(t: Theme) -> str:
     QWidget#rail, QFrame[role="surface"] {{ background: {t.panel}; }}
     QWidget#rail {{ border-right: 1px solid {t.line}; }}
     QFrame[role="surface"] {{ border: 1px solid {t.line}; border-radius: 10px; }}
+    QFrame#releaseBox {{ background: {t.canvas}; border: 1px solid {t.line}; border-radius: 8px; }}
     QLabel {{ background: transparent; border: none; }}
     QLabel[role="title"] {{ font-size: 23px; font-weight: 700; }}
     QLabel[role="name"] {{ font-size: 27px; font-family: 'SimSun', 'Microsoft YaHei UI'; font-weight: 700; }}
@@ -217,4 +218,12 @@ def stylesheet(t: Theme) -> str:
     QMenu::item:selected {{ background: {t.tint}; color: {t.accent}; }}
     QMenu::item:disabled {{ color: {t.muted}; }}
     QMenu::separator {{ height: 1px; background: {t.line}; margin: 4px 8px; }}
+    QLineEdit, QPlainTextEdit {{ background: {t.canvas}; color: {t.text}; border: 1px solid {t.line};
+        border-radius: 6px; padding: 6px 8px; selection-background-color: {t.accent};
+        selection-color: {t.on_accent}; }}
+    QLineEdit:focus, QPlainTextEdit:focus {{ border-color: {t.accent}; }}
+    QLineEdit:disabled, QPlainTextEdit:disabled {{ color: {t.muted}; background: {t.elevated}; }}
+    QProgressBar {{ background: {t.canvas}; border: 1px solid {t.line}; border-radius: 5px;
+        text-align: center; color: {t.text}; min-height: 16px; max-height: 16px; font-size: 11px; }}
+    QProgressBar::chunk {{ background: {t.accent}; border-radius: 4px; }}
     """

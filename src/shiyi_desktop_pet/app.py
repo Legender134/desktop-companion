@@ -37,6 +37,7 @@ from .audio_player import ActionAudioPlayer
 from .autoplay import AutoplayBucketScheduler, AutoplayCandidate, AutoplayDefinition
 from .behavior import BehaviorEngine, BehaviorMode
 from .constants import KEY_TO_ACTION
+from .feedback_service import FeedbackController
 from .gaze import cursor_angle
 from .geometry import Point, Rect, Size, clamp_position
 from .keyboard_hook import LowLevelKeyboardHook
@@ -67,6 +68,7 @@ from .playback_coordinator import (
 from .product import (
     APP_IDENTIFIER,
     DEFAULT_PET_ID,
+    LOG_FILENAME,
     PRODUCT_NAME,
     PRODUCT_VERSION,
     SETTINGS_DIRECTORY,
@@ -80,6 +82,7 @@ from .tuning_controller import AppSettingsController
 from .tuning_catalog import form_weight_defaults, scripted_weight_override
 from .ui.coordinator import CompanionUIManager
 from .ui.slim_tray_menu import SlimTrayMenu
+from .update_service import ReleaseManifest, UpdateController
 from .wander import WanderPlanner
 from .wander_motion import WanderMotion
 
@@ -120,6 +123,10 @@ class DesktopPetApplication:
         audio_player: ActionAudioPlayer | None = None,
         initial_pet_id: str | None = None,
         preview_cache_dir: Path | None = None,
+        update_controller: UpdateController | None = None,
+        feedback_controller: FeedbackController | None = None,
+        server_url: str | None = None,
+        auto_check_updates: bool | None = None,
     ) -> None:
         self.qapp = qapp
         self.logger = logger or _LOGGER
@@ -220,6 +227,27 @@ class DesktopPetApplication:
         self._body_menu = None
         self.tuning = AppSettingsController(self)
         self.tuning.petOverridesChanged.connect(self._on_pet_runtime_overrides_changed)
+        local_data_dir = _default_data_root("LOCALAPPDATA") / SETTINGS_DIRECTORY
+        self.updater = update_controller or UpdateController(
+            server_url=server_url,
+            current_version=PRODUCT_VERSION,
+            updates_dir=local_data_dir / "updates",
+            logger=self.logger,
+            parent=self.window,
+        )
+        self.feedback_client = feedback_controller or FeedbackController(
+            server_url=server_url,
+            app_version=PRODUCT_VERSION,
+            log_path=local_data_dir / LOG_FILENAME,
+            logger=self.logger,
+            parent=self.window,
+        )
+        self._auto_check_updates = (
+            QGuiApplication.platformName() != "offscreen"
+            if auto_check_updates is None
+            else bool(auto_check_updates)
+        )
+        self.updater.updateAvailable.connect(self._on_update_available)
         self.ui = CompanionUIManager(self)
         self.tuning.saveFailed.connect(self.ui._status)
         if tray_factory is TrayController:
@@ -253,6 +281,10 @@ class DesktopPetApplication:
         self._preview_warmup = QTimer(self.window)
         self._preview_warmup.setInterval(250)
         self._preview_warmup.timeout.connect(self._warm_next_preview)
+        self._update_check_timer = QTimer(self.window)
+        self._update_check_timer.setSingleShot(True)
+        self._update_check_timer.setInterval(4000)
+        self._update_check_timer.timeout.connect(self._run_auto_update_check)
 
         self.window.action_requested.connect(self.trigger_action)
         self.window.menu_requested.connect(self.ui.open_popover)
@@ -791,6 +823,8 @@ class DesktopPetApplication:
         self.gaze_timer.start()
         self._schedule_wander()
         self._schedule_autonomous()
+        if self._auto_check_updates and self._settings.auto_update_check_enabled:
+            self._update_check_timer.start()
         try:
             self.hook.start()
         except Exception as error:
@@ -811,6 +845,7 @@ class DesktopPetApplication:
         self._audio_warmup.stop()
         self._pending_audio = iter(())
         self._preview_warmup.stop()
+        self._update_check_timer.stop()
         self.window.hide()
         close_ui()
         try:
@@ -829,6 +864,8 @@ class DesktopPetApplication:
         else:
             self._hide_for_shutdown(self.ui.shutdown)
         self._hard_cancel_runtime(show_cleanup=False)
+        self.updater.shutdown()
+        self.feedback_client.shutdown()
         try:
             self.hook.stop()
         except Exception:
@@ -1068,7 +1105,8 @@ class DesktopPetApplication:
             "pet", "refresh_pets", "about", "ui_theme", "form", "form_switch_mode",
             "open_pets_directory",
         } or (
-            command.kind == "toggle" and command.target in {"menu_details_enabled", "startup_enabled"}
+            command.kind == "toggle"
+            and command.target in {"menu_details_enabled", "startup_enabled", "auto_update_check_enabled"}
         ):
             try:
                 self._dispatch_menu_command(command)
@@ -1403,12 +1441,18 @@ class DesktopPetApplication:
             "always_on_top",
             "sound_enabled",
             "menu_details_enabled",
+            "auto_update_check_enabled",
         }:
             raise ValueError(f"unsupported setting toggle: {target}")
         updated = replace(self._settings, **{target: enabled})
-        if target in {"menu_details_enabled", "sound_enabled", "auto_form_switch_enabled"}:
+        if target in {
+            "menu_details_enabled",
+            "auto_update_check_enabled",
+            "sound_enabled",
+            "auto_form_switch_enabled",
+        }:
             self._save_settings(updated)
-        if target == "menu_details_enabled":
+        if target in {"menu_details_enabled", "auto_update_check_enabled"}:
             self._settings = updated
             return
         self._settings = updated
@@ -1793,6 +1837,22 @@ class DesktopPetApplication:
         return self._settings.overrides_for(self.catalog.pet_id).action_weights.get(
             action, default_weight
         )
+
+    def _run_auto_update_check(self) -> None:
+        if self._shut_down or not self._settings.auto_update_check_enabled:
+            return
+        self.updater.check_for_updates(silent=True)
+
+    def _on_update_available(self, release: object) -> None:
+        if self._shut_down or not isinstance(release, ReleaseManifest):
+            return
+        try:
+            self.tray.show_message(
+                PRODUCT_NAME,
+                f"发现新版本 v{release.version}，可在灵伴主控台「更新与反馈」查看并更新。",
+            )
+        except Exception:
+            self.logger.exception("Could not show update-available tray notification")
 
     def _now_ms(self) -> int:
         return int(self._clock.elapsed())

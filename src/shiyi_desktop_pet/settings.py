@@ -77,6 +77,7 @@ class AppSettings:
     always_on_top: bool = True
     sound_enabled: bool = True
     menu_details_enabled: bool = False
+    auto_update_check_enabled: bool = True
     scale_percent: int = 100
     animation_speed: str = "normal"
     movement_speed: str = "normal"
@@ -256,6 +257,9 @@ class SettingsStore:
         values["menu_details_enabled"] = self._read_bool(
             section, "menu_details_enabled", defaults.menu_details_enabled
         )
+        values["auto_update_check_enabled"] = self._read_bool(
+            section, "auto_update_check_enabled", defaults.auto_update_check_enabled
+        )
         scale = self._read_int(section, "scale_percent", defaults.scale_percent)
         values["scale_percent"] = scale if scale in VALID_SCALES else defaults.scale_percent
         animation_speed = section.get("animation_speed", defaults.animation_speed).lower()
@@ -361,6 +365,7 @@ class SettingsStore:
             always_on_top=bool(settings.always_on_top),
             sound_enabled=bool(settings.sound_enabled),
             menu_details_enabled=bool(settings.menu_details_enabled),
+            auto_update_check_enabled=bool(settings.auto_update_check_enabled),
             scale_percent=(
                 settings.scale_percent if settings.scale_percent in VALID_SCALES else AppSettings.scale_percent
             ),

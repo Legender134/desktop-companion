@@ -10,6 +10,7 @@ from ..resource_locator import resource_path
 from .full_settings_page import FullSettingsPage
 from .hub_pages import ActionsPage, BehaviorPage, DisplayPage, GalleryPage
 from .theme import apply_native_frame, stylesheet
+from .updates_feedback_page import UpdatesFeedbackPage
 from .widgets import ElidedLabel, Portrait, SpiritPillButton, column, label, row, rule
 
 
@@ -19,6 +20,7 @@ PAGES = (
     ("behavior", "行为与声音", "behavior", BehaviorPage),
     ("display", "显示与系统", "display", DisplayPage),
     ("full_settings", "完全设置", "sliders", FullSettingsPage),
+    ("updates_feedback", "更新与反馈", "update", UpdatesFeedbackPage),
 )
 
 
@@ -30,6 +32,8 @@ class CompanionHubWindow(QWidget):
         self.manager = manager
         self.state = manager.state
         self.tuning = tuning
+        self.updater = getattr(self.state.app, "updater", None)
+        self.feedback_client = getattr(self.state.app, "feedback_client", None)
         self.tuning_target = self.state.pet_id
         self.theme = None
         self.setObjectName("hub")
@@ -46,6 +50,8 @@ class CompanionHubWindow(QWidget):
         self.category = "interact"
         self.selected_action = None
         self.show_issues = False
+        self.feedback_category = "bug"
+        self.feedback_include_diagnostics = True
         self.rail = None
         self._rail_signature = None
         self.nav = {}
@@ -65,6 +71,10 @@ class CompanionHubWindow(QWidget):
         self.refresh()
         if self.tuning is not None:
             self.tuning.petOverridesChanged.connect(self._overrides_changed)
+        if self.updater is not None:
+            self.updater.stateChanged.connect(self._services_changed)
+        if self.feedback_client is not None:
+            self.feedback_client.stateChanged.connect(self._services_changed)
 
     def refresh(self):
         if self._action_pet != self.state.pet_id:
@@ -93,6 +103,7 @@ class CompanionHubWindow(QWidget):
             self._build_rail()
         else:
             self.update_tuning_badge()
+            self.update_update_badge()
         self.show_page(self.page_key, keep_scroll=True)
 
     def _build_rail(self):
@@ -131,7 +142,16 @@ class CompanionHubWindow(QWidget):
                 self.tuning_badge.setObjectName("tuningOverrideBadge")
                 self.tuning_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
                 badge_layout.addWidget(self.tuning_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+            if key == "updates_feedback":
+                badge_layout = row(b, 0)
+                badge_layout.setContentsMargins(0, 0, 7, 0)
+                badge_layout.addStretch()
+                self.update_badge = label("", "tag")
+                self.update_badge.setObjectName("updateAvailableBadge")
+                self.update_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                badge_layout.addWidget(self.update_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         self.update_tuning_badge()
+        self.update_update_badge()
         rail.addStretch()
         rail.addWidget(rule())
         rail.addWidget(label("桌面使用中", "accent"))
@@ -160,6 +180,9 @@ class CompanionHubWindow(QWidget):
         if page_type is FullSettingsPage and isinstance(self.page, FullSettingsPage):
             self.page.sync()
             return
+        if page_type is UpdatesFeedbackPage and isinstance(self.page, UpdatesFeedbackPage):
+            self.page.sync()
+            return
         position = self.scroll.verticalScrollBar().value() if keep_scroll else 0
         focus = self.focusWidget()
         focus_name = focus.objectName() if focus else ""
@@ -181,6 +204,20 @@ class CompanionHubWindow(QWidget):
         self.tuning_badge.setText(str(count))
         self.tuning_badge.setVisible(bool(count))
         self.nav["full_settings"].setAccessibleName(f"完全设置 · {count} 项自定义" if count else "完全设置")
+
+    def update_update_badge(self):
+        has_update = bool(self.updater is not None and self.updater.has_update)
+        release = self.updater.snapshot.release if has_update else None
+        self.update_badge.setText("新" if has_update else "")
+        self.update_badge.setVisible(has_update)
+        self.nav["updates_feedback"].setAccessibleName(
+            f"更新与反馈 · 发现新版本 v{release.version}" if release is not None else "更新与反馈"
+        )
+
+    def _services_changed(self):
+        self.update_update_badge()
+        if isinstance(self.page, UpdatesFeedbackPage):
+            self.page.sync()
 
     def _overrides_changed(self, pet_id):
         if pet_id == self.tuning_target:
@@ -221,6 +258,20 @@ class CompanionHubWindow(QWidget):
 
     def closeEvent(self, event):
         if self.tuning is not None:
+            try:
+                self.tuning.petOverridesChanged.disconnect(self._overrides_changed)
+            except (RuntimeError, TypeError):
+                pass
             self.tuning.flush()
+        if self.updater is not None:
+            try:
+                self.updater.stateChanged.disconnect(self._services_changed)
+            except (RuntimeError, TypeError):
+                pass
+        if self.feedback_client is not None:
+            try:
+                self.feedback_client.stateChanged.disconnect(self._services_changed)
+            except (RuntimeError, TypeError):
+                pass
         self.dismissed.emit()
         super().closeEvent(event)

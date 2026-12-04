@@ -1,0 +1,21 @@
+[Unit]
+Description=DesktopCompanion Update and Feedback Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=desktopcompanion
+Group=desktopcompanion
+WorkingDirectory=/opt/desktop-companion-server
+EnvironmentFile=/opt/desktop-companion-server/config.env
+ExecStart=/usr/bin/python3 /opt/desktop-companion-server/app.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/desktop-companion-server/data
+
+[Install]
+WantedBy=multi-user.target

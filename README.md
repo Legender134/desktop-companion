@@ -1,25 +1,25 @@
-# 桌面灵伴 3.0.0
+# 桌面灵伴 3.1.0
 
-桌面灵伴是面向 Windows 10/11 x64 的透明桌面宠物。它内置**十一、南宫婉、宋玉和紫灵**四只灵伴，采用全新玻璃拟态右键浮窗、五页主控台（含单灵伴「完全设置」形态/动作权重与独立音效开关）、多形态自由切换与同步动作原声，并针对启动与关闭速度进行了全链路优化。程序本身不发起网络请求。
+桌面灵伴是面向 Windows 10/11 x64 的透明桌面宠物。它内置**十一、南宫婉、宋玉和紫灵**四只灵伴，采用全新玻璃拟态右键浮窗、六页主控台（含单灵伴「完全设置」形态/动作权重与独立音效开关，以及全新「更新与反馈」页支持自动检测更新、SHA-256 校验升级与意见反馈提交）、多形态自由切换与同步动作原声，并针对启动与关闭速度进行了全链路优化。
 
 ## 第一次来这里？从这里开始
 
 | 你想做什么 | 应该点击哪里 |
 |---|---|
-| 只想安装使用 | [Gitee 直接下载](https://gitee.com/legender134/desktop-companion/releases/download/v3.0.0/DesktopCompanion-3.0.0-setup.exe) / [GitHub 直接下载](https://github.com/Legender134/desktop-companion/releases/download/v3.0.0/DesktopCompanion-3.0.0-setup.exe) |
+| 只想安装使用 | [Gitee 直接下载](https://gitee.com/legender134/desktop-companion/releases/download/v3.1.0/DesktopCompanion-3.1.0-setup.exe) / [GitHub 直接下载](https://github.com/Legender134/desktop-companion/releases/download/v3.1.0/DesktopCompanion-3.1.0-setup.exe) |
 | 完全不懂代码托管网站 | [查看新手使用指南](docs/新手使用指南.md) |
 | 想知道每版更新了什么 | [查看完整更新日志](CHANGELOG.md) |
 | 想添加自己的宠物 | [查看添加新宠物指南](docs/添加新宠物指南.md) |
 | 已经会制作图集，需要查精确标准 | [查看宠物包格式](docs/pet-pack-format.md) |
 | 想修改或构建程序 | 跳到[从源码准备、构建与验证](#从源码准备构建与验证) |
 
-> 普通用户只需要下载其中一个平台的 `DesktopCompanion-3.0.0-setup.exe`。不要下载名字中带有 `Source`、`源代码` 的压缩包，它们是给开发者看的源码，不能直接安装。
+> 普通用户只需要下载其中一个平台的 `DesktopCompanion-3.1.0-setup.exe`。不要下载名字中带有 `Source`、`源代码` 的压缩包，它们是给开发者看的源码，不能直接安装。
 
 ### 三步开始使用
 
-1. 从 Gitee 或 GitHub 下载并双击 `DesktopCompanion-3.0.0-setup.exe`。
+1. 从 Gitee 或 GitHub 下载并双击 `DesktopCompanion-3.1.0-setup.exe`。
 2. 按安装向导完成安装；不需要安装 Python、Qt、Codex 或开发工具。
-3. 从桌面“桌面灵伴”快捷方式启动。右键宠物打开快捷浮窗（切换形态、点击动作与独立 `♫` 音效开关、进入五页主控台或安全退出），或右键右下角托盘图标快速操作。
+3. 从桌面“桌面灵伴”快捷方式启动。右键宠物打开快捷浮窗（切换形态、点击动作与独立 `♫` 音效开关、进入六页主控台或安全退出），或右键右下角托盘图标快速操作。
 
 如果下载、安装、托盘图标或卸载过程不清楚，请直接按照[新手使用指南](docs/新手使用指南.md)逐步操作。
 
@@ -27,36 +27,37 @@
 
 - **四只内置灵伴随时切换**：十一、南宫婉（含 64 向注视与月下屋檐）、宋玉（白凤常服 / 宝莲铃 / 大殿抚古筝 3 形态 + 10 段原声）、紫灵（紫纱常服 / 外海白衣 / 灯影辞别 / 天南真容 / 霓裳紫魅 5 形态等权轮换 + 12 向紫金莲涡直切 + 全形态御风与化虹遁光 + 33 段原声）；
 - **全新玻璃拟态右键浮窗（`PetQuickPopover`）**：贴身展示形态切换（自动/锁定、完整过渡/直接切换）、编排演出、动作网格（支持点击右侧独立 `♫` 图标单独静音/开启该动作音效）、位移与 `遁光音 ♫` 联动、底部「灵犀低语」实时提示与两步防误触「退出」按钮；
-- **五页灵伴主控台（`CompanionHubWindow`）**：支持「跟随系统 / 松烟深 / 月白浅」三套主题，内置「灵伴馆」「动作与罗盘」「行为与声音」「显示与系统」以及全新第 5 页 **「完全设置」**——按灵伴独立调校形态轮换权重、各动作自主触发权重（左右位移/遁光成对联动、`0` 权重保留手动点播）与单动作独立音效开关（与右键浮窗实时双向同步）；
+- **六页灵伴主控台（`CompanionHubWindow`）**：支持「跟随系统 / 松烟深 / 月白浅」三套主题，内置「灵伴馆」「动作与罗盘」「行为与声音」「显示与系统」「完全设置」，以及全新第 6 页 **「更新与反馈」**——支持启动后台自动检测更新（带徽标与托盘提醒、一键流式下载并校验 SHA-256 拉起升级，可随时关闭自动检测），并可直接提交 Bug 反馈 / 功能建议 / 宠物许愿（可选附带脱敏诊断日志）；
 - **极速启动与瞬隐退出**：本地缩略图缓存、`Format_Alpha8` 图集快速校验、托盘图标零循环裁剪、音频延迟预热与关闭零解码瞬隐，大幅缩短冷热启动与退出耗时；
 - **统一 v4 宠物包扩展**：从 `%APPDATA%\DesktopCompanion\pets` 读取由 `pet.json`、透明 WebP 多图集和可选 WAV 动作音频组成的用户宠物包。
 
 ## 下载文件怎么选
 
-[Gitee v3.0.0 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.0.0)和 [GitHub 最新版发布页](https://github.com/Legender134/desktop-companion/releases/latest)都提供可直接下载的安装程序：
+[Gitee v3.1.0 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.1.0)（仅保留最新版）和 [GitHub 最新版发布页](https://github.com/Legender134/desktop-companion/releases/latest)都提供可直接下载的安装程序：
 
 | 文件 | 用途 | 普通用户需要吗 |
 |---|---|---|
-| `DesktopCompanion-3.0.0-setup.exe` | Windows 安装程序 | **需要，下载这个** |
+| `DesktopCompanion-3.1.0-setup.exe` | Windows 安装程序 | **需要，下载这个** |
 | GitHub 自动生成的 `Source code` | 标签源码快照 | 不需要 |
 
-本项目已完成 1,285+ 项源码与界面自动化测试、PyInstaller 冻结、Inno Setup 当前用户安装、真实安装/升级自检与深浅双主题视觉验收。每个正式版本的主要变化见[更新日志](CHANGELOG.md)。
+本项目已完成 1,290+ 项源码与界面自动化测试、PyInstaller 冻结、Inno Setup 当前用户安装、真实安装/升级自检与深浅双主题视觉验收。每个正式版本的主要变化见[更新日志](CHANGELOG.md)。
 
 ### 历史版本
 
-新用户应优先安装 v3.0.0。旧版本仍保留用于学习、比较和回退：
+新用户应优先安装 v3.1.0。Gitee 仅保留最新版本安装包，GitHub 保留全部历史版本归档：
 
 | 版本 | 主要内容 | Gitee 下载页 | GitHub 下载页 |
 |---|---|---|---|
-| v3.0.0 | 新增宋玉（3 形态 + 10 段原声）与紫灵 5 形态等权轮换（33 段原声）；全新 Fusion 玻璃浮窗与五页主控台（含单动作 `♫` 开关、右键防误触退出、主控台「完全设置」权重与音效调校）；启动提速 3× 与毫秒级瞬隐关闭 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v3.0.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v3.0.0) |
-| v2.4.7 | 南宫婉新增 448 帧、82.433 秒的右键“完整动作展示”，串联站立含栗、影视分镜、原地展开和四种月下屋檐版本 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v2.4.7) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.4.7) |
-| v2.4.1 | 南宫婉 36 帧“月下含栗”招牌动作、约 1/20 自主权重和旧短动作彩蛋化 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v2.4.1) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.4.1) |
-| v2.4.0 | 南宫婉 64 方向平滑注视、两种注视模式、菜单圆形问号与参数级详情 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v2.4.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.4.0) |
-| v2.3.0 | 内置南宫婉、v3 动态动作、可变帧数、遁光移动、动作分组和闲逛强度 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v2.3.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.3.0) |
-| v2.2.0 | 单击互动、自主小动作、动作展示、宠物专属动作名称与权重 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v2.2.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.2.0) |
-| v2.1.0 | 动态宠物包与跟随当前宠物的托盘图标 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v2.1.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.1.0) |
-| v2.0.0 | 项目更名为桌面灵伴，支持十一与紫灵切换 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v2.0.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.0.0) |
-| v1.0.0 | 最初的十一桌面宠物 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v1.0.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v1.0.0) |
+| v3.1.0 | 主控台新增独立「更新与反馈」页：支持启动静默自动检测更新、SHA-256 校验一键下载升级（含开关与徽标提醒）、在线提交 Bug/功能建议/宠物许愿（可选附带脱敏日志）并记录至杭州服务端 | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v3.1.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v3.1.0) |
+| v3.0.0 | 新增宋玉（3 形态 + 10 段原声）与紫灵 5 形态等权轮换（33 段原声）；全新 Fusion 玻璃浮窗与五页主控台（含单动作 `♫` 开关、右键防误触退出、主控台「完全设置」权重与音效调校）；启动提速 3× 与毫秒级瞬隐关闭 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v3.0.0) |
+| v2.4.7 | 南宫婉新增 448 帧、82.433 秒的右键“完整动作展示”，串联站立含栗、影视分镜、原地展开和四种月下屋檐版本 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.4.7) |
+| v2.4.1 | 南宫婉 36 帧“月下含栗”招牌动作、约 1/20 自主权重和旧短动作彩蛋化 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.4.1) |
+| v2.4.0 | 南宫婉 64 方向平滑注视、两种注视模式、菜单圆形问号与参数级详情 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.4.0) |
+| v2.3.0 | 内置南宫婉、v3 动态动作、可变帧数、遁光移动、动作分组和闲逛强度 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.3.0) |
+| v2.2.0 | 单击互动、自主小动作、动作展示、宠物专属动作名称与权重 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.2.0) |
+| v2.1.0 | 动态宠物包与跟随当前宠物的托盘图标 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.1.0) |
+| v2.0.0 | 项目更名为桌面灵伴，支持十一与紫灵切换 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v2.0.0) |
+| v1.0.0 | 最初的十一桌面宠物 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v1.0.0) |
 
 ## 从源码准备、构建与验证
 
