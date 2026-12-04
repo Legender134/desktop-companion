@@ -118,14 +118,25 @@ a = Analysis(
         "PySide6.QtWebEngineCore",
         "PySide6.QtWebEngineQuick",
         "PySide6.QtWebEngineWidgets",
+        "unittest",
+        "pydoc",
+        "doctest",
+        "pdb",
+        "xmlrpc",
+        "tarfile",
+        "ftplib",
+        "imaplib",
+        "poplib",
+        "smtplib",
     ],
     noarchive=False,
-    optimize=0,
+    optimize=1,
 )
 
 # The standard PySide6 hooks collect every plugin and translation. Keep the
-# runtime deliberately narrow after hook processing (the app makes no network
-# requests and ships Simplified Chinese UI).
+# runtime deliberately narrow after hook processing (keeping the installer under
+# 100 MiB while using stdlib HTTP + built-in _sha2 for update/feedback and
+# Simplified Chinese UI translations).
 a.binaries = type(a.binaries)(
     item
     for item in a.binaries
