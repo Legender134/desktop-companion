@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import logging
+import sys
 from pathlib import Path
 from random import Random
 from collections.abc import Callable, Iterator
@@ -83,7 +84,7 @@ from .tuning_controller import AppSettingsController
 from .tuning_catalog import form_weight_defaults, scripted_weight_override
 from .ui.coordinator import CompanionUIManager
 from .ui.slim_tray_menu import SlimTrayMenu
-from .update_service import ReleaseManifest, UpdateController
+from .update_service import ReleaseManifest, UpdateController, cleanup_update_artifacts
 from .wander import WanderPlanner
 from .wander_motion import WanderMotion
 
@@ -237,6 +238,10 @@ class DesktopPetApplication:
         self.tuning = AppSettingsController(self)
         self.tuning.petOverridesChanged.connect(self._on_pet_runtime_overrides_changed)
         local_data_dir = _default_data_root("LOCALAPPDATA") / SETTINGS_DIRECTORY
+        if getattr(sys, "frozen", False) or (
+            isinstance(settings_store, SettingsStore) and settings_store.path == roaming_data_dir / "settings.ini"
+        ):
+            cleanup_update_artifacts(local_data_dir / "updates", hd_packs_dir=hd_root)
         self.updater = update_controller or UpdateController(
             server_url=server_url,
             current_version=PRODUCT_VERSION,
@@ -263,6 +268,7 @@ class DesktopPetApplication:
             else bool(auto_check_updates)
         )
         self.updater.updateAvailable.connect(self._on_update_available)
+        self.updater.deltaApplyStarted.connect(self.request_quit)
         self.hd_packs.packInstalled.connect(self._on_hd_pack_installed)
         self.ui = CompanionUIManager(self)
         self.tuning.saveFailed.connect(self.ui._status)

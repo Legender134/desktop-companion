@@ -19,12 +19,15 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
+import zipfile
 
 
 _LOGGER = logging.getLogger("desktop_companion_server")
@@ -35,12 +38,19 @@ VALID_STATUSES = frozenset({"new", "in_progress", "resolved", "ignored"})
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_PET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_WINDOWS_DEVICE_RE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])(?:\.|$)", re.I)
+_UNINSTALL_FILE_RE = re.compile(r"unins.*\.(?:exe|dat|msg)", re.I)
 
 SESSION_COOKIE_NAME = "companion_admin_session"
 SESSION_TTL_SECONDS = 24 * 3600
 MAX_FEEDBACK_BODY_BYTES = 64 * 1024
 MAX_METADATA_BODY_BYTES = 64 * 1024
 STREAM_CHUNK_BYTES = 64 * 1024
+MAX_RELEASE_HASHES = 2000
+MAX_RELEASE_HASH_BODY_BYTES = 160 * 1024
+MAX_RELEASE_FILES_BODY_BYTES = 4 * 1024 * 1024
+MAX_RELEASE_FILES = 10000
 
 
 def _now_iso() -> str:
@@ -58,6 +68,39 @@ def _is_safe_filename(name: str) -> bool:
     if not name or name in {".", ".."} or ".." in name:
         return False
     return bool(_SAFE_FILENAME_RE.match(name))
+
+
+def _release_path_parts(value: object) -> list[str]:
+    """Validate a portable relative path before publishing to Windows clients."""
+    if not isinstance(value, str) or not value or len(value) > 1024:
+        raise ValueError("发布文件路径无效")
+    parts = value.split("/")
+    for part in parts:
+        if (not part or len(part) > 255 or part.endswith((".", " "))
+                or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF or char in '<>:"\\|?*' for char in part)
+                or _WINDOWS_DEVICE_RE.match(part)):
+            raise ValueError("发布文件路径无效")
+    if any(_UNINSTALL_FILE_RE.fullmatch(part) for part in parts):
+        raise ValueError("发布清单不能包含卸载程序文件")
+    return parts
+
+
+def _release_hashes(value: object) -> list[str]:
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_RELEASE_HASHES:
+        raise ValueError("hashes 数量超出范围")
+    if any(not isinstance(item, str) or not _SHA256_RE.fullmatch(item.lower()) for item in value):
+        raise ValueError("无效的 SHA-256")
+    return list(dict.fromkeys(item.lower() for item in value))
+
+
+def _path_mode(path: Path) -> int:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return 0
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return 0
+    return info.st_mode
 
 
 @dataclass(frozen=True)
@@ -364,13 +407,21 @@ class FeedbackStore:
 
 
 class ReleaseStore:
-    """Manage latest.json and installer binaries under <data_dir>/releases."""
+    """Manage the latest release, its installer and its content-addressed files."""
 
     def __init__(self, releases_dir: Path, initial_version: str = "3.0.0") -> None:
         self.releases_dir = Path(releases_dir)
         self.releases_dir.mkdir(parents=True, exist_ok=True)
+        if not stat.S_ISDIR(_path_mode(self.releases_dir)):
+            raise ValueError("发布目录不能是链接")
+        self.objects_dir = self.releases_dir / "objects"
+        self.objects_dir.mkdir(exist_ok=True)
         self.initial_version = initial_version
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+
+    @property
+    def files_path(self) -> Path:
+        return self.releases_dir / "files.json"
 
     @property
     def manifest_path(self) -> Path:
@@ -389,19 +440,24 @@ class ReleaseStore:
             "filename": "",
         }
 
-    def get_manifest(self, public_base_url: str) -> dict[str, Any]:
+    def get_manifest(self, public_base_url: str, *, include_delta: bool = True) -> dict[str, Any]:
         with self._lock:
-            if self.manifest_path.is_file():
-                try:
+            raw = self.default_manifest()
+            try:
+                if stat.S_ISREG(_path_mode(self.manifest_path)):
                     raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    raw = self.default_manifest()
-            else:
-                raw = self.default_manifest()
+            except (OSError, ValueError):
+                pass
+            manifest = self.default_manifest()
+            if isinstance(raw, dict):
+                manifest.update(raw)
+            if include_delta:
+                manifest.update(
+                    delta_available=self._current_files(manifest["version"]) is not None,
+                    files_manifest_url="/api/v1/update/files",
+                    delta_url="/api/v1/update/delta",
+                )
 
-        manifest = self.default_manifest()
-        if isinstance(raw, dict):
-            manifest.update(raw)
         filename = str(manifest.get("filename", "") or "").strip()
         download_url = str(manifest.get("download_url", "") or "").strip()
         if filename and _is_safe_filename(filename):
@@ -412,18 +468,150 @@ class ReleaseStore:
         manifest["download_url"] = download_url
         return manifest
 
+    def _object_path(self, digest: str) -> Path:
+        if not _SHA256_RE.fullmatch(digest) or not stat.S_ISDIR(_path_mode(self.objects_dir)):
+            raise ValueError("对象路径无效")
+        return self.objects_dir / digest
+
+    def _object_present(self, digest: str, size: int | None = None) -> bool:
+        path = self._object_path(digest)
+        return stat.S_ISREG(_path_mode(path)) and (size is None or path.stat().st_size == size)
+
+    def _current_files(self, version: str) -> dict[str, Any] | None:
+        try:
+            if not stat.S_ISREG(_path_mode(self.files_path)):
+                return None
+            manifest = json.loads(self.files_path.read_text(encoding="utf-8"))
+            files = manifest["files"]
+            if manifest["version"] == version and isinstance(files, list) and files and all(
+                self._object_present(entry["sha256"], entry["size"]) for entry in files
+            ):
+                return manifest
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        return None
+
+    def current_files(self) -> dict[str, Any] | None:
+        with self._lock:
+            return self._current_files(self.get_manifest("", include_delta=False)["version"])
+
+    def missing_objects(self, hashes: list[str]) -> list[str]:
+        with self._lock:
+            return [digest for digest in hashes if not self._object_present(digest)]
+
+    def save_object(self, digest: str, stream: Any, length: int, limit: int) -> None:
+        self._object_path(digest)
+        if not 0 <= length <= limit:
+            raise OverflowError("上传文件超过大小限制")
+        tmp_path = None
+        hasher = hashlib.sha256()
+        try:
+            # Keep in-flight uploads outside the immutable object namespace.
+            with tempfile.NamedTemporaryFile(dir=self.releases_dir, suffix=".tmp", delete=False) as temp:
+                tmp_path = Path(temp.name)
+                remaining = length
+                while remaining:
+                    chunk = stream.read(min(remaining, STREAM_CHUNK_BYTES))
+                    if not chunk:
+                        raise ValueError("上传数据不完整")
+                    hasher.update(chunk)
+                    temp.write(chunk)
+                    remaining -= len(chunk)
+            if not hmac.compare_digest(hasher.hexdigest(), digest):
+                raise ValueError("对象 SHA-256 校验失败")
+            with self._lock:
+                target = self._object_path(digest)
+                if target.is_symlink() or target.is_junction():
+                    raise ValueError("对象路径不能是链接")
+                tmp_path.replace(target)
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    def save_files(self, payload: dict[str, Any]) -> dict[str, Any]:
+        version, entries = payload.get("version"), payload.get("files")
+        if (not isinstance(version, str) or not version.strip() or len(version) > 40
+                or version != version.strip() or not isinstance(entries, list)
+                or not 1 <= len(entries) <= MAX_RELEASE_FILES):
+            raise ValueError("文件清单格式无效")
+        files = []
+        paths: set[tuple[str, ...]] = set()
+        directories: dict[tuple[str, ...], tuple[str, ...]] = {}
+        sizes: dict[str, int] = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError("文件清单条目无效")
+            parts = _release_path_parts(entry.get("path"))
+            key = tuple(part.casefold() for part in parts)
+            if key in paths:
+                raise ValueError("文件路径重复")
+            paths.add(key)
+            for index in range(1, len(parts)):
+                parent = tuple(parts[:index])
+                if directories.setdefault(key[:index], parent) != parent:
+                    raise ValueError("目录大小写冲突")
+            digest, size = entry.get("sha256"), entry.get("size")
+            if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest.lower()) or type(size) is not int or size < 0:
+                raise ValueError("文件 SHA-256 或大小无效")
+            digest = digest.lower()
+            if sizes.setdefault(digest, size) != size:
+                raise ValueError("同一对象的大小不一致")
+            files.append({"path": entry["path"], "sha256": digest, "size": size})
+        if paths.intersection(directories):
+            raise ValueError("文件和目录路径冲突")
+        manifest = {"version": version, "total_bytes": sum(item["size"] for item in files), "files": files}
+        with self._lock:
+            for digest, size in sizes.items():
+                if not self._object_present(digest, size):
+                    raise ValueError(f"对象缺失或大小不匹配：{digest}")
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.releases_dir,
+                                                 suffix=".tmp", delete=False) as temp:
+                    tmp_path = Path(temp.name)
+                    json.dump(manifest, temp, ensure_ascii=False)
+                tmp_path.replace(self.files_path)
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+            for path in self.objects_dir.iterdir():
+                if _SHA256_RE.fullmatch(path.name) and path.name not in sizes:
+                    if path.is_symlink() or stat.S_ISREG(_path_mode(path)):
+                        path.unlink()
+        return manifest
+
+    def write_delta(self, output: Any, hashes: list[str], version: str | None) -> bool:
+        with self._lock:
+            manifest = self.current_files()
+            if manifest is None or (version is not None and manifest["version"] != version):
+                return False
+            available = {entry["sha256"] for entry in manifest["files"]}
+            if not available.issuperset(hashes):
+                return False
+            with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+                for digest in hashes:
+                    archive.write(self._object_path(digest), digest)
+        return True
+
+    def resolve_object(self, digest: str) -> Path | None:
+        manifest = self.current_files()
+        if manifest is not None and any(entry["sha256"] == digest for entry in manifest["files"]):
+            return self._object_path(digest)
+        return None
+
     def list_files(self) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         with self._lock:
             for entry in sorted(self.releases_dir.iterdir(), key=lambda p: p.name):
-                if not entry.is_file() or entry.name == "latest.json" or entry.name.endswith(".tmp"):
+                if (not stat.S_ISREG(_path_mode(entry)) or entry.name.lower() in {"latest.json", "files.json"}
+                        or entry.suffix.lower() == ".tmp"):
                     continue
-                stat = entry.stat()
+                info = entry.stat()
                 items.append(
                     {
                         "filename": entry.name,
-                        "size_bytes": stat.st_size,
-                        "modified_at": datetime.fromtimestamp(stat.st_mtime, _TZ_SHANGHAI).isoformat(
+                        "size_bytes": info.st_size,
+                        "modified_at": datetime.fromtimestamp(info.st_mtime, _TZ_SHANGHAI).isoformat(
                             timespec="seconds"
                         ),
                     }
@@ -431,19 +619,15 @@ class ReleaseStore:
         return items
 
     def resolve_download(self, filename: str) -> Path | None:
-        if not _is_safe_filename(filename) or filename == "latest.json":
+        if not _is_safe_filename(filename) or filename.lower() in {"latest.json", "files.json", "objects"}:
             return None
-        candidate = (self.releases_dir / filename).resolve()
-        try:
-            candidate.relative_to(self.releases_dir.resolve())
-        except ValueError:
-            return None
-        return candidate if candidate.is_file() else None
+        candidate = self.releases_dir / filename
+        return candidate if stat.S_ISREG(_path_mode(candidate)) else None
 
     def save_upload_stream(
         self, filename: str, rfile: Any, content_length: int, max_bytes: int
     ) -> dict[str, Any]:
-        if not _is_safe_filename(filename) or filename == "latest.json":
+        if not _is_safe_filename(filename) or filename.lower() in {"latest.json", "files.json", "objects"}:
             raise ValueError("非法的文件名")
         if content_length <= 0:
             raise ValueError("上传文件不能为空")
@@ -475,6 +659,8 @@ class ReleaseStore:
                 raise ValueError("上传数据不完整，连接提前中断")
             target = self.releases_dir / filename
             with self._lock:
+                if target.is_symlink() or target.is_junction():
+                    raise ValueError("安装包路径不能是链接")
                 tmp_path.replace(target)
                 tmp_path = None
         finally:
@@ -501,7 +687,7 @@ class ReleaseStore:
         size_bytes = int(payload.get("size_bytes", 0) or 0)
 
         if filename:
-            if not _is_safe_filename(filename):
+            if not _is_safe_filename(filename) or filename.lower() in {"latest.json", "files.json", "objects"}:
                 raise ValueError("安装包文件名包含非法字符")
             file_path = self.resolve_download(filename)
             if file_path is not None:
@@ -551,10 +737,9 @@ class ReleaseStore:
                 if filename:
                     for entry in self.releases_dir.iterdir():
                         if (
-                            entry.is_file()
-                            and entry.name != "latest.json"
-                            and entry.name != filename
-                            and not entry.name.endswith(".tmp")
+                            stat.S_ISREG(_path_mode(entry))
+                            and entry.suffix.lower() == ".exe"
+                            and entry.name.casefold() != filename.casefold()
                         ):
                             try:
                                 entry.unlink()
@@ -1318,6 +1503,14 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, manifest, {"Cache-Control": "no-cache"})
             return
 
+        if path == "/api/v1/update/files":
+            manifest = self.server.app.releases.current_files()
+            if manifest is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "增量文件清单不可用"})
+            else:
+                self._send_json(HTTPStatus.OK, manifest, {"Cache-Control": "no-cache"})
+            return
+
         if path == "/api/v1/hd-packs":
             packs = self.server.app.hd_packs.get_catalog(self._public_base_url())
             self._send_json(HTTPStatus.OK, {"packs": packs}, {"Cache-Control": "no-cache"})
@@ -1326,6 +1519,13 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
         if path.startswith("/downloads/hd-packs/"):
             filename = unquote(path[len("/downloads/hd-packs/"):])
             self._serve_file_path(self.server.app.hd_packs.resolve_download(filename), "高清资源包不存在")
+            return
+
+        if path.startswith("/downloads/objects/"):
+            digest = unquote(path.removeprefix("/downloads/objects/"))
+            releases = self.server.app.releases
+            with releases._lock:
+                self._serve_file_path(releases.resolve_object(digest), "发布对象不存在")
             return
 
         if path.startswith("/downloads/"):
@@ -1391,6 +1591,10 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/v1/feedback":
             self._handle_feedback_submit()
+            return
+
+        if path in {"/api/v1/update/delta", "/admin/api/release/objects/check", "/admin/api/release/files"}:
+            self._handle_release_files(path)
             return
 
         if path == "/admin/login":
@@ -1461,6 +1665,26 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:
         path = urlparse(self.path).path
+        if path.startswith("/admin/api/release/object/"):
+            if not self._require_admin():
+                return
+            digest = unquote(path.removeprefix("/admin/api/release/object/")).lower()
+            raw_len = self.headers.get("Content-Length", "").strip()
+            if not raw_len.isascii() or not raw_len.isdecimal():
+                self._send_json(HTTPStatus.LENGTH_REQUIRED, {"ok": False, "error": "缺少 Content-Length"})
+                return
+            try:
+                length = int(raw_len)
+                limit = self.server.app.config.max_upload_mb * 1024 * 1024
+                self.server.app.releases.save_object(digest, self.rfile, length, limit)
+            except OverflowError as error:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(error)})
+                return
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "sha256": digest, "size_bytes": length})
+            return
         if path.startswith("/admin/api/hd-packs/upload/"):
             if not self._require_admin():
                 return
@@ -1520,6 +1744,45 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             )
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "接口不存在"})
+
+    def _handle_release_files(self, path: str) -> None:
+        public = path == "/api/v1/update/delta"
+        if not public and not self._require_admin():
+            return
+        files_post = path == "/admin/api/release/files"
+        data = self._read_json_body(MAX_RELEASE_FILES_BODY_BYTES if files_post else MAX_RELEASE_HASH_BODY_BYTES)
+        if data is None:
+            return
+        releases = self.server.app.releases
+        try:
+            if files_post:
+                self._send_json(HTTPStatus.OK, {"ok": True, "manifest": releases.save_files(data)})
+                return
+            hashes = _release_hashes(data.get("hashes"))
+            if not public:
+                self._send_json(HTTPStatus.OK, {"ok": True, "missing": releases.missing_objects(hashes)})
+                return
+            version = data.get("version")
+            if version is not None and (not isinstance(version, str) or not 1 <= len(version) <= 40):
+                raise ValueError("版本号无效")
+        except ValueError as error:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+            return
+
+        # ZipFile writes each object incrementally. A disk-backed stream also gives
+        # the client the compressed size and releases the publication lock before sending.
+        with tempfile.TemporaryFile() as archive:
+            if not releases.write_delta(archive, hashes, version):
+                self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "增量版本或对象已变更"})
+                return
+            size = archive.tell()
+            archive.seek(0)
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            shutil.copyfileobj(archive, self.wfile, STREAM_CHUNK_BYTES)
 
     def _serve_download(self, filename: str) -> None:
         self._serve_file_path(self.server.app.releases.resolve_download(filename), "安装包不存在")
