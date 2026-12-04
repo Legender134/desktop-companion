@@ -77,24 +77,46 @@ def _remap_glow_regions(regions: dict, old_count: int, new_count: int) -> dict[i
 
 
 def _expand_sample_frames(sample_frames: list[int], old_ms: int, target_ms: int, max_frames: int) -> tuple[list[int], int]:
-    """Densify an explicit monotonic sample_frames list toward 24 FPS inside its exact span."""
+    """Densify an explicit monotonic sample_frames list toward 24 FPS while keeping ALL original keyframes."""
     if len(sample_frames) < 2 or old_ms <= target_ms:
         return sample_frames, old_ms
-    lo, hi = int(sample_frames[0]), int(sample_frames[-1])
+    orig = [int(v) for v in sample_frames]
+    lo, hi = orig[0], orig[-1]
     span = hi - lo + 1
-    total_ms = len(sample_frames) * old_ms
-    desired = min(max_frames, span, max(len(sample_frames), round(total_ms / target_ms)))
-    if desired <= len(sample_frames):
-        return sample_frames, old_ms
-    # Uniformly pick `desired` strictly increasing integers in [lo, hi]
-    picked: list[int] = []
-    for i in range(desired):
-        val = lo + round(i * (hi - lo) / (desired - 1))
-        if picked and val <= picked[-1]:
-            val = picked[-1] + 1
-        picked.append(val)
-    if picked[-1] > hi:
-        picked = list(range(lo, hi + 1))[:desired]
+    total_ms = len(orig) * old_ms
+    desired = min(max_frames, span, max(len(orig), round(total_ms / target_ms)))
+    if desired <= len(orig):
+        return orig, old_ms
+    # Preserve every original hand-picked frame and fill gaps proportionally.
+    extra_needed = desired - len(orig)
+    gaps = [max(0, orig[i + 1] - orig[i] - 1) for i in range(len(orig) - 1)]
+    total_gap = sum(gaps)
+    if total_gap <= 0:
+        return orig, old_ms
+    alloc = [0] * len(gaps)
+    remainders: list[tuple[float, int]] = []
+    for i, g in enumerate(gaps):
+        exact = extra_needed * (g / total_gap)
+        take = min(g, int(math.floor(exact)))
+        alloc[i] = take
+        remainders.append((exact - take, i))
+    left = extra_needed - sum(alloc)
+    for _, i in sorted(remainders, reverse=True):
+        if left <= 0:
+            break
+        if alloc[i] < gaps[i]:
+            alloc[i] += 1
+            left -= 1
+    picked: list[int] = [orig[0]]
+    for i, count in enumerate(alloc):
+        a, b = orig[i], orig[i + 1]
+        for k in range(1, count + 1):
+            val = a + round(k * (b - a) / (count + 1))
+            if val <= picked[-1]:
+                val = picked[-1] + 1
+            if val < b:
+                picked.append(val)
+        picked.append(b)
     new_ms = max(33, round(total_ms / len(picked)))
     return picked, new_ms
 
@@ -125,8 +147,8 @@ def generate_hd_spec(pet_id: str) -> Path:
         if key in align:
             align[key] = max(2, round(int(align[key]) * ratio))
 
-    if data.get("burst_footprint_width") is not None:
-        data["burst_footprint_width"] = round(int(data["burst_footprint_width"]) * ratio)
+    # Note: burst_footprint_width is a logical-unit footprint width per pet-pack-format.md,
+    # so keep it in logical units (do NOT scale by pixel_ratio).
 
     # Relax QA drift thresholds proportionally to pixel_ratio (same logical tolerance!)
     qa = data.setdefault("qa", {})

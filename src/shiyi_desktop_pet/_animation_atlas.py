@@ -6,7 +6,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Lock
+from threading import Lock, RLock
 import os
 import stat
 
@@ -294,10 +294,42 @@ class _AtlasCache:
         self._icon_frame = definition.icon_frame
         self._images: OrderedDict[str, QImage] = OrderedDict()
         self._pixel_count = 0
+        self._lock = RLock()
 
     def _pixel_size(self, key: str) -> int:
         width, height = self.dimensions[key]
         return width * height
+
+    def pixel_size(self, key: str) -> int:
+        return self._pixel_size(key)
+
+    def is_resident(self, key: str) -> bool:
+        with self._lock:
+            return key in self._images
+
+    def preload(self, key: str) -> None:
+        """Decode and validate *key* into the LRU cache safely from a worker thread."""
+        with self._lock:
+            if key in self._images:
+                self._images.move_to_end(key)
+                return
+        # Decode outside the cache lock so GUI cache lookups never stall on WebP decoding!
+        image = self._read(key)
+        pixels = self._pixel_size(key)
+        with self._lock:
+            if key in self._images:
+                self._images.move_to_end(key)
+                return
+            while self._images and (
+                len(self._images) >= _ATLAS_CACHE_COUNT
+                or self._pixel_count + pixels > _ATLAS_CACHE_PIXELS
+            ):
+                oldest = next(iter(self._images))
+                del self._images[oldest]
+                self._pixel_count -= self._pixel_size(oldest)
+            if pixels <= _ATLAS_CACHE_PIXELS:
+                self._images[key] = image
+                self._pixel_count += pixels
 
     def _read(self, key: str) -> QImage:
         atlas = self.definitions[key]
@@ -328,8 +360,11 @@ class _AtlasCache:
         )
 
     def _image(self, key: str) -> QImage:
-        image = self._images.get(key)
-        if image is None:
+        with self._lock:
+            image = self._images.get(key)
+            if image is not None:
+                self._images.move_to_end(key)
+                return image
             pixels = self._pixel_size(key)
             while self._images and (
                 len(self._images) >= _ATLAS_CACHE_COUNT
@@ -342,9 +377,7 @@ class _AtlasCache:
             if pixels <= _ATLAS_CACHE_PIXELS:
                 self._images[key] = image
                 self._pixel_count += pixels
-        else:
-            self._images.move_to_end(key)
-        return image
+            return image
 
     def icon(self) -> QImage:
         key = self._icon_atlas
@@ -363,7 +396,8 @@ class _AtlasCache:
         self, requested: dict[str, set[tuple[int, int]]]
     ) -> dict[str, dict[tuple[int, int], QImage]]:
         # Consume resident atlases before loading ones that could evict them.
-        ordered_keys = sorted(requested, key=lambda key: key not in self._images)
+        with self._lock:
+            ordered_keys = sorted(requested, key=lambda key: key not in self._images)
         cells = {}
         for key in ordered_keys:
             image = self._frame_image(key)
@@ -376,8 +410,9 @@ class _AtlasCache:
         return cells
 
     def clear(self) -> None:
-        self._images.clear()
-        self._pixel_count = 0
+        with self._lock:
+            self._images.clear()
+            self._pixel_count = 0
 
     def validate(self) -> None:
         self.clear()

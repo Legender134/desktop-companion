@@ -30,8 +30,9 @@ from .resource_locator import resource_root
 
 _RENDERED_ACTION_CACHE_LIMIT = 4
 _RENDERED_ACTION_CACHE_PIXELS = 48_000_000
-_RENDERED_FRAME_CACHE_LIMIT = 64
-_RENDERED_FRAME_CACHE_PIXELS = 24_000_000
+_RENDERED_FRAME_CACHE_LIMIT = 160
+_RENDERED_FRAME_CACHE_PIXELS = 72_000_000
+_ASYNC_PRELOAD_ATLAS_PIXELS = 16_000_000
 
 
 def _seconds(milliseconds: int) -> str:
@@ -535,9 +536,86 @@ class AnimationCatalog(_LayeredAnimationFrames):
         frame = RenderedFrame(
             image, idle.body_image, idle.body_rect.translated(idle_rect.topLeft() - origin),
             -origin, identity,
+            getattr(self, "pixel_ratio", 1.0),
         )
         self._last_transition_frame = frame
         return frame
+
+    def needs_async_preload(
+        self, action: ActionKey, effects_quality: str = "full"
+    ) -> bool:
+        """Return True when *action* requires decoding a large non-resident HD atlas."""
+        if getattr(self, "pixel_ratio", 1.0) <= 1.0:
+            return False
+        if (action, effects_quality) in self._rendered_actions:
+            return False
+        if (action, effects_quality, 0) in self._rendered_frame_cache:
+            return False
+        definition = self._action_map.get(action)
+        if definition is None:
+            return False
+        for layer in definition.layers:
+            if (
+                effects_quality == "simplified"
+                and layer.optional_in_simplified
+                and not layer.hit_test
+            ):
+                continue
+            aid = layer.atlas_id
+            if (
+                self._atlas_cache.pixel_size(aid) >= _ASYNC_PRELOAD_ATLAS_PIXELS
+                and not self._atlas_cache.is_resident(aid)
+            ):
+                return True
+        return False
+
+    def preload_action_atlases(
+        self, action: ActionKey, effects_quality: str = "full"
+    ) -> None:
+        """Decode missing atlases for *action* off the GUI thread."""
+        definition = self._action_map.get(action)
+        if definition is None:
+            return
+        seen: set[str] = set()
+        for layer in definition.layers:
+            if (
+                effects_quality == "simplified"
+                and layer.optional_in_simplified
+                and not layer.hit_test
+            ):
+                continue
+            aid = layer.atlas_id
+            if aid in seen:
+                continue
+            seen.add(aid)
+            try:
+                self._atlas_cache.preload(aid)
+            except (OSError, ValueError) as error:
+                raise AtlasFrameError(aid, error) from error
+
+    def needs_async_transition_preload(
+        self, from_form: str, to_form: str, effects_quality: str = "full"
+    ) -> bool:
+        effect = self.form_transition_effect
+        if effect is None or getattr(self, "pixel_ratio", 1.0) <= 1.0:
+            return False
+        if self.needs_async_preload(effect.action, effects_quality):
+            return True
+        if self.needs_async_preload(self.idle_action_for(from_form), effects_quality):
+            return True
+        if self.needs_async_preload(self.idle_action_for(to_form), effects_quality):
+            return True
+        return False
+
+    def preload_transition_atlases(
+        self, from_form: str, to_form: str, effects_quality: str = "full"
+    ) -> None:
+        effect = self.form_transition_effect
+        if effect is None:
+            return
+        self.preload_action_atlases(effect.action, effects_quality)
+        self.preload_action_atlases(self.idle_action_for(from_form), effects_quality)
+        self.preload_action_atlases(self.idle_action_for(to_form), effects_quality)
 
     def spec(self, action: ActionKey) -> AnimationSpec:
         definition = self.definition(action)
