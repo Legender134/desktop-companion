@@ -127,7 +127,11 @@ def publish_release(
     if not installer_size:
         raise ValueError("The full installer is empty")
     safe_version = version.replace("+", "_")
-    installer_name = f"DesktopCompanion-Setup-{safe_version}-{installer_digest[:16]}.exe"
+    installer_name = (
+        installer_path.name
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.exe", installer_path.name)
+        else f"DesktopCompanion-{safe_version}-setup.exe"
+    )
 
     publisher = ReleasePublisher(server_url)
     publisher.post("/admin/login", {"password": password})
