@@ -1763,6 +1763,33 @@ class DesktopPetApplication:
     def _show_frame(self, frame: RenderedFrame) -> None:
         self._presentation.show_frame(frame, self._settings.scale_percent)
         self._refresh_hover_snapshot()
+        self._schedule_row_lookahead(frame)
+
+    def _schedule_row_lookahead(self, frame: RenderedFrame) -> None:
+        if self._shut_down or self._paused_idle_frame is not None:
+            return
+        ident = frame.identity
+        if not isinstance(ident, tuple) or len(ident) < 4 or ident[0] != self.catalog.pet_id:
+            return
+        action = ident[1]
+        if action == "formTransitionEffect" and len(ident) >= 7:
+            action = ident[4]
+            frame_index = ident[5]
+            quality = ident[6]
+        else:
+            quality = ident[2]
+            frame_index = ident[3]
+        if not isinstance(frame_index, int) or not isinstance(quality, str):
+            return
+        next_row = self.catalog.next_unloaded_row_for_action(action, frame_index, quality)
+        if next_row is None:
+            return
+        aid, row = next_row
+        catalog = self.catalog
+        self._preloader.request_lookahead(
+            (id(catalog), aid, row),
+            lambda: catalog.preload_row(aid, row),
+        )
 
     def _nearest_rendered_look_frame(self, degrees: float) -> RenderedFrame:
         nearest = self._presentation.nearest_look_degrees(

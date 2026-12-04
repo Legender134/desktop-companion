@@ -40,6 +40,7 @@ class PetAtlasDefinition:
     path: Path
     cell_width: int
     cell_height: int
+    row_strips: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)

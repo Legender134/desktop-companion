@@ -262,6 +262,11 @@ def download_and_install_hd_pack(
         part_path.unlink(missing_ok=True)
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
+        try:
+            if tmp_dir.exists() and not any(tmp_dir.iterdir()):
+                tmp_dir.rmdir()
+        except OSError:
+            pass
 
 
 class HdPackController(QObject):

@@ -19,7 +19,8 @@ class AsyncAtlasPreloader(QObject):
         self._lock = threading.Lock()
         self._generation = 0
         self._closed = False
-        self._queue: queue.Queue[tuple[int, Callable[[], None], object] | None] = queue.Queue()
+        self._queue: queue.Queue[tuple[int, Callable[[], None], object, bool] | None] = queue.Queue()
+        self._pending_lookahead_keys: set[object] = set()
         self._thread: threading.Thread | None = None
 
     @property
@@ -44,20 +45,31 @@ class AsyncAtlasPreloader(QObject):
                 return self._generation
             self._generation += 1
             gen = self._generation
-            # Drain superseded items that haven't started decoding yet.
+            self._pending_lookahead_keys.clear()
             while True:
                 try:
                     self._queue.get_nowait()
                 except queue.Empty:
                     break
             self._ensure_thread()
-            self._queue.put((gen, work, payload))
+            self._queue.put((gen, work, payload, False))
             return gen
+
+    def request_lookahead(self, dedupe_key: object, work: Callable[[], None]) -> None:
+        """Quietly preload an upcoming row strip without bumping active generation."""
+        with self._lock:
+            if self._closed or dedupe_key in self._pending_lookahead_keys:
+                return
+            self._pending_lookahead_keys.add(dedupe_key)
+            gen = self._generation
+            self._ensure_thread()
+            self._queue.put((gen, work, dedupe_key, True))
 
     def cancel(self) -> int:
         """Invalidate any in-flight or queued preload so stale completions are ignored."""
         with self._lock:
             self._generation += 1
+            self._pending_lookahead_keys.clear()
             while True:
                 try:
                     self._queue.get_nowait()
@@ -69,6 +81,7 @@ class AsyncAtlasPreloader(QObject):
         with self._lock:
             self._closed = True
             self._generation += 1
+            self._pending_lookahead_keys.clear()
             while True:
                 try:
                     self._queue.get_nowait()
@@ -85,7 +98,17 @@ class AsyncAtlasPreloader(QObject):
             item = self._queue.get()
             if item is None:
                 return
-            gen, work, payload = item
+            gen, work, payload, is_lookahead = item
+            if is_lookahead:
+                try:
+                    if gen == self.generation:
+                        work()
+                except BaseException:  # noqa: BLE001
+                    pass
+                finally:
+                    with self._lock:
+                        self._pending_lookahead_keys.discard(payload)
+                continue
             if gen != self.generation:
                 continue
             error: BaseException | None = None

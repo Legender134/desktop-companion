@@ -290,3 +290,104 @@ def test_async_atlas_preloader_runs_off_thread_and_cancels_stale(qapp, qtbot):
         assert all(tid != main_tid for tid in worker_threads)
     finally:
         preloader.shutdown()
+
+
+def test_row_strip_atlas_decodes_only_needed_row_and_reports_lookahead(qapp, tmp_path: Path):
+    """Row-sharded HD atlases decode single rows on demand and report upcoming rows."""
+    from PySide6.QtGui import QColor, QImage
+
+    pack = tmp_path / "stripPet"
+    pack.mkdir()
+    # 2 cols x 3 rows of 8x8 cells = 16x8 per strip
+    strip_names = ["sheet_r00.webp", "sheet_r01.webp", "sheet_r02.webp"]
+    for idx, name in enumerate(strip_names):
+        img = QImage(16, 8, QImage.Format.Format_RGBA8888)
+        img.fill(QColor(40 + idx * 60, 120, 200, 255))
+        img.setPixelColor(15, 0, QColor(0, 0, 0, 0))
+        assert img.save(str(pack / name), "WEBP", 100)
+
+    manifest = {
+        "spriteVersionNumber": 4,
+        "id": "stripPet",
+        "displayName": "分片测试",
+        "description": "Row strip unit test",
+        "pixelRatio": 2.0,
+        "iconFrame": {"atlas": "main", "row": 0, "column": 0},
+        "defaultForm": "default",
+        "atlases": {
+            "main": {
+                "path": strip_names[0],
+                "cellWidth": 8,
+                "cellHeight": 8,
+                "rowStrips": strip_names,
+            }
+        },
+        "actions": {
+            "idle": {
+                "label": "待机",
+                "role": "idle",
+                "frameCount": 6,
+                "frameMs": 42,
+                "loop": True,
+                "layers": [{"atlas": "main", "row": 0, "startColumn": 0, "anchorX": 4, "anchorY": 8, "hitTest": True}],
+            },
+            "moveRight": {
+                "label": "右移",
+                "role": "move",
+                "direction": "right",
+                "frameCount": 2,
+                "frameMs": 42,
+                "loop": True,
+                "layers": [{"atlas": "main", "row": 0, "startColumn": 0, "anchorX": 4, "anchorY": 8, "hitTest": True}],
+            },
+            "moveLeft": {
+                "label": "左移",
+                "role": "move",
+                "direction": "left",
+                "mirrorOf": "moveRight",
+                "frameCount": 2,
+                "frameMs": 42,
+                "loop": True,
+                "layers": [{"atlas": "main", "row": 0, "startColumn": 0, "anchorX": 4, "anchorY": 8, "hitTest": True}],
+            },
+            "wave": {
+                "label": "招手",
+                "role": "interaction",
+                "frameCount": 2,
+                "frameMs": 42,
+                "loop": False,
+                "layers": [{"atlas": "main", "row": 0, "startColumn": 0, "anchorX": 4, "anchorY": 8, "hitTest": True}],
+            },
+        },
+        "forms": {
+            "default": {
+                "label": "常服",
+                "idleAction": "idle",
+                "moveRightAction": "moveRight",
+                "moveLeftAction": "moveLeft",
+                "representativeAction": "idle",
+                "interactionActions": ["wave"],
+            }
+        },
+    }
+    (pack / "pet.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    snap = PetRegistry(tmp_path, None, validator=AnimationCatalog.load_definition).refresh()
+    assert snap.issues == ()
+    defn = snap.by_id("stripPet")
+    assert defn is not None and len(defn.atlases[0].row_strips) == 3
+
+    cat = AnimationCatalog.load_definition(defn)
+    # Only row 0 decoded for icon; rows 1 & 2 not decoded yet!
+    assert cat._atlas_cache.is_cell_resident("main", 0)
+    assert not cat._atlas_cache.is_cell_resident("main", 1)
+    assert cat.next_unloaded_row_for_action("idle", 0) == ("main", 1)
+
+    cat.preload_row("main", 1)
+    assert cat._atlas_cache.is_cell_resident("main", 1)
+    assert cat.next_unloaded_row_for_action("idle", 0) == ("main", 2)
+
+    f_row2 = cat.rendered_frame("idle", 4)
+    assert f_row2.image.pixelColor(0, 0).red() == 160
+    assert cat._atlas_cache.is_cell_resident("main", 2)
+    assert cat.next_unloaded_row_for_action("idle", 4) is None

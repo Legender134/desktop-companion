@@ -54,7 +54,12 @@
     },
     "atlas": {
       "type": "object", "required": ["path", "cellWidth", "cellHeight"], "additionalProperties": false,
-      "properties": {"path": {"$ref": "#/$defs/path"}, "cellWidth": {"type": "integer", "minimum": 1}, "cellHeight": {"type": "integer", "minimum": 1}}
+      "properties": {
+        "path": {"$ref": "#/$defs/path"},
+        "cellWidth": {"type": "integer", "minimum": 1},
+        "cellHeight": {"type": "integer", "minimum": 1},
+        "rowStrips": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/path"}}
+      }
     },
     "atlases": {
       "type": "object", "minProperties": 1, "maxProperties": 64,

@@ -544,7 +544,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
     def needs_async_preload(
         self, action: ActionKey, effects_quality: str = "full"
     ) -> bool:
-        """Return True when *action* requires decoding a large non-resident HD atlas."""
+        """Return True when *action* requires decoding a large non-resident HD atlas or strip."""
         if getattr(self, "pixel_ratio", 1.0) <= 1.0:
             return False
         if (action, effects_quality) in self._rendered_actions:
@@ -562,7 +562,14 @@ class AnimationCatalog(_LayeredAnimationFrames):
             ):
                 continue
             aid = layer.atlas_id
-            if (
+            if self._atlas_cache.has_row_strips(aid):
+                local_idx = _local_frame_index(layer, 0)
+                if local_idx is None:
+                    continue
+                row, _ = self._cell_coordinates(layer, local_idx)
+                if not self._atlas_cache.is_cell_resident(aid, row):
+                    return True
+            elif (
                 self._atlas_cache.pixel_size(aid) >= _ASYNC_PRELOAD_ATLAS_PIXELS
                 and not self._atlas_cache.is_resident(aid)
             ):
@@ -572,11 +579,12 @@ class AnimationCatalog(_LayeredAnimationFrames):
     def preload_action_atlases(
         self, action: ActionKey, effects_quality: str = "full"
     ) -> None:
-        """Decode missing atlases for *action* off the GUI thread."""
+        """Decode missing starting row strips (or full atlases) for *action* off the GUI thread."""
         definition = self._action_map.get(action)
         if definition is None:
             return
-        seen: set[str] = set()
+        seen_rows: set[tuple[str, int]] = set()
+        seen_full: set[str] = set()
         for layer in definition.layers:
             if (
                 effects_quality == "simplified"
@@ -585,13 +593,74 @@ class AnimationCatalog(_LayeredAnimationFrames):
             ):
                 continue
             aid = layer.atlas_id
-            if aid in seen:
-                continue
-            seen.add(aid)
-            try:
-                self._atlas_cache.preload(aid)
-            except (OSError, ValueError) as error:
-                raise AtlasFrameError(aid, error) from error
+            if self._atlas_cache.has_row_strips(aid):
+                local_idx = _local_frame_index(layer, 0)
+                if local_idx is None:
+                    continue
+                row, _ = self._cell_coordinates(layer, local_idx)
+                if (aid, row) in seen_rows:
+                    continue
+                seen_rows.add((aid, row))
+                try:
+                    self._atlas_cache.preload_row(aid, row)
+                except (OSError, ValueError) as error:
+                    raise AtlasFrameError(aid, error) from error
+            else:
+                if aid in seen_full:
+                    continue
+                seen_full.add(aid)
+                try:
+                    self._atlas_cache.preload(aid)
+                except (OSError, ValueError) as error:
+                    raise AtlasFrameError(aid, error) from error
+
+    def next_unloaded_row_for_action(
+        self,
+        action: ActionKey,
+        frame_index: int,
+        effects_quality: str = "full",
+        *,
+        lookahead_frames: int = 16,
+    ) -> tuple[str, int] | None:
+        """Return the next non-resident (atlas_id, row) strip needed within *lookahead_frames*."""
+        definition = self._action_map.get(action)
+        if definition is None or definition.spec is None:
+            return None
+        frame_count = definition.spec.frame_count
+        if frame_count <= 1:
+            return None
+        looping = definition.spec.loops is None
+        checked: set[tuple[str, int]] = set()
+        for step in range(1, min(lookahead_frames, frame_count) + 1):
+            idx = frame_index + step
+            if idx >= frame_count:
+                if not looping:
+                    break
+                idx %= frame_count
+            for layer in definition.layers:
+                if (
+                    effects_quality == "simplified"
+                    and layer.optional_in_simplified
+                    and not layer.hit_test
+                ):
+                    continue
+                aid = layer.atlas_id
+                if not self._atlas_cache.has_row_strips(aid):
+                    continue
+                local_idx = _local_frame_index(layer, idx)
+                if local_idx is None:
+                    continue
+                row, _ = self._cell_coordinates(layer, local_idx)
+                key = (aid, row)
+                if key in checked:
+                    continue
+                checked.add(key)
+                if not self._atlas_cache.is_cell_resident(aid, row):
+                    return key
+        return None
+
+    def preload_row(self, atlas_id: str, row: int) -> None:
+        self._atlas_cache.preload_row(atlas_id, row)
 
     def needs_async_transition_preload(
         self, from_form: str, to_form: str, effects_quality: str = "full"

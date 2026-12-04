@@ -46,15 +46,6 @@ excluded_qt_library_prefixes = (
     "avutil",
     "swscale",
     "swresample",
-    "libcrypto",
-    "libssl",
-    "_ssl",
-    "_hashlib",
-    "_decimal",
-    "_lzma",
-    "_bz2",
-    "unicodedata",
-    "pyexpat",
 )
 
 
@@ -118,25 +109,14 @@ a = Analysis(
         "PySide6.QtWebEngineCore",
         "PySide6.QtWebEngineQuick",
         "PySide6.QtWebEngineWidgets",
-        "unittest",
-        "pydoc",
-        "doctest",
-        "pdb",
-        "xmlrpc",
-        "tarfile",
-        "ftplib",
-        "imaplib",
-        "poplib",
-        "smtplib",
     ],
     noarchive=False,
-    optimize=1,
+    optimize=0,
 )
 
-# The standard PySide6 hooks collect every plugin and translation. Keep the
-# runtime deliberately narrow after hook processing (keeping the installer under
-# 100 MiB while using stdlib HTTP + built-in _sha2 for update/feedback and
-# Simplified Chinese UI translations).
+# The standard PySide6 hooks collect every plugin in a plugin category. Keep
+# Qt plugins focused on the desktop pet runtime while preserving full Python
+# stdlib, OpenSSL/HTTPS, and Qt translations (no artificial 100 MiB cap).
 a.binaries = type(a.binaries)(
     item
     for item in a.binaries
@@ -146,14 +126,6 @@ a.binaries = type(a.binaries)(
             or Path(item[0]).name.lower() in required_plugin_names
         )
         and not Path(item[0]).name.lower().startswith(excluded_qt_library_prefixes)
-    )
-)
-a.datas = type(a.datas)(
-    item
-    for item in a.datas
-    if (
-        "PySide6/translations/" not in item[0].replace("\\", "/")
-        or "zh_cn" in Path(item[0]).name.lower()
     )
 )
 
