@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "desktop-companion"
-version = "3.4.0"
+version = "3.5.0"
 requires-python = ">=3.12,<3.13"
 dependencies = ["PySide6==6.11.1"]
 
@@ -19,6 +19,9 @@ shiyi_desktop_pet = ["resources/*", "resources/pets/*/*"]
 shiyi_desktop_pet = [
     "resources/pets/nangongwan/spritesheet-moonlit-chestnut-v2.4.1-legacy.webp",
     "resources/pets/nangongwan/spritesheet-moonlit-rooftop-v1.webp",
+    "resources/pets/nangongwan/*",
+    "resources/pets/songyu/*",
+    "resources/pets/ziling/*",
 ]
 
 [tool.pytest.ini_options]

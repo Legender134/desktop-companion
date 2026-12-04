@@ -17,11 +17,11 @@ from app_support import (
 )
 
 
-def test_self_test_reports_resources_qt_and_webp(release_pet_ids):
+def test_self_test_reports_resources_qt_and_webp(source_pet_ids):
     report = run_self_test()
     assert report["ok"] is True
     assert report["atlas"] == {"width": 1536, "height": 2288, "frames": 74}
-    assert report["pets"] == release_pet_ids
+    assert report["pets"] == source_pet_ids
     assert report["webp_plugin"] is True
     assert report["qt"]
 

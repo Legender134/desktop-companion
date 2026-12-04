@@ -25,7 +25,7 @@ import stat
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import parse_qs, unquote, urlparse
 import zipfile
 
@@ -51,6 +51,9 @@ MAX_RELEASE_HASHES = 2000
 MAX_RELEASE_HASH_BODY_BYTES = 160 * 1024
 MAX_RELEASE_FILES_BODY_BYTES = 4 * 1024 * 1024
 MAX_RELEASE_FILES = 10000
+MAX_PET_PREVIEW_BYTES = 4 * 1024 * 1024
+_PET_PREVIEW_TYPES = {".png": "image/png", ".webp": "image/webp"}
+_PET_TIER_LABELS = {"standard": "标准轻享版", "hd": "高清 24fps 极速版"}
 
 
 def _now_iso() -> str:
@@ -963,6 +966,344 @@ class HdPackStore:
         return self.get_catalog(public_base_url)
 
 
+class PetStore:
+    """Publish pet metadata and assets independently of the legacy HD catalog."""
+
+    def __init__(self, store_dir: Path, hd_packs: HdPackStore | None = None) -> None:
+        self.store_dir = store_dir
+        self.previews_dir = store_dir / "previews"
+        self.uploads_dir = store_dir / ".uploads"
+        self.previews_dir.mkdir(parents=True, exist_ok=True)
+        self.uploads_dir.mkdir(exist_ok=True)
+        self.hd_packs = hd_packs
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _asset_name(filename: str, *, preview: bool) -> bool:
+        extensions = _PET_PREVIEW_TYPES if preview else {".zip"}
+        return (
+            ".." not in filename
+            and _SAFE_FILENAME_RE.fullmatch(filename) is not None
+            and not _WINDOWS_DEVICE_RE.match(filename)
+            and Path(filename).suffix.lower() in extensions
+        )
+
+    @staticmethod
+    def _field(data: dict[str, Any], key: str, limit: int, default: str = "") -> str:
+        value = data.get(key, default)
+        if not isinstance(value, str):
+            raise ValueError(f"{key} 必须是文本")
+        value = value.strip()
+        if len(value) > limit or any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+            raise ValueError(f"无效的 {key}")
+        return value
+
+    def _read_pets(self) -> list[dict[str, Any]]:
+        try:
+            raw = json.loads((self.store_dir / "manifest.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        if not isinstance(raw, dict) or not isinstance(raw.get("pets"), list):
+            raise ValueError("灵伴商店清单无效")
+        return raw["pets"]
+
+    def _write_pets(self, pets: list[dict[str, Any]]) -> None:
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.store_dir, prefix=".manifest.", delete=False
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                json.dump({"pets": pets}, tmp_file, ensure_ascii=False, indent=2)
+                tmp_file.write("\n")
+            tmp_path.replace(self.store_dir / "manifest.json")
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def preview_url(base_url: str, filename: str, digest: str) -> str:
+        return f"{base_url}/downloads/pet-store/previews/{filename}?sha256={digest}"
+
+    def _catalog(
+        self, pets: list[dict[str, Any]], base_url: str, hd_packs: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        if hd_packs is None:
+            hd_packs = self.hd_packs.get_catalog(base_url) if self.hd_packs is not None else []
+        legacy_hd = {item.get("pet_id"): item for item in hd_packs}
+        catalog = []
+        for pet in pets:
+            variants = {
+                tier: {**variant, "download_url": f"{base_url}/downloads/pet-store/{variant['filename']}"}
+                for tier, variant in pet["variants"].items()
+            }
+            legacy = legacy_hd.get(pet["pet_id"])
+            if legacy and "hd" not in variants:
+                variants["hd"] = {
+                    **{key: value for key, value in legacy.items() if key not in {"pet_id", "display_name"}},
+                    "tier": "hd",
+                    "label": _PET_TIER_LABELS["hd"],
+                }
+            preview = pet["preview_filename"]
+            preview_url = self.preview_url(base_url, preview, pet["preview_sha256"]) if preview else ""
+            catalog.append({**pet, "variants": variants, "preview_url": preview_url})
+        return catalog
+
+    def get_catalog(
+        self, base_url: str, *, hd_packs: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._catalog(self._read_pets(), base_url, hd_packs)
+
+    def get_admin_catalog(self, base_url: str) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "pets": self._catalog(self._read_pets(), base_url),
+                "files": self._list_files(preview=False),
+                "previews": self._list_files(preview=True),
+            }
+
+    def _list_files(self, *, preview: bool) -> list[dict[str, Any]]:
+        published_dir = self.previews_dir if preview else self.store_dir
+        entries = {}
+        for directory in (published_dir, self.uploads_dir):
+            for path in directory.iterdir():
+                if self._asset_name(path.name, preview=preview) and stat.S_ISREG(_path_mode(path)):
+                    info = path.stat()
+                    entries[path.name] = {
+                        "filename": path.name,
+                        "size_bytes": info.st_size,
+                        "modified_at": datetime.fromtimestamp(info.st_mtime, _TZ_SHANGHAI).isoformat(
+                            timespec="seconds"
+                        ),
+                    }
+        return [entries[filename] for filename in sorted(entries)]
+
+    def resolve_download(self, filename: str, *, preview: bool = False) -> Path | None:
+        if not self._asset_name(filename, preview=preview):
+            return None
+        directory = self.previews_dir if preview else self.store_dir
+        path = directory / filename
+        return path if stat.S_ISREG(_path_mode(path)) else None
+
+    def open_download(self, filename: str) -> BinaryIO | None:
+        with self._lock:
+            path = self.resolve_download(filename)
+            return path.open("rb") if path is not None else None
+
+    def read_preview(self, filename: str) -> bytes | None:
+        with self._lock:
+            path = self.resolve_download(filename, preview=True)
+            return path.read_bytes() if path is not None else None
+
+    def save_upload_stream(
+        self, filename: str, rfile: Any, length: int, limit: int, *, preview: bool
+    ) -> dict[str, Any]:
+        if not self._asset_name(filename, preview=preview):
+            raise ValueError("非法的文件名")
+        if length <= 0:
+            raise ValueError("上传文件不能为空")
+        if length > limit:
+            raise OverflowError("上传文件超过大小限制")
+
+        hasher = hashlib.sha256()
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=self.uploads_dir, prefix=".upload.", delete=False
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                remaining = length
+                while remaining:
+                    chunk = rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        raise ValueError("上传数据不完整，连接提前中断")
+                    tmp_file.write(chunk)
+                    hasher.update(chunk)
+                    remaining -= len(chunk)
+            with self._lock:
+                tmp_path.replace(self.uploads_dir / filename)
+                tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        return {"filename": filename, "sha256": hasher.hexdigest(), "size_bytes": length}
+
+    def _asset_info(
+        self, filename: str, promotions: dict[Path, Path], *, preview: bool
+    ) -> tuple[str, int]:
+        if not self._asset_name(filename, preview=preview):
+            raise ValueError("非法的文件名")
+        staged = self.uploads_dir / filename
+        if stat.S_ISREG(_path_mode(staged)):
+            directory = self.previews_dir if preview else self.store_dir
+            promotions[staged] = directory / filename
+            path = staged
+        else:
+            path = self.resolve_download(filename, preview=preview)
+            if path is None:
+                raise ValueError(f"文件不存在：{filename}")
+        with path.open("rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if size <= 0 or (preview and size > MAX_PET_PREVIEW_BYTES):
+                raise ValueError(f"文件大小无效：{filename}")
+            return hashlib.file_digest(handle, "sha256").hexdigest(), size
+
+    def _validate_pet(
+        self, data: dict[str, Any], promotions: dict[Path, Path]
+    ) -> dict[str, Any]:
+        pet_id = self._field(data, "pet_id", 64)
+        if not _SAFE_PET_ID_RE.fullmatch(pet_id):
+            raise ValueError("无效的 pet_id")
+        display_name = self._field(data, "display_name", 80, pet_id)
+        if not display_name:
+            raise ValueError("display_name 不能为空")
+        accent_color = self._field(data, "accent_color", 7, "#4FD1C5")
+        if not re.fullmatch(r"#[0-9a-fA-F]{6}", accent_color):
+            raise ValueError("accent_color 必须采用 #RRGGBB 格式")
+        sort_order = data.get("sort_order", 100)
+        if type(sort_order) is not int:
+            raise ValueError("sort_order 必须是整数")
+        tags = data.get("tags", [])
+        if not isinstance(tags, list) or len(tags) > 10:
+            raise ValueError("tags 最多包含 10 个标签")
+        tags = [self._field({"tag": tag}, "tag", 32) for tag in tags]
+        if not all(tags):
+            raise ValueError("标签不能为空")
+
+        raw_variants = data.get("variants", {})
+        if not isinstance(raw_variants, dict) or raw_variants.keys() - _PET_TIER_LABELS.keys():
+            raise ValueError("variants 只接受 standard 和 hd")
+        updated_at = _now_iso()
+        variants = {}
+        for tier, variant in raw_variants.items():
+            if not isinstance(variant, dict):
+                raise ValueError(f"无效的 {tier} 版本")
+            fps = variant.get("fps", 24)
+            if type(fps) is not int or not 1 <= fps <= 120:
+                raise ValueError("fps 必须是 1 到 120 的整数")
+            pixel_ratio = variant.get("pixel_ratio", 1 if tier == "standard" else 2)
+            if type(pixel_ratio) not in (int, float) or not 1 <= pixel_ratio <= 4:
+                raise ValueError("pixel_ratio 必须在 1 到 4 之间")
+            filename = self._field(variant, "filename", 128)
+            sha256_hex, size_bytes = self._asset_info(filename, promotions, preview=False)
+            version = self._field(variant, "version", 40, "1.0.0")
+            if not version:
+                raise ValueError("version 不能为空")
+            variants[tier] = {
+                "tier": tier,
+                "label": self._field(variant, "label", 80, _PET_TIER_LABELS[tier]),
+                "version": version,
+                "fps": fps,
+                "resolution": self._field(variant, "resolution", 80),
+                "pixel_ratio": pixel_ratio,
+                "description": self._field(variant, "description", 500),
+                "filename": filename,
+                "sha256": sha256_hex,
+                "size_bytes": size_bytes,
+                "updated_at": updated_at,
+            }
+        preview = self._field(data, "preview_filename", 128)
+        preview_sha256 = self._asset_info(preview, promotions, preview=True)[0] if preview else ""
+        return {
+            "pet_id": pet_id,
+            "display_name": display_name,
+            "description": self._field(data, "description", 500),
+            "tags": tags,
+            "accent_color": accent_color,
+            "sort_order": sort_order,
+            "preview_filename": preview,
+            "preview_sha256": preview_sha256,
+            "updated_at": updated_at,
+            "variants": variants,
+        }
+
+    def _publish(self, pets: list[dict[str, Any]], promotions: dict[Path, Path]) -> None:
+        # Pending files are separate from the live catalog so an incomplete upload
+        # cannot replace published bytes or be pruned by another pet's publication.
+        if not promotions:
+            self._write_pets(pets)
+            return
+        rollback = Path(tempfile.mkdtemp(dir=self.uploads_dir, prefix=".rollback."))
+        backups = {}
+        promoted = {}
+        try:
+            for pending, target in promotions.items():
+                if target.exists():
+                    backup = rollback / target.name
+                    target.replace(backup)
+                    backups[target] = backup
+                pending.replace(target)
+                promoted[target] = pending
+            self._write_pets(pets)
+        except OSError:
+            try:
+                for target, pending in promoted.items():
+                    target.replace(pending)
+                for target, backup in backups.items():
+                    backup.replace(target)
+                rollback.rmdir()
+            except OSError:
+                _LOGGER.exception("Could not restore pet store files from %s", rollback)
+            raise
+        try:
+            for backup in backups.values():
+                backup.unlink(missing_ok=True)
+            rollback.rmdir()
+        except OSError:
+            _LOGGER.warning("Could not remove pet store rollback directory: %s", rollback)
+
+    def _prune(self, pets: list[dict[str, Any]]) -> None:
+        for preview, directory, keep in (
+            (False, self.store_dir, {v["filename"] for p in pets for v in p["variants"].values()}),
+            (True, self.previews_dir, {p["preview_filename"] for p in pets}),
+        ):
+            keep = {os.path.normcase(filename) for filename in keep}
+            for path in directory.iterdir():
+                if (
+                    self._asset_name(path.name, preview=preview)
+                    and os.path.normcase(path.name) not in keep
+                    and stat.S_ISREG(_path_mode(path))
+                ):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        _LOGGER.warning("Could not prune pet store file: %s", path)
+
+    def upsert_pet(self, data: dict[str, Any], base_url: str) -> list[dict[str, Any]]:
+        promotions: dict[Path, Path] = {}
+        with self._lock:
+            pet = self._validate_pet(data, promotions)
+            pets = self._read_pets()
+            previous = next((p for p in pets if p["pet_id"] == pet["pet_id"]), None)
+            if previous is not None:
+                pet["variants"] = {**previous["variants"], **pet["variants"]}
+                pets.remove(previous)
+            filenames = {os.path.normcase(v["filename"]) for v in pet["variants"].values()}
+            if len(filenames) != len(pet["variants"]):
+                raise ValueError("不同版本必须使用各自的 ZIP 文件名")
+            referenced = {p["preview_filename"] for p in pets}
+            referenced.update(v["filename"] for p in pets for v in p["variants"].values())
+            referenced = {os.path.normcase(filename) for filename in referenced}
+            if any(os.path.normcase(target.name) in referenced for target in promotions.values()):
+                raise ValueError("上传文件名已由其他灵伴使用")
+            pets.append(pet)
+            pets.sort(key=lambda p: (p["sort_order"], p["pet_id"]))
+            self._publish(pets, promotions)
+            self._prune(pets)
+            return self._catalog(pets, base_url)
+
+    def delete_pet(self, pet_id: str, base_url: str) -> list[dict[str, Any]]:
+        if not _SAFE_PET_ID_RE.fullmatch(pet_id):
+            raise ValueError("无效的 pet_id")
+        with self._lock:
+            pets = [p for p in self._read_pets() if p["pet_id"] != pet_id]
+            self._write_pets(pets)
+            self._prune(pets)
+            return self._catalog(pets, base_url)
+
+
 class CompanionServerApp:
     """Application state shared across HTTP handler threads."""
 
@@ -974,6 +1315,7 @@ class CompanionServerApp:
             self.config.data_dir / "releases", initial_version=self.config.initial_version
         )
         self.hd_packs = HdPackStore(self.config.data_dir / "hd_packs")
+        self.pet_store = PetStore(self.config.data_dir / "pet_store", self.hd_packs)
         self.sessions = SessionManager(self.config.session_secret)
         self.feedback_limiter = SlidingWindowLimiter(
             self.config.rate_limit_max, self.config.rate_limit_window_sec
@@ -1052,7 +1394,7 @@ _ADMIN_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>桌面灵伴 · 反馈与更新管理后台</title>
+<title>桌面灵伴 · 运营后台</title>
 <style>
   :root {
     --bg: #10181a; --panel: #172225; --elev: #202e32; --line: #314247;
@@ -1111,6 +1453,7 @@ _ADMIN_HTML = """<!DOCTYPE html>
   <div class="tabs">
     <button class="tab active" id="tabFeedback" type="button">用户反馈</button>
     <button class="tab" id="tabRelease" type="button">版本发布</button>
+    <button class="tab" id="tabPetStore" type="button">灵伴商店</button>
   </div>
   <button class="btn" id="logoutBtn" type="button">退出登录</button>
 </header>
@@ -1184,6 +1527,13 @@ _ADMIN_HTML = """<!DOCTYPE html>
       </div>
     </div>
   </section>
+  <section id="viewPetStore" class="hidden">
+    <div class="toolbar">
+      <button class="btn primary" id="refreshPetStoreBtn" type="button">刷新</button>
+      <span class="msg" id="petStoreMsg" role="status"></span>
+    </div>
+    <div class="list" id="petStoreList"></div>
+  </section>
 </main>
 <script>
 const CATEGORY_LABEL = { bug: 'Bug 反馈', feature: '功能建议', pet_wish: '宠物许愿', other: '其他反馈' };
@@ -1201,20 +1551,21 @@ function el(tag, attrs, text) {
   return node;
 }
 
-document.getElementById('tabFeedback').onclick = () => switchTab('feedback');
-document.getElementById('tabRelease').onclick = () => switchTab('release');
+const views = { Feedback: loadFeedback, Release: loadRelease, PetStore: loadPetStore };
+for (const key of Object.keys(views)) {
+  document.getElementById('tab' + key).onclick = () => switchTab(key);
+}
 document.getElementById('logoutBtn').onclick = async () => {
   await fetch('/admin/logout', { method: 'POST' });
   window.location.href = '/admin';
 };
 
 function switchTab(which) {
-  const isFb = which === 'feedback';
-  document.getElementById('tabFeedback').classList.toggle('active', isFb);
-  document.getElementById('tabRelease').classList.toggle('active', !isFb);
-  document.getElementById('viewFeedback').classList.toggle('hidden', !isFb);
-  document.getElementById('viewRelease').classList.toggle('hidden', isFb);
-  if (isFb) loadFeedback(); else loadRelease();
+  for (const key of Object.keys(views)) {
+    document.getElementById('tab' + key).classList.toggle('active', key === which);
+    document.getElementById('view' + key).classList.toggle('hidden', key !== which);
+  }
+  views[which]();
 }
 
 async function loadFeedback() {
@@ -1324,6 +1675,66 @@ async function loadRelease() {
   document.getElementById('relMandatory').checked = Boolean(m.mandatory);
 }
 
+function renderPetStore(pets) {
+  const list = document.getElementById('petStoreList');
+  list.replaceChildren();
+  if (!pets.length) {
+    list.appendChild(el('p', { className: 'empty' }, '暂无已上架灵伴'));
+    return;
+  }
+  for (const pet of pets) {
+    const card = el('div', { className: 'card' });
+    const meta = el('div', { className: 'meta' });
+    meta.append(el('strong', null, pet.display_name), el('span', null, pet.pet_id));
+    card.appendChild(meta);
+    if (pet.description) card.appendChild(el('div', { className: 'content' }, pet.description));
+    for (const variant of Object.values(pet.variants)) {
+      const row = el('div', { className: 'meta' });
+      const size = (variant.size_bytes / 1048576).toFixed(2) + ' MiB';
+      row.append(
+        el('span', { className: 'tag' }, variant.label),
+        el('span', null, variant.version + ' · ' + size)
+      );
+      card.appendChild(row);
+    }
+    const remove = el('button', { className: 'btn', type: 'button' }, '下架');
+    remove.onclick = async () => {
+      if (!window.confirm('确认下架「' + pet.display_name + '」？')) return;
+      remove.disabled = true;
+      const msg = document.getElementById('petStoreMsg');
+      msg.textContent = '';
+      try {
+        const resp = await fetch('/admin/api/pet-store/' + encodeURIComponent(pet.pet_id), { method: 'DELETE' });
+        if (resp.status === 401) { window.location.href = '/admin'; return; }
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || '下架失败');
+        renderPetStore(data.pets);
+        msg.textContent = '已下架「' + pet.display_name + '」';
+      } catch (error) {
+        msg.textContent = error.message;
+        remove.disabled = false;
+      }
+    };
+    card.appendChild(remove);
+    list.appendChild(card);
+  }
+}
+
+async function loadPetStore() {
+  const msg = document.getElementById('petStoreMsg');
+  msg.textContent = '加载中…';
+  try {
+    const resp = await fetch('/admin/api/pet-store');
+    if (resp.status === 401) { window.location.href = '/admin'; return; }
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || '灵伴列表加载失败');
+    renderPetStore(data.pets);
+    msg.textContent = '';
+  } catch (error) {
+    msg.textContent = error.message;
+  }
+}
+
 document.getElementById('uploadOnlyBtn').onclick = async () => {
   const fileInput = document.getElementById('relFile');
   const msg = document.getElementById('releaseMsg');
@@ -1371,6 +1782,7 @@ document.getElementById('publishBtn').onclick = async () => {
 };
 
 document.getElementById('refreshBtn').onclick = loadFeedback;
+document.getElementById('refreshPetStoreBtn').onclick = loadPetStore;
 document.getElementById('filterStatus').onchange = loadFeedback;
 document.getElementById('filterCategory').onchange = loadFeedback;
 document.getElementById('filterQuery').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadFeedback(); });
@@ -1516,6 +1928,33 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"packs": packs}, {"Cache-Control": "no-cache"})
             return
 
+        if path == "/api/v1/pet-store":
+            pets = self.server.app.pet_store.get_catalog(self._public_base_url())
+            self._send_json(HTTPStatus.OK, {"pets": pets}, {"Cache-Control": "no-cache"})
+            return
+
+        if path.startswith("/downloads/pet-store/previews/"):
+            filename = unquote(path.removeprefix("/downloads/pet-store/previews/"))
+            body = self.server.app.pet_store.read_preview(filename)
+            if body is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "灵伴预览图不存在"})
+            else:
+                self._send_bytes(
+                    HTTPStatus.OK, body, _PET_PREVIEW_TYPES[Path(filename).suffix.lower()],
+                    {"Cache-Control": "public, max-age=86400"},
+                )
+            return
+
+        if path.startswith("/downloads/pet-store/"):
+            filename = unquote(path.removeprefix("/downloads/pet-store/"))
+            handle = self.server.app.pet_store.open_download(filename)
+            if handle is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "灵伴资源包不存在"})
+            else:
+                with handle:
+                    self._serve_file(handle, filename)
+            return
+
         if path.startswith("/downloads/hd-packs/"):
             filename = unquote(path[len("/downloads/hd-packs/"):])
             self._serve_file_path(self.server.app.hd_packs.resolve_download(filename), "高清资源包不存在")
@@ -1583,6 +2022,13 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "packs": packs, "files": files})
             return
 
+        if path == "/admin/api/pet-store":
+            if not self._require_admin():
+                return
+            catalog = self.server.app.pet_store.get_admin_catalog(self._public_base_url())
+            self._send_json(HTTPStatus.OK, {"ok": True, **catalog}, {"Cache-Control": "no-store"})
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "接口不存在"})
 
     def do_POST(self) -> None:
@@ -1639,6 +2085,24 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "packs": packs})
             return
 
+        if path == "/admin/api/pet-store/upsert":
+            if not self._require_admin():
+                return
+            data = self._read_json_body(MAX_METADATA_BODY_BYTES)
+            if data is None:
+                return
+            try:
+                pets = self.server.app.pet_store.upsert_pet(data, self._public_base_url())
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+                return
+            except OSError:
+                _LOGGER.exception("Could not update pet store")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "灵伴商店更新失败"})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "pets": pets})
+            return
+
         if path.startswith("/admin/api/feedback/"):
             self._handle_feedback_update(path[len("/admin/api/feedback/"):])
             return
@@ -1661,10 +2125,30 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             packs = self.server.app.hd_packs.delete_pack(pet_id, self._public_base_url())
             self._send_json(HTTPStatus.OK, {"ok": True, "packs": packs})
             return
+        if path.startswith("/admin/api/pet-store/"):
+            if not self._require_admin():
+                return
+            pet_id = unquote(path.removeprefix("/admin/api/pet-store/"))
+            try:
+                pets = self.server.app.pet_store.delete_pet(pet_id, self._public_base_url())
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+                return
+            except OSError:
+                _LOGGER.exception("Could not delete pet store entry")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "灵伴删除失败"})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "pets": pets})
+            return
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "接口不存在"})
 
     def do_PUT(self) -> None:
         path = urlparse(self.path).path
+        for route, preview in (("preview", True), ("upload", False)):
+            prefix = f"/admin/api/pet-store/{route}/"
+            if path.startswith(prefix):
+                self._handle_pet_store_upload(unquote(path.removeprefix(prefix)), preview=preview)
+                return
         if path.startswith("/admin/api/release/object/"):
             if not self._require_admin():
                 return
@@ -1745,6 +2229,35 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "接口不存在"})
 
+    def _handle_pet_store_upload(self, filename: str, *, preview: bool) -> None:
+        if not self._require_admin():
+            return
+        raw_len = self.headers.get("Content-Length", "").strip()
+        if not raw_len.isascii() or not raw_len.isdecimal():
+            self._send_json(HTTPStatus.LENGTH_REQUIRED, {"ok": False, "error": "缺少 Content-Length"})
+            return
+        max_bytes = MAX_PET_PREVIEW_BYTES if preview else self.server.app.config.max_upload_mb * 1024 * 1024
+        try:
+            info = self.server.app.pet_store.save_upload_stream(
+                filename, self.rfile, int(raw_len), max_bytes, preview=preview
+            )
+        except OverflowError as error:
+            self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(error)})
+            return
+        except ValueError as error:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+            return
+        except OSError:
+            _LOGGER.exception("Could not save pet store upload")
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "灵伴商店上传失败"})
+            return
+        base_url = self._public_base_url()
+        if preview:
+            info["preview_url"] = self.server.app.pet_store.preview_url(base_url, filename, info["sha256"])
+        else:
+            info["download_url"] = f"{base_url}/downloads/pet-store/{filename}"
+        self._send_json(HTTPStatus.OK, {"ok": True, **info})
+
     def _handle_release_files(self, path: str) -> None:
         public = path == "/api/v1/update/delta"
         if not public and not self._require_admin():
@@ -1788,10 +2301,18 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
         self._serve_file_path(self.server.app.releases.resolve_download(filename), "安装包不存在")
 
     def _serve_file_path(self, file_path: Path | None, missing_message: str) -> None:
-        if file_path is None:
+        try:
+            handle = file_path.open("rb") if file_path is not None else None
+        except FileNotFoundError:
+            handle = None
+        if handle is None:
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": missing_message})
             return
-        size = file_path.stat().st_size
+        with handle:
+            self._serve_file(handle, file_path.name)
+
+    def _serve_file(self, handle: BinaryIO, filename: str) -> None:
+        size = os.fstat(handle.fileno()).st_size
         start = 0
         end = size - 1
         status = HTTPStatus.OK
@@ -1820,7 +2341,7 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
         length = max(0, end - start + 1) if size > 0 else 0
         self.send_response(status)
         self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Disposition", f'attachment; filename="{file_path.name}"')
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
         if status == HTTPStatus.PARTIAL_CONTENT:
@@ -1828,15 +2349,14 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command == "HEAD" or length == 0:
             return
-        with file_path.open("rb") as handle:
-            handle.seek(start)
-            remaining = length
-            while remaining > 0:
-                chunk = handle.read(min(STREAM_CHUNK_BYTES, remaining))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+        handle.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = handle.read(min(STREAM_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            self.wfile.write(chunk)
+            remaining -= len(chunk)
 
     def _handle_feedback_submit(self) -> None:
         client_ip = self._client_ip()

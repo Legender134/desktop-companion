@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from PySide6.QtGui import QColor
+
 from ..menu_controller import MenuCommand
 from ..models import ActionId, ActionRole, PetDefinition
 from .theme import make_theme
@@ -95,6 +97,11 @@ class UIState:
         return make_theme(self.settings.ui_theme, pet_id,
                           self.form if pet_id == self.pet_id else "default",
                           preview.color if preview else "#68c4ae")
+
+    def cloud_theme(self, accent_color, preview):
+        accent = QColor(accent_color)
+        sampled = accent.name() if accent.isValid() else (preview.color if preview else "#68c4ae")
+        return make_theme(self.settings.ui_theme, "", "default", sampled)
 
     @property
     def transformations(self):

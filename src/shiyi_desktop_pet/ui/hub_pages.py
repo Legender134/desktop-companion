@@ -1,4 +1,4 @@
-"""The four control-room pages. Content comes from the published pet snapshot."""
+"""The companion gallery and control-room pages."""
 
 from PySide6.QtCore import QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter
@@ -78,57 +78,31 @@ class GalleryPage(HubPage):
     def __init__(self, hub):
         super().__init__(hub, "灵伴馆")
         s = self.state
-        self.head.addWidget(self.button("重新扫描", MenuCommand("refresh_pets"), name="rescan", symbol="restore", role="quiet"))
+        self.store = hub.pet_store
+        self.store_heading = None
+        self.head.addWidget(self.button("刷新" if self.store is not None else "重新扫描", self._refresh,
+                                        name="rescan", symbol="restore", role="quiet"))
         self.head.addWidget(self.button("打开宠物目录", MenuCommand("open_pets_directory"), symbol="folder", role="quiet"))
-        pet = s.snapshot.by_id(hub.browsing) or s.snapshot.by_id(s.pet_id) or s.snapshot.pets[0]
-        hub.browsing = pet.pet_id
-        active = s.pet_id == pet.pet_id
-        exhibit = surface()
-        exhibit.setObjectName("exhibit")
-        exhibit.setMinimumHeight(244)
-        plate = row(exhibit, 15)
-        plate.setContentsMargins(11, 11, 15, 11)
-        plate.addWidget(FigurePlate(s.preview(pet.pet_id), pet.display_name, s.theme(pet.pet_id)), 2)
-        bio = column(gap=7)
-        bio.addStretch(1)
-        bio.addWidget(label("浏览中", "accent"))
-        bio.addWidget(label(pet.display_name, "name"))
-        description = label(pet.description, wrap=True)
-        description.setObjectName("biography")
-        bio.addWidget(description)
-        facts = FlowLayout()
-        for tag in capabilities(pet):
-            facts.addWidget(label(tag, "tag"))
-        bio.addLayout(facts)
-        use = self.button("当前陪伴中" if active else "使用这只灵伴", MenuCommand("pet", pet.pet_id),
-                          name="usePet", role="" if active else "primary",
-                          symbol="check" if active else "actions")
-        use.setEnabled(not active)
-        action_row = row(gap=8)
-        action_row.addWidget(use)
-        hd_packs = getattr(s.app, "hd_packs", None)
-        if hd_packs is not None:
-            self._add_gallery_hd_controls(bio, action_row, hd_packs, pet)
+
+        missing = getattr(s.app, "_migrated_missing_pet_id", None)
+        if self.store is not None and missing:
+            self._add_migration_banner(missing)
+
+        pet = s.snapshot.by_id(hub.browsing)
+        entry = self.store.entry_for(hub.browsing) if self.store is not None and pet is None else None
+        if entry is not None:
+            self._add_cloud_exhibit(entry)
         else:
-            action_row.addStretch()
-            bio.addLayout(action_row)
-        bio.addStretch(1)
-        plate.addLayout(bio, 3)
-        self.body.addWidget(exhibit)
+            pet = pet or s.snapshot.by_id(s.pet_id) or s.snapshot.pets[0]
+            hub.browsing = pet.pet_id
+            self._add_local_exhibit(pet)
+
+        local_ids = {item.pet_id for item in s.snapshot.pets}
         collection = row()
         collection.addWidget(label("已收录的灵伴", "heading"), 1)
-        collection.addWidget(label(f"{len(s.snapshot.pets)} 只", "caption"))
+        collection.addWidget(label(f"{len(local_ids)} 只", "caption"))
         self.body.addLayout(collection)
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(6)
-        for i, item in enumerate(s.snapshot.pets):
-            status = "桌面使用中" if item.pet_id == s.pet_id else ("浏览中" if item == pet else "")
-            card = PetChoiceButton(item, s.preview(item.pet_id), self.theme, item == pet,
-                                   lambda key=item.pet_id: hub.browse(key), status=status)
-            grid.addWidget(card, i//4, i%4)
-            grid.setColumnStretch(i%4, 1)
-        self.body.addLayout(grid)
+        self._add_pet_grid(s.snapshot.pets)
         if s.snapshot.issues:
             diagnostic = self.button(f"{len(s.snapshot.issues)} 个无效宠物包　{'收起' if hub.show_issues else '查看原因'}",
                                      hub.toggle_issues, name="issues", symbol="info")
@@ -137,79 +111,233 @@ class GalleryPage(HubPage):
             if hub.show_issues:
                 for issue in s.snapshot.issues:
                     self.body.addWidget(label(f"{issue.pet_directory.name} · {issue.message}", "warning", wrap=True))
+        if self.store is not None:
+            self._add_store_section(tuple(item for item in self.store.catalog if item.pet_id not in local_ids))
         self.body.addStretch()
 
-    def _add_gallery_hd_controls(self, bio, action_row, hd_packs, pet):
+    def _refresh(self):
+        self.hub.manager.run(MenuCommand("refresh_pets"))
+        if self.store is not None:
+            self.store.refresh_catalog()
+
+    def _add_migration_banner(self, pet_id):
+        entry = self.store.entry_for(pet_id)
+        name = entry.display_name if entry is not None else pet_id
+        frame = surface()
+        banner = row(frame, 8)
+        banner.setContentsMargins(11, 8, 11, 8)
+        banner.addWidget(label(f"上次使用的灵伴「{name}」未在本地找到，可以前往云端商店查找。",
+                               "warning", wrap=True), 1)
+        banner.addWidget(self.button("浏览云端灵伴", lambda: self.hub.browse_store(pet_id),
+                                     name="galleryBrowseMigration", role="primary"))
+        banner.addWidget(self.button("知道了", MenuCommand("store_dismiss_migration"),
+                                     name="galleryDismissMigration", role="quiet"))
+        self.body.addWidget(frame)
+
+    def _exhibit(self, pet, preview, theme, subtitle, tags):
+        exhibit = surface()
+        exhibit.setObjectName("exhibit")
+        exhibit.setMinimumHeight(244)
+        plate = row(exhibit, 15)
+        plate.setContentsMargins(11, 11, 15, 11)
+        plate.addWidget(FigurePlate(preview, pet.display_name, theme), 2)
+        bio = column(gap=7)
+        content = column(gap=7)
+        bio.addStretch()
+        bio.addLayout(content)
+        bio.addStretch()
+        content.addWidget(label(subtitle, "accent", wrap=True))
+        content.addWidget(label(pet.display_name, "name", wrap=True))
+        description = label(pet.description, wrap=True)
+        description.setObjectName("biography")
+        content.addWidget(description)
+        if tags:
+            facts = FlowLayout()
+            for tag in tags:
+                facts.addWidget(label(tag, "tag"))
+            content.addLayout(facts)
+        plate.addLayout(bio, 3)
+        self.body.addWidget(exhibit)
+        return content
+
+    def _add_local_exhibit(self, pet):
         s = self.state
-        entry = hd_packs.entry_for(pet.pet_id)
-        installed = hd_packs.is_installed(pet.pet_id)
-        task = hd_packs.task_for(pet.pet_id)
-        using_hd = pet.pet_id in s.settings.hd_pack_pets and installed
+        pet_id = pet.pet_id
+        store = self.store
+        hd_packs = self.hub.hd_packs
+        entry = store.entry_for(pet_id) if store is not None else None
+        variants = entry.variants if entry is not None else {}
+        standard = (
+            pet.is_bundled or not pet.is_hd_pack
+            or (store is not None and store.is_standard_installed(pet_id))
+        )
+        store_hd = store is not None and store.is_hd_installed(pet_id)
+        installed_hd = pet.is_hd_pack or store_hd or (hd_packs is not None and hd_packs.is_installed(pet_id))
+        tags = capabilities(pet)
+        if installed_hd and not standard:
+            tags += ("高清 24fps",)
+        bio = self._exhibit(pet, s.preview(pet_id), s.theme(pet_id), "浏览中", tags)
+        actions = FlowLayout(spacing=8)
+        bio.addLayout(actions)
 
-        if task.phase in {"downloading", "extracting"}:
-            action_row.addStretch()
-            bio.addLayout(action_row)
-            dl_row = row(gap=6)
-            bar = QProgressBar()
-            bar.setObjectName("galleryHdProgress")
-            if task.phase == "downloading" and task.bytes_total > 0:
-                bar.setRange(0, 100)
-                bar.setValue(min(100, int(task.bytes_downloaded * 100 / task.bytes_total)))
-            else:
-                bar.setRange(0, 0)
-            dl_row.addWidget(bar, 1)
-            if task.phase == "downloading":
-                dl_row.addWidget(
-                    self.button(
-                        "取消",
-                        lambda pid=pet.pet_id: hd_packs.cancel_download(pid),
-                        name="galleryHdCancel",
-                        role="quiet",
-                    )
-                )
-            bio.addLayout(dl_row)
-            bio.addWidget(label(task.message, "caption", wrap=True))
+        active = s.pet_id == pet_id
+        use = self.button("当前陪伴中" if active else "使用这只灵伴", MenuCommand("pet", pet.pet_id),
+                          name="usePet", role="" if active else "primary",
+                          symbol="check" if active else "actions")
+        use.setEnabled(not active)
+        actions.addWidget(use)
+
+        store_task = store.tasks.get(pet_id) if store is not None else None
+        hd_task = hd_packs.task_for(pet_id) if hd_packs is not None else None
+        if self._add_download_progress(bio, store_task, store, pet_id, "galleryHd"):
+            return
+        if self._add_download_progress(bio, hd_task, hd_packs, pet_id, "galleryHd"):
             return
 
-        if installed:
-            action_row.addWidget(
-                self.button(
-                    "删除高清包",
-                    MenuCommand("hd_pack_remove", None, pet.pet_id),
-                    name=f"galleryHdRemove_{pet.pet_id}",
-                    role="quiet",
-                )
+        if installed_hd and standard:
+            command = MenuCommand("store_remove_variant", "hd", pet_id) if store_hd else MenuCommand(
+                "hd_pack_remove", target=pet_id,
             )
-            action_row.addStretch()
-            bio.addLayout(action_row)
-            switch_row = row(gap=6)
-            switch_row.addWidget(label("资源画质", "caption"))
-            pill = SegmentedPill(
-                (("default", "默认包"), ("hd", "高清 24fps")),
-                "hd" if using_hd else "default",
-                lambda mode, pid=pet.pet_id: self.hub.manager.run(
-                    MenuCommand("hd_pack_mode", mode == "hd", pid)
-                ),
-                key=f"gallery_hd_mode_{pet.pet_id}",
-            )
-            switch_row.addWidget(pill, 1)
-            bio.addLayout(switch_row)
-            return
+            remove = self.button("删除高清包", command, name=f"galleryHdRemove_{pet_id}", role="quiet")
+            if store_hd:
+                size = store.installed_size_bytes(pet_id, "hd")
+                if size:
+                    remove.setToolTip(f"已占用 {format_size(size)}")
+                    remove.setAccessibleDescription(remove.toolTip())
+            actions.addWidget(remove)
+            self._add_hd_mode(bio, pet_id, pet.is_hd_pack)
+        elif not installed_hd:
+            if "hd" in variants:
+                variant = variants["hd"]
+                self._add_hd_download(actions, pet_id, variant, lambda: store.download_variant(pet_id, "hd"))
+            elif hd_packs is not None:
+                entry = hd_packs.entry_for(pet_id)
+                if entry is not None:
+                    self._add_hd_download(actions, pet_id, entry, lambda: hd_packs.download_pack(pet_id))
+        elif "standard" in variants:
+            actions.addWidget(self._store_download_button(pet_id, "standard", variants["standard"], "补充标准版"))
 
-        if entry is not None:
-            size_hint = f" · {format_size(entry.size_bytes)}" if entry.size_bytes else ""
-            action_row.addWidget(
-                self.button(
-                    f"下载高清包（{entry.fps}fps{size_hint}）",
-                    lambda pid=pet.pet_id: hd_packs.download_pack(pid),
-                    name=f"galleryHdDownload_{pet.pet_id}",
-                    symbol="download",
-                )
-            )
-        action_row.addStretch()
-        bio.addLayout(action_row)
-        if task.phase == "error" and task.message:
+        if store is not None and not pet.is_bundled:
+            actions.addWidget(self.button("卸载灵伴", MenuCommand("store_remove_pet", target=pet_id),
+                                          name=f"galleryUninstallPet_{pet_id}", role="quiet"))
+        self._add_download_error(bio, store_task)
+        self._add_download_error(bio, hd_task)
+
+    def _add_hd_mode(self, bio, pet_id, using_hd):
+        switch_row = row(gap=6)
+        switch_row.addWidget(label("资源画质", "caption"))
+        switch_row.addWidget(SegmentedPill(
+            (("default", "标准版"), ("hd", "高清 24fps")),
+            "hd" if using_hd else "default",
+            lambda mode: self.hub.manager.run(MenuCommand("hd_pack_mode", mode == "hd", pet_id)),
+            key=f"gallery_hd_mode_{pet_id}",
+        ), 1)
+        bio.addLayout(switch_row)
+
+    def _add_hd_download(self, actions, pet_id, variant, download):
+        size = f"（{format_size(variant.size_bytes)}）" if variant.size_bytes else ""
+        actions.addWidget(self.button(f"下载高清 {variant.fps}fps 版{size}", download,
+                                      name=f"galleryHdDownload_{pet_id}", symbol="download"))
+
+    def _add_cloud_exhibit(self, entry):
+        pet_id = entry.pet_id
+        store = self.store
+        preview = store.preview_for(pet_id)
+        bio = self._exhibit(entry, preview, self.state.cloud_theme(entry.accent_color, preview),
+                            "云端灵伴 · 杭州高速直链", entry.tags)
+        task = store.tasks.get(pet_id)
+        if self._add_download_progress(bio, task, store, pet_id, "galleryStore"):
+            return
+        actions = FlowLayout(spacing=8)
+        bio.addLayout(actions)
+        hd = entry.variants.get("hd")
+        standard = entry.variants.get("standard")
+        if hd is not None:
+            actions.addWidget(self._store_download_button(
+                pet_id, "hd", hd, f"下载高清 {hd.fps}fps 版", primary=True,
+            ))
+        if standard is not None:
+            actions.addWidget(self._store_download_button(
+                pet_id, "standard", standard, "下载标准版", primary=hd is None,
+            ))
+        self._add_download_error(bio, task)
+
+    def _store_download_button(self, pet_id, tier, variant, title, *, primary=False):
+        size = f"（{format_size(variant.size_bytes)}）" if variant.size_bytes else ""
+        suffix = "Hd" if tier == "hd" else "Std"
+        return self.button(f"{title}{size}", lambda: self.store.download_variant(pet_id, tier),
+                           name=f"galleryStoreDownload{suffix}_{pet_id}", symbol="download",
+                           role="primary" if primary else "")
+
+    def _add_download_progress(self, bio, task, controller, pet_id, prefix):
+        if task is None or task.phase not in {"downloading", "extracting"}:
+            return False
+        dl_row = row(gap=6)
+        bar = QProgressBar()
+        bar.setObjectName(f"{prefix}Progress")
+        bar.setAccessibleName("灵伴下载进度")
+        if task.phase == "downloading" and task.bytes_total > 0:
+            bar.setRange(0, 100)
+            bar.setValue(min(100, int(task.bytes_downloaded * 100 / task.bytes_total)))
+        else:
+            bar.setRange(0, 0)
+        dl_row.addWidget(bar, 1)
+        dl_row.addWidget(self.button("取消", lambda: controller.cancel_download(pet_id),
+                                     name=f"{prefix}Cancel", role="quiet"))
+        bio.addLayout(dl_row)
+        bio.addWidget(label(task.message, "caption", wrap=True))
+        return True
+
+    def _add_download_error(self, bio, task):
+        if task is not None and task.phase == "error" and task.message:
             bio.addWidget(label(task.message, "warning", wrap=True))
+
+    def _add_store_section(self, entries):
+        store = self.store
+        if not entries and not store.catalog_loading and not store.catalog_error:
+            return
+        heading = row()
+        self.store_heading = label("云端灵伴商店", "heading")
+        heading.addWidget(self.store_heading, 1)
+        if store.catalog_error and not store.catalog_loading:
+            heading.addWidget(self.button("重试连接", store.refresh_catalog, name="galleryStoreRetry",
+                                          symbol="restore", role="quiet"))
+        self.body.addLayout(heading)
+        if store.catalog_loading:
+            self.body.addWidget(label("加载中…", "caption"))
+        elif store.catalog_error:
+            self.body.addWidget(label(store.catalog_error, "warning", wrap=True))
+        else:
+            self.body.addWidget(label(f"{len(entries)} 只 · 可按需下载，不占安装包体积", "caption"))
+        if entries:
+            self._add_pet_grid(entries, cloud=True)
+
+    def _add_pet_grid(self, entries, *, cloud=False):
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(6)
+        for i, item in enumerate(entries):
+            pet_id = item.pet_id
+            selected = pet_id == self.hub.browsing
+            if cloud:
+                preview = self.store.preview_for(pet_id)
+                task = self.store.tasks.get(pet_id)
+                size = min((variant.size_bytes for variant in item.variants.values() if variant.size_bytes), default=0)
+                if task is not None and task.phase in {"downloading", "extracting"}:
+                    status = "下载中…"
+                else:
+                    status = f"云端 · {format_size(size)}" if size else "云端"
+            else:
+                preview = self.state.preview(pet_id)
+                status = "桌面使用中" if pet_id == self.state.pet_id else ("浏览中" if selected else "")
+            card = PetChoiceButton(item, preview, self.theme, selected,
+                                   lambda key=pet_id: self.hub.browse(key, keep_scroll=not cloud), status=status)
+            if cloud:
+                card.setObjectName(f"cloudPet_{pet_id}")
+            grid.addWidget(card, i // 4, i % 4)
+        for column_index in range(4):
+            grid.setColumnStretch(column_index, 1)
+        self.body.addLayout(grid)
 
 
 class ActionsPage(HubPage):

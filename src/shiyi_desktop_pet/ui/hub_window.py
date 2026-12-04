@@ -35,6 +35,7 @@ class CompanionHubWindow(QWidget):
         self.updater = getattr(self.state.app, "updater", None)
         self.feedback_client = getattr(self.state.app, "feedback_client", None)
         self.hd_packs = getattr(self.state.app, "hd_packs", None)
+        self.pet_store = getattr(self.state.app, "pet_store", None)
         self.tuning_target = self.state.pet_id
         self.theme = None
         self.setObjectName("hub")
@@ -84,6 +85,14 @@ class CompanionHubWindow(QWidget):
                 and getattr(self.state.app, "_auto_check_updates", False)
             ):
                 self.hd_packs.refresh_catalog(silent=True)
+        if self.pet_store is not None:
+            self.pet_store.stateChanged.connect(self._pet_store_changed)
+            if (
+                not self.pet_store.catalog_loaded
+                and not self.pet_store.catalog_loading
+                and getattr(self.state.app, "_auto_check_updates", False)
+            ):
+                self.pet_store.refresh_catalog(silent=True)
 
     def refresh(self):
         if self._action_pet != self.state.pet_id:
@@ -234,15 +243,30 @@ class CompanionHubWindow(QWidget):
         elif isinstance(self.page, GalleryPage):
             self.show_page("gallery", keep_scroll=True)
 
+    def _pet_store_changed(self):
+        if isinstance(self.page, GalleryPage):
+            self.show_page("gallery", keep_scroll=True)
+
     def _overrides_changed(self, pet_id):
         if pet_id == self.tuning_target:
             self.update_tuning_badge()
             if isinstance(self.page, FullSettingsPage):
                 self.page.sync()
 
-    def browse(self, pet_id):
+    def browse(self, pet_id, *, keep_scroll=True):
         self.browsing = pet_id
-        self.show_page("gallery", keep_scroll=True)
+        self.show_page("gallery", keep_scroll=keep_scroll)
+
+    def browse_store(self, pet_id):
+        if self.pet_store.entry_for(pet_id) is not None:
+            self.browse(pet_id, keep_scroll=False)
+            return
+        if not self.pet_store.catalog_loaded or self.pet_store.catalog_error:
+            self.pet_store.refresh_catalog()
+        if self.page.store_heading is not None:
+            self.scroll.ensureWidgetVisible(self.page.store_heading)
+        else:
+            self.set_status("云端商店暂无可下载的灵伴。")
 
     def toggle_issues(self):
         self.show_issues = not self.show_issues
@@ -291,6 +315,11 @@ class CompanionHubWindow(QWidget):
         if self.hd_packs is not None:
             try:
                 self.hd_packs.stateChanged.disconnect(self._hd_packs_changed)
+            except (RuntimeError, TypeError):
+                pass
+        if self.pet_store is not None:
+            try:
+                self.pet_store.stateChanged.disconnect(self._pet_store_changed)
             except (RuntimeError, TypeError):
                 pass
         self.dismissed.emit()

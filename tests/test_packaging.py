@@ -4,11 +4,12 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 import tomllib
+from zipfile import ZipFile
 
 import pytest
 from PyInstaller.building.utils import format_binaries_and_datas
-from setuptools import Distribution
 
 from shiyi_desktop_pet import __version__
 from shiyi_desktop_pet.product import PRODUCT_VERSION
@@ -25,16 +26,16 @@ def test_installer_always_creates_desktop_shortcut():
     ) in installer
 
 
-def test_product_and_installer_versions_are_3_4_0():
+def test_product_and_installer_versions_are_3_5_0():
     root = Path(__file__).resolve().parents[1]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     installer = (root / "packaging" / "installer.iss").read_text(encoding="utf-8")
 
-    assert __version__ == "3.4.0"
-    assert PRODUCT_VERSION == "3.4.0"
-    assert project["project"]["version"] == "3.4.0"
-    assert "AppVersion=3.4.0" in installer
-    assert "VersionInfoVersion=3.4.0.0" in installer
+    assert __version__ == "3.5.0"
+    assert PRODUCT_VERSION == "3.5.0"
+    assert project["project"]["version"] == "3.5.0"
+    assert "AppVersion=3.5.0" in installer
+    assert "VersionInfoVersion=3.5.0.0" in installer
 
 
 def test_installer_removes_only_the_old_internal_directory_on_upgrade(repo_root):
@@ -48,20 +49,23 @@ def test_installer_removes_only_the_old_internal_directory_on_upgrade(repo_root)
 
 
 @pytest.mark.parametrize("multi_atlas", [False, True], ids=["current", "extra-atlas"])
-def test_freezer_and_python_package_collect_only_release_resources(
+def test_freezer_and_wheel_collect_only_release_resources(
     repo_root, tmp_path, release_pet_ids, multi_atlas,
 ):
+    assert release_pet_ids == ["shiyi"]
+    source = tmp_path / "source"
+    package = source / "src" / "shiyi_desktop_pet"
+    source_package = repo_root / "src" / "shiyi_desktop_pet"
+    resources = package / "resources"
+    shutil.copytree(source_package / "resources", resources)
+    shutil.copy2(source_package / "__init__.py", package)
+    (source / "packaging").mkdir()
+    for filename in ("DesktopCompanion.spec", "bundled-pets.json"):
+        shutil.copy2(repo_root / "packaging" / filename, source / "packaging")
+    for filename in ("pyproject.toml", "THIRD_PARTY_NOTICES.md"):
+        shutil.copy2(repo_root / filename, source)
     if multi_atlas:
-        source = tmp_path / "multi-atlas-source"
-        shutil.copytree(
-            repo_root / "src/shiyi_desktop_pet/resources",
-            source / "src/shiyi_desktop_pet/resources",
-        )
-        (source / "packaging").mkdir()
-        shutil.copy2(repo_root / "packaging/DesktopCompanion.spec", source / "packaging")
-        for filename in ("pyproject.toml", "THIRD_PARTY_NOTICES.md"):
-            shutil.copy2(repo_root / filename, source)
-        pack = source / "src/shiyi_desktop_pet/resources/pets/shiyi"
+        pack = resources / "pets" / "shiyi"
         manifest_path = pack / "pet.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         icon_atlas = manifest["atlases"][manifest["iconFrame"]["atlas"]]
@@ -71,10 +75,7 @@ def test_freezer_and_python_package_collect_only_release_resources(
         }
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         shutil.copy2(pack / icon_atlas["path"], pack / manifest["atlases"]["main2"]["path"])
-        repo_root = source
 
-    package = repo_root / "src" / "shiyi_desktop_pet"
-    resources = package / "resources"
     expected = {"resources/app.ico"}
     for pet_id in release_pet_ids:
         pet_dir = resources / "pets" / pet_id
@@ -102,28 +103,33 @@ def test_freezer_and_python_package_collect_only_release_resources(
         assert collected == {name: package / name for name in expected}
         raise Collected
 
-    spec = repo_root / "packaging" / "DesktopCompanion.spec"
+    spec = source / "packaging" / "DesktopCompanion.spec"
     with pytest.raises(Collected):
         runpy.run_path(str(spec), init_globals={
             "SPECPATH": str(spec.parent), "workpath": str(tmp_path),
             "Analysis": inspect_analysis,
         })
 
-    dist = Distribution()
-    dist.parse_config_files([str(repo_root / "pyproject.toml")])
-    build_py = dist.get_command_obj("build_py")
-    build_py.ensure_finalized()
-    # Include both tracked history images as a source manifest would.
-    build_py.manifest_files = {
-        "shiyi_desktop_pet": [str(path) for path in resources.rglob("*") if path.is_file()]
-    }
-    paths = build_py.find_data_files("shiyi_desktop_pet", str(package))
-    assert {Path(path).relative_to(package).as_posix() for path in paths} == expected
+    build = subprocess.run(
+        [sys.executable, "-c", "from setuptools.build_meta import build_wheel; build_wheel('wheel')"],
+        cwd=source, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+    )
+    assert build.returncode == 0, build.stdout + build.stderr
+    (wheel,) = (source / "wheel").glob("*.whl")
+    assert wheel.name == f"desktop_companion-{__version__}-py3-none-any.whl"
+    prefix = "shiyi_desktop_pet/"
+    with ZipFile(wheel) as archive:
+        wheel_resources = {
+            name.removeprefix(prefix)
+            for name in archive.namelist()
+            if name.startswith(f"{prefix}resources/")
+        }
+    assert wheel_resources == expected
 
 
 @pytest.mark.skipif(os.name != "nt", reason="installed release verification uses Windows PowerShell")
-@pytest.mark.parametrize("omit_songyu", [False, True], ids=["all-four", "missing-songyu"])
-def test_installed_self_test_checks_exact_inventory(repo_root, release_pet_ids, omit_songyu):
+@pytest.mark.parametrize("pets", [["shiyi"], [], ["nangongwan", "shiyi"]], ids=["exact", "missing", "extra"])
+def test_installed_self_test_checks_exact_inventory(repo_root, release_pet_ids, pets):
     # Exercise the installed verifier's actual function using a captured-process
     # result. Loading only this function avoids running any installer actions.
     probe = """
@@ -139,7 +145,6 @@ def test_installed_self_test_checks_exact_inventory(repo_root, release_pet_ids, 
     function Invoke-CheckedProcess { [pscustomobject]@{ Stdout = $env:PET_TEST_REPORT } }
     Invoke-FrozenSelfTest -Directory $repoRoot
     """
-    pets = [key for key in release_pet_ids if key != "songyu" or not omit_songyu]
     report = json.dumps({"ok": True, "webp_plugin": True, "pets": pets})
     powershell = shutil.which("pwsh.exe") or shutil.which("powershell.exe")
     result = subprocess.run(
@@ -147,7 +152,7 @@ def test_installed_self_test_checks_exact_inventory(repo_root, release_pet_ids, 
         env={**os.environ, "PET_TEST_REPORT": report}, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=30,
     )
-    if omit_songyu:
+    if pets != release_pet_ids:
         assert result.returncode != 0
         assert "unexpected pet inventory" in result.stderr
     else:

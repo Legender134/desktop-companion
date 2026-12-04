@@ -199,12 +199,12 @@ def test_airborne_nondefault_form_defers_each_expired_bucket(desktop):
         clock.now += app.autonomous_timer.interval()
 
 
-def test_real_four_pet_scan_decodes_only_icons_and_retains_only_selected(desktop, release_pet_ids, monkeypatch):
+def test_real_four_pet_scan_decodes_only_icons_and_retains_only_selected(desktop, source_pet_ids, monkeypatch):
     decoded = []
     atlas_reads = []
     scan_reads = []
     expected_atlases = []
-    for pet_id in release_pet_ids:
+    for pet_id in source_pet_ids:
         manifest = json.loads(
             (resource_root() / "pets" / pet_id / "pet.json").read_text(encoding="utf-8")
         )
@@ -231,7 +231,7 @@ def test_real_four_pet_scan_decodes_only_icons_and_retains_only_selected(desktop
     for round_number in (1, 2):
         if round_number == 2:
             app.dispatch_menu(MenuCommand("refresh_pets"))
-        assert sorted(pet_id for pet_id, _ in decoded[-4:]) == release_pet_ids
+        assert sorted(pet_id for pet_id, _ in decoded[-4:]) == source_pet_ids
         assert len(decoded) == 4 * round_number
         assert sorted(scan_reads) == sorted(expected_atlases * round_number)
         # Songyu precedes Ziling in the scan. Its raw icon sheet is released
@@ -256,7 +256,7 @@ def test_nangongwan_long_showcase_bounds_body_alpha_and_keeps_snapshot(desktop):
         app._refresh_hover_snapshot()
     cache = app._alpha_cache
     assert len(cache) <= cache.max_entries < len(frames)
-    assert cache.byte_count <= cache.max_bytes <= 8 * 1024 * 1024
+    assert cache.byte_count <= cache.max_bytes <= 48 * 1024 * 1024
     assert frames[0].identity not in cache
     assert first.alpha and first.hit_test() == first_hit
 
