@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
 from ._animation_atlas import _inspect_atlases
 from ._pet_manifest import _load_manifest
@@ -133,7 +133,7 @@ class PetRegistry:
         release_previous_frames: Callable[[], None] | None = None
         scan_complete = True
         unavailable_pet_ids: set[str] = set()
-        sources = [(self.bundled_root, True)]
+        sources = [(self.bundled_root, True, False)]
         if self.user_root is not None:
             try:
                 self.user_root.mkdir(parents=True, exist_ok=True)
@@ -147,16 +147,20 @@ class PetRegistry:
                     error,
                 )
             else:
-                sources.append((self.user_root, False))
+                sources.append((self.user_root, False, False))
+        if self.hd_root is not None:
+            sources.append((self.hd_root, False, True))
+        enabled_hd = (
+            self._hd_enabled_supplier()
+            if self.hd_root is not None and self._hd_enabled_supplier is not None
+            else frozenset()
+        )
 
-        for root, is_bundled in sources:
-            enabled_hd = (
-                self._hd_enabled_supplier()
-                if is_bundled and self.hd_root is not None and self._hd_enabled_supplier is not None
-                else frozenset()
-            )
+        for root, is_bundled, standalone_hd in sources:
             try:
                 if not root.is_dir():
+                    if standalone_hd:
+                        continue
                     scan_complete = False
                     issues.append(PetLoadIssue(root, "pet root is missing"))
                     continue
@@ -166,6 +170,8 @@ class PetRegistry:
                 issues.append(PetLoadIssue(root, str(error)))
                 continue
             for directory in directories:
+                if directory.name.startswith(".") or (standalone_hd and directory.name in seen):
+                    continue
                 try:
                     if not directory.is_dir():
                         continue
@@ -173,57 +179,58 @@ class PetRegistry:
                     scan_complete = False
                     issues.append(PetLoadIssue(directory, str(error)))
                     continue
-                try:
-                    effective_dir = directory
-                    using_hd = False
-                    if is_bundled and self.hd_root is not None and directory.name in enabled_hd:
-                        candidate_hd = self.hd_root / directory.name
-                        if (candidate_hd / _MANIFEST_NAME).is_file():
-                            try:
-                                hd_def = self._load_definition(candidate_hd, is_bundled=True)
-                                if hd_def.pet_id == directory.name:
-                                    hd_icon = hd_def.icon_atlas or hd_def.atlases[0].key
-                                    _inspect_atlases(hd_def, hd_icon)
-                                    effective_dir = candidate_hd
-                                    using_hd = True
-                            except _PACK_ERRORS as hd_error:
-                                self._logger.warning(
-                                    "HD pack for %s could not be loaded, falling back to default: %s",
-                                    directory.name,
-                                    hd_error,
-                                )
-                    manifest_stamp = _file_stamp(effective_dir / _MANIFEST_NAME) if cache_dir is not None else None
-                    definition = self._load_definition(effective_dir, is_bundled=is_bundled)
-                    if using_hd:
-                        definition = replace(definition, is_hd_pack=True)
-                    if not defer_previews and definition.pet_id in seen:
-                        raise ValueError(f"duplicate pet id: {definition.pet_id}")
-                    icon_atlas = definition.icon_atlas or definition.atlases[0].key
-                    source = None
-                    if cache_dir is not None:
-                        atlas_path = next(atlas.path for atlas in definition.atlases if atlas.key == icon_atlas)
-                        source = _PreviewSource(
-                            definition.pet_id, definition.manifest_path, atlas_path, definition.icon_frame,
-                            manifest_stamp, _file_stamp(atlas_path),
-                        )
-                    inspection = _inspect_atlases(definition, icon_atlas)
-                    result = None
-                    if source is not None:
-                        inspections[definition.manifest_path] = inspection
-                        preview_sources[definition.manifest_path] = source
-                    if not defer_previews:
-                        if callable(release_previous_frames):
-                            # Keep the selected icon crop while the next pack decodes.
-                            release_previous_frames()
-                            release_previous_frames = None
-                        if source is not None:
-                            result = self._load_catalog(definition, inspection)
-                            previews.prepare(source, partial(self._load_preview_icon, definition, inspection))
-                        elif self._validator is not None:
-                            result = self._validator(definition)
-                except _PACK_ERRORS as error:
-                    self._record_issue(directory, error, issues, unavailable_pet_ids)
+                candidates = [(directory, standalone_hd)]
+                if not standalone_hd and self.hd_root is not None and directory.name in enabled_hd:
+                    overlay = self.hd_root / directory.name
+                    try:
+                        if (overlay / _MANIFEST_NAME).is_file():
+                            candidates.insert(0, (overlay, True))
+                    except OSError as error:
+                        self._logger.warning("Cannot inspect HD pack %s: %s", overlay, error)
+
+                for effective_dir, using_hd in candidates:
+                    try:
+                        manifest_stamp = _file_stamp(effective_dir / _MANIFEST_NAME) if cache_dir is not None else None
+                        definition = self._load_definition(effective_dir, is_bundled=is_bundled)
+                        if using_hd:
+                            definition = replace(definition, is_hd_pack=True)
+                        if not defer_previews and definition.pet_id in seen:
+                            raise ValueError(f"duplicate pet id: {definition.pet_id}")
+                        icon_atlas = definition.icon_atlas or definition.atlases[0].key
+                        source = None
+                        if cache_dir is not None:
+                            atlas_path = next(atlas.path for atlas in definition.atlases if atlas.key == icon_atlas)
+                            source = _PreviewSource(
+                                definition.pet_id, definition.manifest_path, atlas_path, definition.icon_frame,
+                                manifest_stamp, _file_stamp(atlas_path),
+                            )
+                        inspection = _inspect_atlases(definition, icon_atlas)
+                        result = None
+                        # An overlay must be usable before it can mask its standard pack.
+                        if not defer_previews or effective_dir != directory:
+                            if callable(release_previous_frames):
+                                release_previous_frames()
+                                release_previous_frames = None
+                            if source is not None:
+                                result = self._load_catalog(definition, inspection)
+                                previews.prepare(source, partial(self._load_preview_icon, definition, inspection))
+                            elif self._validator is not None:
+                                result = self._validator(definition)
+                    except _PACK_ERRORS as error:
+                        if effective_dir != directory:
+                            self._logger.warning(
+                                "HD pack for %s could not be loaded, falling back to standard: %s",
+                                directory.name, error,
+                            )
+                        else:
+                            self._record_issue(directory, error, issues, unavailable_pet_ids)
+                        continue
+                    break
+                else:
                     continue
+                if source is not None:
+                    inspections[definition.manifest_path] = inspection
+                    preview_sources[definition.manifest_path] = source
                 seen.add(definition.pet_id)
                 icon_image = getattr(result, "icon_image", None)
                 if callable(icon_image) and previews.get(definition.pet_id) is None:

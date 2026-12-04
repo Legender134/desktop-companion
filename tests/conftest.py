@@ -16,6 +16,12 @@ def release_pet_ids():
     return sorted(_RELEASE_PETS)
 
 
+@pytest.fixture(scope="session")
+def source_pet_ids():
+    pets = Path(__file__).resolve().parents[1] / "src/shiyi_desktop_pet/resources/pets"
+    return sorted(path.name for path in pets.iterdir() if path.is_dir())
+
+
 @pytest.fixture(params=_RELEASE_PETS)
 def release_pet(request):
     return request.param, _RELEASE_PETS[request.param]

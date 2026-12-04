@@ -504,13 +504,15 @@ def launch_delta_apply_helper(
         raise
 
 
-def cleanup_update_artifacts(updates_dir: Path, *, hd_packs_dir: Path | None = None) -> None:
-    """Clean only known updater artifacts, leaving installed HD packs in place."""
-    roots = [(updates_dir, False)]
-    if hd_packs_dir is not None:
-        roots.append((hd_packs_dir, True))
+def cleanup_update_artifacts(
+    updates_dir: Path, *, hd_packs_dir: Path | None = None, user_pets_dir: Path | None = None
+) -> None:
+    """Sweep interrupted updates and pack installs while preserving installed pets."""
+    roots = [(updates_dir, "updates"), (hd_packs_dir, "hd"), (user_pets_dir, "user")]
     locked_installers: dict[Path, os.stat_result] = {}
-    for directory, is_hd in roots:
+    for directory, kind in roots:
+        if directory is None:
+            continue
         try:
             entries = list(_directory(directory).iterdir())
         except FileNotFoundError:
@@ -525,13 +527,14 @@ def cleanup_update_artifacts(updates_dir: Path, *, hd_packs_dir: Path | None = N
                 info = _path_info(path)
                 if info is None:
                     continue
-                if is_hd:
-                    is_temp = name == ".tmp" or path.suffix.casefold() == ".tmp" or ".staging" in name
-                    if not is_temp or (stat.S_ISDIR(info.st_mode) and (path / "pet.json").is_file()):
-                        continue
-                    if stat.S_ISDIR(info.st_mode) and not (path / "pet.json").exists():
+                if kind != "updates":
+                    is_temp_dir = name == ".tmp" or ".staging-" in name
+                    if kind == "hd":
+                        is_temp_dir |= path.suffix.casefold() == ".tmp" or ".staging" in name
+                    if (stat.S_ISDIR(info.st_mode) and is_temp_dir
+                            and (kind == "user" or not (path / "pet.json").exists())):
                         shutil.rmtree(path)
-                    elif stat.S_ISREG(info.st_mode) and path.suffix.casefold() == ".tmp":
+                    elif kind == "hd" and stat.S_ISREG(info.st_mode) and path.suffix.casefold() == ".tmp":
                         path.unlink()
                 elif stat.S_ISREG(info.st_mode) and path.suffix.casefold() in _UPDATE_SUFFIXES:
                     path.unlink()
@@ -540,7 +543,7 @@ def cleanup_update_artifacts(updates_dir: Path, *, hd_packs_dir: Path | None = N
                         continue
                     shutil.rmtree(path)
             except PermissionError as error:
-                if not is_hd and info is not None and stat.S_ISREG(info.st_mode) and path.suffix.lower() == ".exe":
+                if kind == "updates" and info is not None and stat.S_ISREG(info.st_mode) and path.suffix.lower() == ".exe":
                     locked_installers[path] = info
                 else:
                     _LOGGER.warning("Could not clean update artifact %s: %s", path, error)

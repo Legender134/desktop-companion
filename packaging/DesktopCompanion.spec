@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import json
 from pathlib import Path
 import tomllib
 
@@ -68,14 +69,20 @@ with (repo_root / "pyproject.toml").open("rb") as project_file:
     package_data_excludes = tomllib.load(project_file)["tool"]["setuptools"][
         "exclude-package-data"
     ]["shiyi_desktop_pet"]
+bundled_pet_ids = set(json.loads((repo_root / "packaging/bundled-pets.json").read_text(encoding="utf-8")))
+
+
+def include_resource(path):
+    relative = path.relative_to(resource_root.parent)
+    if len(relative.parts) > 3 and relative.parts[1] == "pets" and relative.parts[2] not in bundled_pet_ids:
+        return False
+    return not any(relative.match(pattern) for pattern in package_data_excludes)
+
 
 resource_datas = [
     (str(path), str(path.parent.relative_to(resource_root.parent)))
     for path in sorted(resource_root.rglob("*"))
-    if path.is_file()
-    and not any(
-        path.relative_to(resource_root.parent).match(pattern) for pattern in package_data_excludes
-    )
+    if path.is_file() and include_resource(path)
 ]
 
 a = Analysis(
