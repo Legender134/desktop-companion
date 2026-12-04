@@ -197,7 +197,7 @@ def test_remaining_menu_commands_hook_digit_and_activation(qapp):
     controller.dispatch_menu(MenuCommand("center"))
     controller.dispatch_menu(MenuCommand("about"))
     assert about == [
-        ("关于桌面灵伴", "桌面灵伴 3.1.0\n可用宠物：4（南宫婉、十一、宋玉、紫灵）")
+        ("关于桌面灵伴", "桌面灵伴 3.2.0\n可用宠物：4（南宫婉、十一、宋玉、紫灵）")
     ]
 
     hooks[0].digit_pressed.emit(4)

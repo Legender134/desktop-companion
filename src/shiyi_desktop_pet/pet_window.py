@@ -81,27 +81,43 @@ class PetWindow(QWidget):
 
         self._current_frame = frame
         self._scale_percent = scale_percent
-        scale = scale_percent / 100.0
-        width = round(frame.image.width() * scale_percent / 100)
-        height = round(frame.image.height() * scale_percent / 100)
-        if scale_percent == 100:
-            self._scaled_image = frame.image
+        source_dpr = max(1.0, float(frame.pixel_ratio))
+        logical_scale = (scale_percent / 100.0) / source_dpr
+        width = max(1, round(frame.image.width() * logical_scale))
+        height = max(1, round(frame.image.height() * logical_scale))
+        screen_dpr = max(1.0, float(self.devicePixelRatioF()))
+        phys_width = max(1, round(width * screen_dpr))
+        phys_height = max(1, round(height * screen_dpr))
+        if frame.image.width() == phys_width and frame.image.height() == phys_height:
+            scaled = frame.image if screen_dpr == 1.0 else QImage(frame.image)
         else:
-            self._scaled_image = frame.image.scaled(
-                width,
-                height,
+            scaled = frame.image.scaled(
+                phys_width,
+                phys_height,
                 Qt.AspectRatioMode.IgnoreAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
+        if screen_dpr != 1.0:
+            scaled.setDevicePixelRatio(screen_dpr)
+        self._scaled_image = scaled
         self._scaled_body_rect = QRectF(
-            frame.body_rect.x() * scale,
-            frame.body_rect.y() * scale,
-            frame.body_rect.width() * scale,
-            frame.body_rect.height() * scale,
+            frame.body_rect.x() * logical_scale,
+            frame.body_rect.y() * logical_scale,
+            frame.body_rect.width() * logical_scale,
+            frame.body_rect.height() * logical_scale,
         )
         self.resize(width, height)
 
-        self.setMask(QBitmap.fromImage(self._scaled_image.createAlphaMask()))
+        if phys_width == width and phys_height == height:
+            mask_source = self._scaled_image
+        else:
+            mask_source = frame.image.scaled(
+                width,
+                height,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+        self.setMask(QBitmap.fromImage(mask_source.createAlphaMask()))
         if anchor_global is not None:
             scaled_anchor = self._scaled_anchor()
             self.move(
@@ -133,7 +149,7 @@ class PetWindow(QWidget):
         frame = self._current_frame
         if frame is None or not self._scaled_body_rect.contains(local_position):
             return False
-        scale = self._scale_percent / 100.0
+        scale = (self._scale_percent / 100.0) / max(1.0, float(frame.pixel_ratio))
         source_x = int((local_position.x() - self._scaled_body_rect.x()) / scale)
         source_y = int((local_position.y() - self._scaled_body_rect.y()) / scale)
         if not (
@@ -239,7 +255,7 @@ class PetWindow(QWidget):
 
     def _scaled_anchor(self) -> QPoint:
         assert self._current_frame is not None
-        scale = self._scale_percent / 100.0
+        scale = (self._scale_percent / 100.0) / max(1.0, float(self._current_frame.pixel_ratio))
         return QPoint(
             round(self._current_frame.anchor.x() * scale),
             round(self._current_frame.anchor.y() * scale),

@@ -203,7 +203,7 @@ def _write_atlas(
             format="WEBP",
             lossless=spec.atlas.webp_lossless,
             quality=spec.atlas.webp_quality,
-            method=6,
+            method=4 if spec.atlas.pixel_ratio > 1.0 else 6,
         )
 
 
@@ -258,6 +258,8 @@ def _resolve_alias(action: str, aliases: dict[str, str]) -> str:
 def pack_and_verify(
     spec: PetSpec,
     aligned_actions: dict[str, AlignedAction],
+    *,
+    skip_previews: bool = False,
 ) -> dict[str, Any]:
     forms_json = spec.forms if spec.forms is not None else _default_forms(spec)
     cw, ch = spec.atlas.cell_width, spec.atlas.cell_height
@@ -440,6 +442,8 @@ def pack_and_verify(
         "actions": actions_json,
         "forms": forms_json,
     }
+    if spec.atlas.pixel_ratio != 1.0:
+        manifest["pixelRatio"] = spec.atlas.pixel_ratio
     if spec.form_transition_effect is not None:
         manifest["formTransitionEffect"] = {
             "action": spec.form_transition_effect.action,
@@ -562,7 +566,7 @@ def pack_and_verify(
             metrics_str += (f" upper_X/Y={body_motion.upper_body_x.span_px:.1f}/"
                             f"{body_motion.upper_body_y.span_px:.1f}px ({body_motion.upper_body_method})")
         # Render contact sheets & animations for primary video actions (skip mirror/copy duplicates)
-        if act.video is not None:
+        if act.video is not None and not skip_previews:
             for bg_mode in ("checker", "light", "dark"):
                 _render_contact_sheet(
                     act.name,

@@ -198,6 +198,8 @@ class PetDefinition:
     form_transition_effect: PetFormTransitionEffect | None = None
     form_rotation_mode: str = "hubDefault"
     burst_footprint_width: int | None = None
+    pixel_ratio: float = 1.0
+    is_hd_pack: bool = False
 
     @property
     def spritesheet_path(self) -> Path:
@@ -253,9 +255,11 @@ class RenderedFrame:
     body_rect: QRect
     anchor: QPoint
     identity: tuple[object, ...]
+    pixel_ratio: float = 1.0
 
     def body_only(self) -> "RenderedFrame":
         return RenderedFrame(
             self.body_image, self.body_image, self.body_image.rect(),
             self.anchor - self.body_rect.topLeft(), ("form-cleanup", self.identity),
+            self.pixel_ratio,
         )

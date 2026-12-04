@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from types import MappingProxyType
@@ -72,9 +72,13 @@ class PetRegistry:
         validator: Callable[[PetDefinition], object] | None = None,
         logger: logging.Logger | None = None,
         preview_cache_dir: Path | None = None,
+        hd_root: Path | None = None,
+        hd_enabled_supplier: Callable[[], frozenset[str]] | None = None,
     ) -> None:
         self.bundled_root = Path(bundled_root)
         self.user_root = Path(user_root) if user_root is not None else None
+        self.hd_root = Path(hd_root) if hd_root is not None else None
+        self._hd_enabled_supplier = hd_enabled_supplier
         self._validator = validator
         self._logger = logger or logging.getLogger(__name__)
         self._preview_cache_dir = preview_cache_dir
@@ -146,6 +150,11 @@ class PetRegistry:
                 sources.append((self.user_root, False))
 
         for root, is_bundled in sources:
+            enabled_hd = (
+                self._hd_enabled_supplier()
+                if is_bundled and self.hd_root is not None and self._hd_enabled_supplier is not None
+                else frozenset()
+            )
             try:
                 if not root.is_dir():
                     scan_complete = False
@@ -165,8 +174,28 @@ class PetRegistry:
                     issues.append(PetLoadIssue(directory, str(error)))
                     continue
                 try:
-                    manifest_stamp = _file_stamp(directory / _MANIFEST_NAME) if cache_dir is not None else None
-                    definition = self._load_definition(directory, is_bundled=is_bundled)
+                    effective_dir = directory
+                    using_hd = False
+                    if is_bundled and self.hd_root is not None and directory.name in enabled_hd:
+                        candidate_hd = self.hd_root / directory.name
+                        if (candidate_hd / _MANIFEST_NAME).is_file():
+                            try:
+                                hd_def = self._load_definition(candidate_hd, is_bundled=True)
+                                if hd_def.pet_id == directory.name:
+                                    hd_icon = hd_def.icon_atlas or hd_def.atlases[0].key
+                                    _inspect_atlases(hd_def, hd_icon)
+                                    effective_dir = candidate_hd
+                                    using_hd = True
+                            except _PACK_ERRORS as hd_error:
+                                self._logger.warning(
+                                    "HD pack for %s could not be loaded, falling back to default: %s",
+                                    directory.name,
+                                    hd_error,
+                                )
+                    manifest_stamp = _file_stamp(effective_dir / _MANIFEST_NAME) if cache_dir is not None else None
+                    definition = self._load_definition(effective_dir, is_bundled=is_bundled)
+                    if using_hd:
+                        definition = replace(definition, is_hd_pack=True)
                     if not defer_previews and definition.pet_id in seen:
                         raise ValueError(f"duplicate pet id: {definition.pet_id}")
                     icon_atlas = definition.icon_atlas or definition.atlases[0].key

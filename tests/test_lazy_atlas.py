@@ -18,14 +18,20 @@ from shiyi_desktop_pet.pet_registry import PetRegistry
 from pack_support import body_layer, dynamic_manifest, write_manifest
 
 
-def _small_pack(root: Path, keys: tuple[str, ...], pet_id: str = "lazyPack") -> Path:
+def _small_pack(
+    root: Path,
+    keys: tuple[str, ...],
+    pet_id: str = "lazyPack",
+    *,
+    suffixes: tuple[str, ...] = ("One", "Two"),
+) -> Path:
     manifest = dynamic_manifest(pet_id)
     manifest["atlases"] = {
         key: {"path": f"{key}.webp", "cellWidth": 1, "cellHeight": 1}
         for key in keys
     }
     for key in keys[1:]:
-        for suffix in ("One", "Two"):
+        for suffix in suffixes:
             layer = dict(body_layer(0), atlas=key, anchorX=0, anchorY=0)
             manifest["actions"][key + suffix] = {
                 "role": "interaction",
@@ -211,21 +217,21 @@ def test_scan_rejects_bad_secondary_atlas_headers_before_any_decode(tmp_path, mo
     assert not decoded
 
 
-def test_24_atlases_are_accepted_and_25_are_rejected(tmp_path, monkeypatch):
+def test_64_atlases_are_accepted_and_65_are_rejected(tmp_path, monkeypatch):
     decoded = _track_decodes(monkeypatch)
     accepted = tmp_path / "accepted"
     rejected = tmp_path / "rejected"
-    keys = ("character", *(f"extra{index}" for index in range(23)))
-    _small_pack(accepted, keys)
-    _small_pack(rejected, (*keys, "tooMany"))
+    keys = ("character", *(f"extra{index}" for index in range(63)))
+    _small_pack(accepted, keys, suffixes=("One",))
+    _small_pack(rejected, (*keys, "tooMany"), suffixes=("One",))
 
     accepted_snapshot = PetRegistry(accepted, None, validator=AnimationCatalog.load_definition).refresh()
     assert accepted_snapshot.issues == ()
-    assert len(accepted_snapshot.pets[0].atlases) == 24
+    assert len(accepted_snapshot.pets[0].atlases) == 64
     assert decoded == ["character"]
     rejected_snapshot = PetRegistry(rejected, None, validator=AnimationCatalog.load_definition).refresh()
     assert rejected_snapshot.pets == ()
-    assert "1 through 24" in rejected_snapshot.issues[0].message
+    assert "1 through 64" in rejected_snapshot.issues[0].message
     assert decoded == ["character"]
 
 
@@ -237,14 +243,14 @@ def _resize_lossless_header(path: Path, width: int, height: int) -> None:
     path.write_bytes(webp[:21] + header.to_bytes(4, "little") + webp[25:])
 
 
-def test_header_budget_accepts_1_2_billion_pixels_without_decoding_them(tmp_path, monkeypatch):
-    keys = ("character", *(f"extra{index}" for index in range(13)))
+def test_header_budget_accepts_4_billion_pixels_without_decoding_them(tmp_path, monkeypatch):
+    keys = ("character", *(f"extra{index}" for index in range(41)))
     directory = _small_pack(tmp_path, keys)
     for key in keys[1:-2]:
         _resize_lossless_header(directory / f"{key}.webp", 10_000, 10_000)
     _resize_lossless_header(directory / f"{keys[-2]}.webp", 10_000, 9_999)
     last = directory / f"{keys[-1]}.webp"
-    # 32 icon pixels + 11 × 100M + 99,990,000 + 9,968 is exactly 1.2B.
+    # 32 icon pixels + 39 × 100M + 99,990,000 + 9,968 is exactly 4.0B.
     _resize_lossless_header(last, 8, 1_246)
     decoded = _track_decodes(monkeypatch)
     registry = PetRegistry(tmp_path, None, validator=AnimationCatalog.load_definition)
@@ -252,13 +258,13 @@ def test_header_budget_accepts_1_2_billion_pixels_without_decoding_them(tmp_path
     snapshot, catalog = registry.refresh_with_selected(("lazyPack",))
     assert snapshot.issues == ()
     total = sum(w * h for w, h in catalog._atlas_dimensions.values())
-    assert total == 1_200_000_000
+    assert total == 4_000_000_000
     assert decoded == ["character"]
 
     _resize_lossless_header(last, 8, 1_247)
     rejected = registry.refresh()
     assert rejected.pets == ()
-    assert "1,200,000,000 decoded pixels" in rejected.issues[0].message
+    assert "4,000,000,000 decoded pixels" in rejected.issues[0].message
     assert decoded == ["character"]
 
 

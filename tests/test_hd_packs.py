@@ -1,0 +1,223 @@
+"""End-to-end tests for HiDPI pixelRatio rendering and optional HD resource packs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+import threading
+import zipfile
+
+import pytest
+from PIL import Image
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QAbstractButton
+
+from app_support import FakeHook, FakeStartup, FakeTray, MemorySettingsStore
+from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.app import DesktopPetApplication
+from shiyi_desktop_pet.hd_pack_service import (
+    HdPackController,
+    HdPackEntry,
+    download_and_install_hd_pack,
+)
+from shiyi_desktop_pet.menu_controller import MenuCommand
+from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.resource_locator import resource_root
+from shiyi_desktop_pet.settings import AppSettings, SettingsStore
+
+_SERVER_PARENT = Path(__file__).resolve().parents[1] / "server"
+if str(_SERVER_PARENT) not in sys.path:
+    sys.path.insert(0, str(_SERVER_PARENT))
+
+from desktop_companion_server.app import ServerConfig, create_server
+
+
+def _build_hd_shiyi_zip(out_zip: Path, tmp_dir: Path) -> tuple[Path, str, int]:
+    """Create a valid 2x HiDPI (pixelRatio=2.0) zip pack from bundled shiyi."""
+    src_dir = resource_root() / "pets" / "shiyi"
+    stage = tmp_dir / "shiyi_hd_src"
+    if stage.exists():
+        shutil.rmtree(stage)
+    shutil.copytree(src_dir, stage)
+
+    manifest_path = stage / "pet.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["pixelRatio"] = 2.0
+    for atlas in manifest["atlases"].values():
+        atlas["cellWidth"] *= 2
+        atlas["cellHeight"] *= 2
+        webp = stage / atlas["path"]
+        with Image.open(webp) as img:
+            upscaled = img.resize((img.width * 2, img.height * 2), Image.Resampling.NEAREST)
+            upscaled.save(webp, format="WEBP", quality=80)
+    for action in manifest["actions"].values():
+        for layer in action.get("layers", []):
+            layer["anchorX"] *= 2
+            layer["anchorY"] *= 2
+            if "offsetX" in layer:
+                layer["offsetX"] *= 2
+            if "offsetY" in layer:
+                layer["offsetY"] *= 2
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        for file_path in sorted(stage.rglob("*")):
+            if file_path.is_file():
+                zf.write(file_path, arcname=f"shiyi/{file_path.relative_to(stage).as_posix()}")
+
+    raw = out_zip.read_bytes()
+    return out_zip, hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+@pytest.fixture
+def local_hd_backend(tmp_path: Path):
+    cfg = ServerConfig(
+        host="127.0.0.1",
+        port=0,
+        data_dir=tmp_path / "server_data",
+        admin_password="hd-secret-password",
+        session_secret="b" * 64,
+    )
+    server = create_server(cfg)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", server.app
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_hd_pack_pets_setting_round_trip(tmp_path: Path):
+    store = SettingsStore(tmp_path / "settings.ini")
+    assert store.load().hd_pack_pets == frozenset()
+    store.save(AppSettings(hd_pack_pets=frozenset({"songyu", "ziling", "../invalid"})))
+    loaded = store.load()
+    assert loaded.hd_pack_pets == frozenset({"songyu", "ziling"})
+
+
+def test_hd_zip_slip_is_rejected(local_hd_backend, tmp_path: Path):
+    base_url, server_app = local_hd_backend
+    evil_zip = server_app.hd_packs.hd_dir / "evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../escape.txt", "bad")
+    raw = evil_zip.read_bytes()
+    entry = HdPackEntry(
+        pet_id="shiyi",
+        display_name="十一",
+        filename="evil.zip",
+        download_url=f"{base_url}/downloads/hd-packs/evil.zip",
+        sha256=hashlib.sha256(raw).hexdigest(),
+        size_bytes=len(raw),
+    )
+    with pytest.raises(ValueError, match="非法路径"):
+        download_and_install_hd_pack(entry, tmp_path / "hd-packs")
+    assert not (tmp_path / "hd-packs" / "shiyi").exists()
+
+
+def test_hd_pack_download_live_switch_hidpi_and_delete(qapp, qtbot, local_hd_backend, tmp_path: Path):
+    base_url, server_app = local_hd_backend
+    zip_path, sha_hex, size_bytes = _build_hd_shiyi_zip(tmp_path / "shiyi-hd-v1.0.0.zip", tmp_path)
+
+    # Stage zip into server HD store & test old-version pruning on upsert
+    (server_app.hd_packs.hd_dir / "shiyi-hd-v0.9.0.zip").write_bytes(b"old-zip")
+    shutil.copy2(zip_path, server_app.hd_packs.hd_dir / "shiyi-hd-v1.0.0.zip")
+    server_app.hd_packs.upsert_pack(
+        {
+            "pet_id": "shiyi",
+            "display_name": "十一",
+            "version": "1.0.0",
+            "fps": 24,
+            "resolution": "384×416 (2× HiDPI)",
+            "pixel_ratio": 2.0,
+            "description": "测试 2× 超清资源包",
+            "filename": "shiyi-hd-v1.0.0.zip",
+            "sha256": sha_hex,
+        },
+        base_url,
+    )
+    # Old zip pruned, only v1.0.0 remains
+    assert [f["filename"] for f in server_app.hd_packs.list_files()] == ["shiyi-hd-v1.0.0.zip"]
+
+    hd_root = tmp_path / "appdata" / "hd-packs"
+    bundled_copy = tmp_path / "bundled_pets"
+    shutil.copytree(resource_root() / "pets" / "shiyi", bundled_copy / "shiyi")
+
+    store = MemorySettingsStore(AppSettings(pet_id="shiyi"))
+    hd_controller = HdPackController(server_url=base_url, hd_root=hd_root)
+    holder: dict[str, DesktopPetApplication] = {}
+    registry = PetRegistry(
+        bundled_copy,
+        tmp_path / "user_pets",
+        validator=AnimationCatalog.load_definition,
+        hd_root=hd_root,
+        hd_enabled_supplier=lambda: holder["app"].settings.hd_pack_pets if "app" in holder else frozenset(),
+    )
+    app = DesktopPetApplication(
+        qapp,
+        settings_store=store,
+        startup_manager=FakeStartup(),
+        pet_registry=registry,
+        hook_factory=FakeHook,
+        tray_factory=FakeTray,
+        hd_pack_controller=hd_controller,
+        server_url=base_url,
+        auto_check_updates=False,
+    )
+    holder["app"] = app
+
+    try:
+        # Baseline default pack: 192x208 logical size, pixel_ratio 1.0
+        assert app.catalog.is_hd_pack is False
+        assert app.catalog.pixel_ratio == 1.0
+        default_size = app.catalog.base_body_size(app.catalog.default_form)
+        default_window_size = (app.window.width(), app.window.height())
+
+        # Open Updates & Feedback page and fetch HD catalog
+        hub = app.ui.open_hub("updates_feedback")
+        refresh_btn = hub.page.findChild(QAbstractButton, "refreshHdPacksButton")
+        qtbot.mouseClick(refresh_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: len(hd_controller.catalog) == 1, timeout=5000)
+
+        # Download HD pack -> verifies SHA-256, extracts, auto-activates HD mode live!
+        dl_btn = hub.page.findChild(QAbstractButton, "hdPackDownload_shiyi")
+        assert dl_btn is not None
+        qtbot.mouseClick(dl_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: app.catalog.is_hd_pack is True, timeout=10000)
+
+        # Verify 2x HiDPI renders at the EXACT SAME logical size!
+        assert app.catalog.pixel_ratio == 2.0
+        assert app.catalog.base_body_size(app.catalog.default_form) == default_size
+        assert (app.window.width(), app.window.height()) == default_window_size
+        assert "shiyi" in app.settings.hd_pack_pets
+
+        # Switch back to Default pack from Gallery page
+        hub.show_page("gallery")
+        default_pill = hub.page.findChild(QAbstractButton, "gallery_hd_mode_shiyi_default")
+        assert default_pill is not None
+        qtbot.mouseClick(default_pill, Qt.MouseButton.LeftButton)
+        assert app.catalog.is_hd_pack is False
+        assert app.catalog.pixel_ratio == 1.0
+        assert "shiyi" not in app.settings.hd_pack_pets
+
+        # Switch back to HD pack from Gallery page
+        hd_pill = hub.page.findChild(QAbstractButton, "gallery_hd_mode_shiyi_hd")
+        assert hd_pill is not None
+        qtbot.mouseClick(hd_pill, Qt.MouseButton.LeftButton)
+        assert app.catalog.is_hd_pack is True
+        assert app.catalog.pixel_ratio == 2.0
+
+        # Delete HD pack -> seamlessly falls back to default and removes directory
+        remove_btn = hub.page.findChild(QAbstractButton, "galleryHdRemove_shiyi")
+        assert remove_btn is not None
+        qtbot.mouseClick(remove_btn, Qt.MouseButton.LeftButton)
+        assert app.catalog.is_hd_pack is False
+        assert not (hd_root / "shiyi").exists()
+        assert "shiyi" not in app.settings.hd_pack_pets
+    finally:
+        app.shutdown()
+        app.window.close()

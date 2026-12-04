@@ -47,6 +47,7 @@ def _load_manifest(
         "displayName",
         "description",
         "spriteVersionNumber",
+        "pixelRatio",
         "defaultForm",
         "formTransitionEffect",
         "formRotation",
@@ -99,6 +100,9 @@ def _load_manifest(
     digit_shortcuts = _parse_digit_shortcuts(manifest.get("digitShortcuts", {}), actions)
     forms = _parse_forms(manifest.get("forms"))
     default_form = manifest.get("defaultForm")
+    pixel_ratio = manifest.get("pixelRatio", 1.0)
+    if "pixelRatio" in manifest and not _is_number_between(pixel_ratio, 1.0, 4.0):
+        raise ValueError("pixelRatio must be a number from 1 to 4")
     footprint = manifest.get("burstFootprintWidth")
     if "burstFootprintWidth" in manifest and not _is_int_between(footprint, 1, 16384):
         raise ValueError("burstFootprintWidth must be an integer from 1 to 16384")
@@ -136,6 +140,7 @@ def _load_manifest(
         form_transition_effect=effect,
         form_rotation_mode=rotation["mode"],
         burst_footprint_width=footprint,
+        pixel_ratio=float(pixel_ratio),
     )
 
 

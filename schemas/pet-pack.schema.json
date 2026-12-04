@@ -10,6 +10,7 @@
     "displayName": {"$ref": "#/$defs/label"},
     "description": {"type": "string", "maxLength": 500, "pattern": "^[^\\u0000-\\u001F\\u007F]*$"},
     "spriteVersionNumber": {"const": 4},
+    "pixelRatio": {"type": "number", "minimum": 1, "maximum": 4},
     "defaultForm": {"$ref": "#/$defs/id"},
     "burstFootprintWidth": {"type": "integer", "minimum": 1, "maximum": 16384},
     "formTransitionEffect": {
@@ -56,7 +57,7 @@
       "properties": {"path": {"$ref": "#/$defs/path"}, "cellWidth": {"type": "integer", "minimum": 1}, "cellHeight": {"type": "integer", "minimum": 1}}
     },
     "atlases": {
-      "type": "object", "minProperties": 1, "maxProperties": 24,
+      "type": "object", "minProperties": 1, "maxProperties": 64,
       "patternProperties": {"^[a-z][A-Za-z0-9]{0,63}$(?![\\s\\S])": {"$ref": "#/$defs/atlas"}}, "additionalProperties": false
     },
     "cooldownGroup": {

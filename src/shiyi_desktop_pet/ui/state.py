@@ -19,6 +19,8 @@ def toggle(target: str, checked: bool) -> MenuCommand:
 
 def capabilities(pet: PetDefinition) -> tuple[str, ...]:
     labels = []
+    if pet.is_hd_pack:
+        labels.append("高清 24fps")
     for form in pet.forms:
         if form.gaze_action:
             action = next(a for a in pet.actions if a.action_id == form.gaze_action)

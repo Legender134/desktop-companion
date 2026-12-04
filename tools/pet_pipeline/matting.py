@@ -19,9 +19,18 @@ _SESSIONS: dict[str, Any] = {}
 
 def _get_session(model_name: str) -> Any:
     if model_name not in _SESSIONS:
+        import onnxruntime as ort
         from rembg import new_session
 
-        _SESSIONS[model_name] = new_session(model_name)
+        available = set(ort.get_available_providers())
+        preferred = [
+            p
+            for p in ("DmlExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider")
+            if p in available
+        ]
+        _SESSIONS[model_name] = (
+            new_session(model_name, providers=preferred) if preferred else new_session(model_name)
+        )
     return _SESSIONS[model_name]
 
 
@@ -354,7 +363,7 @@ def recover_exterior_light_cached(
                 blended = Image.composite(pigment, optical, protect)
                 temp = dest.with_name(f"{dest.stem}_{uuid.uuid4().hex}.tmp")
                 try:
-                    blended.save(temp, format="PNG")
+                    blended.save(temp, format="PNG", compress_level=1)
                     temp.replace(dest)
                 finally:
                     temp.unlink(missing_ok=True)
@@ -448,7 +457,7 @@ def matte_frame_paths_cached(
     done_marker.unlink(missing_ok=True)
     if overlay_alpha_mode == "additive_black":
         for frame, path in zip(frames, paths, strict=True):
-            extract_additive_black(frame).save(path)
+            extract_additive_black(frame).save(path, compress_level=1)
         done_marker.write_text(
             json.dumps({"count": len(paths), "overlay_alpha_mode": overlay_alpha_mode}, indent=2),
             encoding="utf-8",
@@ -475,7 +484,7 @@ def matte_frame_paths_cached(
                 frame, matted, corner_zero_px=config.corner_zero_px,
                 glow_only_regions=frame_regions,
             )
-        matted.save(path)
+        matted.save(path, compress_level=1)
 
     done_marker.write_text(
         json.dumps({"count": len(paths), "bg_rgb": bg_rgb.tolist()}, indent=2),
