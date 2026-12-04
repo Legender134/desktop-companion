@@ -1,23 +1,23 @@
-# 桌面灵伴 3.3.0
+# 桌面灵伴 3.4.0
 
-桌面灵伴是面向 Windows 10/11 x64 的透明桌面宠物。它内置**十一、南宫婉、宋玉和紫灵**四只灵伴，采用玻璃拟态右键浮窗、六页主控台（含「完全设置」「更新与反馈」支持**增量差分更新与零垃圾自动清理**、意见反馈提交，以及**可选 24 FPS + HiDPI 高清资源包**按需下载与自由切换）、原生分层窗口高帧渲染与异步解码引擎，丝滑流畅无裁切。
+桌面灵伴是面向 Windows 10/11 x64 的透明桌面宠物。它内置**十一、南宫婉、宋玉和紫灵**四只灵伴，采用玻璃拟态右键浮窗、六页主控台（含「完全设置」「更新与反馈」支持**增量差分更新与零垃圾自动清理**、意见反馈提交，以及**可选 24 FPS + HiDPI 逐行分片高清资源包**按需下载与自由切换）、原生分层窗口高帧渲染与异步预读引擎，冷切动作极速响应、丝滑流畅无裁切。
 
 ## 第一次来这里？从这里开始
 
 | 你想做什么 | 应该点击哪里 |
 |---|---|
-| 只想安装使用 | [Gitee 直接下载](https://gitee.com/legender134/desktop-companion/releases/download/v3.3.0/DesktopCompanion-3.3.0-setup.exe) / [GitHub 直接下载](https://github.com/Legender134/desktop-companion/releases/download/v3.3.0/DesktopCompanion-3.3.0-setup.exe) |
+| 只想安装使用 | [杭州高速直链下载](http://47.98.123.93:47635/downloads/DesktopCompanion-3.4.0-setup.exe) / [GitHub 直接下载](https://github.com/Legender134/desktop-companion/releases/download/v3.4.0/DesktopCompanion-3.4.0-setup.exe) |
 | 完全不懂代码托管网站 | [查看新手使用指南](docs/新手使用指南.md) |
 | 想知道每版更新了什么 | [查看完整更新日志](CHANGELOG.md) |
 | 想添加自己的宠物 | [查看添加新宠物指南](docs/添加新宠物指南.md) |
 | 已经会制作图集，需要查精确标准 | [查看宠物包格式](docs/pet-pack-format.md) |
 | 想修改或构建程序 | 跳到[从源码准备、构建与验证](#从源码准备构建与验证) |
 
-> 普通用户只需要下载其中一个平台的 `DesktopCompanion-3.3.0-setup.exe`。不要下载名字中带有 `Source`、`源代码` 的压缩包，它们是给开发者看的源码，不能直接安装。
+> 普通用户只需要下载其中一个平台的 `DesktopCompanion-3.4.0-setup.exe`。不要下载名字中带有 `Source`、`源代码` 的压缩包，它们是给开发者看的源码，不能直接安装。
 
 ### 三步开始使用
 
-1. 从 Gitee 或 GitHub 下载并双击 `DesktopCompanion-3.3.0-setup.exe`。
+1. 从杭州直链、Gitee 发布页或 GitHub 下载并双击 `DesktopCompanion-3.4.0-setup.exe`。
 2. 按安装向导完成安装；不需要安装 Python、Qt、Codex 或开发工具。
 3. 从桌面“桌面灵伴”快捷方式启动。右键宠物打开快捷浮窗（切换形态、点击动作与独立 `♫` 音效开关、进入六页主控台或安全退出），或右键右下角托盘图标快速操作。
 
@@ -35,22 +35,23 @@
 
 ## 下载文件怎么选
 
-[Gitee v3.3.0 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.3.0)（仅保留最新版）和 [GitHub 最新版发布页](https://github.com/Legender134/desktop-companion/releases/latest)都提供可直接下载的安装程序：
+[Gitee v3.4.0 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.4.0)（仅保留最新版）与 [GitHub 最新版发布页](https://github.com/Legender134/desktop-companion/releases/latest)及杭州服务端均提供最新安装程序：
 
 | 文件 | 用途 | 普通用户需要吗 |
 |---|---|---|
-| `DesktopCompanion-3.3.0-setup.exe` | Windows 安装程序 | **需要，下载这个** |
+| `DesktopCompanion-3.4.0-setup.exe` | Windows 安装程序 | **需要，下载这个** |
 | GitHub 自动生成的 `Source code` | 标签源码快照 | 不需要 |
 
-本项目已完成 1,320+ 项源码与界面自动化测试、PyInstaller 冻结、Inno Setup 当前用户安装、真实安装/升级自检与深浅双主题视觉验收。每个正式版本的主要变化见[更新日志](CHANGELOG.md)。
+本项目已完成 1,320+ 项源码与界面自动化测试、PyInstaller 冻结、Inno Setup 当前用户安装、真实增量升级自检与深浅双主题视觉验收。每个正式版本的主要变化见[更新日志](CHANGELOG.md)。
 
 ### 历史版本
 
-新用户应优先安装 v3.3.0。Gitee 仅保留最新版本安装包，GitHub 保留全部历史版本归档：
+新用户应优先安装 v3.4.0。Gitee 与杭州服务端仅保留最新版本，GitHub 保留全部历史版本归档：
 
-| 版本 | 主要内容 | Gitee 下载页 | GitHub 下载页 |
+| 版本 | 主要内容 | Gitee 发布页 | GitHub 下载页 |
 |---|---|---|---|
-| v3.3.0 | 底层渲染与高帧性能重构（消除 Windows 半透明硬裁切、修复紫灵换形 2.25× 缩放错位、预乘显示缓存提速 17–19×、异步后台解码消除 460–760ms 冻结、24fps 精确节拍调度）；新增文件级「增量差分更新」与「零垃圾自动清理」（自动清理旧文件、安装包与临时缓存） | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v3.3.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v3.3.0) |
+| v3.4.0 | Phase 2 高清图集逐行分片引擎（`rowStrips` 按行按需解码 + 后台向前预读，宋玉/紫灵高清包升级 v2.0.0 极速分片版，冷切换首帧解码由 `460–760 ms` 降至 `< 40 ms`、峰值内存降 12×）；完整恢复 OpenSSL/HTTPS、Python 标准库与 Qt 翻译（不再为 100 MB 上限阉割运行库） | [Gitee Release](https://gitee.com/legender134/desktop-companion/releases/tag/v3.4.0) | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v3.4.0) |
+| v3.3.0 | 底层渲染与高帧性能重构（消除 Windows 半透明硬裁切、修复紫灵换形 2.25× 缩放错位、预乘显示缓存提速 17–19×、异步后台解码消除 460–760ms 冻结、24fps 精确节拍调度）；新增文件级「增量差分更新」与「零垃圾自动清理」（自动清理旧文件、安装包与临时缓存） | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v3.3.0) |
 | v3.2.0 | 新增可选「高清高帧资源包」系统（源自 4K 原片满帧 24 FPS + HiDPI 超清画质，首批支持宋玉 2× HiDPI 与紫灵 1.5× HiDPI）：支持在灵伴馆与更新反馈页按需从杭州服务器下载、SHA-256 校验安装、与默认资源包实时切换及一键清理 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v3.2.0) |
 | v3.1.0 | 主控台新增独立「更新与反馈」页：支持启动静默自动检测更新、SHA-256 校验一键下载升级（含开关与徽标提醒）、在线提交 Bug/功能建议/宠物许愿（可选附带脱敏日志）并记录至杭州服务端 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v3.1.0) |
 | v3.0.0 | 新增宋玉（3 形态 + 10 段原声）与紫灵 5 形态等权轮换（33 段原声）；全新 Fusion 玻璃浮窗与五页主控台（含单动作 `♫` 开关、右键防误触退出、主控台「完全设置」权重与音效调校）；启动提速 3× 与毫秒级瞬隐关闭 | 仅保留最新版 | [GitHub Release](https://github.com/Legender134/desktop-companion/releases/tag/v3.0.0) |

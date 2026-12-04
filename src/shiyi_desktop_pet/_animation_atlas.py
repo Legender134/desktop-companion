@@ -25,6 +25,7 @@ from .models import ActionKey, ActionRole, PetActionLayerDefinition, PetAtlasDef
 
 _ATLAS_CACHE_PIXELS = 250_000_000
 _ATLAS_CACHE_COUNT = 2
+_STRIP_CACHE_COUNT = 24
 _MIB = 1024 * 1024
 _QT_DECODE_LOCK = Lock()
 
@@ -40,16 +41,15 @@ class AtlasFrameError(ValueError):
 
 
 @contextmanager
-def _open_atlas_reader(atlas: PetAtlasDefinition) -> Iterator[tuple[QImageReader, int]]:
-    path = atlas.path
+def _open_webp_path_reader(path: Path, label: str) -> Iterator[tuple[QImageReader, int]]:
     if path.is_symlink():
-        raise ValueError(f"atlas {atlas.key} file cannot be a link")
-    decode_error = f"atlas {atlas.key} could not be decoded as WebP"
+        raise ValueError(f"atlas {label} file cannot be a link")
+    decode_error = f"atlas {label} could not be decoded as WebP"
     try:
         with path.open("rb", buffering=0) as source:
             info = os.fstat(source.fileno())
             if not stat.S_ISREG(info.st_mode):
-                raise ValueError(f"atlas {atlas.key} is not a regular file")
+                raise ValueError(f"atlas {label} is not a regular file")
             size = info.st_size
             if size > _MAX_ATLAS_BYTES:
                 raise ValueError(f"encoded atlas files may total at most {_MAX_ATLAS_BYTES // _MIB} MiB")
@@ -69,7 +69,7 @@ def _open_atlas_reader(atlas: PetAtlasDefinition) -> Iterator[tuple[QImageReader
                 and first_chunk[:4] == b"VP8X"
                 and first_chunk[8] & 0x02
             ):
-                raise ValueError(f"atlas {atlas.key} must be a still WebP image")
+                raise ValueError(f"atlas {label} must be a still WebP image")
 
             source.seek(0)
             device = QFile()
@@ -90,7 +90,13 @@ def _open_atlas_reader(atlas: PetAtlasDefinition) -> Iterator[tuple[QImageReader
             finally:
                 device.close()
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as error:
-        raise ValueError(f"atlas {atlas.key} file is missing") from error
+        raise ValueError(f"atlas {label} file is missing") from error
+
+
+@contextmanager
+def _open_atlas_reader(atlas: PetAtlasDefinition) -> Iterator[tuple[QImageReader, int]]:
+    with _open_webp_path_reader(atlas.path, atlas.key) as result:
+        yield result
 
 
 def _atlas_dimensions(
@@ -158,10 +164,35 @@ def _inspect_atlases(
     dimensions: dict[str, tuple[int, int]] = {}
     encoded_bytes = decoded_pixels = 0
     for atlas in definition.atlases:
-        with _open_atlas_reader(atlas) as (reader, size):
-            width, height = _atlas_dimensions(atlas, reader)
-        encoded_bytes += size
-        decoded_pixels += width * height
+        if atlas.row_strips:
+            strip_width: int | None = None
+            for row_idx, strip_path in enumerate(atlas.row_strips):
+                with _open_webp_path_reader(strip_path, f"{atlas.key}[row {row_idx}]") as (reader, size):
+                    sw, sh = _atlas_dimensions(atlas, reader)
+                if sh != atlas.cell_height:
+                    raise ValueError(
+                        f"atlas {atlas.key} row strip {row_idx} height {sh} must equal cellHeight {atlas.cell_height}"
+                    )
+                if strip_width is None:
+                    strip_width = sw
+                elif sw != strip_width:
+                    raise ValueError(
+                        f"atlas {atlas.key} row strip {row_idx} width {sw} does not match {strip_width}"
+                    )
+                encoded_bytes += size
+                decoded_pixels += sw * sh
+            assert strip_width is not None
+            width = strip_width
+            height = atlas.cell_height * len(atlas.row_strips)
+            if max(width, height) > _MAX_ATLAS_DIMENSION:
+                raise ValueError(f"atlas {atlas.key} may be at most {_MAX_ATLAS_DIMENSION:,} pixels per side")
+            if width * height > _MAX_ATLAS_PIXELS:
+                raise ValueError(f"atlas {atlas.key} may contain at most {_MAX_ATLAS_PIXELS:,} decoded pixels")
+        else:
+            with _open_atlas_reader(atlas) as (reader, size):
+                width, height = _atlas_dimensions(atlas, reader)
+            encoded_bytes += size
+            decoded_pixels += width * height
         if encoded_bytes > _MAX_ATLAS_BYTES:
             raise ValueError(f"encoded atlas files may total at most {_MAX_ATLAS_BYTES // _MIB} MiB")
         if decoded_pixels > _MAX_DECODED_PIXELS:
@@ -200,10 +231,12 @@ def _inspect_atlases(
     return dimensions, body_cells
 
 
-def _decode_atlas_image(atlas: PetAtlasDefinition, dimensions: tuple[int, int]) -> QImage:
-    with _open_atlas_reader(atlas) as (reader, _):
+def _decode_webp_path_image(
+    path: Path, atlas: PetAtlasDefinition, label: str, dimensions: tuple[int, int]
+) -> QImage:
+    with _open_webp_path_reader(path, label) as (reader, _):
         if _atlas_dimensions(atlas, reader) != dimensions:
-            raise ValueError(f"atlas {atlas.key} dimensions changed since loading the pack")
+            raise ValueError(f"atlas {label} dimensions changed since loading the pack")
         width, height = dimensions
         required_mib = (width * height * 4 + _MIB - 1) // _MIB
         # Qt's default is 256 MiB. Only raise it for this already checked WebP.
@@ -218,12 +251,16 @@ def _decode_atlas_image(atlas: PetAtlasDefinition, dimensions: tuple[int, int]) 
                 if expand:
                     QImageReader.setAllocationLimit(previous_limit)
     if image.isNull():
-        raise ValueError(f"atlas {atlas.key} could not be decoded as WebP")
+        raise ValueError(f"atlas {label} could not be decoded as WebP")
     if (image.width(), image.height()) != dimensions:
-        raise ValueError(f"atlas {atlas.key} decoded dimensions do not match its header")
+        raise ValueError(f"atlas {label} decoded dimensions do not match its header")
     if not image.hasAlphaChannel():
-        raise ValueError(f"atlas {atlas.key} must have alpha")
+        raise ValueError(f"atlas {label} must have alpha")
     return _to_rgba8888(image)
+
+
+def _decode_atlas_image(atlas: PetAtlasDefinition, dimensions: tuple[int, int]) -> QImage:
+    return _decode_webp_path_image(atlas.path, atlas, atlas.key, dimensions)
 
 
 def _to_rgba8888(image: QImage) -> QImage:
@@ -294,18 +331,106 @@ class _AtlasCache:
         self._icon_frame = definition.icon_frame
         self._images: OrderedDict[str, QImage] = OrderedDict()
         self._pixel_count = 0
+        self._strips: OrderedDict[tuple[str, int], QImage] = OrderedDict()
+        self._strip_pixels = 0
         self._lock = RLock()
 
     def _pixel_size(self, key: str) -> int:
         width, height = self.dimensions[key]
         return width * height
 
+    def _strip_pixel_size(self, key: str) -> int:
+        atlas = self.definitions[key]
+        return self.dimensions[key][0] * atlas.cell_height
+
     def pixel_size(self, key: str) -> int:
         return self._pixel_size(key)
+
+    def has_row_strips(self, key: str) -> bool:
+        return bool(self.definitions[key].row_strips)
 
     def is_resident(self, key: str) -> bool:
         with self._lock:
             return key in self._images
+
+    def is_cell_resident(self, key: str, row: int) -> bool:
+        with self._lock:
+            if self.definitions[key].row_strips:
+                return (key, row) in self._strips
+            return key in self._images
+
+    def _read_strip(self, key: str, row: int) -> QImage:
+        atlas = self.definitions[key]
+        if not 0 <= row < len(atlas.row_strips):
+            raise ValueError(f"atlas {key} row {row} is outside rowStrips")
+        strip_dims = (self.dimensions[key][0], atlas.cell_height)
+        image = _decode_webp_path_image(
+            atlas.row_strips[row], atlas, f"{key}[row {row}]", strip_dims
+        )
+        row_cells = [col for r, col in self._body_cells[key] if r == row]
+        is_icon_row = key == self._icon_atlas and self._icon_frame[0] == row
+        if not is_icon_row and not row_cells:
+            return image
+        alpha_image = image.convertToFormat(QImage.Format.Format_Alpha8)
+        if alpha_image.isNull():
+            raise ValueError(f"atlas {key} row {row} could not allocate its alpha channel")
+        alpha = alpha_image.constBits()
+        stride = alpha_image.bytesPerLine()
+        if is_icon_row and not _has_visible_pixel(alpha, stride, atlas, 0, self._icon_frame[1]):
+            raise ValueError("iconFrame must select a visible atlas cell")
+        for col in row_cells:
+            if not _has_visible_pixel(alpha, stride, atlas, 0, col):
+                raise ValueError(
+                    f"atlas {key} body cell at row {row} column {col} is empty"
+                )
+        return image
+
+    def preload_row(self, key: str, row: int) -> None:
+        """Decode and cache a single row strip (or full atlas if unsharded) off the GUI thread."""
+        if not self.definitions[key].row_strips:
+            self.preload(key)
+            return
+        strip_key = (key, row)
+        with self._lock:
+            if strip_key in self._strips:
+                self._strips.move_to_end(strip_key)
+                return
+        image = self._read_strip(key, row)
+        pixels = self._strip_pixel_size(key)
+        with self._lock:
+            if strip_key in self._strips:
+                self._strips.move_to_end(strip_key)
+                return
+            while self._strips and (
+                len(self._strips) >= _STRIP_CACHE_COUNT
+                or self._strip_pixels + pixels > _ATLAS_CACHE_PIXELS
+            ):
+                oldest_key, oldest_img = self._strips.popitem(last=False)
+                self._strip_pixels -= oldest_img.width() * oldest_img.height()
+            if pixels <= _ATLAS_CACHE_PIXELS:
+                self._strips[strip_key] = image
+                self._strip_pixels += pixels
+
+    def _strip_image(self, key: str, row: int) -> QImage:
+        strip_key = (key, row)
+        with self._lock:
+            image = self._strips.get(strip_key)
+            if image is not None:
+                self._strips.move_to_end(strip_key)
+                return image
+        try:
+            self.preload_row(key, row)
+        except (OSError, ValueError) as error:
+            raise AtlasFrameError(key, error) from error
+        with self._lock:
+            image = self._strips.get(strip_key)
+            if image is not None:
+                return image
+        # Fallback if strip exceeds pixel budget
+        try:
+            return self._read_strip(key, row)
+        except (OSError, ValueError) as error:
+            raise AtlasFrameError(key, error) from error
 
     def preload(self, key: str) -> None:
         """Decode and validate *key* into the LRU cache safely from a worker thread."""
@@ -381,6 +506,8 @@ class _AtlasCache:
 
     def icon(self) -> QImage:
         key = self._icon_atlas
+        if self.definitions[key].row_strips:
+            return self.cell(key, *self._icon_frame)
         return _cell(self._image(key), self.definitions[key], *self._icon_frame)
 
     def _frame_image(self, key: str) -> QImage:
@@ -390,7 +517,10 @@ class _AtlasCache:
             raise AtlasFrameError(key, error) from error
 
     def cell(self, key: str, row: int, column: int) -> QImage:
-        return _cell(self._frame_image(key), self.definitions[key], row, column)
+        atlas = self.definitions[key]
+        if atlas.row_strips:
+            return _cell(self._strip_image(key, row), atlas, 0, column)
+        return _cell(self._frame_image(key), atlas, row, column)
 
     def copy_cells(
         self, requested: dict[str, set[tuple[int, int]]]
@@ -400,21 +530,33 @@ class _AtlasCache:
             ordered_keys = sorted(requested, key=lambda key: key not in self._images)
         cells = {}
         for key in ordered_keys:
-            image = self._frame_image(key)
             atlas = self.definitions[key]
-            cells[key] = {
-                (row, column): _cell(image, atlas, row, column)
-                for row, column in requested[key]
-            }
-            del image
+            if atlas.row_strips:
+                cells[key] = {
+                    (row, column): _cell(self._strip_image(key, row), atlas, 0, column)
+                    for row, column in requested[key]
+                }
+            else:
+                image = self._frame_image(key)
+                cells[key] = {
+                    (row, column): _cell(image, atlas, row, column)
+                    for row, column in requested[key]
+                }
+                del image
         return cells
 
     def clear(self) -> None:
         with self._lock:
             self._images.clear()
             self._pixel_count = 0
+            self._strips.clear()
+            self._strip_pixels = 0
 
     def validate(self) -> None:
         self.clear()
-        for key in self.definitions:
-            self._read(key)
+        for key, atlas in self.definitions.items():
+            if atlas.row_strips:
+                for row in range(len(atlas.row_strips)):
+                    self._read_strip(key, row)
+            else:
+                self._read(key)

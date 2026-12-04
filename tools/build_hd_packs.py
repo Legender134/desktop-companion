@@ -40,9 +40,9 @@ HD_PROFILES = {
         "webp_quality": 88,
         "target_frame_ms": 42,
         "max_frames_per_action": 144,
-        "version": "1.0.0",
+        "version": "2.0.0",
         "resolution_label": "592×764 (2× HiDPI)",
-        "description": "4K 原片满帧 24 FPS + 2× HiDPI 超清画质（白凤常服 / 宝莲铃 / 抚古筝全 3 形态与 10 段同步原声）",
+        "description": "4K 原片满帧 24 FPS + 2× HiDPI 逐行极速分片版（白凤常服 / 宝莲铃 / 抚古筝全 3 形态与 10 段同步原声）",
     },
     "ziling": {
         "source_spec": REPO_ROOT / "work/pet-runs/ziling/pet_spec_v5_1.yaml",
@@ -56,9 +56,9 @@ HD_PROFILES = {
         "webp_quality": 86,
         "target_frame_ms": 42,
         "max_frames_per_action": 150,
-        "version": "1.0.0",
+        "version": "2.0.0",
         "resolution_label": "576×744 (1.5× HiDPI)",
-        "description": "4K 原片满帧 24 FPS + 1.5× HiDPI 超清画质（紫灵全 5 形态、御风飞行与 33 段同步原声）",
+        "description": "4K 原片满帧 24 FPS + 1.5× HiDPI 逐行极速分片版（紫灵全 5 形态、御风飞行与 33 段同步原声）",
     },
 }
 
@@ -297,11 +297,87 @@ def package_hd_zip(pet_id: str, pack_dir: Path) -> dict:
     return meta
 
 
+def shard_existing_pack(pet_id: str) -> Path:
+    """Slice an already-built monolithic HD pack into fast 1-row WebP strips."""
+    from PIL import Image
+
+    prof = HD_PROFILES[pet_id]
+    base_dir = prof["source_spec"].parent
+    src_pack = base_dir / prof["output_dir"] / pet_id
+    if not (src_pack / "pet.json").is_file():
+        raise FileNotFoundError(f"Missing built HD pack: {src_pack}")
+
+    dst_root = base_dir / "out" / "hd24_sharded"
+    dst_pack = dst_root / pet_id
+    if dst_pack.exists():
+        shutil.rmtree(dst_pack)
+    dst_pack.mkdir(parents=True, exist_ok=True)
+
+    manifest = json.loads((src_pack / "pet.json").read_text(encoding="utf-8"))
+    # Fix logical burstFootprintWidth if previously scaled by pixel_ratio
+    src_spec_data = yaml.safe_load(prof["source_spec"].read_text(encoding="utf-8"))
+    if src_spec_data.get("burst_footprint_width") is not None:
+        manifest["burstFootprintWidth"] = int(src_spec_data["burst_footprint_width"])
+
+    quality = int(prof["webp_quality"])
+    total_strips = 0
+    for key, atlas in manifest["atlases"].items():
+        src_webp = src_pack / atlas["path"]
+        cell_h = int(atlas["cellHeight"])
+        stem = Path(atlas["path"]).stem
+        with Image.open(src_webp) as img:
+            rgba = img.convert("RGBA")
+            width, height = rgba.size
+            rows = height // cell_h
+            if rows <= 1:
+                shutil.copy2(src_webp, dst_pack / atlas["path"])
+                atlas.pop("rowStrips", None)
+                total_strips += 1
+                continue
+            strip_names: list[str] = []
+            for r in range(rows):
+                strip_name = f"{stem}_r{r:02d}.webp"
+                crop = rgba.crop((0, r * cell_h, width, (r + 1) * cell_h))
+                crop.save(
+                    dst_pack / strip_name,
+                    format="WEBP",
+                    quality=quality,
+                    lossless=False,
+                    method=4,
+                )
+                strip_names.append(strip_name)
+                total_strips += 1
+            atlas["path"] = strip_names[0]
+            atlas["rowStrips"] = strip_names
+
+    # Copy all non-webp assets (audio WAVs, etc.)
+    for file_path in sorted(src_pack.iterdir()):
+        if file_path.is_file() and file_path.suffix.lower() != ".webp" and file_path.name != "pet.json":
+            shutil.copy2(file_path, dst_pack / file_path.name)
+
+    (dst_pack / "pet.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    print(f"[sharded] {pet_id}: {len(manifest['atlases'])} atlases -> {total_strips} row strips in {dst_pack}")
+    return dst_pack
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build 24 FPS HiDPI HD packs")
     parser.add_argument("pets", nargs="+", choices=sorted(HD_PROFILES))
+    parser.add_argument(
+        "--shard-existing",
+        action="store_true",
+        help="Slice already-built HD packs in out/hd24 into fast per-row WebP strips and repack.",
+    )
     args = parser.parse_args()
     for pet_id in args.pets:
+        if args.shard_existing:
+            print(f"\n==================== SHARDING HD PACK: {pet_id} ====================")
+            pack_dir = shard_existing_pack(pet_id)
+            package_hd_zip(pet_id, pack_dir)
+            continue
         print(f"\n==================== BUILDING HD PACK: {pet_id} ====================")
         spec_path = generate_hd_spec(pet_id)
         print(f"[spec] generated {spec_path}")
@@ -312,7 +388,8 @@ def main() -> int:
             f"[qa] schema_ok={report.get('schema_ok')} manifest_ok={report.get('manifest_ok')} "
             f"qt_ok={report.get('qt_webp', {}).get('ok')} atlases={len(report.get('atlases', {}))}"
         )
-        package_hd_zip(pet_id, pack_dir)
+        sharded_dir = shard_existing_pack(pet_id)
+        package_hd_zip(pet_id, sharded_dir)
     return 0
 
 

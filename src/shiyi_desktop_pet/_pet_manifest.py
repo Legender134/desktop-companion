@@ -186,11 +186,15 @@ def _parse_atlases(
     paths: set[str] = set()
     encoded_bytes = 0
     for key, raw_entry in value.items():
-        if not isinstance(raw_entry, dict) or set(raw_entry) != {
-            "path",
-            "cellWidth",
-            "cellHeight",
-        }:
+        if not isinstance(raw_entry, dict):
+            raise ValueError(
+                f"atlases.{key} must contain path, cellWidth, and cellHeight"
+            )
+        entry_keys = set(raw_entry)
+        required_keys = {"path", "cellWidth", "cellHeight"}
+        if not required_keys.issubset(entry_keys) or not entry_keys.issubset(
+            required_keys | {"rowStrips"}
+        ):
             raise ValueError(
                 f"atlases.{key} must contain path, cellWidth, and cellHeight"
             )
@@ -224,8 +228,44 @@ def _parse_atlases(
                 f"v4 encoded atlas files may total at most {_MAX_ATLAS_BYTES // (1024 * 1024)} MiB"
             )
         paths.add(path_value)
+
+        row_strips: list[Path] = []
+        raw_strips = raw_entry.get("rowStrips")
+        if raw_strips is not None:
+            if not isinstance(raw_strips, list) or not 1 <= len(raw_strips) <= 64:
+                raise ValueError(f"atlases.{key}.rowStrips must list 1 through 64 bare WebP filenames")
+            seen_in_atlas: set[str] = set()
+            for idx, strip_name in enumerate(raw_strips):
+                if (
+                    not isinstance(strip_name, str)
+                    or _ATLAS_PATH.fullmatch(strip_name) is None
+                    or Path(strip_name).name != strip_name
+                ):
+                    raise ValueError(f"atlases.{key}.rowStrips[{idx}] must be a bare WebP filename")
+                if strip_name in seen_in_atlas:
+                    raise ValueError(f"atlases.{key}.rowStrips must use distinct files")
+                seen_in_atlas.add(strip_name)
+                if strip_name != path_value and strip_name in paths:
+                    raise ValueError("v4 atlases must use distinct files")
+                strip_path = directory / strip_name
+                if not strip_path.is_file():
+                    raise ValueError(f"atlases.{key} row strip file is missing: {strip_name}")
+                if strip_path.is_symlink():
+                    raise ValueError(f"atlases.{key} row strip file cannot be a link")
+                strip_size = strip_path.stat().st_size
+                if strip_size <= 0:
+                    raise ValueError(f"atlases.{key} row strip file is empty: {strip_name}")
+                if strip_name != path_value:
+                    encoded_bytes += strip_size
+                    if encoded_bytes > _MAX_ATLAS_BYTES:
+                        raise ValueError(
+                            f"v4 encoded atlas files may total at most {_MAX_ATLAS_BYTES // (1024 * 1024)} MiB"
+                        )
+                    paths.add(strip_name)
+                row_strips.append(strip_path)
+
         definitions.append(
-            PetAtlasDefinition(key, path, cell_width, cell_height)
+            PetAtlasDefinition(key, path, cell_width, cell_height, tuple(row_strips))
         )
     return tuple(definitions)
 
