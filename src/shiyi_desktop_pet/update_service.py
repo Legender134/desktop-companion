@@ -8,25 +8,40 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
+from uuid import uuid4
+import zipfile
 
 from PySide6.QtCore import QObject, Qt, Signal
 
+from ._delta_apply import APPLY_SCRIPT, INSTALLER_SCRIPT
 from .product import PRODUCT_VERSION, resolve_server_url
 
 
 _LOGGER = logging.getLogger(__name__)
 _VERSION_PART_RE = re.compile(r"\d+")
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_WINDOWS_DEVICE_RE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])(?:\.|$)", re.I)
+_UNINSTALL_FILE_RE = re.compile(r"unins.*\.(?:exe|dat|msg)", re.I)
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
+_MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+_DELTA_BATCH_SIZE = 2000
+_APP_EXE = "DesktopCompanion.exe"
+_UPDATE_SUFFIXES = frozenset({".exe", ".tmp", ".part", ".zip"})
 
 
 def parse_version(raw: str) -> tuple[int, ...]:
@@ -48,10 +63,13 @@ def is_newer_version(latest: str, current: str) -> bool:
 
 
 def safe_installer_filename(filename: str, fallback_version: str) -> str:
-    cleaned = Path((filename or "").strip()).name
-    if cleaned and _SAFE_NAME_RE.match(cleaned):
+    cleaned = (filename or "").strip()
+    if (cleaned and _SAFE_NAME_RE.fullmatch(cleaned) and ".." not in cleaned
+            and not _WINDOWS_DEVICE_RE.match(cleaned) and cleaned.lower().endswith(".exe")):
         return cleaned
-    safe_ver = re.sub(r"[^A-Za-z0-9._-]", "_", (fallback_version or "latest").strip()) or "latest"
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]", "_", (fallback_version or "latest").strip()[:40]) or "latest"
+    while ".." in safe_ver:
+        safe_ver = safe_ver.replace("..", "_")
     return f"DesktopCompanion-Setup-{safe_ver}.exe"
 
 
@@ -81,15 +99,18 @@ class ReleaseManifest:
     sha256: str = ""
     size_bytes: int = 0
     filename: str = ""
+    delta_available: bool = False
+    files_manifest_url: str = ""
+    delta_url: str = ""
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], server_url: str = "") -> ReleaseManifest:
         version = str(data.get("version", "") or "").strip()
         if not version:
             raise ValueError("服务器返回的更新清单缺少版本号。")
-        download_url = str(data.get("download_url", "") or "").strip()
-        if download_url.startswith("/") and server_url:
-            download_url = f"{server_url.rstrip('/')}{download_url}"
+        def endpoint(key: str) -> str:
+            value = str(data.get(key, "") or "").strip()
+            return f"{server_url.rstrip('/')}{value}" if value.startswith("/") and server_url else value
         try:
             size_bytes = max(0, int(data.get("size_bytes", 0) or 0))
         except (TypeError, ValueError):
@@ -100,10 +121,13 @@ class ReleaseManifest:
             mandatory=bool(data.get("mandatory", False)),
             min_supported_version=str(data.get("min_supported_version", "") or "").strip(),
             notes=str(data.get("notes", "") or "").strip(),
-            download_url=download_url,
+            download_url=endpoint("download_url"),
             sha256=str(data.get("sha256", "") or "").strip().lower(),
             size_bytes=size_bytes,
             filename=str(data.get("filename", "") or "").strip(),
+            delta_available=data.get("delta_available") is True,
+            files_manifest_url=endpoint("files_manifest_url"),
+            delta_url=endpoint("delta_url"),
         )
 
 
@@ -118,10 +142,448 @@ class UpdateSnapshot:
     message: str = ""
     checked_at: str = ""
     silent_error: bool = False
+    update_mode: str = "full"
+    delta_download_bytes: int = 0
+    delta_changed_count: int = 0
+    delta_deleted_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaUpdatePlan:
+    target_version: str
+    files_manifest: tuple[dict[str, Any], ...]
+    changed_files: tuple[dict[str, Any], ...]
+    deleted_paths: tuple[str, ...]
+    download_bytes: int
+    full_bytes: int
+    staging_dir: Path
+    install_dir: Path
+    local_sources: dict[str, Path]
 
 
 class DownloadCancelledError(Exception):
     """Raised when the user cancels an active update download."""
+
+
+def _check_cancelled(event: threading.Event | None) -> None:
+    if event is not None and event.is_set():
+        raise DownloadCancelledError("已取消下载。")
+
+
+def _path_info(path: Path) -> os.stat_result | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"更新路径不能包含链接：{path}")
+    return info
+
+
+def _directory(path: Path, *, create: bool = False) -> Path:
+    path = Path(path).absolute()
+    if ".." in path.parts:
+        raise ValueError("更新目录无效。")
+    for parent in (*reversed(path.parents), path):
+        info = _path_info(parent)
+        if info is None and create:
+            parent.mkdir(exist_ok=True)
+        elif info is not None and not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"更新目录无效：{parent}")
+    return path
+
+
+def _relative_parts(path: object) -> list[str]:
+    if not isinstance(path, str) or not path or len(path) > 1024:
+        raise ValueError("文件清单路径无效。")
+    parts = path.split("/")
+    for part in parts:
+        if (not part or len(part) > 255 or part.endswith((".", " "))
+                or any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF or c in '<>:"\\|?*' for c in part)
+                or _WINDOWS_DEVICE_RE.match(part)):
+            raise ValueError(f"文件清单路径无效：{path}")
+    return parts
+
+
+def _protected_install_root(root: Path) -> bool:
+    for name in ("APPDATA", "LOCALAPPDATA"):
+        if data_dir := os.environ.get(name):
+            data = Path(data_dir).absolute() / "DesktopCompanion"
+            if root.is_relative_to(data) or data.is_relative_to(root):
+                return True
+    return root == Path(root.anchor)
+
+
+def _validate_remote_files(
+    remote_files: list[dict[str, Any]], preserved_names: frozenset[str],
+) -> tuple[dict[str, Any], ...]:
+    if not isinstance(remote_files, list) or not 1 <= len(remote_files) <= 10000:
+        raise ValueError("文件清单格式无效。")
+    seen: set[tuple[str, ...]] = set()
+    directories: dict[tuple[str, ...], tuple[str, ...]] = {}
+    sizes: dict[str, int] = {}
+    files = []
+    for entry in remote_files:
+        if not isinstance(entry, dict):
+            raise ValueError("文件清单条目无效。")
+        parts = _relative_parts(entry.get("path"))
+        key = tuple(part.casefold() for part in parts)
+        if key in seen or any(_UNINSTALL_FILE_RE.fullmatch(part) for part in parts) or key[0] in preserved_names:
+            raise ValueError(f"文件清单路径重复或受保护：{entry['path']}")
+        seen.add(key)
+        for index in range(1, len(parts)):
+            parent = tuple(parts[:index])
+            if directories.setdefault(key[:index], parent) != parent:
+                raise ValueError("文件清单目录大小写冲突。")
+        digest, size = entry.get("sha256"), entry.get("size")
+        if (not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest.lower())
+                or type(size) is not int or size < 0):
+            raise ValueError("文件清单 SHA-256 或大小无效。")
+        digest = digest.lower()
+        if sizes.setdefault(digest, size) != size:
+            raise ValueError("同一对象的大小不一致。")
+        files.append({"path": entry["path"], "sha256": digest, "size": size})
+    if seen.intersection(directories):
+        raise ValueError("文件清单存在文件与目录路径冲突。")
+    return tuple(files)
+
+
+def _hash_file(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def compute_delta_plan(
+    install_dir: Path,
+    remote_files: list[dict[str, Any]],
+    *,
+    preserved_names: frozenset[str] = frozenset(),
+    target_version: str = "",
+    staging_dir: Path | None = None,
+) -> DeltaUpdatePlan:
+    root = _directory(install_dir)
+    if not root.is_dir() or _protected_install_root(root):
+        raise ValueError("安装目录无效。")
+    preserved = frozenset(name.casefold() for name in preserved_names)
+    files = _validate_remote_files(remote_files, preserved)
+    by_hash = {entry["sha256"]: entry["size"] for entry in files}
+    sizes = set(by_hash.values())
+    local_files: dict[str, tuple[str, str]] = {}
+    local_dirs: set[str] = set()
+    local_sources: dict[str, Path] = {}
+
+    def scan(directory: Path) -> None:
+        for path in directory.iterdir():
+            if _UNINSTALL_FILE_RE.fullmatch(path.name) or (directory == root and path.name.casefold() in preserved):
+                continue
+            info = _path_info(path)
+            if info is None:
+                continue
+            relative = path.relative_to(root).as_posix()
+            key = relative.casefold()
+            if key in local_files or key in local_dirs:
+                raise ValueError("安装目录存在大小写冲突。")
+            if stat.S_ISDIR(info.st_mode):
+                local_dirs.add(key)
+                scan(path)
+            elif stat.S_ISREG(info.st_mode):
+                _relative_parts(relative)
+                digest = _hash_file(path) if info.st_size in sizes else ""
+                local_files[key] = (relative, digest)
+                if digest in by_hash:
+                    local_sources.setdefault(digest, path)
+            else:
+                raise ValueError(f"安装目录包含不支持的文件：{relative}")
+
+    scan(root)
+    changed = []
+    for entry in files:
+        key = entry["path"].casefold()
+        parts = key.split("/")
+        if key in local_dirs or any("/".join(parts[:i]) in local_files for i in range(1, len(parts))):
+            raise ValueError("安装路径类型发生变化，需要使用完整安装程序。")
+        if local_files.pop(key, ("", ""))[1] != entry["sha256"]:
+            changed.append(entry)
+
+    missing = {entry["sha256"] for entry in changed} - local_sources.keys()
+    return DeltaUpdatePlan(
+        target_version=target_version,
+        files_manifest=files,
+        changed_files=tuple(changed),
+        deleted_paths=tuple(sorted(relative for relative, _ in local_files.values())),
+        download_bytes=sum(by_hash[digest] for digest in missing),
+        full_bytes=sum(entry["size"] for entry in files),
+        staging_dir=staging_dir if staging_dir is not None else Path(tempfile.gettempdir()) / f"delta-{uuid4().hex}",
+        install_dir=root,
+        local_sources={entry["sha256"]: local_sources[entry["sha256"]] for entry in changed
+                       if entry["sha256"] in local_sources},
+    )
+
+
+def fetch_files_manifest(release: ReleaseManifest, *, timeout: float = 10.0) -> list[dict[str, Any]]:
+    url = _validate_http_url(release.files_manifest_url)
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = response.read(_MAX_MANIFEST_BYTES + 1)
+    if len(body) > _MAX_MANIFEST_BYTES:
+        raise ValueError("增量文件清单过大。")
+    data = json.loads(body)
+    if not isinstance(data, dict) or data.get("version") != release.version:
+        raise ValueError("增量文件清单的版本已变更。")
+    return data.get("files", [])
+
+
+def _copy_verified_object(
+    stream: Any, destination: Path, digest: str, size: int, cancel: threading.Event | None,
+) -> None:
+    hasher = hashlib.sha256()
+    length = 0
+    with destination.open("xb") as output:
+        while chunk := stream.read(_DOWNLOAD_CHUNK_BYTES):
+            _check_cancelled(cancel)
+            length += len(chunk)
+            if length > size:
+                raise ValueError("增量文件大小不匹配。")
+            hasher.update(chunk)
+            output.write(chunk)
+    if length != size or not hmac.compare_digest(hasher.hexdigest(), digest):
+        raise ValueError("增量文件完整性校验失败（SHA-256 或大小不匹配）。")
+
+
+def download_delta_update(
+    release: ReleaseManifest,
+    plan: DeltaUpdatePlan,
+    *,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    timeout: float = 30.0,
+    opener: Callable[..., Any] | None = None,
+) -> Path:
+    if plan.target_version != release.version:
+        raise ValueError("增量更新计划的版本已变更。")
+    _check_cancelled(cancel_event)
+    parent = _directory(plan.staging_dir.parent, create=True)
+    stage = parent / plan.staging_dir.name
+    if (not stage.name.startswith("delta-") or stage.is_relative_to(plan.install_dir)
+            or plan.install_dir.is_relative_to(stage)):
+        raise ValueError("增量暂存目录无效。")
+    stage.mkdir()
+    try:
+        payload = stage / "payload"
+        payload.mkdir()
+        by_hash: dict[str, list[dict[str, Any]]] = {}
+        for entry in plan.changed_files:
+            by_hash.setdefault(entry["sha256"], []).append(entry)
+
+        def stage_object(digest: str, stream: Any) -> None:
+            entries = by_hash[digest]
+            first = entries[0]
+            target = payload.joinpath(*_relative_parts(first["path"]))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _copy_verified_object(stream, target, digest, first["size"], cancel_event)
+            for item in entries[1:]:
+                _check_cancelled(cancel_event)
+                copy = payload.joinpath(*_relative_parts(item["path"]))
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(target, copy)
+
+        for digest, source in plan.local_sources.items():
+            _check_cancelled(cancel_event)
+            _directory(source.parent)
+            if _path_info(source) is None:
+                raise FileNotFoundError(source)
+            with source.open("rb") as stream:
+                stage_object(digest, stream)
+
+        missing = [digest for digest in by_hash if digest not in plan.local_sources]
+        downloaded = 0
+        archive_path = stage / "patch.zip"
+        for offset in range(0, len(missing), _DELTA_BATCH_SIZE):
+            batch = missing[offset:offset + _DELTA_BATCH_SIZE]
+            expected = {digest: by_hash[digest][0]["size"] for digest in batch}
+            batch_bytes = sum(expected.values())
+            byte_limit = batch_bytes * 2 + max(1024 * 1024, len(batch) * 512)
+            request = urllib.request.Request(
+                _validate_http_url(release.delta_url), method="POST",
+                data=json.dumps({"version": release.version, "hashes": batch}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/zip"},
+            )
+            try:
+                with (opener or urllib.request.urlopen)(request, timeout=timeout) as response:
+                    total = plan.download_bytes
+                    wire_length = response.headers.get("Content-Length", "")
+                    if len(missing) <= _DELTA_BATCH_SIZE and wire_length.isascii() and wire_length.isdecimal():
+                        total = int(wire_length)
+                    start = downloaded
+                    with archive_path.open("xb") as output:
+                        while True:
+                            _check_cancelled(cancel_event)
+                            chunk = response.read(_DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            downloaded += len(chunk)
+                            if downloaded - start > byte_limit:
+                                raise ValueError("增量压缩包超出大小限制。")
+                            output.write(chunk)
+                            if progress_cb is not None:
+                                progress_cb(downloaded, total)
+                with zipfile.ZipFile(archive_path) as archive:
+                    members = archive.infolist()
+                    if len(members) != len(expected) or {m.filename for m in members} != expected.keys():
+                        raise ValueError("增量压缩包中的对象与请求不一致。")
+                    for member in members:
+                        _check_cancelled(cancel_event)
+                        file_type = stat.S_IFMT(member.external_attr >> 16)
+                        if (member.orig_filename != member.filename or file_type not in {0, stat.S_IFREG}
+                                or member.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+                                or member.file_size != expected[member.filename]):
+                            raise ValueError("增量压缩包包含无效文件。")
+                        with archive.open(member) as stream:
+                            stage_object(member.filename, stream)
+            finally:
+                archive_path.unlink(missing_ok=True)
+
+        _check_cancelled(cancel_event)
+        if progress_cb is not None:
+            progress_cb(downloaded, downloaded)
+        (stage / "apply_plan.json").write_text(json.dumps({
+            "version": plan.target_version,
+            "install_dir": str(plan.install_dir),
+            "changed_files": plan.changed_files,
+            "deleted_paths": plan.deleted_paths,
+            "exe_path": str(plan.install_dir / _APP_EXE),
+        }, ensure_ascii=False), encoding="utf-8")
+        return stage
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+
+def _launch_powershell_script(source: str, arguments: list[str]) -> Path:
+    if sys.platform != "win32":
+        raise RuntimeError("此更新助手仅支持 Windows。")
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    with tempfile.NamedTemporaryFile(mode="w", prefix="DesktopCompanion-update-", suffix=".ps1",
+                                     encoding="utf-8-sig", delete=False) as file:
+        script = Path(file.name)
+        file.write(source)
+    try:
+        subprocess.Popen(
+            [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(script), *arguments],
+            cwd=str(powershell.parent), close_fds=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # Windows PowerShell needs its own hidden console to execute -File.
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except BaseException:
+        script.unlink(missing_ok=True)
+        raise
+    return script
+
+
+def launch_delta_apply_helper(
+    plan_dir: Path, *, current_pid: int, relaunch_exe: Path | None = None, wait_timeout_sec: int = 30,
+) -> Path:
+    stage = _directory(plan_dir)
+    if not stage.name.startswith("delta-") or current_pid <= 0 or not 1 <= wait_timeout_sec <= 30:
+        raise ValueError("增量更新助手参数无效。")
+    plan_path = stage / "apply_plan.json"
+    info = _path_info(plan_path)
+    if info is None or not stat.S_ISREG(info.st_mode):
+        raise FileNotFoundError(plan_path)
+    arguments = ["-PlanDir", str(stage), "-CurrentPid", str(current_pid), "-TimeoutSeconds", str(wait_timeout_sec)]
+    if relaunch_exe is not None:
+        arguments.extend(["-RelaunchExe", str(relaunch_exe.absolute())])
+    lease = stage / ".applying"
+    lease.touch(exist_ok=False)
+    try:
+        return _launch_powershell_script(APPLY_SCRIPT, arguments)
+    except BaseException:
+        lease.unlink(missing_ok=True)
+        raise
+
+
+def cleanup_update_artifacts(updates_dir: Path, *, hd_packs_dir: Path | None = None) -> None:
+    """Clean only known updater artifacts, leaving installed HD packs in place."""
+    roots = [(updates_dir, False)]
+    if hd_packs_dir is not None:
+        roots.append((hd_packs_dir, True))
+    locked_installers: dict[Path, os.stat_result] = {}
+    for directory, is_hd in roots:
+        try:
+            entries = list(_directory(directory).iterdir())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError) as error:
+            _LOGGER.warning("Could not inspect update cache %s: %s", directory, error)
+            continue
+        for path in entries:
+            name = path.name.casefold()
+            info = None
+            try:
+                info = _path_info(path)
+                if info is None:
+                    continue
+                if is_hd:
+                    is_temp = name == ".tmp" or path.suffix.casefold() == ".tmp" or ".staging" in name
+                    if not is_temp or (stat.S_ISDIR(info.st_mode) and (path / "pet.json").is_file()):
+                        continue
+                    if stat.S_ISDIR(info.st_mode) and not (path / "pet.json").exists():
+                        shutil.rmtree(path)
+                    elif stat.S_ISREG(info.st_mode) and path.suffix.casefold() == ".tmp":
+                        path.unlink()
+                elif stat.S_ISREG(info.st_mode) and path.suffix.casefold() in _UPDATE_SUFFIXES:
+                    path.unlink()
+                elif stat.S_ISDIR(info.st_mode) and name.startswith("delta-"):
+                    if (path / ".recovery").exists() or _active_apply_lease(path / ".applying"):
+                        continue
+                    shutil.rmtree(path)
+            except PermissionError as error:
+                if not is_hd and info is not None and stat.S_ISREG(info.st_mode) and path.suffix.lower() == ".exe":
+                    locked_installers[path] = info
+                else:
+                    _LOGGER.warning("Could not clean update artifact %s: %s", path, error)
+            except (OSError, ValueError) as error:
+                _LOGGER.warning("Could not clean update artifact %s: %s", path, error)
+    if locked_installers:
+        threading.Thread(target=_retry_installer_cleanup, args=(locked_installers,),
+                         name="DesktopCompanionUpdateCleanup", daemon=True).start()
+
+
+def _retry_installer_cleanup(installers: dict[Path, os.stat_result]) -> None:
+    # An older setup may start the app before Windows releases the setup executable.
+    for _ in range(120):
+        time.sleep(1)
+        for path, original in tuple(installers.items()):
+            try:
+                _directory(path.parent)
+                info = _path_info(path)
+                if (info is not None and os.path.samestat(info, original)
+                        and (info.st_size, info.st_mtime_ns) == (original.st_size, original.st_mtime_ns)):
+                    path.unlink()
+            except PermissionError:
+                continue
+            except (OSError, ValueError) as error:
+                _LOGGER.warning("Could not clean update artifact %s: %s", path, error)
+            del installers[path]
+        if not installers:
+            return
+    for path in installers:
+        _LOGGER.warning("Installer still locked after update cache cleanup: %s", path)
+
+
+def _active_apply_lease(path: Path) -> bool:
+    info = _path_info(path)
+    if info is None:
+        return False
+    if time.time() - info.st_mtime < 60:
+        return True  # The detached helper may still be starting.
+    try:
+        with path.open("rb"):
+            return False
+    except PermissionError:
+        return True  # The helper holds the file with FileShare.None.
 
 
 def fetch_latest_manifest(
@@ -172,11 +634,17 @@ def download_and_verify_installer(
     opener: Callable[..., Any] | None = None,
 ) -> Path:
     url = _validate_http_url(release.download_url)
-    target_dir = Path(target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
+    if not _SHA256_RE.fullmatch(release.sha256.lower()):
+        raise ValueError("安装包缺少有效的 SHA-256，无法验证下载。")
+    if release.filename:
+        parts = _relative_parts(release.filename)
+        if len(parts) != 1:
+            raise ValueError("安装包文件名无效。")
+    target_dir = _directory(target_dir, create=True)
     filename = safe_installer_filename(release.filename, release.version)
     final_path = target_dir / filename
-    part_path = target_dir / f"{filename}.part"
+    _path_info(final_path)
+    part_path = target_dir / f"{uuid4().hex}.part"
 
     request = urllib.request.Request(
         url,
@@ -193,7 +661,7 @@ def download_and_verify_installer(
             header_len = response.headers.get("Content-Length") if hasattr(response, "headers") else None
             if header_len and str(header_len).isdigit():
                 total = int(header_len)
-            with part_path.open("wb") as output:
+            with part_path.open("xb") as output:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         raise DownloadCancelledError("已取消下载。")
@@ -209,10 +677,8 @@ def download_and_verify_installer(
             raise DownloadCancelledError("已取消下载。")
         if downloaded <= 0:
             raise RuntimeError("下载的安装包为空。")
-        if release.sha256:
-            actual = hasher.hexdigest().lower()
-            if not hmac.compare_digest(actual, release.sha256.lower()):
-                raise ValueError("安装包完整性校验失败（SHA-256 不匹配），已自动清理。")
+        if not hmac.compare_digest(hasher.hexdigest(), release.sha256.lower()):
+            raise ValueError("安装包完整性校验失败（SHA-256 不匹配），已自动清理。")
         part_path.replace(final_path)
         return final_path
     except BaseException:
@@ -220,13 +686,14 @@ def download_and_verify_installer(
         raise
 
 
-def launch_installer(installer_path: Path) -> None:
-    path = Path(installer_path)
-    if not path.is_file():
+def launch_installer(installer_path: Path, *, sha256: str) -> Path:
+    path = _directory(installer_path.parent) / installer_path.name
+    info = _path_info(path)
+    if info is None or not stat.S_ISREG(info.st_mode):
         raise FileNotFoundError("找不到已下载的安装包文件。")
-    if sys.platform == "win32" and path.suffix.lower() != ".exe":
-        raise ValueError("仅支持运行 .exe 安装程序。")
-    subprocess.Popen([str(path)], close_fds=True)
+    if path.suffix.lower() != ".exe" or not _SHA256_RE.fullmatch(sha256.lower()):
+        raise ValueError("安装包文件名或 SHA-256 无效。")
+    return _launch_powershell_script(INSTALLER_SCRIPT, ["-Installer", str(path), "-Sha256", sha256])
 
 
 class UpdateController(QObject):
@@ -234,9 +701,11 @@ class UpdateController(QObject):
 
     stateChanged = Signal()
     updateAvailable = Signal(object)
+    deltaApplyStarted = Signal()
 
-    _checkFinished = Signal(bool, object, str, bool)  # ok, manifest, error, silent
-    _downloadProgress = Signal(int, int)  # downloaded, total
+    _checkFinished = Signal(bool, object, object, str, bool)  # ok, manifest, plan, error, silent
+    _downloadProgress = Signal(object, object)  # downloaded, total (may exceed a C int)
+    _downloadFallback = Signal(object)
     _downloadFinished = Signal(bool, object, str, bool)  # ok, path, error, cancelled
 
     def __init__(
@@ -245,6 +714,7 @@ class UpdateController(QObject):
         server_url: str | None = None,
         current_version: str = PRODUCT_VERSION,
         updates_dir: Path | None = None,
+        install_dir: Path | None = None,
         manifest_fetcher: Callable[[str], ReleaseManifest] | None = None,
         downloader: Callable[..., Path] | None = None,
         installer_launcher: Callable[[Path], None] | None = None,
@@ -254,20 +724,27 @@ class UpdateController(QObject):
         super().__init__(parent)
         self.server_url = resolve_server_url(server_url)
         self.current_version = current_version
-        self.updates_dir = Path(updates_dir) if updates_dir is not None else Path.cwd() / "updates"
+        local_root = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "DesktopCompanion"
+        self.updates_dir = Path(updates_dir) if updates_dir is not None else local_root / "updates"
+        self.install_dir = Path(install_dir) if install_dir is not None else (
+            Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else None
+        )
         self._fetch_manifest = manifest_fetcher or fetch_latest_manifest
         self._download_installer = downloader or download_and_verify_installer
-        self._launch_installer = installer_launcher or launch_installer
+        self._launch_installer = installer_launcher
         self._logger = logger or _LOGGER
         self._snapshot = UpdateSnapshot(current_version=current_version)
         self._checking = False
         self._downloading = False
+        self._applying = False
+        self._delta_plan: DeltaUpdatePlan | None = None
         self._stopped = False
         self._cancel_event = threading.Event()
         self._notified_versions: set[str] = set()
 
         self._checkFinished.connect(self._on_check_finished, Qt.ConnectionType.QueuedConnection)
         self._downloadProgress.connect(self._on_download_progress, Qt.ConnectionType.QueuedConnection)
+        self._downloadFallback.connect(self._on_download_fallback, Qt.ConnectionType.QueuedConnection)
         self._downloadFinished.connect(self._on_download_finished, Qt.ConnectionType.QueuedConnection)
 
     @property
@@ -283,7 +760,8 @@ class UpdateController(QObject):
         self.stateChanged.emit()
 
     def check_for_updates(self, *, silent: bool = False) -> bool:
-        if self._stopped or self._checking or self._downloading:
+        if (self._stopped or self._checking or self._downloading or self._applying
+                or (self._snapshot.phase == "ready" and self._snapshot.update_mode == "delta")):
             return False
         self._checking = True
         if not silent:
@@ -309,12 +787,31 @@ class UpdateController(QObject):
             manifest = self._fetch_manifest(self.server_url)
         except Exception as error:
             if not self._stopped:
-                self._checkFinished.emit(False, None, str(error), silent)
+                self._checkFinished.emit(False, None, None, str(error), silent)
             return
+        plan = None
+        if (self.install_dir is not None and manifest.delta_available
+                and is_newer_version(manifest.version, self.current_version)):
+            try:
+                install_dir = _directory(self.install_dir)
+                if _protected_install_root(install_dir):
+                    raise ValueError("安装目录无效。")
+                with tempfile.TemporaryFile(dir=install_dir):
+                    pass  # os.access on Windows does not check directory ACLs.
+                plan = compute_delta_plan(
+                    install_dir, fetch_files_manifest(manifest), target_version=manifest.version,
+                    staging_dir=self.updates_dir / f"delta-{uuid4().hex}",
+                )
+                if not any(entry["path"].casefold() == _APP_EXE.casefold() for entry in plan.files_manifest):
+                    raise ValueError("增量文件清单缺少程序入口。")
+                if manifest.download_url and manifest.size_bytes and plan.download_bytes * 100 >= manifest.size_bytes * 85:
+                    plan = None
+            except Exception as error:
+                self._logger.info("Delta update planning failed, using installer: %s", error)
         if not self._stopped:
-            self._checkFinished.emit(True, manifest, "", silent)
+            self._checkFinished.emit(True, manifest, plan, "", silent)
 
-    def _on_check_finished(self, ok: bool, manifest: object, error: str, silent: bool) -> None:
+    def _on_check_finished(self, ok: bool, manifest: object, plan: object, error: str, silent: bool) -> None:
         self._checking = False
         if self._stopped:
             return
@@ -338,6 +835,8 @@ class UpdateController(QObject):
 
         if is_newer_version(manifest.version, self.current_version):
             cached = self._existing_verified_installer(manifest)
+            self._delta_plan = plan if cached is None and isinstance(plan, DeltaUpdatePlan) else None
+            delta = self._delta_plan
             phase = "ready" if cached is not None else "available"
             message = (
                 f"新版本 v{manifest.version} 安装包已就绪，点击即可安装升级。"
@@ -351,9 +850,13 @@ class UpdateController(QObject):
                     release=manifest,
                     downloaded_path=cached,
                     bytes_downloaded=cached.stat().st_size if cached is not None else 0,
-                    bytes_total=manifest.size_bytes,
+                    bytes_total=delta.download_bytes if delta else manifest.size_bytes,
                     message=message,
                     checked_at=checked_at,
+                    update_mode="delta" if delta else "full",
+                    delta_download_bytes=delta.download_bytes if delta else 0,
+                    delta_changed_count=len(delta.changed_files) if delta else 0,
+                    delta_deleted_count=len(delta.deleted_paths) if delta else 0,
                 )
             )
             if manifest.version not in self._notified_versions:
@@ -361,6 +864,7 @@ class UpdateController(QObject):
                 self.updateAvailable.emit(manifest)
             return
 
+        self._delta_plan = None
         self._set_snapshot(
             UpdateSnapshot(
                 phase="up_to_date",
@@ -376,26 +880,27 @@ class UpdateController(QObject):
             return None
         filename = safe_installer_filename(manifest.filename, manifest.version)
         candidate = self.updates_dir / filename
-        if not candidate.is_file():
-            return None
-        if not manifest.sha256:
+        if not _SHA256_RE.fullmatch(manifest.sha256.lower()):
             return None
         try:
-            hasher = hashlib.sha256()
-            with candidate.open("rb") as handle:
-                while chunk := handle.read(_DOWNLOAD_CHUNK_BYTES):
-                    hasher.update(chunk)
-            if hmac.compare_digest(hasher.hexdigest().lower(), manifest.sha256.lower()):
+            _directory(candidate.parent)
+            info = _path_info(candidate)
+            if info is not None and stat.S_ISREG(info.st_mode) and hmac.compare_digest(
+                _hash_file(candidate), manifest.sha256.lower(),
+            ):
                 return candidate
-        except OSError:
+        except (OSError, ValueError):
             return None
         return None
 
     def download_update(self) -> bool:
         release = self._snapshot.release
-        if self._stopped or self._downloading or release is None:
+        plan = self._delta_plan if self._snapshot.update_mode == "delta" else None
+        if self._stopped or self._checking or self._downloading or self._applying or release is None:
             return False
-        if not release.download_url:
+        if self._snapshot.phase == "ready":
+            return False
+        if plan is None and not release.download_url:
             self._set_snapshot(
                 replace(
                     self._snapshot,
@@ -411,30 +916,58 @@ class UpdateController(QObject):
                 self._snapshot,
                 phase="downloading",
                 bytes_downloaded=0,
-                bytes_total=release.size_bytes,
-                message=f"正在下载 v{release.version} 安装包…",
+                bytes_total=plan.download_bytes if plan else release.size_bytes,
+                message=f"正在准备 v{release.version} 增量更新…" if plan else f"正在下载 v{release.version} 安装包…",
             )
         )
         worker = threading.Thread(
             target=self._run_download,
-            args=(release, self._cancel_event),
+            args=(release, plan, self._cancel_event),
             name="DesktopCompanionUpdateDownload",
             daemon=True,
         )
         worker.start()
         return True
 
-    def _run_download(self, release: ReleaseManifest, cancel_event: threading.Event) -> None:
+    def _run_download(self, release: ReleaseManifest, plan: DeltaUpdatePlan | None, cancel_event: threading.Event) -> None:
         last_emitted = [-1]
 
         def on_progress(done: int, total: int) -> None:
             if self._stopped:
                 return
-            if done - last_emitted[0] >= 128 * 1024 or (total > 0 and done >= total):
+            if last_emitted[0] < 0 or done - last_emitted[0] >= 128 * 1024 or done == total:
                 last_emitted[0] = done
                 self._downloadProgress.emit(done, total)
 
         try:
+            if plan is not None:
+                try:
+                    path = download_delta_update(release, plan, progress_cb=on_progress, cancel_event=cancel_event)
+                except DownloadCancelledError:
+                    raise
+                except Exception as error:
+                    _check_cancelled(cancel_event)
+                    if isinstance(error, urllib.error.HTTPError) and error.code == 409:
+                        error.close()
+                        # A release swap can prune the old installer's download URL.
+                        try:
+                            latest = self._fetch_manifest(self.server_url)
+                            if latest.download_url and is_newer_version(latest.version, self.current_version):
+                                release = latest
+                        except Exception as refresh_error:
+                            self._logger.info("Could not refresh release after delta conflict: %s", refresh_error)
+                        _check_cancelled(cancel_event)
+                    if not release.download_url:
+                        raise
+                    self._logger.info("Delta update download failed, using installer: %s", error)
+                    self._downloadFallback.emit(release)
+                    last_emitted[0] = -1
+                else:
+                    if self._stopped:
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        self._downloadFinished.emit(True, path, "", False)
+                    return
             path = self._download_installer(
                 release,
                 self.updates_dir,
@@ -452,14 +985,26 @@ class UpdateController(QObject):
         if not self._stopped:
             self._downloadFinished.emit(True, path, "", False)
 
+    def _on_download_fallback(self, release: ReleaseManifest) -> None:
+        if self._stopped or not self._downloading:
+            return
+        self._delta_plan = None
+        self._set_snapshot(replace(
+            self._snapshot, release=release, update_mode="full", bytes_downloaded=0,
+            bytes_total=release.size_bytes,
+            delta_download_bytes=0, delta_changed_count=0, delta_deleted_count=0,
+            message="增量更新不可用，正在下载完整安装包…",
+        ))
+
     def _on_download_progress(self, downloaded: int, total: int) -> None:
         if self._stopped or not self._downloading:
             return
+        kind = "增量补丁" if self._snapshot.update_mode == "delta" else "安装包"
         if total > 0:
             pct = min(100, int(downloaded * 100 / total))
-            msg = f"正在下载安装包：{pct}%（{format_size(downloaded)} / {format_size(total)}）"
+            msg = f"正在下载{kind}：{pct}%（{format_size(downloaded)} / {format_size(total)}）"
         else:
-            msg = f"正在下载安装包：{format_size(downloaded)}"
+            msg = "正在校验增量文件…" if kind == "增量补丁" else f"正在下载{kind}：{format_size(downloaded)}"
         self._set_snapshot(
             replace(
                 self._snapshot,
@@ -476,6 +1021,7 @@ class UpdateController(QObject):
             return
         release = self._snapshot.release
         if ok and isinstance(path, Path):
+            delta = self._snapshot.update_mode == "delta"
             size = path.stat().st_size if path.is_file() else self._snapshot.bytes_total
             self._set_snapshot(
                 replace(
@@ -484,7 +1030,8 @@ class UpdateController(QObject):
                     downloaded_path=path,
                     bytes_downloaded=size,
                     bytes_total=size,
-                    message=f"v{release.version if release else ''} 下载并校验通过，可以立即安装。",
+                    message=("增量文件已校验，可以应用更新并重启。" if delta else
+                             f"v{release.version if release else ''} 下载并校验通过，可以立即安装。"),
                 )
             )
             return
@@ -513,6 +1060,18 @@ class UpdateController(QObject):
 
     def install_downloaded(self) -> bool:
         path = self._snapshot.downloaded_path
+        if self._stopped or self._applying or self._snapshot.phase != "ready":
+            return False
+        if path is not None and self._snapshot.update_mode == "delta" and self._delta_plan is not None:
+            try:
+                launch_delta_apply_helper(path, current_pid=os.getpid(), relaunch_exe=self._delta_plan.install_dir / _APP_EXE)
+            except Exception as error:
+                self._logger.exception("Failed to start delta update helper")
+                self._set_snapshot(replace(self._snapshot, message=f"无法启动增量更新助手：{error}"))
+                return False
+            self._applying = True
+            self.deltaApplyStarted.emit()
+            return True
         if path is None or not path.is_file():
             self._set_snapshot(
                 replace(
@@ -523,7 +1082,11 @@ class UpdateController(QObject):
             )
             return False
         try:
-            self._launch_installer(path)
+            if self._launch_installer is not None:
+                self._launch_installer(path)
+            else:
+                release = self._snapshot.release
+                launch_installer(path, sha256=release.sha256 if release is not None else "")
         except Exception as error:
             self._logger.exception("Failed to launch installer")
             self._set_snapshot(

@@ -30,9 +30,7 @@ Name: startup; Description: 开机自动启动桌面灵伴; Flags: checkedonce
 Source: ..\dist\DesktopCompanion\*; DestDir: {app}; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [InstallDelete]
-Type: files; Name: {app}\_internal\resources\pets\nangongwan\spritesheet-moonlit-chestnut-v2.4.1-legacy.webp
-Type: files; Name: {app}\_internal\resources\pets\nangongwan\spritesheet-moonlit-rooftop-v1.webp
-Type: filesandordirs; Name: {app}\_internal\resources\pets\ziling
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Icons]
 Name: {group}\桌面灵伴; Filename: {app}\DesktopCompanion.exe
@@ -55,6 +53,49 @@ Type: filesandordirs; Name: {localappdata}\DesktopCompanion
 var
   WasUpgrade: Boolean;
 
+function GetFileAttributesW(FileName: String): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function IsReparsePoint(const Path: String): Boolean;
+var
+  Attributes: LongWord;
+begin
+  Attributes := GetFileAttributesW(Path);
+  Result := (Attributes <> $FFFFFFFF) and ((Attributes and $400) <> 0);
+end;
+
+function PathsOverlap(const LeftPath, RightPath: String): Boolean;
+var
+  LeftPrefix, RightPrefix: String;
+begin
+  LeftPrefix := Lowercase(AddBackslash(LeftPath));
+  RightPrefix := Lowercase(AddBackslash(RightPath));
+  Result := (Pos(LeftPrefix, RightPrefix) = 1) or (Pos(RightPrefix, LeftPrefix) = 1);
+end;
+
+function HasReparsePointInTree(const Directory: String): Boolean;
+var
+  Entry: TFindRec;
+begin
+  Result := IsReparsePoint(Directory);
+  if Result or (not FindFirst(Directory + '\*', Entry)) then
+    Exit;
+  try
+    repeat
+      if (Entry.Name <> '.') and (Entry.Name <> '..') then
+      begin
+        Result := (Entry.Attributes and $400) <> 0;
+        if (not Result) and ((Entry.Attributes and $10) <> 0) then
+          Result := HasReparsePointInTree(Directory + '\' + Entry.Name);
+        if Result then
+          Exit;
+      end;
+    until not FindNext(Entry);
+  finally
+    FindClose(Entry);
+  end;
+end;
+
 function InitializeSetup(): Boolean;
 begin
   WasUpgrade := RegKeyExists(
@@ -67,10 +108,41 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExistingExe: String;
+  InstallDir, Ancestor, ParentDir: String;
   ResultCode: Integer;
 begin
   Result := '';
+  InstallDir := ExpandConstant('{app}');
+  if PathsOverlap(InstallDir, ExpandConstant('{userappdata}\DesktopCompanion')) or
+    PathsOverlap(InstallDir, ExpandConstant('{localappdata}\DesktopCompanion')) then
+  begin
+    Result := '程序安装目录不能与用户数据或更新缓存目录重叠。';
+    Exit;
+  end;
+  Ancestor := InstallDir;
+  while Ancestor <> '' do
+  begin
+    if IsReparsePoint(Ancestor) then
+    begin
+      Result := '安装目录不能包含符号链接或目录联接。';
+      Exit;
+    end;
+    ParentDir := ExtractFileDir(Ancestor);
+    if ParentDir = Ancestor then
+      Break;
+    Ancestor := ParentDir;
+  end;
+  if HasReparsePointInTree(InstallDir + '\_internal') then
+  begin
+    Result := '程序文件目录含有符号链接或目录联接，无法安全覆盖。';
+    Exit;
+  end;
   ExistingExe := ExpandConstant('{app}\DesktopCompanion.exe');
+  if IsReparsePoint(ExistingExe) then
+  begin
+    Result := '程序文件不能是符号链接。';
+    Exit;
+  end;
   if FileExists(ExistingExe) then
   begin
     if (not Exec(
