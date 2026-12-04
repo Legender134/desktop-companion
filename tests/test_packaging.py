@@ -37,13 +37,13 @@ def test_product_and_installer_versions_are_3_2_0():
     assert "VersionInfoVersion=3.2.0.0" in installer
 
 
-def test_installer_removes_the_bundled_ziling_directory_on_upgrade(repo_root):
+def test_installer_removes_only_the_old_internal_directory_on_upgrade(repo_root):
     installer = (repo_root / "packaging" / "installer.iss").read_text(encoding="utf-8")
     install_delete = installer.partition("\n[InstallDelete]\n")[2]
     entries = install_delete.partition("\n[")[0].splitlines()
 
-    assert [entry for entry in entries if entry.startswith("Type: filesandordirs;")] == [
-        r"Type: filesandordirs; Name: {app}\_internal\resources\pets\ziling",
+    assert [entry for entry in entries if entry.startswith("Type:")] == [
+        r'Type: filesandordirs; Name: "{app}\_internal"',
     ]
 
 
