@@ -135,20 +135,20 @@ def test_packaged_ziling_resource_preserves_approved_atlases_and_forms():
     cell_width, cell_height = 384, 496
     atlases = {
         "main": (
-            "spritesheet.webp", 12_400, 7_395_538,
-            "d3a47b587597ab5f15a17e3a71e0604b53a96b19bd506e1cc7fe7398529dec5b",
+            "spritesheet.webp", 12_400, 7_744_416,
+            "871798b0e1cda8f5fd7dfe982cdf07835e6ee8f61cdb899a2e345d688976da0b",
         ),
         "main2": (
-            "spritesheet_2.webp", 11_904, 7_010_680,
-            "f276cd9fc4b3a336a3c5fff39d1c170caa23eaeb4e9228ea5d3a2c6f6b0adf15",
+            "spritesheet_2.webp", 11_904, 7_528_574,
+            "bf1cd5862d983c2d9cfc7a4a9a680a20510b107e8a7b6cc9bc53f48612e62146",
         ),
         "main3": (
-            "spritesheet_3.webp", 11_904, 7_770_464,
-            "e50bdbd040fe85449d93695229652618cf0f2a0fd0022d08c71bf521338c1820",
+            "spritesheet_3.webp", 11_904, 8_313_694,
+            "df87907874915defa371bb0f7eab9e02f0849d94a1e8d87e27539bcfdd8ed6d8",
         ),
         "main4": (
-            "spritesheet_4.webp", 6_944, 7_617_258,
-            "e50f1809e34160dc24b48cd2c0cb803439da1ca4869776ef73dd1863e92b3903",
+            "spritesheet_4.webp", 6_944, 8_025_200,
+            "b5ccc2e2c72dd1f0dfb4fc1aa6fcaa75a0d15fd4fbe18a7b29e52ae6fdd08645",
         ),
     }
     assert set(manifest["atlases"]) == set(atlases)
