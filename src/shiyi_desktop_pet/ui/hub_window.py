@@ -78,7 +78,7 @@ class CompanionHubWindow(QWidget):
         if self.feedback_client is not None:
             self.feedback_client.stateChanged.connect(self._services_changed)
         if self.hd_packs is not None:
-            self.hd_packs.stateChanged.connect(self._hd_packs_changed)
+            self.hd_packs.stateChanged.connect(self._packs_changed)
             if (
                 not self.hd_packs.catalog_loaded
                 and not self.hd_packs.catalog_loading
@@ -86,7 +86,7 @@ class CompanionHubWindow(QWidget):
             ):
                 self.hd_packs.refresh_catalog(silent=True)
         if self.pet_store is not None:
-            self.pet_store.stateChanged.connect(self._pet_store_changed)
+            self.pet_store.stateChanged.connect(self._packs_changed)
             if (
                 not self.pet_store.catalog_loaded
                 and not self.pet_store.catalog_loading
@@ -237,14 +237,10 @@ class CompanionHubWindow(QWidget):
         if isinstance(self.page, UpdatesFeedbackPage):
             self.page.sync()
 
-    def _hd_packs_changed(self):
+    def _packs_changed(self):
         if isinstance(self.page, UpdatesFeedbackPage):
             self.page.sync()
         elif isinstance(self.page, GalleryPage):
-            self.show_page("gallery", keep_scroll=True)
-
-    def _pet_store_changed(self):
-        if isinstance(self.page, GalleryPage):
             self.show_page("gallery", keep_scroll=True)
 
     def _overrides_changed(self, pet_id):
@@ -314,12 +310,12 @@ class CompanionHubWindow(QWidget):
                 pass
         if self.hd_packs is not None:
             try:
-                self.hd_packs.stateChanged.disconnect(self._hd_packs_changed)
+                self.hd_packs.stateChanged.disconnect(self._packs_changed)
             except (RuntimeError, TypeError):
                 pass
         if self.pet_store is not None:
             try:
-                self.pet_store.stateChanged.disconnect(self._pet_store_changed)
+                self.pet_store.stateChanged.disconnect(self._packs_changed)
             except (RuntimeError, TypeError):
                 pass
         self.dismissed.emit()

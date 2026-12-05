@@ -1,5 +1,6 @@
 from dataclasses import replace
 import gc
+import json
 from pathlib import Path
 import weakref
 
@@ -10,10 +11,12 @@ from PySide6.QtGui import QImageReader, QMouseEvent
 from PySide6.QtWidgets import QAbstractButton, QLabel, QWidget
 
 from app_support import _controller
-from shiyi_desktop_pet import _animation_atlas
+from shiyi_desktop_pet import _animation_atlas, pet_store_service
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.hd_pack_service import HdPackEntry, _RECEIPT_NAME
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.pet_registry import PetLoadIssue, PetRegistry
+from shiyi_desktop_pet.pet_store_service import CloudPackVariant, CloudPetEntry, PetStoreTaskState
 from shiyi_desktop_pet.resource_locator import resource_root
 from shiyi_desktop_pet.settings import AppSettings
 from shiyi_desktop_pet.ui.gaze_compass import GazeCompassWidget
@@ -109,6 +112,15 @@ def test_registry_stages_all_previews_without_a_second_atlas_decode(qapp, monkey
 def test_open_browse_reopen_reads_only_thumbnails_and_destroys_windows(make_app, qapp, qtbot, monkeypatch):
     c = make_app()
     ui = c.ui
+    fetches = []
+
+    def fetch_catalog(kind):
+        fetches.append(kind)
+        return ()
+
+    monkeypatch.setattr(c, "_auto_check_updates", True)
+    monkeypatch.setattr(c.hd_packs, "_fetch_catalog", lambda _url: fetch_catalog("hd"))
+    monkeypatch.setattr(pet_store_service, "fetch_pet_store_catalog", lambda _url: fetch_catalog("store"))
     assert ui.hub is ui.popover is c._body_menu is None
     assert not ui.findChildren(QTimer)
     def forbidden(*args):
@@ -121,6 +133,7 @@ def test_open_browse_reopen_reads_only_thumbnails_and_destroys_windows(make_app,
     hub = ui.open_hub()
     assert not pop.isVisible()
     assert hub is ui.open_hub()
+    qtbot.waitUntil(lambda: c.pet_store.catalog_loaded and c.hd_packs.catalog_loaded)
     assert hub.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
     assert hub.minimumSize() == QSize(700, 480) and hub.size() == QSize(860, 580)
     for pet in c._pet_snapshot.pets:
@@ -140,6 +153,8 @@ def test_open_browse_reopen_reads_only_thumbnails_and_destroys_windows(make_app,
     assert hub_ref() is None
     assert not ui.findChildren(QTimer)
     assert ui.open_hub().isVisible()
+    assert not c.pet_store.catalog_loading and not c.hd_packs.catalog_loading
+    assert sorted(fetches) == ["hd", "store"]
 
 
 @pytest.mark.parametrize("pet,forms,sequences,sound,gaze", [
@@ -249,6 +264,123 @@ def test_gallery_use_button_commits_then_marks_active_and_diagnostics_expand(mak
     click(hub.page, "issues", qtbot)
     assert any("broken" in line.text() and "invalid manifest" in line.text()
                for line in hub.page.findChildren(QLabel))
+
+
+def _local_pack_directory(root, pet_id):
+    directory = root / pet_id
+    directory.mkdir(parents=True)
+    (directory / "pet.json").write_text("{}", encoding="utf-8")
+    return directory
+
+
+def _record_pack_receipt(directory, variant):
+    (directory / _RECEIPT_NAME).write_text(
+        json.dumps({"sha256": variant.sha256, "size_bytes": variant.size_bytes}), encoding="utf-8",
+    )
+
+
+def test_gallery_store_updates_clear_independently_and_updates_page_tracks_hd_progress(
+    make_app, library, tmp_path, qapp, qtbot, monkeypatch,
+):
+    pid = "ziling"
+    pets = tuple(replace(pet, is_bundled=False) if pet.pet_id == pid else pet for pet in library.pets)
+    app = make_app(pid, snapshot=replace(library, pets=pets))
+    store = app.pet_store
+    hd = app.hd_packs
+    store.user_pets_root = tmp_path / "pets"
+    store.hd_root = hd.hd_root = tmp_path / "hd"
+    dirs = {
+        "standard": _local_pack_directory(store.user_pets_root, pid),
+        "hd": _local_pack_directory(store.hd_root, pid),
+    }
+    variants = {
+        "standard": CloudPackVariant("standard", sha256="a" * 64, size_bytes=1024),
+        "hd": CloudPackVariant("hd", fps=24, sha256="b" * 64, size_bytes=3072),
+    }
+    store.catalog = (CloudPetEntry(pid, "紫灵", variants=variants),)
+    assert hd.catalog == ()
+    hub = app.ui.open_hub()
+    assert button(hub.page, "pet_ziling").status == "桌面使用中 · 有新版"
+    assert any(tag.text() == "有新版可更新" for tag in hub.page.findChildren(QLabel))
+    standard_update = button(hub.page, "galleryStandardUpdate_ziling")
+    assert standard_update.text() == "更新标准版（1.0 KB）" and standard_update.property("role") == ""
+    hd_update = button(hub.page, "galleryHdUpdate_ziling")
+    assert hd_update.text() == "更新高清 24fps 版（3.0 KB）" and hd_update.property("role") == "primary"
+    calls = []
+
+    def begin_update(pet_id, tier):
+        calls.append((pet_id, tier))
+        store.tasks[pet_id] = PetStoreTaskState(phase="downloading", tier=tier)
+        store.stateChanged.emit()
+
+    def finish_update(tier):
+        _record_pack_receipt(dirs[tier], variants[tier])
+        store.tasks.pop(pid)
+        store.stateChanged.emit()
+
+    monkeypatch.setattr(store, "download_variant", begin_update)
+    click(hub.page, "galleryStandardUpdate_ziling", qtbot)
+    assert calls == [(pid, "standard")]
+    assert hub.page.findChild(QAbstractButton, "galleryStandardUpdate_ziling") is None
+    finish_update("standard")
+    assert hub.page.findChild(QAbstractButton, "galleryStandardUpdate_ziling") is None
+    assert button(hub.page, "galleryHdUpdate_ziling").isVisible()
+
+    hd._on_catalog_finished(
+        True, (HdPackEntry(pid, "紫灵", sha256=variants["hd"].sha256, size_bytes=3072),), "", True,
+    )
+    click(hub.page, "galleryHdUpdate_ziling", qtbot)
+    assert calls == [(pid, "standard"), (pid, "hd")]
+    click(hub, "nav_updates_feedback", qtbot)
+    assert hub.page.findChild(QAbstractButton, "updatesHdUpdate_ziling") is None
+    assert hub.page.findChild(QWidget, "hdPackProgress_ziling") is not None
+    finish_update("hd")
+    collect_qt(qapp)
+    assert hub.page.findChild(QAbstractButton, "updatesHdUpdate_ziling") is None
+    assert hub.page.findChild(QWidget, "hdPackProgress_ziling") is None
+    assert button(hub.page, "hdPackRemove_ziling").isVisible()
+
+    click(hub, "nav_gallery", qtbot)
+    assert hub.page.findChild(QAbstractButton, "galleryHdUpdate_ziling") is None
+    assert button(hub.page, "pet_ziling").status == "桌面使用中"
+    assert not any(tag.text() == "有新版可更新" for tag in hub.page.findChildren(QLabel))
+
+
+@pytest.mark.parametrize("page,action,text", [
+    ("gallery", "galleryHdUpdate_ziling", "更新高清 24fps 版（4.0 KB）"),
+    ("updates_feedback", "updatesHdUpdate_ziling", "更新高清包（4.0 KB）"),
+])
+def test_legacy_hd_updates_show_and_clear_on_receipt_change(
+    make_app, tmp_path, qapp, qtbot, monkeypatch, page, action, text,
+):
+    pid = "ziling"
+    app = make_app(pid)
+    hd = app.hd_packs
+    app.pet_store.hd_root = hd.hd_root = tmp_path / "hd"
+    app.pet_store.user_pets_root = tmp_path / "pets"
+    directory = _local_pack_directory(hd.hd_root, pid)
+    entry = HdPackEntry(pid, "紫灵", sha256="d" * 64, size_bytes=4096)
+    hd._on_catalog_finished(True, (entry,), "", True)
+    hub = app.ui.open_hub(page)
+    update = button(hub.page, action)
+    assert update.text() == text and update.property("role") == "primary"
+    if page == "updates_feedback":
+        assert hub.page.findChild(QLabel, "updatesHdUpdateTag_ziling").text() == "有新版可更新"
+        assert button(hub.page, "hdPackUseHd_ziling").isVisible()
+        assert button(hub.page, "hdPackRemove_ziling").isVisible()
+    calls = []
+
+    def finish_update(pet_id):
+        calls.append(pet_id)
+        _record_pack_receipt(directory, entry)
+        hd.stateChanged.emit()
+
+    monkeypatch.setattr(hd, "download_pack", finish_update)
+    click(hub.page, action, qtbot)
+    collect_qt(qapp)
+    assert calls == [pid]
+    assert hub.page.findChild(QAbstractButton, action) is None
+    assert hub.page.findChild(QLabel, "updatesHdUpdateTag_ziling") is None
 
 
 @pytest.mark.parametrize("pet,count", [("shiyi", 16), ("nangongwan", 64), ("ziling", 0), ("songyu", 0)])

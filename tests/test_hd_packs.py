@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
+import stat
 import sys
 import threading
+from types import SimpleNamespace
 import zipfile
 
 import pytest
@@ -16,15 +20,19 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QAbstractButton
 
 from app_support import FakeHook, FakeStartup, FakeTray, MemorySettingsStore
+from pack_support import dynamic_manifest, write_fixture_atlases, write_manifest
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.app import DesktopPetApplication
 from shiyi_desktop_pet.hd_pack_service import (
     HdPackController,
     HdPackEntry,
     download_and_install_hd_pack,
+    pack_has_update,
+    read_installed_pack_sha256,
 )
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.pet_store_service import PetStoreController
 from shiyi_desktop_pet.resource_locator import resource_root
 from shiyi_desktop_pet.settings import AppSettings, SettingsStore
 
@@ -119,6 +127,178 @@ def test_hd_zip_slip_is_rejected(local_hd_backend, tmp_path: Path):
     assert not (tmp_path / "hd-packs" / "shiyi").exists()
 
 
+@pytest.mark.parametrize("member", [".pack-receipt.json", "songyu/.PACK-RECEIPT.JSON/"])
+def test_hd_archive_cannot_supply_install_receipt(member, tmp_path):
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w") as archive:
+        archive.writestr(member, '{"sha256":"' + "f" * 64 + '"}')
+    payload = raw.getvalue()
+    entry = HdPackEntry(
+        "songyu", "宋玉", download_url="http://localhost/songyu-hd.zip",
+        sha256=hashlib.sha256(payload).hexdigest(), size_bytes=len(payload),
+    )
+    root = tmp_path / "hd-packs"
+    with pytest.raises(ValueError, match="不能包含安装收据"):
+        download_and_install_hd_pack(entry, root, opener=lambda *args, **kwargs: io.BytesIO(payload))
+    assert list(root.iterdir()) == []
+
+
+@pytest.mark.parametrize("payload", [
+    b"{",
+    b"[]",
+    b'{"sha256": 123}',
+    json.dumps({"sha256": "g" * 64}).encode(),
+    b"\xff",
+    b"[" * 3000 + b"]" * 3000,
+    json.dumps({"sha256": "a" * 64}).encode().ljust(16 * 1024 + 1, b" "),
+], ids=["json", "non-object", "non-string", "non-hex", "encoding", "depth", "size"])
+def test_read_installed_pack_sha256_rejects_invalid_receipts(tmp_path, payload):
+    (tmp_path / ".pack-receipt.json").write_bytes(payload)
+    assert read_installed_pack_sha256(tmp_path) == ""
+
+
+def test_read_installed_pack_sha256_rejects_non_regular_receipt(tmp_path):
+    (tmp_path / ".pack-receipt.json").mkdir()
+    assert read_installed_pack_sha256(tmp_path) == ""
+
+
+def test_read_installed_pack_sha256_rejects_receipt_symlink(tmp_path, monkeypatch):
+    target = tmp_path / "outside.json"
+    target.write_text(json.dumps({"sha256": "a" * 64}), encoding="utf-8")
+    receipt = tmp_path / ".pack-receipt.json"
+    try:
+        receipt.symlink_to(target)
+    except (OSError, NotImplementedError):
+        # Windows can deny symlink creation without developer mode.
+        receipt.write_bytes(target.read_bytes())
+        lstat = Path.lstat
+
+        def symlink_lstat(path):
+            if path == receipt:
+                return SimpleNamespace(st_mode=stat.S_IFLNK)
+            return lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", symlink_lstat)
+    assert read_installed_pack_sha256(tmp_path) == ""
+
+
+@pytest.mark.parametrize("linked_entry", ["pack", "receipt"])
+def test_read_installed_pack_sha256_rejects_reparse_point(tmp_path, monkeypatch, linked_entry):
+    receipt = tmp_path / ".pack-receipt.json"
+    receipt.write_text(json.dumps({"sha256": "a" * 64}), encoding="utf-8")
+    linked_path = tmp_path if linked_entry == "pack" else receipt
+    lstat = Path.lstat
+
+    def reparse_lstat(path):
+        info = lstat(path)
+        if path == linked_path:
+            return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size,
+                                   st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", reparse_lstat)
+    assert read_installed_pack_sha256(tmp_path) == ""
+
+
+def test_legacy_hd_controller_update_detection(tmp_path):
+    pack = tmp_path / "ziling"
+    pack.mkdir()
+    (pack / "pet.json").write_text("{}", encoding="utf-8")
+    sha256 = "ab" * 32
+    entry = HdPackEntry("ziling", "紫灵", sha256=sha256)
+    hd = HdPackController(hd_root=tmp_path)
+    assert hd.is_installed("ziling")
+    assert not hd.has_update("ziling")
+    assert hd.updatable_pet_ids() == ()
+    hd._on_catalog_finished(True, (entry,), "", False)
+    assert hd.installed_sha256("ziling") == ""
+    assert hd.has_update("ziling")
+    assert hd.updatable_pet_ids() == ("ziling",)
+    assert not hd.has_update("shiyi")
+    assert not pack_has_update(None, sha256)
+
+    (pack / ".pack-receipt.json").write_text(json.dumps({"sha256": sha256.upper()}), encoding="utf-8")
+    assert hd.installed_sha256("ziling") == sha256
+    assert not hd.has_update("ziling")
+    hd._on_catalog_finished(True, (replace(entry, sha256="cd" * 32),), "", False)
+    assert hd.has_update("ziling")
+    hd._on_catalog_finished(True, (replace(entry, sha256=""),), "", False)
+    assert not hd.has_update("ziling")
+
+
+@pytest.mark.parametrize("fresh_source,same_second", [
+    ("legacy", True),
+    ("store", False),
+], ids=["legacy-breaks-timestamp-tie", "store-publication-outweighs-late-legacy-fetch"])
+def test_inherited_hd_update_uses_current_archive_from_either_catalog(
+    qtbot, local_hd_backend, tmp_path, fresh_source, same_second,
+):
+    base_url, server = local_hd_backend
+    pid = "songyu"
+    first_time = "2026-11-01T12:00:00+08:00"
+
+    def publish(version, updated_at, fps):
+        manifest = dynamic_manifest(pid)
+        manifest.update(pixelRatio=2.0, description=f"HD revision {version}")
+        directory = write_manifest(tmp_path / version, manifest)
+        write_fixture_atlases(directory, manifest)
+        filename = f"{pid}-{version}.zip"
+        path = server.hd_packs.hd_dir / filename
+        with zipfile.ZipFile(path, "w") as archive:
+            for asset in sorted(directory.iterdir()):
+                archive.write(asset, f"{pid}/{asset.name}")
+        [metadata] = server.hd_packs.upsert_pack({
+            "pet_id": pid, "display_name": "宋玉", "version": version, "fps": fps,
+            "filename": filename, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "updated_at": updated_at,
+        }, base_url)
+        return HdPackEntry.from_dict(metadata, base_url)
+
+    original = publish("1.0.0", first_time, 24)
+    server.pet_store.upsert_pet({"pet_id": pid, "display_name": "宋玉"}, base_url)
+    hd = HdPackController(server_url=base_url, hd_root=tmp_path / "hd")
+    store = PetStoreController(server_url=base_url, hd_root=hd.hd_root, user_pets_root=tmp_path / "pets")
+    store.bind_hd_controller(hd)
+    try:
+        assert hd.refresh_catalog()
+        assert store.refresh_catalog()
+        qtbot.waitUntil(lambda: hd.catalog_loaded and store.catalog_loaded, timeout=6000)
+        with qtbot.waitSignal(hd.packInstalled, timeout=6000):
+            assert hd.download_pack(pid)
+        assert hd.installed_sha256(pid) == original.sha256
+        assert not hd.has_update(pid) and not store.has_update(pid, "hd")
+
+        revised = publish("2.0.0", first_time if same_second else "2026-11-01T04:01:00Z", 30)
+        assert not (server.hd_packs.hd_dir / original.filename).exists()
+        if fresh_source == "legacy":
+            assert hd.refresh_catalog()
+            qtbot.waitUntil(lambda: not hd.catalog_loading, timeout=6000)
+            update_signal = store.packInstalled
+            update_pack = lambda: store.download_variant(pid, "hd")
+        else:
+            assert store.refresh_catalog()
+            qtbot.waitUntil(lambda: not store.catalog_loading, timeout=6000)
+            # An older catalog response reaches the Qt thread after the new publication.
+            hd._on_catalog_finished(True, (original,), "", True)
+            update_signal = hd.packInstalled
+            update_pack = lambda: hd.download_pack(pid)
+
+        assert hd.has_update(pid) and store.has_update(pid, "hd")
+        assert hd.catalog == (revised,)
+        [store_entry] = store.catalog
+        variant = store_entry.variants["hd"]
+        assert (variant.sha256, variant.download_url, variant.fps, variant.size_bytes) == (
+            revised.sha256, revised.download_url, revised.fps, revised.size_bytes,
+        )
+        with qtbot.waitSignal(update_signal, timeout=6000):
+            assert update_pack()
+        assert hd.installed_sha256(pid) == store.installed_sha256(pid, "hd") == revised.sha256
+        assert not hd.has_update(pid) and not store.has_update(pid, "hd")
+    finally:
+        store.shutdown()
+        hd.shutdown()
+
+
 def test_hd_pack_download_live_switch_hidpi_and_delete(qapp, qtbot, local_hd_backend, tmp_path: Path):
     base_url, server_app = local_hd_backend
     zip_path, sha_hex, size_bytes = _build_hd_shiyi_zip(tmp_path / "shiyi-hd-v1.0.0.zip", tmp_path)
@@ -149,6 +329,10 @@ def test_hd_pack_download_live_switch_hidpi_and_delete(qapp, qtbot, local_hd_bac
 
     store = MemorySettingsStore(AppSettings(pet_id="shiyi"))
     hd_controller = HdPackController(server_url=base_url, hd_root=hd_root)
+    operations = []
+    hd_controller.packInstalled.connect(
+        lambda pet_id: operations.append(hd_controller.task_for(pet_id).is_update)
+    )
     holder: dict[str, DesktopPetApplication] = {}
     registry = PetRegistry(
         bundled_copy,
@@ -188,12 +372,28 @@ def test_hd_pack_download_live_switch_hidpi_and_delete(qapp, qtbot, local_hd_bac
         assert dl_btn is not None
         qtbot.mouseClick(dl_btn, Qt.MouseButton.LeftButton)
         qtbot.waitUntil(lambda: app.catalog.is_hd_pack is True, timeout=10000)
+        receipt = hd_root / "shiyi" / ".pack-receipt.json"
+        assert json.loads(receipt.read_text(encoding="utf-8")) == {"sha256": sha_hex, "size_bytes": size_bytes}
+        assert hd_controller.installed_sha256("shiyi") == sha_hex
+        assert not hd_controller.has_update("shiyi")
 
         # Verify 2x HiDPI renders at the EXACT SAME logical size!
         assert app.catalog.pixel_ratio == 2.0
         assert app.catalog.base_body_size(app.catalog.default_form) == default_size
         assert (app.window.width(), app.window.height()) == default_window_size
         assert "shiyi" in app.settings.hd_pack_pets
+
+        # Files installed by earlier versions contain the pack but no receipt.
+        receipt.unlink()
+        assert hd_controller.has_update("shiyi")
+        with qtbot.waitSignal(hd_controller.packInstalled, timeout=10000):
+            assert hd_controller.download_pack("shiyi")
+            assert hd_controller.task_for("shiyi").message == "正在更新 十一 高清资源包…"
+        assert operations == [False, True]
+        assert hd_controller.task_for("shiyi").phase == "idle"
+        assert not hd_controller.task_for("shiyi").message
+        assert not hd_controller.task_for("shiyi").is_update
+        assert not hd_controller.has_update("shiyi")
 
         # Switch back to Default pack from Gallery page
         hub.show_page("gallery")

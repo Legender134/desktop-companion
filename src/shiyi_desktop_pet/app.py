@@ -9,7 +9,7 @@ import logging
 from pathlib import Path
 from random import Random
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 
 from PySide6.QtCore import (
     QElapsedTimer,
@@ -235,8 +235,8 @@ class DesktopPetApplication:
         )
         self.voice.configure(self._settings)
         self._voice_files = PackFileAccess(self.window)
-        self._voice_pack_changes: set[PackFileChange] = set()
-        self._voice_files.releaseRequested.connect(self._release_pack_voice)
+        self._pack_changes: set[PackFileChange] = set()
+        self._voice_files.releaseRequested.connect(self._release_pack_media)
         if qa_window:
             window_flags = self.window.windowFlags()
             window_flags &= ~Qt.WindowType.WindowType_Mask
@@ -312,6 +312,7 @@ class DesktopPetApplication:
             logger=self.logger,
             parent=self.window,
         )
+        self.pet_store.bind_hd_controller(self.hd_packs)
         self.hd_packs.file_access = self._voice_files
         self.pet_store.file_access = self._voice_files
         self._auto_check_updates = (
@@ -502,9 +503,9 @@ class DesktopPetApplication:
         scan = getattr(self.pet_registry, "refresh_with_selected", None)
         if scan is None:
             snapshot, validated = self.pet_registry.refresh(), None
-        elif validate_all and isinstance(self.pet_registry, PetRegistry):
+        elif isinstance(self.pet_registry, PetRegistry):
             snapshot, validated = scan((pet_id, DEFAULT_PET_ID), publish=False,
-                                       validate_all=True, hd_enabled=hd_enabled)
+                                       validate_all=validate_all, hd_enabled=hd_enabled)
         elif hasattr(self.pet_registry, "publish_snapshot"):
             snapshot, validated = scan((pet_id, DEFAULT_PET_ID), publish=False)
         else:
@@ -679,13 +680,20 @@ class DesktopPetApplication:
     def _current_form(self) -> str:
         return self.multiform.current_form
 
-    def _release_pack_voice(self, change: PackFileChange) -> None:
-        # A later rollback cannot acknowledge bytes published by an earlier install.
-        self._voice_pack_changes = {prior for prior in self._voice_pack_changes if prior.blocks_playback}
-        self._voice_pack_changes.add(change)
-        pack = self.catalog.voice_pack
-        if pack is not None and pack.manifest_path.parent.resolve() == change.directory:
+    def _release_pack_media(self, change: PackFileChange) -> None:
+        self._pack_changes = {prior for prior in self._pack_changes if prior.blocks_playback}
+        self._pack_changes.add(change)
+        if self.catalog.manifest_path.parent.resolve() == change.directory:
+            self._audio_warmup.stop()
+            self._pending_audio = iter(())
+            self._audio_player.clear_cache()
             self.voice.release_media()
+
+    def _pack_media_blocked(self, path: Path) -> bool:
+        if not self._pack_changes:
+            return False
+        directory = path.parent.resolve()
+        return any(change.directory == directory and change.blocks_playback for change in self._pack_changes)
 
     def _speak(
         self, *, clip_id: str | None = None, category: str | None = None,
@@ -697,10 +705,8 @@ class DesktopPetApplication:
             or self._paused_idle_frame is not None
         ):
             return False
-        if self._voice_pack_changes:
-            directory = pack.manifest_path.parent.resolve()
-            if any(change.directory == directory and change.blocks_playback for change in self._voice_pack_changes):
-                return False
+        if self._pack_media_blocked(pack.manifest_path):
+            return False
         form = self._current_form()
         return self.voice.speak(
             pack, form_id=form, form_speaking_action=self.catalog.speaking_action_for(form),
@@ -1464,7 +1470,8 @@ class DesktopPetApplication:
         self.ui.reanchor_popover()
 
     def _commit_pet(
-        self, prepared: _PreparedPet, settings: AppSettings, *, snapshot: PetRegistrySnapshot | None = None
+        self, prepared: _PreparedPet, settings: AppSettings, *, snapshot: PetRegistrySnapshot | None = None,
+        completed_changes: Collection[PackFileChange] = (),
     ) -> None:
         rng_state = self._rng.getstate()
         prepared_wavs = self._audio_player.prepare_wav_cache(
@@ -1508,6 +1515,7 @@ class DesktopPetApplication:
         self._audio_warmup.stop()
         self._pending_audio = iter(())
         self._audio_player.install_wav_cache(prepared_wavs)
+        self._pack_changes.difference_update(completed_changes)
         self._playback.start(prepared.idle_action, self._now_ms())
         if was_paused and self._started:
             self.animation_timer.start()
@@ -1565,10 +1573,12 @@ class DesktopPetApplication:
             raise
         return presentation
 
-    def _refresh_pets(self, *, notify: bool, tier_change: tuple[str, bool] | None = None) -> None:
-        # A scan started before rename can still contain the former sidecar.
-        # Re-enable these paths only after publishing a snapshot read after the change.
-        completed_changes = {change for change in self._voice_pack_changes if change.finished.is_set()}
+    @PackFileAccess.reading()
+    def _refresh_pets(
+        self, *, notify: bool, tier_change: tuple[str, bool] | None = None, validate_all: bool = True,
+    ) -> None:
+        # Only a catalog scanned after the swap may reopen media at the same paths.
+        completed_changes = {change for change in self._pack_changes if change.finished.is_set()}
         requested_pet_id = self._deferred_pet_id or self._settings.pet_id
         settings = self._settings
         if tier_change is not None:
@@ -1576,7 +1586,7 @@ class DesktopPetApplication:
             enabled = settings.hd_pack_pets
             settings = replace(settings, hd_pack_pets=enabled | {pet_id} if enable_hd else enabled - {pet_id})
         snapshot, selected, scanned_catalog = self._scan_pets(
-            requested_pet_id, validate_all=True, hd_enabled=settings.hd_pack_pets if tier_change else None,
+            requested_pet_id, validate_all=validate_all, hd_enabled=settings.hd_pack_pets,
         )
         if self._scan_missed_pet(snapshot, requested_pet_id):
             if notify:
@@ -1599,12 +1609,13 @@ class DesktopPetApplication:
         prepared = self._prepare_pet(
             selected, catalog=scanned_catalog, overrides=settings.overrides_for(selected.pet_id)
         )
-        self._commit_pet(prepared, settings, snapshot=snapshot)
+        self._commit_pet(prepared, settings, snapshot=snapshot, completed_changes=completed_changes)
         if snapshot.previews.get(selected.pet_id) is None:
             snapshot.previews.capture(selected.pet_id, prepared.icon)
         self._publish_pets(snapshot)
         self._pet_snapshot = snapshot
-        self._voice_pack_changes.difference_update(completed_changes)
+        if self._started and snapshot.previews.has_pending:
+            self._preview_warmup.start()
         if self._migrated_missing_pet_id is not None and snapshot.by_id(self._migrated_missing_pet_id):
             self._migrated_missing_pet_id = None
         if isinstance(self.settings_store, SettingsStore):
@@ -2125,6 +2136,7 @@ class DesktopPetApplication:
                 and definition.audio_path is not None
                 and self._settings.sound_enabled
                 and action not in overrides.muted_actions
+                and not self._pack_media_blocked(definition.audio_path)
             ):
                 self._sounding_action = action
                 self._audio_player.play(
@@ -2214,14 +2226,19 @@ class DesktopPetApplication:
         self._refresh_pets(notify=False)
 
     def _on_store_pack_installed(self, pet_id: str, tier: str) -> None:
+        self._reload_installed_pack(pet_id, tier, is_update=self.pet_store.task_for(pet_id).is_update)
+
+    def _on_hd_pack_installed(self, pet_id: str) -> None:
+        self._reload_installed_pack(pet_id, "hd", is_update=self.hd_packs.task_for(pet_id).is_update)
+
+    def _reload_installed_pack(self, pet_id: str, tier: str, *, is_update: bool) -> None:
         if self._shut_down:
             return
         previous = self._settings
         try:
-            if tier == "hd":
-                self._set_hd_pack_mode(pet_id, True)
-            else:
-                self._refresh_pets(notify=False)
+            # First HD installs activate the new tier. Updates reload the selected tier in place.
+            tier_change = (pet_id, True) if tier == "hd" and not is_update else None
+            self._refresh_pets(notify=False, tier_change=tier_change, validate_all=False)
             if self._migrated_missing_pet_id == pet_id:
                 self._migrated_missing_pet_id = None
         except (OSError, ValueError):
@@ -2230,14 +2247,6 @@ class DesktopPetApplication:
             if self._settings != previous:
                 self.tuning.settingsChanged.emit()
             self.ui.refresh(force=True)
-
-    def _on_hd_pack_installed(self, pet_id: str) -> None:
-        if self._shut_down:
-            return
-        try:
-            self.dispatch_menu(MenuCommand("hd_pack_mode", True, pet_id))
-        except Exception:
-            self.logger.exception("Could not activate newly installed HD pack for %s", pet_id)
 
     def _run_auto_update_check(self) -> None:
         if self._shut_down:

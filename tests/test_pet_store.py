@@ -12,21 +12,24 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+import wave
 import zipfile
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QAbstractButton
 
 from app_support import FakeHook, FakeStartup, FakeTray
 from pack_support import dynamic_manifest, write_fixture_atlases, write_manifest
+from shiyi_desktop_pet import _animation_atlas, audio_player, hd_pack_service, pet_store_service
 from shiyi_desktop_pet.app import DesktopPetApplication
 from shiyi_desktop_pet.hd_pack_service import HdPackController
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.pet_registry import PetRegistry
-from shiyi_desktop_pet import pet_store_service
 from shiyi_desktop_pet.pet_store_service import (
+    CloudPackVariant,
+    CloudPetEntry,
     PetStoreController,
     download_and_install_store_pack,
     fetch_pet_store_catalog,
@@ -173,14 +176,16 @@ def test_store_endpoints_publish_merge_range_and_prune(backend, published_pet):
         assert response.read() == standard[1:6]
     with pytest.raises(urllib.error.HTTPError) as unauthorized:
         _json(base_url, "/admin/api/pet-store")
-    assert unauthorized.value.code == 401
+    with unauthorized.value as response:
+        assert response.code == 401
     listing = _json(base_url, "/admin/api/pet-store", opener=admin)
     assert listing["ok"] and len(listing["pets"]) == len(listing["files"]) == len(listing["previews"]) == 1
     for path in ("/downloads/pet-store/previews/folder%2Fnangongwan.webp",
                  "/downloads/pet-store/folder%2Fnangongwan.zip"):
         with pytest.raises(urllib.error.HTTPError) as invalid:
             _http(base_url, path)
-        assert invalid.value.code in {400, 404}
+        with invalid.value as response:
+            assert response.code in {400, 404}
 
     explicit = {**metadata, "variants": {"hd": {"filename": "store-hd.zip", "version": "3.0.0"}}}
     _json(base_url, "/admin/api/pet-store/upload/store-hd.zip",
@@ -260,11 +265,20 @@ def test_store_controller_catalog_previews_install_remove(qapp, qtbot, controlle
     finally:
         cached.shutdown()
     for tier, root in (("standard", controller.user_pets_root), ("hd", controller.hd_root)):
+        variant = entry.variants[tier]
         with qtbot.waitSignal(controller.packInstalled, timeout=6000) as installed:
             assert controller.download_variant(pet_id, tier)
+            assert controller.task_for(pet_id).message == f"正在下载 {entry.display_name} {variant.label}…"
         assert installed.args == [pet_id, tier]
         assert (root / pet_id / "pet.json").is_file()
+        assert json.loads((root / pet_id / ".pack-receipt.json").read_text(encoding="utf-8")) == {
+            "sha256": variant.sha256, "size_bytes": variant.size_bytes,
+        }
+        assert controller.installed_sha256(pet_id, tier) == variant.sha256
+        assert not controller.has_update(pet_id, tier)
         assert controller.installed_size_bytes(pet_id, tier) > 0
+    assert not controller.has_any_update(pet_id)
+    assert controller.updatable_pet_ids() == ()
     assert controller.is_standard_installed(pet_id) and controller.is_hd_installed(pet_id)
     with qtbot.waitSignal(controller.packRemoved, timeout=1000) as removed:
         assert controller.remove_variant(pet_id, "standard")
@@ -280,12 +294,131 @@ def test_store_controller_catalog_previews_install_remove(qapp, qtbot, controlle
     assert not controller.is_standard_installed(pet_id)
 
 
+def test_store_update_detection_without_receipt_or_catalog(controller):
+    pet_id = "songyu"
+    standard = _write_pack(controller.user_pets_root, pet_id)
+    _write_pack(controller.hd_root, pet_id, hd=True)
+    _write_pack(controller.user_pets_root, "customPet")
+    sha256 = "ab" * 32
+    assert controller.is_standard_installed(pet_id)
+    assert not controller.has_any_update(pet_id)
+    assert controller.updatable_pet_ids() == ()
+
+    controller.catalog = (CloudPetEntry(pet_id, "宋玉", variants={
+        "standard": CloudPackVariant("standard", sha256=sha256),
+        "hd": CloudPackVariant("hd"),
+    }),)
+    assert controller.installed_sha256(pet_id) == ""
+    assert controller.has_update(pet_id)
+    assert not controller.has_update(pet_id, "hd")
+    assert not controller.has_update(pet_id, "unknown-tier")
+    assert controller.has_any_update(pet_id)
+    assert controller.updatable_pet_ids() == (pet_id,)
+    assert not controller.has_any_update("customPet")
+    assert not controller.has_any_update("shiyi")
+
+    receipt = standard / ".pack-receipt.json"
+    receipt.write_text(json.dumps({"sha256": sha256.upper()}), encoding="utf-8")
+    assert controller.installed_sha256(pet_id) == sha256
+    assert not controller.has_any_update(pet_id)
+    receipt.write_text("invalid JSON", encoding="utf-8")
+    assert controller.installed_sha256(pet_id) == ""
+    assert controller.has_any_update(pet_id)
+
+
+def test_store_detects_and_replaces_published_revision(qtbot, controller, published_pet, backend, tmp_path):
+    base_url, _ = backend
+    pet_id, admin, _, _, metadata = published_pet
+    operations = []
+    controller.packInstalled.connect(
+        lambda pid, tier: operations.append((tier, controller.task_for(pid).is_update))
+    )
+    controller.refresh_catalog()
+    qtbot.waitUntil(lambda: controller.catalog_loaded, timeout=6000)
+    with qtbot.waitSignal(controller.packInstalled, timeout=6000):
+        assert controller.download_variant(pet_id, "standard")
+    old_sha = controller.installed_sha256(pet_id)
+    assert not controller.has_update(pet_id)
+
+    source = _write_pack(tmp_path / "new-source", pet_id)
+    manifest = source / "pet.json"
+    new_definition = json.loads(manifest.read_text(encoding="utf-8"))
+    new_definition["description"] = "新版标准资源包"
+    manifest.write_text(json.dumps(new_definition, ensure_ascii=False), encoding="utf-8")
+    payload = _archive(source)
+    _json(base_url, "/admin/api/pet-store/upload/updated.zip", body=payload, method="PUT", opener=admin)
+    standard = {**metadata["variants"]["standard"], "filename": "updated.zip", "version": "2.0.0"}
+    _json(base_url, "/admin/api/pet-store/upsert",
+          body={**metadata, "variants": {"standard": standard}}, opener=admin)
+    controller.refresh_catalog()
+    qtbot.waitUntil(lambda: controller.has_update(pet_id), timeout=6000)
+    assert controller.installed_sha256(pet_id) == old_sha != _sha(payload)
+
+    with qtbot.waitSignal(controller.packInstalled, timeout=6000):
+        assert controller.download_variant(pet_id, "standard")
+        variant = controller.entry_for(pet_id).variants["standard"]
+        assert controller.task_for(pet_id).message == f"正在更新 南宫婉 {variant.label}…"
+    target = controller.user_pets_root / pet_id
+    assert json.loads((target / "pet.json").read_text(encoding="utf-8")) == new_definition
+    assert json.loads((target / ".pack-receipt.json").read_text(encoding="utf-8")) == {
+        "sha256": _sha(payload), "size_bytes": len(payload),
+    }
+    assert controller.updatable_pet_ids() == ()
+    assert operations == [("standard", False), ("standard", True)]
+    assert controller.task_for(pet_id).phase == "idle"
+    assert not controller.task_for(pet_id).message
+    assert not controller.task_for(pet_id).is_update
+
+
+def test_explicit_store_hd_revision_is_used_by_both_controllers(
+    qtbot, controller, published_pet, backend, tmp_path,
+):
+    base_url, _ = backend
+    pet_id, admin, _, _, metadata = published_pet
+    legacy = HdPackController(server_url=base_url, hd_root=controller.hd_root)
+    controller.bind_hd_controller(legacy)
+    try:
+        legacy.refresh_catalog()
+        controller.refresh_catalog()
+        qtbot.waitUntil(lambda: legacy.catalog_loaded and controller.catalog_loaded, timeout=6000)
+        original = legacy.entry_for(pet_id)
+        assert original.download_url.startswith(f"{base_url}/downloads/hd-packs/")
+        assert original.sha256 == controller.entry_for(pet_id).variants["hd"].sha256
+        with qtbot.waitSignal(controller.packInstalled, timeout=6000):
+            assert controller.download_variant(pet_id, "hd")
+        assert not legacy.has_update(pet_id)
+
+        payload = _archive(_write_pack(tmp_path / "revised-hd", pet_id, hd=True), extra=f"{pet_id}/revision")
+        _json(base_url, "/admin/api/pet-store/upload/revised-hd.zip", body=payload, method="PUT", opener=admin)
+        variants = {**metadata["variants"], "hd": {"filename": "revised-hd.zip", "version": "4.0.0"}}
+        _json(base_url, "/admin/api/pet-store/upsert", body={**metadata, "variants": variants}, opener=admin)
+        controller.refresh_catalog()
+        qtbot.waitUntil(lambda: controller.has_update(pet_id, "hd"), timeout=6000)
+
+        resolved = legacy.entry_for(pet_id)
+        assert legacy.catalog == (resolved,)
+        assert resolved.download_url == f"{base_url}/downloads/pet-store/revised-hd.zip"
+        assert resolved.version == "4.0.0"
+        assert resolved.sha256 == _sha(payload) != original.sha256
+        assert legacy.has_update(pet_id)
+        with qtbot.waitSignal(legacy.packInstalled, timeout=6000):
+            assert legacy.download_pack(pet_id)
+
+        assert legacy.installed_sha256(pet_id) == controller.installed_sha256(pet_id, "hd") == _sha(payload)
+        assert legacy.updatable_pet_ids() == ()
+        assert controller.updatable_pet_ids() == ()
+    finally:
+        legacy.shutdown()
+
+
 def test_store_install_rejects_invalid_archive_hash_and_cancellation(backend, published_pet, tmp_path):
     base_url, _ = backend
     pet_id, admin, _, _, metadata = published_pet
     [entry] = fetch_pet_store_catalog(base_url)
     variant = entry.variants["standard"]
     target = tmp_path / "install"
+    installed = download_and_install_store_pack(pet_id, variant, target)
+    old_receipt = (installed / ".pack-receipt.json").read_bytes()
     with pytest.raises(ValueError, match="SHA-256"):
         download_and_install_store_pack(pet_id, replace(variant, sha256="0" * 64), target)
     cancelled = threading.Event()
@@ -301,7 +434,43 @@ def test_store_install_rejects_invalid_archive_hash_and_cancellation(backend, pu
     [entry] = fetch_pet_store_catalog(base_url)
     with pytest.raises(ValueError, match="非法路径"):
         download_and_install_store_pack(pet_id, entry.variants["standard"], target)
-    assert not list(target.iterdir())
+    previous_atlas = (installed / "spritesheet.webp").read_bytes()
+    (pack / "spritesheet.webp").write_bytes(b"invalid image")
+    broken = _archive(pack)
+    with pytest.raises(ValueError, match="WebP"):
+        download_and_install_store_pack(
+            pet_id, replace(variant, sha256=_sha(broken), size_bytes=len(broken)), target,
+            opener=lambda *args, **kwargs: io.BytesIO(broken),
+        )
+    assert list(target.iterdir()) == [installed]
+    assert (installed / "spritesheet.webp").read_bytes() == previous_atlas
+    assert (installed / ".pack-receipt.json").read_bytes() == old_receipt
+
+
+def test_store_failed_directory_swap_restores_old_pack(backend, published_pet, tmp_path, monkeypatch):
+    base_url, _ = backend
+    pet_id, *_ = published_pet
+    [entry] = fetch_pet_store_catalog(base_url)
+    variant = entry.variants["standard"]
+    root = tmp_path / "install"
+    installed = download_and_install_store_pack(pet_id, variant, root)
+    old_receipt = (installed / ".pack-receipt.json").read_bytes()
+    old_file = installed / "old-pack-marker"
+    old_file.write_bytes(b"old pack")
+    replace_path = Path.replace
+
+    def fail_staged_rename(path, target):
+        if path.parent.name == "contents" and target == installed:
+            assert not installed.exists()
+            raise OSError("simulated swap failure")
+        return replace_path(path, target)
+
+    monkeypatch.setattr(Path, "replace", fail_staged_rename)
+    with pytest.raises(OSError, match="simulated swap failure"):
+        download_and_install_store_pack(pet_id, variant, root)
+    assert old_file.read_bytes() == b"old pack"
+    assert (installed / ".pack-receipt.json").read_bytes() == old_receipt
+    assert list(root.iterdir()) == [installed]
 
 
 def test_controller_cancels_active_download(qapp, qtbot, controller, published_pet, monkeypatch):
@@ -379,6 +548,239 @@ def _click(qtbot, hub, name):
     button = hub.page.findChild(QAbstractButton, name)
     assert button is not None, name
     qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+
+
+def test_rescan_during_active_pack_swap_preserves_selection(qtbot, gallery_app, published_pet, monkeypatch):
+    app = gallery_app
+    store = app.pet_store
+    pet_id, *_ = published_pet
+    store.refresh_catalog()
+    qtbot.waitUntil(lambda: store.catalog_loaded, timeout=6000)
+    with qtbot.waitSignal(store.packInstalled, timeout=6000):
+        assert store.download_variant(pet_id, "standard")
+    app.dispatch_menu(MenuCommand("pet", pet_id))
+
+    between_renames = threading.Event()
+    reader_arrived = threading.Event()
+    gui_thread = threading.get_ident()
+    install_lock = hd_pack_service._PACK_INSTALL_LOCK
+    rename = Path.replace
+    target = store.user_pets_root / pet_id
+
+    class ObservedLock:
+        def __enter__(self):
+            if threading.get_ident() == gui_thread and between_renames.is_set():
+                reader_arrived.set()
+            return install_lock.__enter__()
+
+        def __exit__(self, *exc):
+            return install_lock.__exit__(*exc)
+
+    def pause_before_publish(path, destination):
+        if destination == target and path.parent.name == "contents":
+            between_renames.set()
+            assert reader_arrived.wait(5)
+        return rename(path, destination)
+
+    monkeypatch.setattr(hd_pack_service, "_PACK_INSTALL_LOCK", ObservedLock())
+    monkeypatch.setattr(Path, "replace", pause_before_publish)
+    with qtbot.waitSignal(store.packInstalled, timeout=6000):
+        assert store.download_variant(pet_id, "standard")
+        qtbot.waitUntil(between_renames.is_set)
+        try:
+            app.dispatch_menu(MenuCommand("refresh_pets"))
+            assert app.catalog.pet_id == app.settings_store.load().pet_id == pet_id
+        finally:
+            reader_arrived.set()
+
+
+def _write_revision_pack(root, pet_id, *, tier, revision):
+    updated = revision == "new"
+    manifest = dynamic_manifest(pet_id)
+    manifest["pixelRatio"] = 2.0 if tier == "hd" else 1.0
+    manifest["actions"]["hello"]["audio"] = "hello.wav"
+    directory = write_manifest(root, manifest)
+    sheet = QImage(8 * 192, 4 * 208, QImage.Format.Format_RGBA8888)
+    sheet.fill(QColor("#255bd6" if updated else "#d6254b"))
+    sheet.setPixelColor(0, 0, Qt.GlobalColor.transparent)
+    assert sheet.save(str(directory / "spritesheet.webp"), "WEBP", 100)
+    for filename in ("hello.wav", "voice_line.wav"):
+        with wave.open(str(directory / filename), "wb") as wav:
+            wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            wav.writeframes((b"\x20\x01" if updated else b"\x10\x01") * 1600)
+    voice = {"schemaVersion": 1, "clips": [{
+        "id": "line", "file": "voice_line.wav", "category": "greeting",
+        "text": "更新后的语音" if updated else "原来的语音", "durationMs": 200,
+    }]}
+    (directory / "voice.json").write_text(json.dumps(voice, ensure_ascii=False), encoding="utf-8")
+    if not updated:
+        (directory / "old-only").write_bytes(b"old pack")
+    return directory
+
+
+class _HeldAudioEffect(QObject):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.file = None
+
+    def setSource(self, source):
+        if self.file is not None:
+            self.file.close()
+        self.file = Path(source.toLocalFile()).open("rb") if not source.isEmpty() else None
+
+    def stop(self):
+        pass
+
+
+class _HeldVoicePlayback:
+    def __init__(self):
+        self.file = None
+
+    def play(self, path, **kwargs):
+        self.file = path.open("rb")
+        return 1
+
+    def release_media(self):
+        if self.file is not None:
+            self.file.close()
+            self.file = None
+
+
+@pytest.mark.parametrize(("tier", "page", "enabled"), [
+    ("standard", "gallery", False),
+    ("hd", "gallery", True),
+    ("hd", "updates_feedback", True),
+    ("hd", "gallery", False),
+], ids=["standard", "gallery-hd", "updates-hd", "disabled-hd"])
+def test_cloud_update_button_reloads_active_pack(
+    qtbot, gallery_app, published_pet, backend, tmp_path, monkeypatch, request, tier, page, enabled,
+):
+    app = gallery_app
+    store, hd = app.pet_store, app.hd_packs
+    pet_id, admin, _, _, metadata = published_pet
+    base_url, server = backend
+    thumbnails = tmp_path / "local-thumbnails"
+    monkeypatch.setattr(app.pet_registry, "_preview_cache_dir", thumbnails)
+    monkeypatch.setattr(audio_player, "QSoundEffect", _HeldAudioEffect)
+    monkeypatch.setattr(app._audio_player, "_backend_available", True)
+    voice_playback = _HeldVoicePlayback()
+    request.addfinalizer(voice_playback.release_media)
+    monkeypatch.setattr(app.voice, "_player", voice_playback)
+
+    def publish(directory, variant, revision):
+        payload = _archive(directory)
+        filename = f"{variant}-{revision}.zip"
+        if variant == "hd":
+            (server.hd_packs.hd_dir / filename).write_bytes(payload)
+            server.hd_packs.upsert_pack({
+                "pet_id": pet_id, "display_name": "南宫婉", "filename": filename,
+                "sha256": _sha(payload), "fps": 24,
+            }, base_url)
+        else:
+            _json(base_url, f"/admin/api/pet-store/upload/{filename}",
+                  body=payload, method="PUT", opener=admin)
+            variants = {"standard": {**metadata["variants"]["standard"], "filename": filename}}
+            _json(base_url, "/admin/api/pet-store/upsert", body={**metadata, "variants": variants}, opener=admin)
+        return payload
+
+    old_standard = _write_revision_pack(tmp_path / "standard-old", pet_id, tier="standard", revision="old")
+    publish(old_standard, "standard", "old")
+    if tier == "hd":
+        old_hd = _write_revision_pack(tmp_path / "hd-old", pet_id, tier="hd", revision="old")
+        publish(old_hd, "hd", "old")
+    store.refresh_catalog()
+    qtbot.waitUntil(lambda: store.catalog_loaded, timeout=6000)
+
+    with qtbot.waitSignal(store.packInstalled, timeout=6000):
+        assert store.download_variant(pet_id, "standard")
+    app.dispatch_menu(MenuCommand("pet", pet_id))
+    if tier == "hd":
+        with qtbot.waitSignal(store.packInstalled, timeout=6000):
+            assert store.download_variant(pet_id, "hd")
+        if not enabled:
+            app.dispatch_menu(MenuCommand("hd_pack_mode", False, pet_id))
+    assert app.catalog.pet_id == pet_id and app.catalog.is_hd_pack == enabled
+    assert (pet_id in app.settings.hd_pack_pets) == enabled
+    app.tuning.edit(pet_id, action_weights={"hello": 47})
+    app.dispatch_menu(MenuCommand("voice_volume", 0.42))
+    settings = app.settings
+    assert settings.overrides_for(pet_id).action_weights == {"hello": 47}
+
+    def rendered_colors():
+        avatar = app.pet_registry.snapshot.previews.get(pet_id).avatar
+        body = app.window.current_frame.body_image
+        return tuple(image.pixelColor(image.width() // 2, image.height() // 2) for image in (avatar, body))
+
+    before_colors = rendered_colors()
+    assert all(color.red() > color.blue() for color in before_colors)
+    cached = thumbnails / f"{_sha(pet_id.encode())}.png"
+    before_thumb = cached.read_bytes()
+    before_catalog = app.catalog
+    action_path = before_catalog.manifest_path.parent / "hello.wav"
+    before_action_file = app._audio_player._wav_effects[action_path].file
+    app.dispatch_menu(MenuCommand("speak", "line"))
+    before_voice_file = voice_playback.file
+    assert app.voice.busy and app.voice._bubble._text == "原来的语音"
+    assert before_voice_file is not None and not before_voice_file.closed
+
+    source = _write_revision_pack(tmp_path / "new-pack", pet_id, tier=tier, revision="new")
+    payload = publish(source, tier, "new")
+    hub = app.ui.open_hub(page)
+    if page == "gallery":
+        _click(qtbot, hub, f"pet_{pet_id}")
+    for controller in (store, hd):
+        controller.refresh_catalog()
+    button_prefix = "updatesHdUpdate" if page == "updates_feedback" else (
+        "galleryHdUpdate" if tier == "hd" else "galleryStandardUpdate"
+    )
+    update_button = f"{button_prefix}_{pet_id}"
+    qtbot.waitUntil(
+        lambda: not (store.catalog_loading or hd.catalog_loading)
+        and hub.page.findChild(QAbstractButton, update_button) is not None,
+        timeout=6000,
+    )
+    gui_thread = threading.get_ident()
+    gui_decodes = []
+    decode = _animation_atlas._decode_atlas_image
+
+    def record_decode(atlas, dimensions):
+        if threading.get_ident() == gui_thread:
+            gui_decodes.append(atlas.path)
+        return decode(atlas, dimensions)
+
+    monkeypatch.setattr(_animation_atlas, "_decode_atlas_image", record_decode)
+    with qtbot.waitSignal((hd if page == "updates_feedback" else store).packInstalled, timeout=6000):
+        _click(qtbot, hub, update_button)
+
+    target = (store.hd_root if tier == "hd" else store.user_pets_root) / pet_id
+    assert not (target / "old-only").exists()
+    assert json.loads((target / ".pack-receipt.json").read_text(encoding="utf-8")) == {
+        "sha256": _sha(payload), "size_bytes": len(payload),
+    }
+    for filename in ("spritesheet.webp", "hello.wav", "voice_line.wav"):
+        assert (target / filename).read_bytes() == (source / filename).read_bytes()
+    assert not store.has_any_update(pet_id)
+    assert not hd.has_update(pet_id)
+    assert hub.page.findChild(QAbstractButton, update_button) is None
+    assert app.settings == app.settings_store.load() == settings
+    assert app.catalog.pet_id == pet_id and app.catalog.is_hd_pack == enabled
+    assert gui_decodes == [app.catalog.manifest_path.with_name("spritesheet.webp")]
+
+    if tier == "hd" and not enabled:
+        assert rendered_colors() == before_colors
+        assert cached.read_bytes() == before_thumb
+        return
+
+    assert app.catalog is not before_catalog
+    assert all(color.blue() > color.red() for color in rendered_colors())
+    assert cached.read_bytes() != before_thumb
+    assert before_action_file.closed
+    updated_action_file = app._audio_player._wav_effects[action_path].file
+    assert updated_action_file.read() == (source / "hello.wav").read_bytes()
+    assert before_voice_file.closed and not app.voice.busy
+    app.dispatch_menu(MenuCommand("speak", "line"))
+    assert app.voice.busy and app.voice._bubble._text == "更新后的语音"
+    assert voice_playback.file.read() == (source / "voice_line.wav").read_bytes()
 
 
 def test_gallery_cloud_standard_hd_toggle_and_uninstall(qtbot, gallery_app, published_pet):

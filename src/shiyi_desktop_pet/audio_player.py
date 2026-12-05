@@ -21,6 +21,14 @@ except Exception:  # pragma: no cover - optional multimedia backend fallback
 _LOGGER = logging.getLogger(__name__)
 
 
+def _wav_source(path: Path) -> QUrl:
+    """Key Qt's shared WAV cache by file identity, including after a pack swap."""
+    info = path.stat()
+    source = QUrl.fromLocalFile(str(path.absolute()))
+    source.setFragment(f"{info.st_dev}-{info.st_ino}-{info.st_mtime_ns}-{info.st_size}")
+    return source
+
+
 class ActionAudioPlayer:
     """Play optional per-action sound clips without blocking animation playback."""
 
@@ -165,12 +173,18 @@ class ActionAudioPlayer:
 
     def clear_cache(self) -> None:
         self.stop()
+        if self._media_player is not None:
+            try:
+                self._media_player.setSource(QUrl())
+            except Exception:
+                self._logger.exception("Could not release action audio media")
         self.discard_wav_cache(self._wav_effects)
 
     def _dispose_wav_effect(self, effect: QSoundEffect) -> None:
         try:
             try:
                 effect.stop()
+                effect.setSource(QUrl())
             finally:
                 effect.setParent(None)
         except Exception:
@@ -187,7 +201,7 @@ class ActionAudioPlayer:
     def _create_wav_effect(self, path: Path, parent: QObject | None) -> QSoundEffect:
         effect = QSoundEffect(parent)
         try:
-            effect.setSource(QUrl.fromLocalFile(str(path)))
+            effect.setSource(_wav_source(path))
         except BaseException:
             self._dispose_wav_effect(effect)
             raise

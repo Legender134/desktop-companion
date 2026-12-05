@@ -418,18 +418,24 @@ class UpdatesFeedbackPage(HubPage):
             if pet.pet_id not in entries_by_id and hd.is_installed(pet.pet_id):
                 pet_ids.append(pet.pet_id)
 
+        pack_rows = []
+        store = self.hub.pet_store
+        enabled_pets = self.state.settings.hd_pack_pets
+        for pid in pet_ids:
+            controller = hd
+            task = hd.task_for(pid)
+            if store is not None:
+                store_task = store.task_for(pid)
+                if store_task.tier == "hd" and store_task.phase in {"downloading", "extracting"}:
+                    controller, task = store, store_task
+            installed = hd.is_installed(pid)
+            pack_rows.append((
+                pid, entries_by_id.get(pid), installed, installed and pid in enabled_pets,
+                hd.has_update(pid), task, controller,
+            ))
         signature = (
             self.theme,
-            tuple(
-                (
-                    pid,
-                    entries_by_id.get(pid),
-                    hd.is_installed(pid),
-                    pid in self.state.settings.hd_pack_pets,
-                    hd.task_for(pid),
-                )
-                for pid in pet_ids
-            ),
+            tuple(pack_rows),
             hd.catalog_loaded,
             hd.catalog_loading,
         )
@@ -451,17 +457,16 @@ class UpdatesFeedbackPage(HubPage):
                 )
             return
 
-        for pid in pet_ids:
-            entry = entries_by_id.get(pid)
+        for pid, entry, installed, using_hd, has_update, task, controller in pack_rows:
             pet_meta = self.state.snapshot.by_id(pid)
             display_name = (
                 entry.display_name
                 if entry is not None
                 else (pet_meta.display_name if pet_meta is not None else pid)
             )
-            installed = hd.is_installed(pid)
-            using_hd = installed and pid in self.state.settings.hd_pack_pets
-            task = hd.task_for(pid)
+            updatable = installed and entry is not None and has_update and task.phase not in {
+                "downloading", "extracting",
+            }
 
             box = QFrame()
             box.setObjectName("releaseBox")
@@ -481,6 +486,10 @@ class UpdatesFeedbackPage(HubPage):
             status_tag = label(status_text, "tag")
             status_tag.setObjectName(f"hdPackStatus_{pid}")
             head.addWidget(status_tag)
+            if updatable:
+                update_tag = label("有新版可更新", "accent")
+                update_tag.setObjectName(f"updatesHdUpdateTag_{pid}")
+                head.addWidget(update_tag)
 
             spec_parts = []
             if entry is not None:
@@ -520,13 +529,25 @@ class UpdatesFeedbackPage(HubPage):
                 actions.addWidget(
                     self.button(
                         "取消下载",
-                        lambda p=pid: hd.cancel_download(p),
+                        lambda p=pid, owner=controller: owner.cancel_download(p),
                         name=f"hdPackCancel_{pid}",
                         role="quiet",
                     )
                 )
             elif task.phase != "extracting":
                 if installed:
+                    if updatable:
+                        size = format_size(entry.size_bytes)
+                        suffix = f"（{size}）" if size else ""
+                        actions.addWidget(
+                            self.button(
+                                f"更新高清包{suffix}",
+                                lambda p=pid: hd.download_pack(p),
+                                name=f"updatesHdUpdate_{pid}",
+                                symbol="download",
+                                role="primary",
+                            )
+                        )
                     if using_hd:
                         actions.addWidget(
                             self.button(
@@ -542,7 +563,7 @@ class UpdatesFeedbackPage(HubPage):
                                 MenuCommand("hd_pack_mode", True, pid),
                                 name=f"hdPackUseHd_{pid}",
                                 symbol="check",
-                                role="primary",
+                                role="" if updatable else "primary",
                             )
                         )
                     actions.addWidget(
