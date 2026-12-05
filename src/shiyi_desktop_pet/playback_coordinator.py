@@ -22,6 +22,7 @@ from .wander_motion import mirrored_sequence_actions, transition_action
 
 if TYPE_CHECKING:
     from .app import DesktopPetApplication
+    from .models import PetTransformationDefinition
 
 
 _ANIMATION_SPEED = {"slow": 1.25, "normal": 1.0, "fast": 0.75}
@@ -92,6 +93,7 @@ class PlaybackCoordinator:
         self._speaking: _SpeakingLoop | None = None
         self._voice_preloader: AsyncAtlasPreloader | None = None
         self._voice_ready = False
+        self.click_transition: tuple[PetTransformationDefinition, int | None] | None = None
 
     @property
     def speaking_action(self) -> ActionKey | None:
@@ -168,9 +170,14 @@ class PlaybackCoordinator:
         return PlaybackOwner.BASE
 
     def execute_runtime_command(
-        self, app: DesktopPetApplication, command: RuntimeCommand
+        self, app: DesktopPetApplication, command: RuntimeCommand, *, finished_action: ActionKey | None = None,
     ) -> None:
-        app._sync_voice_form(autoplay=True)
+        transition, voice_token = self.click_transition or (None, None)
+        self.click_transition = None
+        if transition and finished_action == transition.enter_action and app._current_form() == transition.to_form:
+            app._sync_voice_form(click_voice_token=voice_token)
+        else:
+            app._sync_voice_form(autoplay=True)
         if app._pending_playback is not None:
             app._cancel_playback_preload()
         self._reset_runtime_movement(app)
@@ -250,13 +257,14 @@ class PlaybackCoordinator:
         )
 
     def clear_runtime_motion(self, app: DesktopPetApplication) -> None:
+        self.click_transition = None
         if app._pending_playback is PlaybackOwner.SCRIPTED:
             app._cancel_playback_preload()
         self._runtime_sequence_actions.clear()
         self._reset_runtime_movement(app)
 
     def play_action(self, app: DesktopPetApplication, action: ActionKey, *, defer_autonomous: bool,
-                    preview: bool = False) -> None:
+                    preview: bool = False, interaction_voice: bool = True) -> None:
         if action not in app.catalog.action_ids:
             raise ValueError(f"unsupported action: {action}")
         app.autonomous_timer.stop()
@@ -282,7 +290,8 @@ class PlaybackCoordinator:
             self.start(action, now_ms)
             self.last_action_played_ms[action] = now_ms
             if (
-                app._started and app.catalog.has_voice and not preview and not self.showcase_active
+                interaction_voice and app._started and app.catalog.has_voice
+                and not preview and not self.showcase_active
                 and definition.role is ActionRole.INTERACTION
                 and not app.catalog.is_speaking_action(action)
             ):
@@ -655,7 +664,7 @@ class PlaybackCoordinator:
 
         app.multiform.set_automatic_switch_mode(app._settings.form_switch_mode)
         command = app.multiform.action_finished(now_ms, duration)
-        self.execute_runtime_command(app, command)
+        self.execute_runtime_command(app, command, finished_action=self.timeline.action)
 
     def speed_multiplier(self, app: DesktopPetApplication) -> float:
         return _ANIMATION_SPEED.get(app._settings.animation_speed, 1.0)

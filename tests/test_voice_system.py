@@ -2,18 +2,23 @@
 
 from dataclasses import FrozenInstanceError, replace
 import json
+import os
 from pathlib import Path
 from random import Random
+import subprocess
+import sys
 import wave
 
 import pytest
 from jsonschema import Draft202012Validator, ValidationError
-from PySide6.QtCore import QPoint, QRect, QTimer, QUrl, Qt
-from PySide6.QtMultimedia import QMediaPlayer
-from PySide6.QtWidgets import QAbstractButton, QSlider, QWidget
+from PySide6.QtCore import QElapsedTimer, QPoint, QRect, QTimer, QUrl, Qt
+from PySide6.QtMultimedia import QMediaDevices, QMediaPlayer, QSoundEffect
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QAbstractButton, QApplication, QSlider, QWidget
 
 from app_support import _StaticPetRegistry, _controller
 from pack_support import dynamic_manifest, write_fixture_atlases, write_manifest
+from shiyi_desktop_pet import voice_player as voice_module
 from shiyi_desktop_pet.audio_player import ActionAudioPlayer
 from shiyi_desktop_pet.menu_controller import MenuCommand, MenuController
 from shiyi_desktop_pet.pet_registry import PetRegistry
@@ -203,6 +208,27 @@ def test_voice_selector_exhausts_recent_history_alternatives(voice_assets):
     assert choices[2] != choices[3]
 
 
+def test_click_prefers_positive_click_tags_and_falls_back_within_form(voice_assets):
+    directory, pet = voice_assets
+    _write_voice(directory, [
+        _clip(triggers=["click"]),
+        _clip("second", actions=["talkGentle"]),
+        _clip("third", triggers=["interaction"], actions=["talkAlert"]),
+        _clip("fourth", triggers=["click"], forms=["default"]),
+    ])
+    pack = load_voice_pack(directory, pet)
+    selector = VoiceClipSelector(rng=Random(2))
+
+    def click(pack):
+        return selector.select(pack, form_id="other", action_id="hello", trigger="click").id
+
+    assert click(pack) == "first"
+    assert click(pack) in {"second", "third"}
+    disabled = replace(pack.clips[0], weight=0)
+    fallback = replace(pack, clips=(disabled, *pack.clips[1:]))
+    assert {click(fallback), click(fallback)} == {"second", "third"}
+
+
 def test_speaking_mapping_priority_and_reference_validation(voice_assets):
     directory, pet = voice_assets
     mappings = {
@@ -352,6 +378,63 @@ class _SoundEffect:
         self.playing = False
 
 
+class _VoiceEffect(_SoundEffect):
+    Status = QSoundEffect.Status
+
+    def __init__(self, owner):
+        super().__init__()
+        self.owner = owner
+        self.playingChanged = _CapturedSignal()
+        self.statusChanged = _CapturedSignal()
+        self.url = QUrl()
+        self.state = self.Status.Null
+        self.events = []
+
+    def setSource(self, url):
+        self.events.append(("source", url))
+        self.url = url
+        self.state = self.Status.Null if url.isEmpty() else self.Status.Loading
+        self.statusChanged.emit()
+        self.playingChanged.emit()
+
+    def source(self):
+        return self.url
+
+    def status(self):
+        return self.state
+
+    def isPlaying(self):
+        return self.playing
+
+    def play(self):
+        self.events.append(("play", self.state))
+
+    def start_audio(self):
+        self.state = self.Status.Ready
+        self.statusChanged.emit()
+        self.playing = True
+        self.playingChanged.emit()
+
+    def stop(self):
+        self.events.append(("stop", None))
+        super().stop()
+        self.playingChanged.emit()
+
+
+@pytest.fixture
+def wav_effects(monkeypatch):
+    effects = []
+
+    class RecordingEffect(_VoiceEffect):
+        def __init__(self, owner):
+            super().__init__(owner)
+            effects.append(self)
+
+    monkeypatch.setattr(voice_module, "QSoundEffect", RecordingEffect)
+    monkeypatch.setattr(voice_module, "_audio_available", lambda: True)
+    return effects
+
+
 class _Bubble:
     def __init__(self):
         self.text = ""
@@ -365,12 +448,13 @@ class _Bubble:
         self.fades.append(fade)
 
 
-def test_action_sfx_and_voice_play_simultaneously_with_independent_mute_and_gain(qapp, voice_assets, monkeypatch):
+def test_action_sfx_and_voice_play_simultaneously_with_independent_mute_and_gain(
+    qapp, voice_assets, monkeypatch, wav_effects,
+):
     directory, pet = voice_assets
     _write_voice(directory, [_clip(volume=0.5)], defaults={"volume": 0.8})
     voice = load_voice_pack(directory, pet)
-    backend = _VoiceBackend()
-    player = VoicePlayer(backend_factory=lambda owner: (backend, backend))
+    player = VoicePlayer()
     controller = VoiceController(player=player)
     controller.configure(AppSettings(voice_volume=0.6))
 
@@ -381,6 +465,8 @@ def test_action_sfx_and_voice_play_simultaneously_with_independent_mute_and_gain
     sfx_path = directory / "voice_second.wav"
     sfx.play(sfx_path, volume=0.75)
     assert controller.speak(voice, form_id="default")
+    backend, = wav_effects
+    backend.start_audio()
     assert backend.playing and effect.playing
     assert backend.volume == pytest.approx(0.24)
     assert effect.volume == 0.75
@@ -397,6 +483,185 @@ def test_action_sfx_and_voice_play_simultaneously_with_independent_mute_and_gain
     assert effect.volume == 0.4
     controller.release_media()
     sfx.stop()
+
+
+def test_wav_player_reuses_effect_and_ignores_interrupted_callbacks(qapp, tmp_path, wav_effects):
+    first_file, second_file = tmp_path / "first.WAV", tmp_path / "second.wav"
+    for path in (first_file, second_file):
+        _write_wav(path)
+    player = VoicePlayer()
+    completed = []
+
+    def play(path):
+        return player.play(path, volume=2, duration_ms=2400, on_finished=lambda *args: completed.append(args))
+
+    player.set_volume(0.1)
+    player.release_media()
+    assert not wav_effects
+    first = play(first_file)
+    effect, = wav_effects
+    assert effect.owner is player
+    assert effect.volume == 1
+    assert effect.events[-1] == ("play", QSoundEffect.Status.Loading)
+    assert player.busy and not completed
+    effect.start_audio()
+    playing, = effect.playingChanged.slots
+    status, = effect.statusChanged.slots
+
+    second = play(second_file)
+    assert second > first
+    assert wav_effects == [effect]
+    assert effect.events[-4:] == [
+        ("stop", None), ("source", QUrl()),
+        ("source", QUrl.fromLocalFile(str(second_file))), ("play", QSoundEffect.Status.Loading),
+    ]
+    first_file.unlink()
+    effect.state = QSoundEffect.Status.Error
+    status()
+    playing()
+    player._timeout(first)
+    assert player.busy and not completed
+    player.set_volume(-1)
+    assert effect.volume == 0
+    effect.state = QSoundEffect.Status.Loading
+    effect.playing = True
+    effect.playingChanged.emit()
+    effect.state = QSoundEffect.Status.Ready
+    effect.statusChanged.emit()
+    effect.playing = False
+    effect.statusChanged.emit()
+    assert player.busy and not completed
+    effect.playingChanged.emit()
+    assert not player.busy and completed == [(second, True)]
+    assert effect.url.isEmpty() and not effect.playingChanged.slots and not effect.statusChanged.slots
+    second_file.unlink()
+
+
+def test_wav_load_failure_and_watchdog_release_the_source(qapp, tmp_path, wav_effects, monkeypatch):
+    path = tmp_path / "clip.wav"
+    _write_wav(path)
+    player = VoicePlayer()
+    completed = []
+
+    def play():
+        return player.play(path, volume=1, duration_ms=2500, on_finished=lambda *args: completed.append(args))
+
+    token = play()
+    effect, = wav_effects
+    timer, = player.findChildren(QTimer)
+    assert timer.isActive() and timer.interval() == 4000
+    # Some Qt backends report isPlaying=True for a request still loading.
+    effect.playing = True
+    effect.playingChanged.emit()
+    timer.timeout.emit()
+    assert completed == [(token, False)] and effect.url.isEmpty()
+    assert not timer.isActive()
+
+    token = play()
+    effect.start_audio()
+    timer.timeout.emit()
+    assert completed[-1] == (token, False) and effect.url.isEmpty()
+
+    set_source = effect.setSource
+
+    def reject(url):
+        set_source(url)
+        if not url.isEmpty():
+            effect.state = QSoundEffect.Status.Error
+            effect.statusChanged.emit()
+
+    monkeypatch.setattr(effect, "setSource", reject)
+    token = play()
+    assert completed[-1] == (token, False) and effect.url.isEmpty()
+    assert effect.events[-1] == ("source", QUrl())
+    assert not player.busy and not timer.isActive()
+
+
+def test_switching_between_wav_and_default_media_player_releases_each_source(
+    qapp, tmp_path, wav_effects, monkeypatch,
+):
+    wav = tmp_path / "voice.wav"
+    _write_wav(wav)
+    other = tmp_path / "voice.mp3"
+    other.touch()
+    media = _VoiceBackend()
+    monkeypatch.setattr(voice_module, "_create_backend", lambda owner: (media, media))
+    player = VoicePlayer()
+
+    def play(path):
+        return player.play(path, volume=0.7, duration_ms=160, on_finished=lambda *_: None)
+
+    assert play(other)
+    assert media.playing and not wav_effects
+    assert play(wav)
+    assert media.events[-2:] == [("stop", None), ("source", QUrl())]
+    assert play(other)
+    effect, = wav_effects
+    assert effect.url.isEmpty() and media.playing
+    player.release_media()
+    assert not media.playing
+
+
+def _check_windows_wav(path):
+    """Run in a fresh process so Qt selects the requested multimedia backend."""
+    app = QApplication([])
+    if not QMediaDevices.audioOutputs():
+        sys.exit(77)
+    player = VoicePlayer()
+    elapsed = QElapsedTimer()
+    completed = []
+
+    def play(file):
+        elapsed.start()
+        return player.play(
+            file, volume=0.1, duration_ms=2400,
+            on_finished=lambda token, success: completed.append((token, success, elapsed.elapsed())),
+        )
+
+    token = play(path)
+    assert token is not None
+    effect, = player.findChildren(QSoundEffect)
+    assert effect.thread() == app.thread()
+    while player.busy and elapsed.elapsed() < 6000:
+        QTest.qWait(15)
+    assert len(completed) == 1, completed
+    finished_token, succeeded, elapsed_ms = completed[0]
+    assert (finished_token, succeeded) == (token, True), completed
+    assert 2100 <= elapsed_ms <= 3500, f"2400 ms WAV completed at {elapsed_ms} ms"
+    assert effect.source().isEmpty()
+    path.unlink()
+
+    interrupted = path.with_name("interrupt.wav")
+    assert play(interrupted) is not None
+    while elapsed.elapsed() < 2000 and not (effect.isPlaying() and effect.status() == QSoundEffect.Status.Ready):
+        QTest.qWait(15)
+    assert effect.isPlaying() and effect.status() == QSoundEffect.Status.Ready
+    player.release_media()
+    interrupted.unlink()
+    assert not player.busy and len(completed) == 1
+    print(elapsed_ms)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows audio and file sharing")
+def test_windows_wav_plays_full_duration_and_unlocks_both_files(tmp_path):
+    path = tmp_path / "natural.WAV"
+    with wave.open(str(path), "wb") as audio:
+        audio.setparams((1, 2, 48_000, 0, "NONE", "not compressed"))
+        audio.writeframes(b"\0\0" * 115_200)
+    path.with_name("interrupt.wav").write_bytes(path.read_bytes())
+    probe = subprocess.run(
+        [sys.executable, "-c", "from test_voice_system import _check_windows_wav; "
+         "from pathlib import Path; import sys; _check_windows_wav(Path(sys.argv[1]))", str(path)],
+        cwd=Path(__file__).parent,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path),
+             "QT_QPA_PLATFORM": "windows", "QT_MEDIA_BACKEND": "windows"},
+        timeout=30, capture_output=True, text=True, errors="replace",
+    )
+    if probe.returncode == 77:
+        pytest.skip("Qt found no Windows audio output device")
+    assert probe.returncode == 0, probe.stdout + probe.stderr
+    assert not path.exists() and not path.with_name("interrupt.wav").exists()
+    print(f"2400 ms WAV completed in {probe.stdout.strip()} ms")
 
 
 def test_reusable_voice_player_rejects_stale_end_error_state_and_timeout(qapp, voice_assets):
@@ -446,6 +711,9 @@ def test_reusable_voice_player_rejects_stale_end_error_state_and_timeout(qapp, v
     assert completed == [(second, True), (third, False)]
     assert not player.busy
     assert allocations == [player]
+    fourth = play("first")
+    player._timeout(fourth)
+    assert completed[-1] == (fourth, True)
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["audio-unavailable", "muted"])

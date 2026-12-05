@@ -22,11 +22,14 @@ class SlimTrayMenu(QMenu):
         self.open_hub = self.addAction("打开灵伴主控台…", manager.open_hub)
         self.addMenu(self.pet_menu)
         self.center = self.addAction("回到屏幕中央", lambda: manager.run(MenuCommand("center")))
+        self.speak = self.addAction("说句话", lambda: manager.run(MenuCommand("speak")))
+        self.speak.setObjectName("speak")
         self.addSeparator()
         self.switches = {}
         for key, title in (("wander_enabled", "自动闲逛"), ("sound_enabled", "动作音效"),
-                           ("always_on_top", "始终置顶")):
+                           ("voice_enabled", "角色语音"), ("always_on_top", "始终置顶")):
             action = self.addAction(title)
+            action.setObjectName(key)
             action.setCheckable(True)
             action.triggered.connect(lambda checked, k=key: manager.run(MenuCommand("toggle", checked, k)))
             self.switches[key] = action
@@ -74,3 +77,6 @@ class SlimTrayMenu(QMenu):
         for key, a in self.switches.items():
             a.setChecked(getattr(s.settings, key))
         self.switches["sound_enabled"].setVisible(s.catalog.has_audio)
+        self.switches["voice_enabled"].setVisible(s.has_voice)
+        self.speak.setVisible(s.has_voice)
+        self.speak.setEnabled(s.settings.voice_enabled or s.settings.voice_subtitles_enabled)

@@ -66,6 +66,21 @@ def test_unknown_but_valid_pet_id_is_preserved_for_dynamic_registry(tmp_path: Pa
     assert SettingsStore(path).load().pet_id == "new_pet"
 
 
+@pytest.mark.parametrize("version", [8, 9])
+def test_click_voice_default_and_saved_preference(version, tmp_path):
+    store = SettingsStore(tmp_path / "settings.ini")
+    section = f"[settings]\nschema_version={version}\nvoice_autoplay_enabled=false\n"
+    store.path.write_text(section, encoding="utf-8")
+    settings = store.load()
+    assert settings.voice_on_click_enabled and not settings.voice_autoplay_enabled
+
+    store.path.write_text(section + "voice_on_click_enabled=false\n", encoding="utf-8")
+    settings = store.load()
+    assert not settings.voice_on_click_enabled
+    store.save(settings)
+    assert store.load() == settings
+
+
 def test_camel_case_v4_pet_id_is_preserved_when_loaded(tmp_path: Path):
     path = tmp_path / "settings.ini"
     path.write_text(

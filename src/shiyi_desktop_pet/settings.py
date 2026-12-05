@@ -93,6 +93,7 @@ class AppSettings:
     voice_volume: float = 0.85
     voice_subtitles_enabled: bool = True
     voice_autoplay_enabled: bool = True
+    voice_on_click_enabled: bool = True
 
     def overrides_for(self, pet_id: str) -> PetOverrides:
         return self.pet_overrides.get(pet_id, PetOverrides())
@@ -276,6 +277,9 @@ class SettingsStore:
         values["voice_autoplay_enabled"] = self._read_bool(
             section, "voice_autoplay_enabled", defaults.voice_autoplay_enabled
         )
+        values["voice_on_click_enabled"] = self._read_bool(
+            section, "voice_on_click_enabled", defaults.voice_on_click_enabled
+        )
         values["menu_details_enabled"] = self._read_bool(
             section, "menu_details_enabled", defaults.menu_details_enabled
         )
@@ -394,6 +398,7 @@ class SettingsStore:
             voice_volume=SettingsStore._clamp(float(settings.voice_volume), AppSettings.voice_volume),
             voice_subtitles_enabled=bool(settings.voice_subtitles_enabled),
             voice_autoplay_enabled=bool(settings.voice_autoplay_enabled),
+            voice_on_click_enabled=bool(settings.voice_on_click_enabled),
             menu_details_enabled=bool(settings.menu_details_enabled),
             auto_update_check_enabled=bool(settings.auto_update_check_enabled),
             scale_percent=(

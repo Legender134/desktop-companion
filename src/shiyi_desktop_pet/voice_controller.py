@@ -152,6 +152,18 @@ class VoiceController(QObject):
         self._next_autoplay_ms = now + pack.cooldown_ms
         return True
 
+    def continue_in_form(self, token: int, form_id: str) -> bool:
+        """Keep eligible audio and subtitles while retiring the preceding form's animation."""
+        utterance = self._utterance
+        if utterance is None or utterance.id != token:
+            return False
+        if utterance.clip.forms and form_id not in utterance.clip.forms:
+            return False
+        if utterance.visual_started and self._stop_speaking is not None:
+            self._stop_speaking(token)
+            utterance.visual_started = False
+        return True
+
     def release_media(self, *, reset_context: bool = False) -> None:
         """Interrupt immediately. A committed context change can reset selection."""
         self._player.release_media()

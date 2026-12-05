@@ -53,6 +53,7 @@ from .models import (
     ActionKey,
     ActionRole,
     PetActionDefinition,
+    PetTransformationDefinition,
     RenderedFrame,
 )
 from .pet_presentation import (
@@ -98,7 +99,7 @@ from .wander_motion import WanderMotion
 
 
 _LOGGER = logging.getLogger(__name__)
-_VOICE_TOGGLES = {"voice_enabled", "voice_subtitles_enabled", "voice_autoplay_enabled"}
+_VOICE_TOGGLES = {"voice_enabled", "voice_subtitles_enabled", "voice_autoplay_enabled", "voice_on_click_enabled"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,7 +361,9 @@ class DesktopPetApplication:
         self._update_check_timer.setInterval(4000)
         self._update_check_timer.timeout.connect(self._run_auto_update_check)
 
-        self.window.action_requested.connect(self.trigger_action)
+        self.window.action_requested.connect(
+            lambda action: self.trigger_action(action, from_single_click=self.window.dispatching_single_click)
+        )
         self.window.menu_requested.connect(self.ui.open_popover)
         self.window.drag_started.connect(self.ui.close_popover)
         self.window.drag_started.connect(self._begin_drag)
@@ -701,7 +704,7 @@ class DesktopPetApplication:
         form = self._current_form()
         return self.voice.speak(
             pack, form_id=form, form_speaking_action=self.catalog.speaking_action_for(form),
-            action_id=action if autoplay else (action or self.current_action), clip_id=clip_id,
+            action_id=action if autoplay or trigger == "click" else (action or self.current_action), clip_id=clip_id,
             category=category, trigger=trigger, autoplay=autoplay,
         )
 
@@ -714,14 +717,16 @@ class DesktopPetApplication:
         else:
             self._speak(clip_id=value)
 
-    def _sync_voice_form(self, *, autoplay: bool = False) -> None:
+    def _sync_voice_form(self, *, autoplay: bool = False, click_voice_token: int | None = None) -> None:
         if not self.catalog.has_voice:
             return
         form = self._current_form()
         if self._voice_form != form:
             self._voice_form = form
+            if click_voice_token is not None and self.voice.continue_in_form(click_voice_token, form):
+                return
             self.voice.release_media()
-            if autoplay and self._started:
+            if autoplay and self._started and not self.window.dispatching_single_click:
                 self._speak(trigger="form_change", autoplay=True)
 
     def _autoplay_candidate(self, kind: str, key: str) -> AutoplayCandidate | None:
@@ -786,7 +791,7 @@ class DesktopPetApplication:
             # This menu item is an alias for the current form's manual burst, including interruption.
             action = sequence.steps_for(self._current_form())[0].action_id
             with self._recover_atlas_errors():
-                self._trigger_action(action, manual=True, target_form=None)
+                self._trigger_action(self.catalog.resolve_action(action), manual=True, target_form=None)
                 return True
             return False
         # A sequence can replace queued choreography at its already pending boundary.
@@ -1031,22 +1036,30 @@ class DesktopPetApplication:
         self.qapp.quit()
 
     def trigger_action(
-        self, action: ActionKey, *, manual: bool = True, target_form: str | None = None
+        self, action: ActionKey, *, manual: bool = True, target_form: str | None = None,
+        from_single_click: bool = False,
     ) -> None:
         if self._paused_idle_frame is None:
             with self._recover_atlas_errors():
-                self._trigger_action(action, manual=manual, target_form=target_form)
+                resolved = (
+                    self._playback.choose_random_action(self, manual=manual)
+                    if action is ActionId.RANDOM else self.catalog.resolve_action(action)
+                )
+                transition = None
+                if resolved is not None:
+                    transition = self._trigger_action(
+                        resolved, manual=manual, target_form=target_form, interaction_voice=not from_single_click,
+                    )
+                if from_single_click and self.catalog.has_voice:
+                    token = None
+                    if self._settings.voice_on_click_enabled and self._speak(trigger="click", action=resolved):
+                        token = self.voice.utterance_id
+                    if transition is not None and self._current_form() != transition.to_form:
+                        self._playback.click_transition = (transition, token)
 
     def _trigger_action(
-        self, action: ActionKey, *, manual: bool, target_form: str | None
-    ) -> None:
-        if action is ActionId.RANDOM:
-            resolved = self._playback.choose_random_action(self, manual=manual)
-            if resolved is None:
-                return
-        else:
-            resolved = self.catalog.resolve_action(action)
-
+        self, resolved: ActionKey, *, manual: bool, target_form: str | None, interaction_voice: bool = True,
+    ) -> PetTransformationDefinition | None:
         if not manual and self._effective_action_weight(resolved, 1) <= 0:
             return
         if target_form is not None and target_form not in self.catalog.forms_for_action(resolved):
@@ -1076,9 +1089,10 @@ class DesktopPetApplication:
                 and switch_mode != "transition"
             ):
                 self._hard_cancel_runtime()
-            self.trigger_transformation(
+            if self.trigger_transformation(
                 transformation.key, manual=manual, switch_mode=switch_mode
-            )
+            ):
+                return transformation
             return
         if manual:
             current_form = self._current_form()
@@ -1095,7 +1109,7 @@ class DesktopPetApplication:
         if self.multiform.busy:
             self._hard_cancel_runtime()
         self._cancel_showcase()
-        self._playback.play_action(self, resolved, defer_autonomous=True)
+        self._playback.play_action(self, resolved, defer_autonomous=True, interaction_voice=interaction_voice)
 
     @property
     def _fixed_look_degrees(self) -> float | None:

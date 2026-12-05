@@ -66,6 +66,7 @@ class FullSettingsPage(HubPage):
         self.body.removeItem(self.head)
         self.body.setSpacing(10)
         self._make_target_header()
+        self._make_voice_bar()
         self.forms_frame, self.forms_layout = self.group("形态轮换权重", gap=3)
         self.body.addWidget(self.forms_frame)
         self.single_form = label("", "caption")
@@ -132,6 +133,36 @@ class FullSettingsPage(HubPage):
         self._picker_signature = None
         header_layout.addWidget(self.target_picker)
         self.body.addWidget(header)
+
+    def _make_voice_bar(self):
+        self.voice_bar = surface()
+        self.voice_bar.setObjectName("tuningVoiceBar")
+        controls = row(self.voice_bar, gap=4)
+        controls.setContentsMargins(8, 5, 8, 5)
+        controls.addWidget(label("角色语音", "caption"))
+        self.voice_toggles = {}
+        for key, title in (("voice_enabled", "播放语音"), ("voice_on_click_enabled", "左键点击说话"),
+                           ("voice_subtitles_enabled", "语音字幕")):
+            button = self._compact_button(title, lambda k=key: self.hub.manager.run(self.state.toggle_command(k)),
+                                          name=key, checked=False)
+            self.voice_toggles[key] = button
+            controls.addWidget(button)
+        self.voice_preview = self._compact_button("试听一句", MenuCommand("speak"), name="voice_preview")
+        controls.addWidget(self.voice_preview)
+        controls.addStretch()
+        self.voice_volume = label("", "caption")
+        self.voice_volume.setObjectName("tuningVoiceVolume")
+        controls.addWidget(self.voice_volume)
+        self.body.addWidget(self.voice_bar)
+
+    def _sync_voice_bar(self, settings, is_active):
+        self.voice_bar.setVisible(self.catalog.pet.has_voice)
+        if self.catalog.pet.has_voice:
+            for key, button in self.voice_toggles.items():
+                button.setChecked(getattr(settings, key))
+            self.voice_volume.setText(f"音量 {round(settings.voice_volume * 100)}%")
+            self.voice_preview.setEnabled(is_active and (settings.voice_enabled or settings.voice_subtitles_enabled))
+            self.voice_preview.setToolTip("" if is_active else "使用此灵伴后可试听语音")
 
     def _sync_target_picker(self):
         pets = self.state.snapshot.pets
@@ -513,6 +544,7 @@ class FullSettingsPage(HubPage):
         settings = self.state.settings
         self.global_mute.setVisible(not settings.sound_enabled)
         is_active = self.target_id == active
+        self._sync_voice_bar(settings, is_active)
         for key, button in self.rotation_buttons.items():
             button.setChecked(settings.auto_form_switch_enabled == (key == "auto"))
             button.setEnabled(is_active)

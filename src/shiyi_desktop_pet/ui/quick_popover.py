@@ -95,6 +95,7 @@ class PetQuickPopover(GlassPanel):
         self._body, self._point = QRect(body), QPoint(point)
         self._first_release = True
         self.refresh()
+        self.scroll.verticalScrollBar().setValue(0)
         QApplication.instance().installEventFilter(self)
         self.show()
         self.raise_()
@@ -158,6 +159,8 @@ class PetQuickPopover(GlassPanel):
         self._burst_ids = ()
         self._sound_button = None
         self._header(layout)
+        if state.has_voice:
+            self._primary_actions(layout)
         self._forms(layout)
         self._sequences(layout)
         self._actions(layout)
@@ -319,6 +322,25 @@ class PetQuickPopover(GlassPanel):
         content.addLayout(flow)
         layout.addWidget(section)
 
+    def _primary_actions(self, layout):
+        s = self.state
+        primary = row(gap=4)
+        primary.addWidget(self._button("随机动作", s.random_command, name="random", role="primary",
+                                       symbol="random", hint="让灵伴自己挑一个动作",
+                                       detail="按当前形态的动作权重抽取，并遵守冷却时间。"), 1)
+        primary.addWidget(self._button("动作展示", MenuCommand("showcase"), name="showcase",
+                                       symbol="showcase", hint="依次欣赏可展示的动作"), 1)
+        layout.addLayout(primary)
+        if s.has_voice:
+            speak = self._button("说句话", MenuCommand("speak"), name="speak")
+            speak.setEnabled(s.settings.voice_enabled or s.settings.voice_subtitles_enabled)
+            primary.addWidget(speak, 1)
+            voice = row(gap=4)
+            voice.addWidget(self._toggle("角色语音", "voice_enabled", name="voice_enabled"), 1)
+            voice.addWidget(self._toggle("语音字幕", "voice_subtitles_enabled",
+                                         name="voice_subtitles_enabled"), 1)
+            layout.addLayout(voice)
+
     def _actions(self, layout):
         s = self.state
         heading = row()
@@ -327,13 +349,8 @@ class PetQuickPopover(GlassPanel):
             heading.addWidget(self._button("全部形态", callback=self._toggle_all_forms, role="subtle",
                                            name="all_forms", checked=self._all_forms))
         layout.addLayout(heading)
-        primary = row()
-        primary.addWidget(self._button("随机动作", s.random_command, name="random", role="primary",
-                                       symbol="random", hint="让灵伴自己挑一个动作",
-                                       detail="按当前形态的动作权重抽取，并遵守冷却时间。"), 1)
-        primary.addWidget(self._button("动作展示", MenuCommand("showcase"), name="showcase",
-                                       symbol="showcase", hint="依次欣赏可展示的动作"), 1)
-        layout.addLayout(primary)
+        if not s.has_voice:
+            self._primary_actions(layout)
         if self._all_forms:
             for form in s.forms:
                 actions = s.interactions_for(form.key)
@@ -469,15 +486,6 @@ class PetQuickPopover(GlassPanel):
         layout.addLayout(dock)
         if reason:
             layout.addWidget(label(f"闲逛 · {reason}", "caption"))
-        if s.has_voice:
-            voice = row(gap=4)
-            speak = self._button("说句话", MenuCommand("speak"), name="speak")
-            speak.setEnabled(s.settings.voice_enabled or s.settings.voice_subtitles_enabled)
-            voice.addWidget(speak, 1)
-            voice.addWidget(self._toggle("角色语音", "voice_enabled", name="voice_enabled"), 1)
-            voice.addWidget(self._toggle("语音字幕", "voice_subtitles_enabled",
-                                         name="voice_subtitles_enabled"), 1)
-            layout.addLayout(voice)
         layout.addWidget(SegmentedPill([(n, f"{n}%") for n in SCALES], s.settings.scale_percent,
                                       lambda n: self.manager.run(MenuCommand("scale", n)), key="scale",
                                       hints=lambda n: f"缩放至 {n}%", detail=lambda n: f"当前形态 {s.scale_label(n)} 像素。"))

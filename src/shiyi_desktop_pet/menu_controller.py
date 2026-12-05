@@ -537,6 +537,7 @@ def _menu_items(
                 MenuItem("说句话", MenuCommand("speak"), description="播放当前灵伴的一句语音。"),
                 _toggle("角色语音", "voice_enabled", "播放语音录音。字幕可以单独开启。"),
                 _toggle("语音字幕", "voice_subtitles_enabled", "在灵伴上方显示对白。"),
+                _toggle("左键点击说话", "voice_on_click_enabled", "用鼠标左键单击灵伴时说一句话。"),
             )
             if voice_available
             else ()
