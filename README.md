@@ -1,9 +1,9 @@
-# 桌面灵伴（DesktopCompanion）v3.5.0
+# 桌面灵伴（DesktopCompanion）v3.6.0
 
-> 面向 **Windows 10 / 11 x64** 的轻量高帧透明桌面宠物。安装包仅 **`24.13 MiB`**（内置默认灵伴 **十一** 与完整运行库），其余角色与 **24 FPS + HiDPI 逐行极速分片高清包** 全部托管于杭州云端，在软件内「**灵伴馆**」即可预览立绘、一键按需下载或随时卸载；支持 **文件级增量更新** 与 **零垃圾自动清理**。
+> 面向 **Windows 10 / 11 x64** 的轻量高帧透明桌面宠物。安装包仅 **`24.17 MiB`**（内置默认灵伴 **十一** 与完整运行库），其余角色与 **24 FPS + HiDPI 逐行极速分片高清包** 全部托管于杭州云端，在软件内「**灵伴馆**」即可预览立绘、一键按需下载或随时卸载；支持 **文件级增量更新** 与 **零垃圾自动清理**。
 
 <p align="center">
-  <img src="docs/images/hub-gallery-store.png" alt="桌面灵伴 v3.5.0 灵伴馆与云端灵伴商店" width="880" />
+  <img src="docs/images/hub-gallery-store.png" alt="桌面灵伴 v3.6.0 灵伴馆与云端灵伴商店" width="880" />
 </p>
 
 ---
@@ -15,26 +15,26 @@
 | <img src="docs/images/pet-shiyi.png" alt="十一" height="160" /> | <img src="docs/images/pet-nangongwan.png" alt="南宫婉" height="160" /> | <img src="docs/images/pet-songyu.png" alt="宋玉" height="160" /> | <img src="docs/images/pet-ziling.png" alt="紫灵" height="160" /> |
 | :---: | :---: | :---: | :---: |
 | **十一**（默认内置） | **南宫婉**（云端按需） | **宋玉**（云端按需） | **紫灵**（云端按需） |
-| 银黑经典虎斑猫<br>16 向平滑注视<br>离线常驻保底 | 64 向伪连续注视<br>2 种形态（含月下屋檐）<br>双向遁光 · 标准版 `18.5 MB` | 白凤常服 / 宝莲铃 / 抚古筝<br>3 形态 · 3 段巡游 · 10 段原声<br>标准 `14.6 MB` / 24fps 高清 `59.5 MB` | 5 形态等权轮换 · 紫金莲涡直切<br>6 段巡游 · 全态御风遁光 · 33 段原声<br>标准 `48.8 MB` / 24fps 高清 `137.6 MB` |
+| 银黑经典虎斑猫<br>16 向平滑注视<br>离线常驻保底 | 64 向伪连续注视 · 角色语音<br>2 种形态（含月下屋檐）<br>双向遁光 · 标准版 `22.9 MB` | 白凤常服 / 宝莲铃 / 抚古筝<br>3 形态 · 10 段原声 · 角色语音<br>标准 `19.8 MB` / 24fps 高清 `66.4 MB` | 5 形态等权轮换 · 紫金莲涡直切<br>6 段巡游 · 33 段原声 · 角色语音<br>标准 `53.7 MB` / 24fps 高清 `154.1 MB` |
 
 ---
 
 ## 快速下载与开始使用
 
-**杭州高速直链、Gitee 与 GitHub 三个平台均仅保留最新版本（`v3.5.0`）**，普通用户任选一个渠道下载 `DesktopCompanion-3.5.0-setup.exe`（`24.13 MiB`）即可：
+**杭州高速直链、Gitee 与 GitHub 三个平台均仅保留最新版本（`v3.6.0`）**，普通用户任选一个渠道下载 `DesktopCompanion-3.6.0-setup.exe`（`24.17 MiB`）即可：
 
 | 渠道 | 下载入口 | 说明 |
 |---|---|---|
-| **杭州国内高速直链（推荐）** | [DesktopCompanion-3.5.0-setup.exe](http://47.98.123.93:47635/downloads/DesktopCompanion-3.5.0-setup.exe) | 国内直连满速、支持断点续传 |
-| **Gitee Release（国内镜像）** | [Gitee v3.5.0 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.5.0) | 直传 24MB 安装包与 `SHA256SUMS.txt` |
-| **GitHub Release** | [GitHub v3.5.0 发布页](https://github.com/Legender134/desktop-companion/releases/tag/v3.5.0) | 国际线路下载与 `SHA256SUMS.txt` |
+| **杭州国内高速直链（推荐）** | [DesktopCompanion-3.6.0-setup.exe](http://47.98.123.93:47635/downloads/DesktopCompanion-3.6.0-setup.exe) | 国内直连满速、支持断点续传 |
+| **Gitee Release（国内镜像）** | [Gitee v3.6.0 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.6.0) | 直传 24MB 安装包与 `SHA256SUMS.txt` |
+| **GitHub Release** | [GitHub v3.6.0 发布页](https://github.com/Legender134/desktop-companion/releases/tag/v3.6.0) | 国际线路下载与 `SHA256SUMS.txt` |
 
 > **提示**：不要下载代码托管页自动生成的 `Source code`（源代码）压缩包，那不是安装程序。
 > **老用户升级**：无需重新下载完整安装包，直接打开软件内「灵伴主控台 → 更新与反馈」点击一键**增量更新**即可（仅下载变化文件，旧版本废弃文件与缓存自动清理，原有设置与 `%APPDATA%\DesktopCompanion\hd-packs\` 高清包完好保留）。
 
 ### 三步上手
 
-1. 下载并双击 `DesktopCompanion-3.5.0-setup.exe` 完成安装（无需管理员权限，无需安装 Python/Qt）。
+1. 下载并双击 `DesktopCompanion-3.6.0-setup.exe` 完成安装（无需管理员权限，无需安装 Python/Qt）。
 2. 双击桌面「**桌面灵伴**」快捷方式启动，默认由 **十一** 陪伴。
 3. 右键桌宠打开**玻璃拟态快捷浮窗**，或进入**灵伴主控台 → 灵伴馆**，点击云端角色卡片一键下载 **标准轻享版** 或 **24fps 高清极速版**。
 
@@ -45,7 +45,7 @@
 ## 界面与核心特性展示
 
 ### 1. 灵伴馆内置云端商店（按需下载 / 画质切换 / 一键卸载）
-- 安装包彻底解耦角色资源：仅内置「十一」（`24.13 MiB`），后续新增角色在服务端上架即可在客户端实时出现，无需软件发版。
+- 安装包彻底解耦角色资源：仅内置「十一」（`24.17 MiB`），后续新增角色在服务端上架即可在客户端实时出现，无需软件发版。
 - 点击云端角色卡片可查看透明全身立绘、简介与能力标签，支持**直接单独下载 24fps 高清版**（无需先下载标准版），带实时进度条、取消、SHA-256 校验、断网优雅降级、画质实时切换及非内置角色一键卸载释放硬盘空间。
 
 <p align="center">
@@ -152,7 +152,7 @@ $env:QT_QPA_PLATFORM = "offscreen"
 
 - **宠物跑出屏幕或外接显示器断开**：右键托盘图标 → 点击「回到屏幕中央」即可拉回当前光标所在显示器中央。
 - **断网环境使用**：内置「十一」及所有已下载至本地 `%APPDATA%\DesktopCompanion\` 的角色与高清包均可 100% 离线正常运行；云端商店卡片在断网时优雅降级并提供「重试连接」按钮。
-- **校验安装包完整性**：在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 DesktopCompanion-3.5.0-setup.exe` 并与发布页 `SHA256SUMS.txt` 比对。
+- **校验安装包完整性**：在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 DesktopCompanion-3.6.0-setup.exe` 并与发布页 `SHA256SUMS.txt` 比对。
 - **同人内容声明**：南宫婉、宋玉与紫灵为基于《凡人修仙传》角色制作的非官方同人桌面宠物，仅用于学习与交流，相关角色与原作权利归其各自权利人所有，请勿用于商业用途。
 - **第三方开源许可**：见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
