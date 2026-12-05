@@ -269,3 +269,152 @@ def test_optical_matte_cache_uses_each_plate_and_tracks_each_frame(tmp_path, mon
     assert second != first
     with Image.open(second[1]) as frame:
         assert frame.getpixel((30, 30)) == (255, 242, 221, 255)
+
+
+def test_birefnet_optical_rescue_preserves_opaque_white_garment():
+    background = (138, 138, 138)
+    garment = (247, 250, 253)
+    plate = Image.new("RGB", (96, 96), background)
+    plate.paste(garment, (30, 20, 66, 76))
+    plate.paste(background, (38, 30, 48, 60))
+    alpha = np.zeros((plate.height, plate.width), dtype=np.uint8)
+    alpha[20:76, 30:66] = 255
+
+    result = matting.compose_birefnet_matte(plate, alpha, rescue_optical_fx=True)
+
+    assert result.mode == "RGBA"
+    assert result.getpixel((55, 40)) == (*garment, 255)
+    assert result.getpixel((41, 40)) == (*background, 255)
+
+
+@pytest.mark.parametrize("normalized_alpha", [False, True])
+def test_birefnet_matte_decontaminates_hair_and_cleans_weak_fringe(normalized_alpha):
+    background = (138, 138, 138)
+    hair = (35, 24, 53, 128)
+    plate = Image.new("RGB", (80, 80), background)
+    plate.paste(_over(hair, background), (38, 20, 42, 60))
+    plate.putpixel((44, 40), (141, 141, 141))
+    plate.putpixel((46, 40), (29, 25, 39))
+    alpha = np.zeros((plate.height, plate.width), dtype=np.uint8)
+    alpha[20:60, 38:42] = hair[3]
+    alpha[40, 44] = 64
+    alpha[40, 46] = 5
+    if normalized_alpha:
+        alpha = alpha.astype(np.float32) / 255.0
+
+    result = matting.compose_birefnet_matte(plate, alpha, bg_rgb=np.array(background))
+
+    assert result.getpixel((40, 40)) == pytest.approx(hair, abs=1)
+    assert result.getpixel((44, 40)) == (0, 0, 0, 0)
+    assert result.getpixel((46, 40)) == (0, 0, 0, 0)
+
+
+def test_birefnet_optical_rescue_recovers_straight_alpha_rings_and_sparkles():
+    background = (138, 138, 138)
+    ring = (223, 255, 241, 88)
+    sparkle = (255, 255, 255, 160)
+    plate = Image.new("RGB", (180, 140), background)
+    ImageDraw.Draw(plate).ellipse((70, 30, 142, 102), outline=_over(ring, background), width=4)
+    plate.paste(_over(sparkle, background), (40, 62, 42, 63))
+    plate.putpixel((27, 75), _over(sparkle, background))
+    alpha = np.zeros((plate.height, plate.width), dtype=np.uint8)
+
+    result = matting.compose_birefnet_matte(plate, alpha, rescue_optical_fx=True)
+
+    assert result.getpixel((105, 65)) == (0, 0, 0, 0)
+    assert result.getpixel((27, 75)) == (0, 0, 0, 0)
+    for position, foreground in (((106, 32), ring), ((40, 62), sparkle)):
+        recovered = result.getpixel(position)
+        assert recovered == pytest.approx(foreground, abs=2)
+        for desktop in ((255, 255, 255), (20, 20, 20), background):
+            assert _over(recovered, desktop) == pytest.approx(_over(foreground, desktop), abs=1)
+
+
+def test_birefnet_optical_rescue_keeps_detached_pigment_and_rejects_neutral_halo():
+    background = (138, 138, 138)
+    prop = (123, 72, 34)
+    plate = Image.new("RGB", (140, 120), background)
+    plate.paste(prop, (23, 39, 43, 69))
+    halo_box = (74, 37, 116, 83)
+    ImageDraw.Draw(plate).ellipse(halo_box, outline=(105, 105, 105), width=6)
+    alpha = np.zeros((plate.height, plate.width), dtype=np.uint8)
+
+    result = matting.compose_birefnet_matte(plate, alpha, rescue_optical_fx=True)
+
+    assert result.getpixel((30, 50)) == (*prop, 255)
+    assert not np.asarray(result.crop(halo_box)).any()
+
+
+def test_birefnet_matte_cache_uses_distinct_key_and_samples_each_plate(tmp_path, monkeypatch):
+    backgrounds = [(112, 112, 112), (148, 148, 148)]
+    glow = (242, 255, 244, 100)
+    frames = [Image.new("RGB", (64, 64), background) for background in backgrounds]
+    for frame, background in zip(frames, backgrounds, strict=True):
+        frame.paste(_over(glow, background), (23, 24, 32, 33))
+    birefnet_frames = []
+    isnet_frames = []
+
+    def predict(frame):
+        birefnet_frames.append(frame)
+        alpha = np.zeros((frame.height, frame.width), dtype=np.uint8)
+        alpha[1, 1] = alpha[2, 2] = 255
+        return alpha
+
+    def fake_isnet(frame, config, *, bg_rgb):
+        assert config.model_name == "isnet-anime"
+        isnet_frames.append(frame)
+        return Image.new("RGBA", frame.size)
+
+    monkeypatch.setattr(matting, "_predict_birefnet_alpha", predict)
+    monkeypatch.setattr(matting, "matte_frame", fake_isnet)
+
+    config = MattingConfig(model_name="birefnet-hr-matting", corner_zero_px=2)
+    options = {"rescue_optical_fx": True}
+    paths = matting.matte_frame_paths_cached(frames, config, tmp_path, "optical", **options)
+    for path, background in zip(paths, backgrounds, strict=True):
+        with Image.open(path) as matted:
+            assert matted.getpixel((1, 1)) == (0, 0, 0, 0)
+            assert matted.getpixel((2, 2)) == (*background, 255)
+            assert matted.getpixel((15, 15)) == (0, 0, 0, 0)
+            assert matted.getpixel((27, 28)) == pytest.approx(glow, abs=2)
+
+    assert matting.matte_frame_paths_cached(frames, config, tmp_path, "optical", **options) == paths
+    isnet_config = MattingConfig(corner_zero_px=2)
+    isnet_paths = matting.matte_frame_paths_cached(frames, isnet_config, tmp_path, "optical", **options)
+    assert paths[0].parent != isnet_paths[0].parent
+    assert birefnet_frames == isnet_frames == frames
+
+
+@pytest.mark.parametrize(
+    ("source_wh", "target_hw"),
+    [((810, 1440), (2048, 1152)), ((2160, 3840), (2048, 1152)),
+     ((1920, 1080), (1152, 2048)), ((1, 4000), (2048, 32))],
+)
+def test_birefnet_worker_input_geometry(source_wh, target_hw):
+    from tools.pet_pipeline._birefnet_gpu_worker import _target_size
+
+    assert _target_size(*source_wh) == target_hw
+
+
+@pytest.mark.parametrize("all_trails", [False, True])
+def test_birefnet_cache_forwards_explicit_trails_and_frame_regions(tmp_path, monkeypatch, all_trails):
+    frames = [Image.new("RGB", (24, 24), (shade,) * 3) for shade in (120, 151)]
+    config = MattingConfig(model_name="birefnet-hr-matting", corner_zero_px=2)
+    regions = ((0.25, 0.25, 0.75, 0.75),)
+    calls = []
+
+    def recover(frame, matte, *, corner_zero_px, glow_only_regions):
+        calls.append((frame.getpixel((0, 0))[0], corner_zero_px, glow_only_regions))
+        return matte
+
+    # Weak, backdrop-colored body fringes disappear on both plates even with FX off.
+    monkeypatch.setattr(matting, "_predict_birefnet_alpha", lambda frame: np.full((24, 24), 63, np.uint8))
+    monkeypatch.setattr(matting, "recover_luminous_trails_from_plate", recover)
+    paths = matting.matte_frame_paths_cached(
+        frames, config, tmp_path, "trails", recover_luminous_trails=all_trails, glow_only_regions={1: regions}
+    )
+
+    assert calls == ([(120, 2, ())] if all_trails else []) + [(151, 2, regions)]
+    for path in paths:
+        with Image.open(path) as matte:
+            assert matte.getbbox() is None

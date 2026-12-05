@@ -1,10 +1,15 @@
-"""Hybrid rembg (isnet-anime) + uniform-background despill matting."""
+"""Neural body matting and optical effect recovery on uniform studio plates."""
 
 from __future__ import annotations
 
+import atexit
 import hashlib
-import uuid
 import json
+import os
+import subprocess
+import tempfile
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +20,76 @@ from PIL import Image
 from .spec import MattingConfig, NormalizedRegion
 
 _SESSIONS: dict[str, Any] = {}
+_BIREFNET_MODEL = "birefnet-hr-matting"
+
+
+class _BiRefNetGpuClient:
+    """Share one CUDA model across frames and serialize its request/response pipe."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen[str] | None = None
+
+    def _worker(self) -> subprocess.Popen[str]:
+        if self._process is not None and self._process.poll() is not None:
+            self._stop()
+        if self._process is None:
+            python = os.environ.get(
+                "PET_MATTING_GPU_PYTHON", r"C:\Users\23644\.venvs\pet-matting-gpu\Scripts\python.exe"
+            )
+            self._process = subprocess.Popen(
+                [python, "-u", str(Path(__file__).with_name("_birefnet_gpu_worker.py"))],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+            )
+        return self._process
+
+    def predict(self, frame: Image.Image) -> np.ndarray:
+        with self._lock, tempfile.TemporaryDirectory(prefix="pet-birefnet-") as directory:
+            input_path = Path(directory) / "frame.png"
+            alpha_path = Path(directory) / "alpha.png"
+            rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
+            rgb.save(input_path, compress_level=1)
+            process = self._worker()
+            assert process.stdin is not None and process.stdout is not None
+            request = {"input_path": str(input_path), "alpha_path": str(alpha_path)}
+            try:
+                process.stdin.write(json.dumps(request) + "\n")
+                process.stdin.flush()
+                line = process.stdout.readline()
+                if not line:
+                    raise EOFError("worker closed stdout")
+                reply = json.loads(line)
+            except (OSError, EOFError, ValueError) as exc:
+                self._stop()
+                raise RuntimeError(f"BiRefNet GPU worker communication failed: {exc}. See worker stderr.") from exc
+            if not reply["ok"]:
+                raise RuntimeError(f"BiRefNet GPU prediction failed: {reply['error']}")
+            with Image.open(alpha_path) as alpha:
+                if alpha.mode != "L" or alpha.size != frame.size:
+                    raise ValueError(f"Unexpected BiRefNet mask: {alpha.mode} {alpha.size} for {frame.size}")
+                return np.array(alpha)
+
+    def _stop(self) -> None:
+        process, self._process = self._process, None
+        if process is not None:
+            with process:
+                try:
+                    process.communicate('{"cmd":"quit"}\n', timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop()
+
+
+_birefnet_client = _BiRefNetGpuClient()
+atexit.register(_birefnet_client.close)
+
+
+def _predict_birefnet_alpha(frame: Image.Image) -> np.ndarray:
+    return _birefnet_client.predict(frame)
 
 
 def _get_session(model_name: str) -> Any:
@@ -49,6 +124,78 @@ def sample_corner_bg(rgb: np.ndarray, patch: int = 16) -> np.ndarray:
     return np.median(corners, axis=0).astype(np.float32)
 
 
+def compose_birefnet_matte(
+    rgb_img: Image.Image,
+    body_alpha: np.ndarray,
+    *,
+    bg_rgb: np.ndarray | None = None,
+    rescue_optical_fx: bool = False,
+    corner_zero_px: int = 4,
+) -> Image.Image:
+    """Recover straight RGBA from a BiRefNet body mask and its source plate."""
+    rgb = np.asarray(rgb_img if rgb_img.mode == "RGB" else rgb_img.convert("RGB"), dtype=np.float32)
+    bg = bg_rgb if bg_rgb is not None else sample_corner_bg(rgb)
+    if body_alpha.shape != rgb.shape[:2]:
+        raise ValueError(f"BiRefNet mask shape {body_alpha.shape} does not match plate {rgb.shape[:2]}")
+    a_body = body_alpha.astype(np.float32)
+    if np.issubdtype(body_alpha.dtype, np.integer):
+        a_body /= 255.0
+    np.clip(a_body, 0.0, 1.0, out=a_body)
+
+    fg_rgb = rgb.copy()
+    edge = (a_body > 0.02) & (a_body < 0.96)
+    edge_alpha = a_body[edge, None]
+    fg_rgb[edge] = np.clip(
+        (rgb[edge] - (1.0 - edge_alpha) * bg) / np.maximum(edge_alpha, 0.12), 0.0, 255.0
+    )
+    delta = rgb - bg
+    dist_bg = np.linalg.norm(delta, axis=2)
+    a_clean = np.where(a_body < 0.025, 0.0, a_body)
+    faint_haze = (a_clean < 0.35) & (dist_bg < 14.0)
+    a_clean[faint_haze] *= np.clip((dist_bg[faint_haze] - 6.0) / 8.0, 0.0, 1.0)
+
+    if rescue_optical_fx:
+        highest, lowest = delta.max(axis=2), delta.min(axis=2)
+        brightening, darkening = np.maximum(highest, 0.0), np.maximum(-lowest, 0.0)
+        spread = highest - lowest
+        headroom, footroom = np.maximum(255.0 - bg, 1.0), np.maximum(bg, 1.0)
+        light = brightening > darkening
+        light_conf = np.clip((brightening - 10.0) / 12.0, 0.0, 1.0)
+        least_a = np.clip(np.maximum(delta / headroom, -delta / footroom).max(axis=2), 0.0, 1.0)
+        a_light = least_a * light_conf
+        is_prop = (~light) & (darkening > 14.0) & ((spread >= 20.0) | (darkening >= 48.0))
+        prop_conf = np.clip((np.maximum(spread - 12.0, darkening - 28.0) - 8.0) / 16.0, 0.0, 1.0)
+        a_prop = np.where(is_prop, np.maximum(least_a, prop_conf), 0.0)
+        a_fx_raw = np.where(light, a_light, a_prop)
+
+        area_scale = (rgb.shape[0] / 1440.0) ** 2
+        candidates = (a_fx_raw > 0).astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(candidates, connectivity=8)
+        sparkle = light & (brightening >= 38.0)
+        sparkle_count = np.bincount(labels[sparkle], minlength=count)
+        min_area = max(12, round(24 * area_scale))
+        min_sparkles = max(2, round(5 * area_scale))
+        keep = (stats[:, cv2.CC_STAT_AREA] >= min_area) | (sparkle_count >= min_sparkles)
+        keep[0] = False
+        a_fx = np.where(keep[labels], a_fx_raw, 0.0)
+
+        # A winning light uses its physical coverage for color, even when faint.
+        # Keeping the body on ties preserves fully covered cloth, hair and skin.
+        use_fx = a_fx > a_clean
+        fx_color_a = np.maximum(np.where(light, least_a, a_fx), 1.0 / 255.0)
+        fg_rgb[use_fx] = np.clip(bg + delta[use_fx] / fx_color_a[use_fx, None], 0.0, 255.0)
+        np.maximum(a_clean, a_fx, out=a_clean)
+
+    rgba = np.empty((*a_clean.shape, 4), dtype=np.uint8)
+    rgba[:, :, :3] = np.rint(fg_rgb)
+    rgba[:, :, 3] = np.rint(255.0 * a_clean)
+    rgba[rgba[:, :, 3] == 0] = 0
+    if corner_zero_px > 0:
+        c = corner_zero_px
+        rgba[:c, :c] = rgba[:c, -c:] = rgba[-c:, :c] = rgba[-c:, -c:] = 0
+    return Image.fromarray(rgba)
+
+
 def extract_additive_black(frame: Image.Image) -> Image.Image:
     """Recover straight alpha while preserving every color channel over black."""
     rgb = np.asarray(frame.convert("RGB"), dtype=np.float32)
@@ -64,6 +211,11 @@ def matte_frame(
     *,
     bg_rgb: np.ndarray | None = None,
 ) -> Image.Image:
+    if config.model_name == _BIREFNET_MODEL:
+        return compose_birefnet_matte(
+            frame, _predict_birefnet_alpha(frame), bg_rgb=bg_rgb, corner_zero_px=config.corner_zero_px
+        )
+
     from rembg import remove
 
     rgb_img = frame.convert("RGB")
@@ -730,9 +882,10 @@ def matte_frame_paths_cached(
     """Populate the matte cache and return paths so the build can stream frames."""
     if overlay_alpha_mode not in (None, "additive_black"):
         raise ValueError("overlay_alpha_mode must be additive_black")
+    use_birefnet = config.model_name == _BIREFNET_MODEL
     sample_digest = hashlib.sha256()
-    if rescue_optical_fx:
-        # Tiny trails or props can disappear in the thumbnail cache signature.
+    if use_birefnet or rescue_optical_fx:
+        # A thumbnail signature can miss a changed body edge, trail or prop.
         for frame in frames:
             sample_digest.update(frame.tobytes())
     elif frames:
@@ -748,6 +901,8 @@ def matte_frame_paths_cached(
         "bg_color_tol": config.bg_color_tol,
         "despill": config.despill_strength,
     }
+    if use_birefnet:
+        cfg_dict.update(birefnet_v=1, corner_zero_px=config.corner_zero_px)
     if rescue_detached_fx:
         cfg_dict["rescue_detached_fx"] = True
     if rescue_optical_fx:
@@ -790,29 +945,37 @@ def matte_frame_paths_cached(
 
     bg_rgb = sample_corner_bg(np.asarray(frames[0].convert("RGB")))
     for index, (frame, path) in enumerate(zip(frames, paths, strict=True)):
-        if rescue_optical_fx and index:
+        if index and (use_birefnet or rescue_optical_fx):
             rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
             bg_rgb = sample_corner_bg(np.asarray(rgb))
-        matted = matte_frame(frame, config, bg_rgb=bg_rgb)
-        if rescue_optical_fx:
-            matted = apply_optical_fx_rescue(
-                frame, matted, bg_rgb=bg_rgb, corner_zero_px=config.corner_zero_px,
-                luminous_glow_clean=luminous_glow_clean, opaque_glow_regions=opaque_glow_regions,
+        if use_birefnet:
+            matted = compose_birefnet_matte(
+                frame, _predict_birefnet_alpha(frame), bg_rgb=bg_rgb,
+                rescue_optical_fx=(rescue_optical_fx or rescue_detached_fx),
+                corner_zero_px=config.corner_zero_px,
             )
         else:
-            if luminous_glow_clean:
-                matted = clean_luminous_bg_haze(
+            matted = matte_frame(frame, config, bg_rgb=bg_rgb)
+            if rescue_optical_fx:
+                matted = apply_optical_fx_rescue(
                     frame, matted, bg_rgb=bg_rgb, corner_zero_px=config.corner_zero_px,
-                    opaque_glow_regions=opaque_glow_regions,
+                    luminous_glow_clean=luminous_glow_clean, opaque_glow_regions=opaque_glow_regions,
                 )
-            if rescue_detached_fx:
-                matted = apply_detached_fx_rescue(
-                    frame, matted, bg_rgb=bg_rgb, corner_zero_px=config.corner_zero_px
-                )
+            else:
+                if luminous_glow_clean:
+                    matted = clean_luminous_bg_haze(
+                        frame, matted, bg_rgb=bg_rgb, corner_zero_px=config.corner_zero_px,
+                        opaque_glow_regions=opaque_glow_regions,
+                    )
+                if rescue_detached_fx:
+                    matted = apply_detached_fx_rescue(
+                        frame, matted, bg_rgb=bg_rgb, corner_zero_px=config.corner_zero_px
+                    )
         # Body-free comet and flash frames can use optical alpha after detached-FX
         # rescue. The unmarked character frames keep their original pigment matte.
         frame_regions = glow_only_regions.get(index, ()) if glow_only_regions else ()
-        if recover_luminous_trails or (rescue_detached_fx and luminous_glow_clean and frame_regions):
+        region_recovery = use_birefnet or (rescue_detached_fx and luminous_glow_clean)
+        if recover_luminous_trails or (frame_regions and region_recovery):
             matted = recover_luminous_trails_from_plate(
                 frame, matted, corner_zero_px=config.corner_zero_px,
                 glow_only_regions=frame_regions,
