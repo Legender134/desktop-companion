@@ -252,6 +252,8 @@ def _menu_items(
     effects_quality_available: bool = False,
     sound_available: bool = False,
     base_size: tuple[int, int] | None = None,
+    *,
+    voice_available: bool = False,
 ) -> tuple[MenuItem, ...]:
     action_details = action_details or {}
     scales = (75, 100, 125, 150)
@@ -530,6 +532,15 @@ def _menu_items(
             if sound_available
             else ()
         ),
+        *(
+            (
+                MenuItem("说句话", MenuCommand("speak"), description="播放当前灵伴的一句语音。"),
+                _toggle("角色语音", "voice_enabled", "播放语音录音。字幕可以单独开启。"),
+                _toggle("语音字幕", "voice_subtitles_enabled", "在灵伴上方显示对白。"),
+            )
+            if voice_available
+            else ()
+        ),
         _toggle(
             "始终置顶",
             "always_on_top",
@@ -759,6 +770,7 @@ class MenuController:
         effects_quality_available_supplier: Callable[[], bool] | None = None,
         sound_available_supplier: Callable[[], bool] | None = None,
         base_size_supplier: Callable[[], tuple[int, int]] | None = None,
+        voice_available_supplier: Callable[[], bool] | None = None,
     ) -> None:
         self._settings_supplier = settings_supplier
         self._startup_supplier = startup_supplier
@@ -780,6 +792,7 @@ class MenuController:
         self._sound_available_supplier = (
             sound_available_supplier or (lambda: False)
         )
+        self._voice_available_supplier = voice_available_supplier or (lambda: False)
         self._base_size_supplier = base_size_supplier
         self._menus: list[QMenu] = []
 
@@ -795,8 +808,9 @@ class MenuController:
             self._transformation_items(),
             self._sequence_items(),
             self._effects_quality_available(),
-            self._sound_available(),
+            self._audio_available(self._sound_available_supplier, "sound"),
             self._base_size(),
+            voice_available=self._audio_available(self._voice_available_supplier, "voice"),
         )
 
     def _base_size(self) -> tuple[int, int] | None:
@@ -1007,18 +1021,15 @@ class MenuController:
             )
             return False
 
-    def _sound_available(self) -> bool:
+    def _audio_available(self, supplier: Callable[[], bool], channel: str) -> bool:
+        context = f"{channel} available supplier"
         try:
-            available = self._sound_available_supplier()
+            available = supplier()
             if not isinstance(available, bool):
-                raise TypeError(
-                    "sound available supplier returned an invalid value"
-                )
+                raise TypeError(f"{context} returned an invalid value")
             return available
         except Exception as error:
-            self._report_supplier_error(
-                "sound available supplier", error
-            )
+            self._report_supplier_error(context, error)
             return False
 
     def _report_supplier_error(self, context: str, error: Exception) -> None:

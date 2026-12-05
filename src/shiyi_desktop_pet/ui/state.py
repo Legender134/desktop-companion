@@ -34,8 +34,11 @@ def capabilities(pet: PetDefinition) -> tuple[str, ...]:
         labels.append(f"{len(pet.sequences)} 段巡游")
     if any(a.audio_path for a in pet.actions):
         labels.append("动作音效")
-    if any(a.role == ActionRole.BURST_MOVE for a in pet.actions):
-        labels.append("双向遁光")
+    if pet.has_voice:
+        labels.append("角色语音")
+    burst_directions = {a.direction for a in pet.actions if a.role == ActionRole.BURST_MOVE}
+    if burst_directions:
+        labels.append("双向遁光" if len(burst_directions) == 2 else "遁光")
     if not labels:
         labels.append("桌面互动")
     return tuple(labels)
@@ -77,6 +80,10 @@ class UIState:
     @property
     def has_multiple_forms(self):
         return len(self.catalog.forms) > 1
+
+    @property
+    def has_voice(self) -> bool:
+        return self.catalog.has_voice
 
     def label_for_form(self, key):
         return next(form.label for form in self.catalog.forms if form.key == key)

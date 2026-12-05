@@ -3,8 +3,8 @@
 from PySide6.QtCore import QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter
 from PySide6.QtWidgets import (
-    QFrame, QGridLayout, QListWidget, QListWidgetItem, QProgressBar, QStyle, QStyledItemDelegate,
-    QStyleOptionViewItem, QWidget,
+    QFrame, QGridLayout, QListWidget, QListWidgetItem, QProgressBar, QSlider, QStyle,
+    QStyledItemDelegate, QStyleOptionViewItem, QWidget,
 )
 
 from ..menu_controller import MenuCommand
@@ -570,6 +570,8 @@ class BehaviorPage(HubPage):
         grid.addWidget(mind, 0, 1)
         for col in (0, 1):
             grid.setColumnStretch(col, 1)
+        if s.has_voice:
+            self._add_voice_settings()
         keys, k = self.group("悬停数字快捷键")
         self.hook_status = label("", "accent")
         self.hook_status.setObjectName("hookStatus")
@@ -600,6 +602,48 @@ class BehaviorPage(HubPage):
         k.addLayout(matrix)
         self.body.addWidget(keys)
         self.body.addStretch()
+
+    def _add_voice_settings(self):
+        cfg = self.state.settings
+        preview = self.button("试听一句", MenuCommand("speak"), name="voice_preview", role="quiet")
+        preview.setEnabled(cfg.voice_enabled or cfg.voice_subtitles_enabled)
+        panel, layout = self.group("角色语音", accessory=preview)
+        self.setting(layout, "播放语音", "", "voice_enabled")
+        self.setting(layout, "语音字幕", "在灵伴上方显示对白。", "voice_subtitles_enabled")
+        self.setting(layout, "自动播放", "在合适的互动或形态切换时播放语音。", "voice_autoplay_enabled")
+
+        controls = row()
+        controls.addWidget(label("语音音量"))
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setObjectName("voice_volume")
+        slider.setAccessibleName("语音音量")
+        slider.setRange(0, 100)
+        slider.setTracking(False)
+        slider.setValue(round(cfg.voice_volume * 100))
+        theme = self.theme
+        slider.setStyleSheet(f"""
+            QSlider::groove:horizontal {{ height: 4px; border-radius: 2px; background: {theme.line}; }}
+            QSlider::sub-page:horizontal {{ background: {theme.accent}; border-radius: 2px; }}
+            QSlider::handle:horizontal {{
+                background: {theme.accent}; width: 12px; margin: -5px 0; border-radius: 7px;
+                border: 1px solid {theme.panel};
+            }}
+            QSlider::handle:horizontal:focus, QSlider::handle:horizontal:hover {{ border-color: {theme.text}; }}
+        """)
+        controls.addWidget(slider, 1)
+        percentage = label(f"{slider.value()}%", "caption")
+        percentage.setFixedWidth(percentage.fontMetrics().horizontalAdvance("100%") + 6)
+        percentage.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        controls.addWidget(percentage)
+        slider.sliderMoved.connect(lambda value: percentage.setText(f"{value}%"))
+
+        def commit_volume(value):
+            percentage.setText(f"{value}%")
+            self.hub.manager.run(MenuCommand("voice_volume", value / 100))
+
+        slider.valueChanged.connect(commit_volume)
+        layout.addLayout(controls)
+        self.body.addWidget(panel)
 
     def sync_hook(self):
         self.hook_status.setText(self.hub.manager.hook_status())

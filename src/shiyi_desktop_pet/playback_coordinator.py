@@ -5,17 +5,18 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, Qt
 
 from .animation_player import AnimationTimeline, PlaybackStep
+from .async_preloader import AsyncAtlasPreloader
 from .behavior import BehaviorEngine, BehaviorMode
 from .gaze import GazeSmoother
 from .geometry import Point
-from .models import ActionId, ActionKey, ActionRole, AnimationSpec, RenderedFrame
+from .models import ActionId, ActionKey, ActionRole, AnimationSpec, PetActionDefinition, RenderedFrame
 from .multiform import MultiformController, RuntimeCommand, RuntimeCommandKind
 from .wander_motion import mirrored_sequence_actions, transition_action
 
@@ -59,6 +60,13 @@ class PlaybackOwner(StrEnum):
     BASE = "base"
 
 
+@dataclass(frozen=True, slots=True)
+class _SpeakingLoop:
+    action: ActionKey
+    token: int
+    started_ms: int
+
+
 class PlaybackCoordinator:
     """Advance playback and arbitrate actions that share the same clock."""
 
@@ -81,6 +89,64 @@ class PlaybackCoordinator:
         self._move_elapsed_ms = 0.0
         self._move_remainder_x = 0.0
         self._preview_clip = False
+        self._speaking: _SpeakingLoop | None = None
+        self._voice_preloader: AsyncAtlasPreloader | None = None
+        self._voice_ready = False
+
+    @property
+    def speaking_action(self) -> ActionKey | None:
+        return self._speaking.action if self._speaking is not None else None
+
+    @property
+    def _visible_speech(self) -> _SpeakingLoop | None:
+        return self._speaking if self._voice_ready else None
+
+    def start_speaking(self, app: DesktopPetApplication, action: ActionKey, token: int) -> None:
+        catalog = app.catalog
+        if action not in catalog.action_ids:
+            return
+        quality = app._effects_quality()
+        loop = _SpeakingLoop(action, token, app._now_ms())
+        self._speaking = loop
+        self._voice_ready = not catalog.needs_async_preload(action, quality)
+        if self._voice_ready:
+            self._render_speaking(app, loop, loop.started_ms)
+        else:
+            # A talking row must not cancel the regular owner's pending decode or its SFX.
+            if self._voice_preloader is None:
+                self._voice_preloader = AsyncAtlasPreloader(app.window)
+                self._voice_preloader.preloadFinished.connect(
+                    self._speaking_preloaded, Qt.ConnectionType.QueuedConnection
+                )
+            self._voice_preloader.request(lambda: catalog.preload_action_atlases(action, quality), loop)
+        app._sync_animation_timer_pacing()
+
+    def _speaking_preloaded(self, generation: int, loop: object, error: object) -> None:
+        if self._speaking is not loop:
+            return
+        if error is None:
+            self._voice_ready = True
+        else:
+            self._speaking = None
+
+    def stop_speaking(self, app: DesktopPetApplication, token: int) -> None:
+        if self._speaking is None or self._speaking.token != token:
+            return
+        self._speaking = None
+        if self._voice_preloader is not None:
+            self._voice_preloader.cancel()
+        # Let the original timeline render again, including after a staged window swap.
+        if app.animation_timer.isActive() and not app._shut_down:
+            app.animation_timer.start(1)
+
+    def shutdown_speaking(self) -> None:
+        if self._voice_preloader is not None:
+            self._voice_preloader.shutdown()
+
+    @staticmethod
+    def _render_speaking(app: DesktopPetApplication, loop: _SpeakingLoop, now_ms: int) -> None:
+        index = app.catalog.spec(loop.action).frame_index_at(now_ms - loop.started_ms)
+        app._show_frame(app.catalog.rendered_frame(loop.action, index, app._effects_quality()))
 
     def start(self, action: ActionKey, now_ms: int) -> None:
         self.timeline.start(action, now_ms)
@@ -104,24 +170,20 @@ class PlaybackCoordinator:
     def execute_runtime_command(
         self, app: DesktopPetApplication, command: RuntimeCommand
     ) -> None:
-        if (
-            command.kind not in {RuntimeCommandKind.CLEANUP, RuntimeCommandKind.FINISH}
-            and command.action is not None
-            and app._request_async_runtime_preload(command)
-        ):
-            return
+        app._sync_voice_form(autoplay=True)
+        if app._pending_playback is not None:
+            app._cancel_playback_preload()
         self._reset_runtime_movement(app)
-        app._record_runtime_started(command)
-        if command.kind is RuntimeCommandKind.CLEANUP:
+        if command.kind in {RuntimeCommandKind.CLEANUP, RuntimeCommandKind.FINISH} or command.action is None:
+            app._record_runtime_started(command)
             app._finish_scripted_playback()
-            self.start(app.catalog.idle_action_for(app._current_form()), app._now_ms())
-            app._schedule_wander()
-            self.schedule_autonomous(app)
-            app._show_cleanup_frame()
-            return
-        if command.kind is RuntimeCommandKind.FINISH or command.action is None:
-            app._finish_scripted_playback()
-            self.resume_base(app)
+            if command.kind is RuntimeCommandKind.CLEANUP:
+                self.start(app.catalog.idle_action_for(app._current_form()), app._now_ms())
+                app._schedule_wander()
+                self.schedule_autonomous(app)
+                app._show_cleanup_frame()
+            else:
+                self.resume_base(app)
             return
 
         action = command.action
@@ -143,35 +205,42 @@ class PlaybackCoordinator:
         performed = (
             self._runtime_sequence_actions.popleft() if self._runtime_sequence_actions else action
         )
-        self._start_runtime_action(app, action, performed, app._now_ms())
+        self._start_runtime_action(app, action, performed, command=command)
 
     def _start_runtime_action(
-        self, app: DesktopPetApplication, authored: ActionKey, action: ActionKey, now_ms: int
+        self, app: DesktopPetApplication, authored: ActionKey, action: ActionKey,
+        *, command: RuntimeCommand | None = None,
     ) -> None:
         definition = app.catalog.definition(action)
         overlay = app.multiform.transition_overlay
-        if overlay is not None:
-            # Paint feedback before a cold destination decode. Start the audio and
-            # timeline together once both idle poses can be drawn without a stall.
-            app._show_frame(self._runtime_frame(app, action, 0))
-            app.window.repaint()
-            if app.catalog.form_transition_effect.swap_frame > 0:
-                idle = app.catalog.idle_action_for(overlay[1])
-                app.catalog.rendered_frame(idle, 0, app._effects_quality())
-            now_ms = app._now_ms()
-        elif definition.role is ActionRole.BURST_MOVE:
+        if overlay is None and definition.role is ActionRole.BURST_MOVE:
             action = app._motion.resolve_manual_burst_action(app, definition)
             definition = app.catalog.definition(action)
         self._move_elapsed_ms = 0.0
         self.behavior.begin_scripted(action)
-        if action == authored:
-            self.start(action, now_ms)
-        else:
+
+        def start() -> None:
+            if overlay is not None and self._visible_speech is None:
+                app._show_frame(self._runtime_frame(app, action, 0))
+                app.window.repaint()
+                if app.catalog.form_transition_effect.swap_frame > 0:
+                    idle = app.catalog.idle_action_for(overlay[1])
+                    app.catalog.rendered_frame(idle, 0, app._effects_quality())
+            elif definition.role is ActionRole.BURST_MOVE:
+                self._prepare_burst_frame(app, definition)
+            now_ms = app._now_ms()
+            if command is not None:
+                app._record_runtime_started(command)
             self.timeline.start(authored, now_ms, performed_action=action)
-        self.last_action_played_ms[action] = now_ms
-        if overlay is None and definition.role is ActionRole.BURST_MOVE:
-            app._show_frame(app.catalog.rendered_frame(action, 0, app._effects_quality()))
-            app._motion.prepare_manual_burst(app, definition)
+            self.last_action_played_ms[action] = now_ms
+            app._sync_animation_timer_pacing()
+
+        app._start_when_ready(action, PlaybackOwner.SCRIPTED, start, overlay=overlay)
+
+    def _prepare_burst_frame(self, app: DesktopPetApplication, definition: PetActionDefinition) -> None:
+        if self._visible_speech is None:
+            app._show_frame(app.catalog.rendered_frame(definition.action_id, 0, app._effects_quality()))
+        app._motion.prepare_manual_burst(app, definition)
 
     def _reset_runtime_movement(self, app: DesktopPetApplication) -> None:
         self._move_elapsed_ms = 0.0
@@ -181,6 +250,8 @@ class PlaybackCoordinator:
         )
 
     def clear_runtime_motion(self, app: DesktopPetApplication) -> None:
+        if app._pending_playback is PlaybackOwner.SCRIPTED:
+            app._cancel_playback_preload()
         self._runtime_sequence_actions.clear()
         self._reset_runtime_movement(app)
 
@@ -188,38 +259,43 @@ class PlaybackCoordinator:
                     preview: bool = False) -> None:
         if action not in app.catalog.action_ids:
             raise ValueError(f"unsupported action: {action}")
-        if app._request_async_action_preload(
-            action, defer_autonomous=defer_autonomous, preview=preview
-        ):
-            return
-        definition = app.catalog.definition(action)
-        if (
-            definition.role is ActionRole.BURST_MOVE
-            and definition.travel_distance_ratio is not None
-        ):
-            action = app._motion.resolve_manual_burst_action(app, definition)
-            definition = app.catalog.definition(action)
         app.autonomous_timer.stop()
         if defer_autonomous:
             self.defer_autonomous(app)
         self.fixed_look_degrees = None
         app._interrupt_wander(reschedule=False)
+        definition = app.catalog.definition(action)
+        if definition.role is ActionRole.BURST_MOVE:
+            action = app._motion.resolve_manual_burst_action(app, definition)
+            definition = app.catalog.definition(action)
         # IDLE from the manual command menu resumes normal behavior. Preview plays the clip itself.
         self._preview_clip = preview
         self.behavior.trigger_manual(action, play_idle_clip=preview)
-        self.start(action, app._now_ms())
-        self.last_action_played_ms[action] = app._now_ms()
         self._move_elapsed_ms = 0.0
         self._move_remainder_x = 0.0
         app._motion.finish_manual_burst(app, snap=False)
-        if definition.role is ActionRole.BURST_MOVE:
-            app._motion.prepare_manual_burst(app, definition)
-        if not preview and (
-            definition.role is ActionRole.IDLE
-            or action == app.catalog.idle_action_for(app._current_form())
-        ):
-            self.behavior.manual_finished()
-            self.resume_base(app)
+
+        def start() -> None:
+            if definition.role is ActionRole.BURST_MOVE:
+                self._prepare_burst_frame(app, definition)
+            now_ms = app._now_ms()
+            self.start(action, now_ms)
+            self.last_action_played_ms[action] = now_ms
+            if (
+                app._started and app.catalog.has_voice and not preview and not self.showcase_active
+                and definition.role is ActionRole.INTERACTION
+                and not app.catalog.is_speaking_action(action)
+            ):
+                app._speak(trigger="interaction", action=action, autoplay=True)
+            if not preview and (
+                definition.role is ActionRole.IDLE
+                or action == app.catalog.idle_action_for(app._current_form())
+            ):
+                self.behavior.manual_finished()
+                self.resume_base(app)
+            app._sync_animation_timer_pacing()
+
+        app._start_when_ready(action, PlaybackOwner.MANUAL, start)
 
     def start_showcase(self, app: DesktopPetApplication) -> None:
         app._hard_cancel_runtime()
@@ -246,37 +322,43 @@ class PlaybackCoordinator:
         now_ms = app._now_ms()
         delta_seconds = min(0.1, max(0.0, (now_ms - self.last_tick_ms) / 1000.0))
         self.last_tick_ms = now_ms
-        fixed_look = self.fixed_look_degrees
-        owner = self.frame_owner(
-            self.behavior.mode,
-            fixed_look=(
-                fixed_look is not None
-                and app.catalog.supports_gaze_for(app._current_form())
-            ),
-            wander_target=app.wander_target is not None,
-        )
+        if app._pending_playback is not None:
+            if loop := self._visible_speech:
+                self._render_speaking(app, loop, now_ms)
+            return
+        owner = self._timeline_owner(app)
         if owner is PlaybackOwner.SUSPENDED:
             app._refresh_hover_snapshot()
-        elif owner in {PlaybackOwner.SCRIPTED, PlaybackOwner.MANUAL}:
+            return
+        # Keep movement, scripted boundaries and action SFX on their original clock.
+        # Only the visible frame belongs to the utterance.
+        if owner in {PlaybackOwner.SCRIPTED, PlaybackOwner.MANUAL}:
             self.advance_manual(app, now_ms)
-        elif owner is PlaybackOwner.FIXED_LOOK and fixed_look is not None:
-            app._show_frame(app._nearest_rendered_look_frame(fixed_look))
         elif owner is PlaybackOwner.WANDER:
             self.advance_wander(app, now_ms, delta_seconds)
-        else:
+        elif self._visible_speech is None:
             self.render_base(app, now_ms)
+        if loop := self._visible_speech:
+            self._render_speaking(app, loop, now_ms)
 
-    def next_frame_delay_ms(self, app: DesktopPetApplication, now_ms: int) -> int:
-        """Compute exact ms until the next frame boundary (16ms while translating)."""
-        fixed_look = self.fixed_look_degrees
-        owner = self.frame_owner(
+    def _timeline_owner(self, app: DesktopPetApplication) -> PlaybackOwner:
+        return self.frame_owner(
             self.behavior.mode,
-            fixed_look=(
-                fixed_look is not None
-                and app.catalog.supports_gaze_for(app._current_form())
-            ),
+            fixed_look=self.fixed_look_degrees is not None and app.catalog.supports_gaze_for(app._current_form()),
             wander_target=app.wander_target is not None,
         )
+
+    def next_frame_delay_ms(self, app: DesktopPetApplication, now_ms: int) -> int:
+        """Wake at the next visible frame or underlying motion/animation boundary."""
+        owner = self._timeline_owner(app)
+        if loop := self._visible_speech:
+            voice_delay = app.catalog.spec(loop.action).ms_until_next_frame(now_ms - loop.started_ms)
+            if owner in {PlaybackOwner.BASE, PlaybackOwner.FIXED_LOOK}:
+                return voice_delay
+            return min(voice_delay, self._timeline_delay_ms(app, owner, now_ms))
+        return self._timeline_delay_ms(app, owner, now_ms)
+
+    def _timeline_delay_ms(self, app: DesktopPetApplication, owner: PlaybackOwner, now_ms: int) -> int:
         if owner in {PlaybackOwner.SUSPENDED, PlaybackOwner.WANDER, PlaybackOwner.FIXED_LOOK}:
             return 16
         action: ActionKey | None = None
@@ -334,30 +416,34 @@ class PlaybackCoordinator:
             return
         action = motion.action
         assert action is not None
-        now_ms = app._now_ms()
         takeoff = transition_action(app.catalog, action, "takeoff")
         phase = "takeoff" if takeoff is not None else "travel"
-        self._start_wander_clip(app, takeoff or action, phase, now_ms, show_first=False)
-        self.last_action_played_ms[action] = now_ms
+        self._start_wander_clip(app, takeoff or action, phase)
 
     def _start_wander_clip(
         self,
         app: DesktopPetApplication,
         action: ActionKey,
         phase: str,
-        now_ms: int,
-        *,
-        show_first: bool = True,
     ) -> None:
         if not self._can_wander(app) or app.wander_target is None:
             return
-        app._motion.phase = phase
-        self.start(action, now_ms)
-        if show_first:
+
+        def start() -> None:
+            initial = app._motion.phase is None
+            app._motion.phase = phase
             self._show_wander_frame(app, action, 0)
+            started_ms = app._now_ms()
+            self.start(action, started_ms)
+            if initial and app._motion.action is not None:
+                self.last_action_played_ms[app._motion.action] = started_ms
+            app._sync_animation_timer_pacing()
+
+        app._start_when_ready(action, PlaybackOwner.WANDER, start)
 
     def _show_wander_frame(self, app: DesktopPetApplication, action: ActionKey, index: int) -> None:
-        app._show_frame(app.catalog.rendered_frame(action, index, app._effects_quality()))
+        if self._visible_speech is None:
+            app._show_frame(app.catalog.rendered_frame(action, index, app._effects_quality()))
 
     def _show_wander_idle(self, app: DesktopPetApplication, now_ms: int) -> None:
         idle = app.catalog.idle_action_for(app._current_form())
@@ -379,7 +465,7 @@ class PlaybackCoordinator:
             step = self.timeline.advance(adjusted_now, app.catalog.spec(transition))
             self._show_wander_frame(app, transition, step.frame_index)
             if step.finished and motion.phase == "takeoff":
-                self._start_wander_clip(app, action, "travel", now_ms)
+                self._start_wander_clip(app, action, "travel")
             elif step.finished:
                 self.finish_wander(app, now_ms, target)
             return
@@ -387,15 +473,19 @@ class PlaybackCoordinator:
         definition = app.catalog.definition(action)
         spec = app.catalog.spec(action)
         elapsed_ms = max(0, adjusted_now - self.timeline.started_ms)
-        self._show_wander_frame(app, action, spec.frame_index_at(elapsed_ms))
+        burst_step = (
+            self.timeline.advance(adjusted_now, spec) if definition.role is ActionRole.BURST_MOVE else None
+        )
+        index = burst_step.frame_index if burst_step is not None else spec.frame_index_at(elapsed_ms)
+        self._show_wander_frame(app, action, index)
         current = app._pet_position()
         position = motion.travel_position(
             app, current, target, area, definition, elapsed_ms, delta_seconds
         )
         app._move_window(position)
         arrived = (
-            self.timeline.advance(adjusted_now, spec).finished
-            if definition.role is ActionRole.BURST_MOVE
+            burst_step.finished
+            if burst_step is not None
             else position == target or position == current
         )
         if not arrived:
@@ -403,7 +493,7 @@ class PlaybackCoordinator:
         land = transition_action(app.catalog, action, "land")
         if land is not None:
             motion.target = position
-            self._start_wander_clip(app, land, "land", now_ms)
+            self._start_wander_clip(app, land, "land")
         else:
             self.finish_wander(app, now_ms, target)
 
@@ -433,6 +523,8 @@ class PlaybackCoordinator:
 
     def interrupt_wander(self, app: DesktopPetApplication, *, reschedule: bool) -> bool:
         motion = app._motion
+        if app._pending_playback is PlaybackOwner.WANDER:
+            app._cancel_playback_preload()
         was_active = motion.target is not None or motion.direction != 0
         app.wander_timer.stop()
         motion.reset()
@@ -460,13 +552,14 @@ class PlaybackCoordinator:
         )
         adjusted_now = self.adjusted_time(app, now_ms)
         step = self.timeline.advance(adjusted_now, playback_spec)
-        effect = app.catalog.form_transition_effect
-        if self._preview_clip and effect is not None and action == effect.action:
-            form = app._current_form()
-            frame = app.catalog.transition_frame(form, form, step.frame_index, app._effects_quality())
-        else:
-            frame = app.catalog.rendered_frame(action, step.frame_index, app._effects_quality())
-        app._show_frame(frame)
+        if self._visible_speech is None:
+            effect = app.catalog.form_transition_effect
+            if self._preview_clip and effect is not None and action == effect.action:
+                form = app._current_form()
+                frame = app.catalog.transition_frame(form, form, step.frame_index, app._effects_quality())
+            else:
+                frame = app.catalog.rendered_frame(action, step.frame_index, app._effects_quality())
+            app._show_frame(frame)
         if definition.role is ActionRole.BURST_MOVE:
             elapsed_ms = max(0, adjusted_now - self.timeline.started_ms)
             app._motion.advance_manual_burst(app, elapsed_ms, definition)
@@ -488,8 +581,9 @@ class PlaybackCoordinator:
             self.resume_base(app)
             return
         if app._runtime_hold_until_ms is not None:
-            last_index = app.catalog.spec(action).frame_count - 1
-            app._show_frame(self._runtime_frame(app, action, last_index))
+            if self._visible_speech is None:
+                last_index = app.catalog.spec(action).frame_count - 1
+                app._show_frame(self._runtime_frame(app, action, last_index))
             if now_ms < app._runtime_hold_until_ms:
                 return
             app._runtime_hold_until_ms = None
@@ -498,7 +592,8 @@ class PlaybackCoordinator:
 
         spec = _scripted_spec(app.catalog.spec(self.timeline.action), controller)
         step, elapsed_ms = self._runtime_step(app, action, now_ms, spec)
-        app._show_frame(self._runtime_frame(app, action, step.frame_index))
+        if self._visible_speech is None:
+            app._show_frame(self._runtime_frame(app, action, step.frame_index))
         definition = app.catalog.definition(action)
         overlay = controller.transition_overlay is not None
         if not overlay and definition.role is ActionRole.BURST_MOVE:
@@ -510,7 +605,7 @@ class PlaybackCoordinator:
         app._motion.finish_manual_burst(app, snap=True)
         if app._runtime_repeat_remaining > 1:
             app._runtime_repeat_remaining -= 1
-            self._start_runtime_action(app, self.timeline.action, action, now_ms)
+            self._start_runtime_action(app, self.timeline.action, action)
             return
         if app._runtime_step_hold_ms > 0:
             app._runtime_hold_until_ms = now_ms + round(
@@ -573,15 +668,21 @@ class PlaybackCoordinator:
 
     def request_fixed_look(self, app: DesktopPetApplication, degrees: float) -> None:
         current_form = app._current_form()
-        if self.showcase_active:
+        manual_burst = (
+            self.behavior.mode is BehaviorMode.MANUAL_ACTION
+            and app.catalog.definition(self.behavior.current_action).role is ActionRole.BURST_MOVE
+        )
+        if self.showcase_active or manual_burst:
+            if app._pending_playback is PlaybackOwner.MANUAL:
+                app._cancel_playback_preload()
             self.cancel_showcase()
+            app._motion.finish_manual_burst(app, snap=False)
             self.behavior.manual_finished()
             self.start(app.catalog.idle_action_for(current_form), app._now_ms())
-        app._motion.reset()
-        app.wander_timer.stop()
+        app._interrupt_wander(reschedule=False)
         self.fixed_look_degrees = degrees
         self.behavior.request_gaze(degrees)
-        if self.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE:
+        if self.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE or self._visible_speech is not None:
             return
         if app.catalog.supports_gaze_for(current_form):
             app._show_frame(app._nearest_rendered_look_frame(degrees))
@@ -660,6 +761,8 @@ class PlaybackCoordinator:
         self.behavior.request_gaze(0.0 if smoothed is None else smoothed)
 
     def render_base(self, app: DesktopPetApplication, now_ms: int) -> None:
+        if self._visible_speech is not None:
+            return
         if self.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE and self.behavior.current_action is not None:
             self._render_runtime_frame(app, self.behavior.current_action, now_ms)
             return
@@ -709,6 +812,11 @@ class PlaybackCoordinator:
         return app.catalog.rendered_frame(action, index, quality)
 
     def render_current_frame(self, app: DesktopPetApplication) -> None:
+        if loop := self._visible_speech:
+            self._render_speaking(app, loop, app._now_ms())
+            return
+        if app._pending_playback is not None:
+            return
         app._presentation.displayed_frame = None
         now_ms = app._now_ms()
         if (
@@ -960,7 +1068,7 @@ class PlaybackCoordinator:
 
     def choose_random_action(
         self, app: DesktopPetApplication, *, manual: bool
-    ) -> ActionKey:
+    ) -> ActionKey | None:
         now_ms = app._now_ms()
         weighted = [
             (action, weight)
@@ -987,7 +1095,8 @@ class PlaybackCoordinator:
             if without_repeat:
                 weighted = without_repeat
         if not weighted:
-            return app.catalog.idle_action_for(app._current_form())
+            idle = app.catalog.idle_action_for(app._current_form())
+            return None if app.catalog.is_speaking_action(idle) else idle
         target = app._rng.randint(1, sum(weight for _, weight in weighted))
         for action, weight in weighted:
             target -= weight

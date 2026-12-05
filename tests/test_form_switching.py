@@ -61,7 +61,7 @@ def test_form_switch_mode_settings_remain_compatible_with_schema_7(tmp_path):
     assert path.read_bytes() == saved_bytes
     store.save(replace(store.load(), form_switch_mode="transition"))
     assert store.load().form_switch_mode == "transition"
-    assert store.load().schema_version == CURRENT_SCHEMA_VERSION == 8
+    assert store.load().schema_version == CURRENT_SCHEMA_VERSION == 9
     assert store.load().ui_theme == "dark"
 
     invalid = path.read_text(encoding="utf8").replace("transition", "unsupported")

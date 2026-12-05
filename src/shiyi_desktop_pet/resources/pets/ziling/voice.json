@@ -1,0 +1,268 @@
+{
+  "schemaVersion": 1,
+  "clips": [
+    {
+      "id": "something_to_say",
+      "file": "voice_something_to_say.wav",
+      "text": "那紫灵也在此祈愿。",
+      "category": "click",
+      "durationMs": 2310,
+      "speechStartMs": 10,
+      "speechEndMs": 2190,
+      "actions": [
+        "farewellLook",
+        "tiannanSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "explain_when_safe",
+      "file": "voice_explain_when_safe.wav",
+      "text": "好了，好了，等安全了再给二位解释。",
+      "category": "click",
+      "durationMs": 2820,
+      "speechStartMs": 0,
+      "speechEndMs": 2760,
+      "actions": [
+        "dualOrbs"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "look_when_free",
+      "file": "voice_look_when_free.wav",
+      "text": "韩前辈空暇时可以看看。",
+      "category": "click",
+      "durationMs": 1980,
+      "speechStartMs": 120,
+      "speechEndMs": 1760,
+      "actions": [
+        "dualOrbs"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "look_for_spirit_herbs",
+      "file": "voice_look_for_spirit_herbs.wav",
+      "text": "紫灵就准备在这附近寻找灵药，不再前行闯关了。",
+      "category": "leisure",
+      "durationMs": 4400,
+      "speechStartMs": 120,
+      "speechEndMs": 4180,
+      "actions": [
+        "whiteWatch"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "be_careful",
+      "file": "voice_be_careful.wav",
+      "text": "前辈千万小心，切不可逞一时之快，陷入危局。",
+      "category": "magic_alert",
+      "durationMs": 4760,
+      "speechStartMs": 380,
+      "speechEndMs": 4330,
+      "actions": [
+        "whiteWatch",
+        "pendantGlow"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "wait_in_tianxing",
+      "file": "voice_wait_in_tianxing.wav",
+      "text": "在天星城等你。",
+      "category": "farewell",
+      "durationMs": 1560,
+      "speechStartMs": 90,
+      "speechEndMs": 1340,
+      "actions": [
+        "farewellLook"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "my_name_is_ziling",
+      "file": "voice_my_name_is_ziling.wav",
+      "text": "我将以紫意为姓，以灵愁为名，从此以后便叫……紫灵。",
+      "category": "greeting",
+      "durationMs": 6750,
+      "speechStartMs": 90,
+      "speechEndMs": 6620,
+      "actions": [
+        "salute",
+        "veilTouch"
+      ],
+      "triggers": [
+        "interaction",
+        "greeting"
+      ]
+    },
+    {
+      "id": "please_take_it",
+      "file": "voice_please_take_it.wav",
+      "text": "妹妹，你就收下吧。",
+      "category": "click",
+      "durationMs": 1870,
+      "speechStartMs": 120,
+      "speechEndMs": 1650,
+      "actions": [
+        "passVial"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "chance_to_form_core",
+      "file": "voice_chance_to_form_core.wav",
+      "text": "有了此物，你结丹的机会将大幅增加。",
+      "category": "encourage",
+      "durationMs": 4300,
+      "speechStartMs": 120,
+      "speechEndMs": 4080,
+      "actions": [
+        "passVial"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "travel_together",
+      "file": "voice_travel_together.wav",
+      "text": "我们也可结伴同行，如若遇到刚才类似情况，也好有个照应。",
+      "category": "encourage",
+      "durationMs": 5110,
+      "speechStartMs": 120,
+      "speechEndMs": 4890,
+      "actions": [
+        "passVial",
+        "whiteWatch"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "make_your_own_way",
+      "file": "voice_make_your_own_way.wav",
+      "text": "若是能靠自己的努力创出一片天地，何愁回不去故土呢？",
+      "category": "encourage",
+      "durationMs": 4340,
+      "speechStartMs": 120,
+      "speechEndMs": 4120,
+      "actions": [
+        "passVial",
+        "tiannanSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "trying_to_persuade_me",
+      "file": "voice_trying_to_persuade_me.wav",
+      "text": "原来韩兄是在劝我。",
+      "category": "click",
+      "durationMs": 1560,
+      "speechStartMs": 120,
+      "speechEndMs": 1520,
+      "actions": [
+        "tiannanSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "what_self_preservation",
+      "file": "voice_what_self_preservation.wav",
+      "text": "当日你为元瑶姐姐护法，不惜硬撼六道门徒，又是哪门子明哲保身？",
+      "category": "playful",
+      "durationMs": 5440,
+      "speechStartMs": 120,
+      "speechEndMs": 5220,
+      "actions": [
+        "tiannanSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "never_stopped",
+      "file": "voice_never_stopped.wav",
+      "text": "想必韩兄一路走来，无论顺境还是逆境，都不曾怕过、停过。",
+      "category": "encourage",
+      "durationMs": 6220,
+      "speechStartMs": 120,
+      "speechEndMs": 6000,
+      "actions": [
+        "tiannanSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "give_it_my_all",
+      "file": "voice_give_it_my_all.wav",
+      "text": "汪凝已没什么可失去的了，又有何理由不倾注所有？",
+      "category": "encourage",
+      "durationMs": 4610,
+      "speechStartMs": 120,
+      "speechEndMs": 4390,
+      "actions": [
+        "tiannanSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "bold_and_reckless",
+      "file": "voice_bold_and_reckless.wav",
+      "text": "纠缠倒谈不上，只是那人太过嚣张恣意。",
+      "category": "playful",
+      "durationMs": 4320,
+      "speechStartMs": 120,
+      "speechEndMs": 4100,
+      "actions": [
+        "serveTea",
+        "tiannanSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "used_an_illusion",
+      "file": "voice_used_an_illusion.wav",
+      "text": "紫灵便顺势用了些幻术。",
+      "category": "magic_alert",
+      "durationMs": 1880,
+      "speechStartMs": 120,
+      "speechEndMs": 1870,
+      "actions": [
+        "charmWink",
+        "veilTouch"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    }
+  ]
+}

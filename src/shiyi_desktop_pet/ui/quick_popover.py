@@ -28,9 +28,9 @@ class BurstAudioButton(SpiritPillButton):
 
     def set_audio_state(self, *, muted, sound_enabled):
         if muted:
-            self.hint = "遁光音 · 左右已静音（点击恢复音效）"
+            self.hint = "遁光音已静音（点击恢复音效）"
         elif sound_enabled:
-            self.hint = "遁光音 · 左右可播放音效（点击同时静音）"
+            self.hint = "遁光音已开启（点击静音）"
         else:
             self.hint = "全局声音已关（点顶栏恢复）· 遁光音预设为开启"
         self.setAccessibleName(self.hint)
@@ -360,10 +360,12 @@ class PetQuickPopover(GlassPanel):
 
     def _movement(self, layout):
         s = self.state
-        bursts = [action for direction in (-1, 1) for action in s.catalog.movement_actions_for(s.form, direction)
-                  if action.role == ActionRole.BURST_MOVE]
-        if self.tuning is not None and any(action.audio_path for action in bursts):
-            self._burst_ids = tuple(action.action_id for action in bursts)
+        self._burst_ids = tuple(
+            action.action_id for direction in (-1, 1)
+            for action in s.catalog.movement_actions_for(s.form, direction)
+            if action.role == ActionRole.BURST_MOVE and action.audio_path is not None
+        )
+        if self.tuning is not None and self._burst_ids:
             heading = row()
             heading.addWidget(label("位移", "caption"), 1)
             self._burst_audio = BurstAudioButton(self.theme, lambda: self._toggle_audio(self._burst_ids))
@@ -467,6 +469,15 @@ class PetQuickPopover(GlassPanel):
         layout.addLayout(dock)
         if reason:
             layout.addWidget(label(f"闲逛 · {reason}", "caption"))
+        if s.has_voice:
+            voice = row(gap=4)
+            speak = self._button("说句话", MenuCommand("speak"), name="speak")
+            speak.setEnabled(s.settings.voice_enabled or s.settings.voice_subtitles_enabled)
+            voice.addWidget(speak, 1)
+            voice.addWidget(self._toggle("角色语音", "voice_enabled", name="voice_enabled"), 1)
+            voice.addWidget(self._toggle("语音字幕", "voice_subtitles_enabled",
+                                         name="voice_subtitles_enabled"), 1)
+            layout.addLayout(voice)
         layout.addWidget(SegmentedPill([(n, f"{n}%") for n in SCALES], s.settings.scale_percent,
                                       lambda n: self.manager.run(MenuCommand("scale", n)), key="scale",
                                       hints=lambda n: f"缩放至 {n}%", detail=lambda n: f"当前形态 {s.scale_label(n)} 像素。"))

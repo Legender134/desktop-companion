@@ -74,6 +74,7 @@ def build_pet(
             f"{spec.pet_id}_{act.name}",
             force=force,
             rescue_detached_fx=act.rescue_detached_fx,
+            rescue_optical_fx=act.rescue_optical_fx,
             luminous_glow_clean=act.luminous_glow_clean,
             opaque_glow_regions=act.opaque_glow_regions,
             recover_luminous_trails=act.recover_luminous_trails,
@@ -233,6 +234,8 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--spec", required=True, help="Path to pet_spec.yaml")
     p_build.add_argument("--only-action", default=None, help="Process only one action")
     p_build.add_argument("--force", action="store_true", help="Bypass extract/matte cache")
+    p_build.add_argument("--max-extract-height", type=int, metavar="PIXELS",
+                         help="Downscale taller video frames before matting (e.g. 1440)")
 
     p_prev = sub.add_parser("stage-preview", help="Stage clean preview_pets/, verify DesktopCompanion runtime, and generate .bat launcher")
     p_prev.add_argument("--spec", required=True, help="Path to pet_spec.yaml")
@@ -274,8 +277,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "build":
+        if args.max_extract_height is not None and args.max_extract_height < 1:
+            p_build.error("--max-extract-height must be positive")
         spec = load_spec(args.spec)
-        report = build_pet(spec, only_action=args.only_action, force=args.force)
+        report = build_pet(spec, only_action=args.only_action, force=args.force,
+                           max_extract_height=args.max_extract_height)
         return 0 if report.get("all_gates_pass", True) else 2
 
     if args.command == "stage-preview":

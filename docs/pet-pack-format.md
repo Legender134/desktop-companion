@@ -1,6 +1,6 @@
 # 桌面灵伴宠物包格式
 
-宠物包由 UTF-8 清单 `pet.json`、透明 WebP 图集和可选的动作音频组成。普通宠物可以只用一张图集，每个动作一层，每只宠物一个形态。需要更复杂的表现时，在同一清单中增加图层、形态、转换或动作序列。
+宠物包由 UTF-8 清单 `pet.json`、透明 WebP 图集、可选的动作音频和角色语音组成。普通宠物可以只用一张图集，每个动作一层，每只宠物一个形态。需要更复杂的表现时，在同一清单中增加图层、形态、转换或动作序列。
 
 从[添加新宠物指南](添加新宠物指南.md)开始，或复制[宠物包模板](../examples/pet-pack-template)。支持 JSON Schema 的编辑器可加载 [宠物包 JSON Schema](../schemas/pet-pack.schema.json)。
 
@@ -108,6 +108,7 @@ JSON 字段名固定使用表中所示的 camelCase，且区分大小写。例�
 | `holdMs` | 否 | 0–10000，默认 0；动作轮次结束后保持末帧 |
 | `showInMenu` | 否 | `gaze` 默认 `false`，其余默认 `true` |
 | `includeInShowcase` | 否 | 默认 `true` |
+| `speakingOnly` | 否 | 布尔值，默认 `false`。标记仅供角色语音使用的动作 |
 | `autoplayWeight` | 否 | 0–100；`move` 默认 10，其余默认 0 |
 | `cooldownMs` | 否 | 0–1,200,000，默认 0；普通 action 自主播放冷却 |
 | `autoplayGroup` | 否 | 空字符串或技术键，默认空；非空值只能用于 `interaction` |
@@ -262,12 +263,45 @@ action <id> frame has no rendered layers
 | `gazeAction` | 可选；已存在、role 为 `gaze` |
 | `representativeAction` | 已存在的 action；用于表示当前 form |
 | `interactionActions` | 1–128 个互不重复、role 为 `interaction` 的 action ID |
+| `speakingAction` | 可选，引用默认说话动画，role 为 `interaction` 且轮次有限 |
 
 静止的非默认形态可以同时省略左右移动，仍需声明待机、代表动作和互动。只有 `defaultForm` 可以声明 `gazeAction`，非默认形态暂停普通鼠标注视。默认 form 可以省略 `gazeAction`。注视帧从正上方 0° 开始按顺时针等角度排列。自动注视使用全部 16、32 或 64 个方向，右键“观察方向”仍提供 16 个测试角度。`gazeAnchorRatio` 按身体矩形的宽、高指定归一化注视原点，`x` 从左向右，`y` 从上向下。
 
 完整过渡优先播放从当前形态到目标形态的 `enterAction`，其次播放相反方向定义的 `exitAction`。如两者都不存在，`formTransitionEffect.action` 在源形态待机第 0 帧之上播放，达到 `swapFrame` 后改在目标形态待机第 0 帧之上播放。两层按各自锚点对齐，身体命中跟随待机图。特效动作的音轨在开场同步启动。`swapFrame` 必须小于特效动作的帧数。省略共享特效时，各非默认形态须有连回默认形态的正向或反向专属转换，可经默认形态中转。
 
 `peerUniform` 在进入形态时抽取驻留时长，期限届满后从其余形态等概率抽取下一站。五形态包中每个候选的概率为 1/4。锁定会暂停计时，当前形态的普通互动、闲逛和遁光仍可用。形态自身的时长区间优先，其次使用与默认形态连接的转换时长。两者均省略时，按声明的互动数为每项分配 15–30 秒，空列表按一项计算，两个界限各自封顶为 20 分钟。
+
+## 角色语音与说话动画
+
+在 `pet.json` 同目录放置可选的 UTF-8 `voice.json`，按照 [语音包 JSON Schema](../schemas/voice-pack.schema.json) 声明 `schemaVersion: 1` 和 `clips`。清单最大 1 MiB，包含 1–256 条语音。原有 v4 包可以继续直接使用，角色语音拥有独立于动作音效的开关、音量、字幕和自动播放设置。
+
+| `clips[]` 字段 | 规则 |
+| --- | --- |
+| `id`、`category` | 必填，以小写字母开头，后续可含大小写字母、数字、`_` 或 `-`，最多 64 个字符。clip ID 忽略大小写后也必须唯一 |
+| `file` | 必填，与 clip ID 精确对应的 `voice_<clip_id>.wav` 裸文件名。文件大小 1 字节–8 MiB，必须有有效 RIFF/WAVE 文件头 |
+| `text` | 必填，1–500 个可打印字符，显示在语音字幕气泡内 |
+| `durationMs` | 必填，1–1,200,000 毫秒，音频不可用时用于字幕计时 |
+| `speechStartMs`、`speechEndMs` | 可选，记录音频内台词的起止毫秒数，满足 `0 <= start < end <= durationMs`，默认覆盖整段 |
+| `volume` | 可选，0–1，默认 1。播放增益为用户设置、包默认音量与本项的乘积 |
+| `weight` | 可选，0–100 的整数，默认 1。设为 0 时只接受按 ID 点播 |
+| `forms` | 可选，已声明的形态 ID 列表。省略或为空时适用于各形态 |
+| `actions` | 可选，已声明的动作 ID 列表。自动播放按当前动作匹配，手动播放优先匹配当前动作 |
+| `triggers` | 可选，自动播放的事件 ID 列表，例如 `interaction`、`greeting`。省略或为空时仍能手动播放 |
+| `speakingAction` | 可选，引用该台词专用的有限 `interaction` 动作 |
+
+`voice.json` 和已声明 WAV 均须为非链接的普通文件。标准版与高清版打包工具会收集并校验这些语音资源。`defaults.cooldownMs` 控制自动语音冷却，默认 25,000 毫秒，范围 0–1,200,000。`defaults.volume` 为 0–1，默认 1。
+
+仓库内的 `tools/import_voice_library.py` 可从本地语音库生成清单与 WAV。它只导入已通过试听的 `passed_round1` 和 `passed_round2` 条目，并核验每条 clean WAV 的 SHA-256。
+
+说话动作沿用 `pet.json` 的动作和图集格式。为形态制作轻量的有限 `interaction` 片段，可设 `speakingOnly: true` 并在 `forms.<formId>.speakingAction` 绑定默认动作。语音系统依次查找以下配置，以当前台词和形态解析说话动作。
+
+1. `clips[].speakingAction`
+2. `speakingActions.formCategories.<formId>.<category>`
+3. `speakingActions.categories.<category>`
+4. `speakingActions.forms.<formId>`
+5. `pet.json` 的 `forms.<formId>.speakingAction`
+
+运行时重复播放选中的片段，直到当前台词结束，再恢复原有画面。未配置说话动作的包会在播放语音和显示字幕时继续原有动画。标记为 `speakingOnly` 或被任一说话动作绑定引用的动作会从互动随机、动作展示、动作菜单和数字快捷键候选中排除，即使填了普通互动权重或显式快捷键。
 
 ## Transformation
 

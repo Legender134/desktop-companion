@@ -1,0 +1,571 @@
+"""Voice sidecar, independent playback, and presentation contracts."""
+
+from dataclasses import FrozenInstanceError, replace
+import json
+from pathlib import Path
+from random import Random
+import wave
+
+import pytest
+from jsonschema import Draft202012Validator, ValidationError
+from PySide6.QtCore import QPoint, QRect, QTimer, QUrl, Qt
+from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtWidgets import QAbstractButton, QSlider, QWidget
+
+from app_support import _StaticPetRegistry, _controller
+from pack_support import dynamic_manifest, write_fixture_atlases, write_manifest
+from shiyi_desktop_pet.audio_player import ActionAudioPlayer
+from shiyi_desktop_pet.menu_controller import MenuCommand, MenuController
+from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.resource_locator import resource_root
+from shiyi_desktop_pet.settings import AppSettings, SettingsStore
+from shiyi_desktop_pet.speech_bubble import SpeechBubbleWindow
+from shiyi_desktop_pet.ui.state import capabilities
+from shiyi_desktop_pet.voice_controller import VoiceController
+from shiyi_desktop_pet.voice_pack import VoiceClipSelector, load_voice_pack
+from shiyi_desktop_pet.voice_player import VoicePlayer
+
+
+def _write_wav(path):
+    with wave.open(str(path), "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(8000)
+        audio.writeframes(b"\0\0" * 1280)
+
+
+def _clip(clip_id="first", **fields):
+    return {
+        "id": clip_id,
+        "file": f"voice_{clip_id}.wav",
+        "text": f"来和你说句话 {clip_id}",
+        "category": "greeting",
+        "durationMs": 160,
+        **fields,
+    }
+
+
+def _write_voice(directory, clips, **fields):
+    document = {"schemaVersion": 1, "clips": clips, **fields}
+    (directory / "voice.json").write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+    return document
+
+
+@pytest.fixture
+def voice_assets(tmp_path):
+    manifest = dynamic_manifest("voiceFixture")
+    for action in ("talkGentle", "talkPlayful", "talkAlert", "talkCustom"):
+        manifest["actions"][action] = manifest["actions"]["hello"] | {"label": action}
+    directory = write_manifest(tmp_path, manifest)
+    write_fixture_atlases(directory, manifest)
+    pet = PetRegistry._load_definition(directory, is_bundled=False)
+    for clip in ("first", "second", "third", "fourth", "firstCopy", "firstcopy"):
+        _write_wav(directory / f"voice_{clip}.wav")
+    return directory, pet
+
+
+def test_optional_sidecar_and_valid_schema(voice_assets, repo_root):
+    directory, pet = voice_assets
+    assert load_voice_pack(directory, pet) is None
+    assert not pet.has_voice
+    document = _write_voice(
+        directory,
+        [_clip(speechStartMs=15, speechEndMs=130, volume=0.75, actions=["hello"], forms=["default"])],
+        defaults={"cooldownMs": 600, "volume": 0.5},
+    )
+    schema = json.loads((repo_root / "schemas/voice-pack.schema.json").read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+    validator.validate(document)
+    with pytest.raises(ValidationError):
+        validator.validate(document | {"clips": [_clip(file="../voice_first.wav")]})
+    voice = load_voice_pack(directory, pet)
+    clip, = voice.clips
+    assert (clip.duration_ms, clip.speech_start_ms, clip.speech_end_ms, clip.volume) == (160, 15, 130, 0.75)
+    assert clip.file == directory / "voice_first.wav"
+    assert (voice.cooldown_ms, voice.volume) == (600, 0.5)
+    assert voice.files == (directory / "voice.json", clip.file)
+    with pytest.raises(FrozenInstanceError):
+        clip.volume = 0.1
+
+
+@pytest.mark.parametrize("schema_version", [0, 2, True, "1", None])
+def test_unsupported_voice_schema_version_is_rejected(voice_assets, schema_version):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip()], schemaVersion=schema_version)
+    with pytest.raises(ValueError, match="schemaVersion"):
+        load_voice_pack(directory, pet)
+
+
+@pytest.mark.parametrize(("fields", "message"), [
+    ({"id": "../first"}, "safe id"),
+    ({"file": "../voice_first.wav"}, "bare name"),
+    ({"file": r"..\voice_first.wav"}, "bare name"),
+    ({"file": r"C:\voice_first.wav"}, "bare name"),
+    ({"file": "voice_first.wav:stream"}, "bare name"),
+    ({"file": "voice_second.wav"}, "bare name"),
+    ({"text": "  "}, "text"),
+    ({"durationMs": 0}, "durationMs"),
+    ({"speechEndMs": 161}, "speechEndMs"),
+    ({"speechStartMs": 50, "speechEndMs": 50}, "speechStartMs"),
+    ({"forms": ["missing"]}, "forms"),
+    ({"actions": ["missing"]}, "actions"),
+    ({"triggers": ["hello", "hello"]}, "triggers"),
+    ({"speakingAction": "rest"}, "finite interaction"),
+    ({"speakingAction": "missing"}, "finite interaction"),
+    ({"volume": 1.1}, "volume"),
+    ({"weight": False}, "weight"),
+])
+def test_invalid_voice_clip_fields_are_rejected(voice_assets, fields, message):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip() | fields])
+    with pytest.raises(ValueError, match=message):
+        load_voice_pack(directory, pet)
+
+
+def test_voice_ids_are_case_insensitively_unique(voice_assets):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip("firstCopy"), _clip("firstcopy")])
+    with pytest.raises(ValueError, match="distinct ids"):
+        load_voice_pack(directory, pet)
+
+
+@pytest.mark.parametrize(("contents", "message"), [
+    (b"", "8 MiB"),
+    (b"RIFF\x04\0\0\0DATA", "RIFF/WAVE"),
+    (b"RIFF\x10\0\0\0WAVE", "RIFF/WAVE"),
+])
+def test_invalid_wav_is_rejected(voice_assets, contents, message):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip()])
+    (directory / "voice_first.wav").write_bytes(contents)
+    with pytest.raises(ValueError, match=message):
+        load_voice_pack(directory, pet)
+
+
+def test_wav_size_limit_is_inclusive(voice_assets):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip()])
+    with (directory / "voice_first.wav").open("r+b") as audio:
+        audio.truncate(8 * 1024 * 1024)
+        assert load_voice_pack(directory, pet).clips[0].id == "first"
+        audio.truncate(8 * 1024 * 1024 + 1)
+    with pytest.raises(ValueError, match="8 MiB"):
+        load_voice_pack(directory, pet)
+
+
+def test_voice_wav_must_exist_and_cannot_be_a_symlink(voice_assets, monkeypatch):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip("missing")])
+    with pytest.raises(ValueError, match="regular WAV"):
+        load_voice_pack(directory, pet)
+
+    _write_voice(directory, [_clip()])
+    audio = directory / "voice_first.wav"
+    audio.unlink()
+    try:
+        audio.symlink_to(directory / "voice_second.wav")
+    except (OSError, NotImplementedError):
+        # Windows can deny symlink creation without developer mode.
+        _write_wav(audio)
+        original = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda path: path == audio or original(path))
+    assert audio.is_file()
+    with pytest.raises(ValueError, match="link"):
+        load_voice_pack(directory, pet)
+
+
+def test_voice_selector_matches_context_and_avoids_repeating_text(voice_assets):
+    directory, pet = voice_assets
+    _write_voice(directory, [
+        _clip(actions=["hello"], forms=["default"], triggers=["interaction"]),
+        _clip("second", category="alert", triggers=["interaction"]),
+        _clip("third", actions=["hello"], triggers=["interaction"], text=_clip()["text"]),
+        _clip("fourth", actions=["hello"], triggers=["interaction"], weight=0),
+    ])
+    pack = load_voice_pack(directory, pet)
+    selector = VoiceClipSelector(rng=Random(2))
+    assert selector.select(pack, form_id="other", clip_id="first") is None
+    assert selector.select(pack, form_id="default", trigger="transition") is None
+    assert selector.select(pack, form_id="default", clip_id="fourth").id == "fourth"
+    assert selector.select(pack, form_id="default", action_id="hello", trigger="interaction").category == "greeting"
+    assert selector.select(pack, form_id="default", action_id="hello", trigger="interaction").id == "second"
+    assert selector.select(pack, form_id="default", category="alert").id == "second"
+
+
+def test_voice_selector_exhausts_recent_history_alternatives(voice_assets):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip(weight=100), _clip("second", weight=100), _clip("third", weight=1)])
+    pack = load_voice_pack(directory, pet)
+    selector = VoiceClipSelector(rng=Random(3), history_size=4)
+    choices = [selector.select(pack, form_id="default").id for _ in range(4)]
+    assert len(set(choices[:3])) == 3
+    assert choices[2] != choices[3]
+
+
+def test_speaking_mapping_priority_and_reference_validation(voice_assets):
+    directory, pet = voice_assets
+    mappings = {
+        "forms": {"default": "talkGentle"},
+        "categories": {"greeting": "talkPlayful"},
+        "formCategories": {"default": {"greeting": "talkAlert"}},
+    }
+    _write_voice(directory, [_clip(speakingAction="talkCustom")], speakingActions=mappings)
+    voice = load_voice_pack(directory, pet)
+    clip, = voice.clips
+    assert voice.resolve_speaking_action(clip, "default", "hello") == "talkCustom"
+    clip = replace(clip, speaking_action=None)
+    assert voice.resolve_speaking_action(clip, "default", "hello") == "talkAlert"
+    assert voice.resolve_speaking_action(clip, "other", "hello") == "talkPlayful"
+    clip = replace(clip, category="alert")
+    assert voice.resolve_speaking_action(clip, "default", "hello") == "talkGentle"
+    assert voice.resolve_speaking_action(clip, "other", "hello") == "hello"
+    assert voice.resolve_speaking_action(clip, "other") is None
+    with pytest.raises(TypeError):
+        voice.form_category_actions["default"]["greeting"] = "hello"
+
+    _write_voice(directory, [_clip()], speakingActions={"forms": {"missing": "talkGentle"}})
+    with pytest.raises(ValueError, match="speakingActions"):
+        load_voice_pack(directory, pet)
+
+
+def test_schema_8_voice_settings_migrate_persist_and_keep_sfx_independent(tmp_path):
+    store = SettingsStore(tmp_path / "settings.ini")
+    store.path.write_text("[settings]\nschema_version=8\nsound_enabled=false\n", encoding="utf-8")
+    migrated = store.load()
+    assert migrated.schema_version == 9
+    assert migrated.voice_enabled and migrated.voice_subtitles_enabled and migrated.voice_autoplay_enabled
+    assert migrated.voice_volume == 0.85
+    assert not migrated.sound_enabled
+    updated = replace(migrated, voice_enabled=False, voice_subtitles_enabled=False, voice_autoplay_enabled=False,
+                      voice_volume=0.23)
+    store.save(updated)
+    assert store.load() == updated
+    store.save(replace(updated, voice_volume=float("nan")))
+    assert store.load().voice_volume == 0.85
+    store.save(replace(updated, voice_volume=2.0))
+    assert store.load().voice_volume == 1.0
+
+
+def test_native_menu_voice_capability_is_independent_of_sfx():
+    menu = MenuController(lambda: AppSettings(), lambda: False, lambda command: None,
+                          voice_available_supplier=lambda: True)
+    assert {"说句话", "角色语音", "语音字幕"} <= set(menu.flattened_labels())
+    assert "动作音效" not in menu.flattened_labels()
+
+
+def test_voice_only_pet_hub_and_popover_dispatch_voice_commands(qapp, monkeypatch):
+    pet = PetRegistry._load_definition(resource_root() / "pets" / "nangongwan", is_bundled=True)
+    app, *_ = _controller(qapp, pet_registry=_StaticPetRegistry(pet), settings=AppSettings(pet_id=pet.pet_id))
+    dispatched = []
+    monkeypatch.setattr(app, "dispatch_menu", dispatched.append)
+    try:
+        assert app.catalog.has_voice and not app.catalog.has_audio
+        assert "角色语音" in capabilities(pet)
+        app.ui.open_popover(app.window.body_global_rect().center().toPoint())
+        popover = app.ui.popover
+        assert popover.findChild(QAbstractButton, "sound") is None
+        for name in ("speak", "voice_enabled", "voice_subtitles_enabled"):
+            popover.findChild(QAbstractButton, name).click()
+        assert dispatched == [
+            MenuCommand("speak"),
+            MenuCommand("toggle", False, "voice_enabled"),
+            MenuCommand("toggle", False, "voice_subtitles_enabled"),
+        ]
+
+        hub = app.ui.open_hub("behavior")
+        assert hub.findChild(QAbstractButton, "sound_enabled") is None
+        hub.findChild(QAbstractButton, "voice_preview").click()
+        hub.findChild(QAbstractButton, "voice_autoplay_enabled").click()
+        volume = hub.findChild(QSlider, "voice_volume")
+        assert (volume.minimum(), volume.maximum(), volume.value()) == (0, 100, 85)
+        volume.setSliderDown(True)
+        volume.setSliderPosition(40)
+        volume.setSliderPosition(35)
+        assert len(dispatched) == 5
+        volume.setSliderDown(False)
+        assert dispatched[3:] == [
+            MenuCommand("speak"),
+            MenuCommand("toggle", False, "voice_autoplay_enabled"),
+            MenuCommand("voice_volume", 0.35),
+        ]
+    finally:
+        app.shutdown()
+        app.window.close()
+
+
+class _CapturedSignal:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, slot):
+        self.slots.append(slot)
+
+    def disconnect(self, slot):
+        self.slots.remove(slot)
+
+    def emit(self, *args):
+        for slot in tuple(self.slots):
+            slot(*args)
+
+
+class _VoiceBackend:
+    def __init__(self):
+        self.playbackStateChanged = _CapturedSignal()
+        self.mediaStatusChanged = _CapturedSignal()
+        self.errorOccurred = _CapturedSignal()
+        self.events = []
+        self.playing = False
+        self.volume = None
+
+    def setSource(self, source):
+        self.events.append(("source", source))
+
+    def setVolume(self, volume):
+        self.volume = volume
+
+    def play(self):
+        self.playing = True
+        self.playbackStateChanged.emit(QMediaPlayer.PlaybackState.PlayingState)
+
+    def stop(self):
+        self.events.append(("stop", None))
+        self.playing = False
+        self.playbackStateChanged.emit(QMediaPlayer.PlaybackState.StoppedState)
+
+
+class _SoundEffect:
+    def __init__(self):
+        self.playing = False
+        self.volume = None
+
+    def setVolume(self, value):
+        self.volume = value
+
+    def setLoopCount(self, count):
+        assert count == 1
+
+    def play(self):
+        self.playing = True
+
+    def stop(self):
+        self.playing = False
+
+
+class _Bubble:
+    def __init__(self):
+        self.text = ""
+        self.fades = []
+
+    def show_text(self, text):
+        self.text = text
+
+    def dismiss(self, *, fade=False):
+        self.text = ""
+        self.fades.append(fade)
+
+
+def test_action_sfx_and_voice_play_simultaneously_with_independent_mute_and_gain(qapp, voice_assets, monkeypatch):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip(volume=0.5)], defaults={"volume": 0.8})
+    voice = load_voice_pack(directory, pet)
+    backend = _VoiceBackend()
+    player = VoicePlayer(backend_factory=lambda owner: (backend, backend))
+    controller = VoiceController(player=player)
+    controller.configure(AppSettings(voice_volume=0.6))
+
+    sfx = ActionAudioPlayer()
+    effect = _SoundEffect()
+    monkeypatch.setattr(sfx, "_detect_backend", lambda: True)
+    monkeypatch.setattr(sfx, "_get_or_create_wav_effect", lambda path: effect)
+    sfx_path = directory / "voice_second.wav"
+    sfx.play(sfx_path, volume=0.75)
+    assert controller.speak(voice, form_id="default")
+    assert backend.playing and effect.playing
+    assert backend.volume == pytest.approx(0.24)
+    assert effect.volume == 0.75
+
+    controller.configure(AppSettings(voice_volume=0.25))
+    assert backend.volume == pytest.approx(0.1)
+    assert effect.volume == 0.75
+    sfx.set_enabled(False)
+    assert backend.playing and not effect.playing
+    sfx.set_enabled(True)
+    sfx.play(sfx_path, volume=0.4)
+    controller.configure(AppSettings(voice_enabled=False))
+    assert not backend.playing and effect.playing
+    assert effect.volume == 0.4
+    controller.release_media()
+    sfx.stop()
+
+
+def test_reusable_voice_player_rejects_stale_end_error_state_and_timeout(qapp, voice_assets):
+    directory, _pet = voice_assets
+    backend = _VoiceBackend()
+    allocations = []
+
+    def allocate(owner):
+        allocations.append(owner)
+        return backend, backend
+
+    player = VoicePlayer(backend_factory=allocate)
+    completed = []
+
+    def play(clip):
+        return player.play(
+            directory / f"voice_{clip}.wav", volume=0.75, duration_ms=160,
+            on_finished=lambda token, success: completed.append((token, success)),
+        )
+
+    player.set_volume(0.2)
+    player.release_media()
+    assert not allocations
+    first = play("first")
+    state, = backend.playbackStateChanged.slots
+    status, = backend.mediaStatusChanged.slots
+    error, = backend.errorOccurred.slots
+    second = play("second")
+    assert allocations == [player]
+    assert second > first
+    state(QMediaPlayer.PlaybackState.StoppedState)
+    status(QMediaPlayer.MediaStatus.EndOfMedia)
+    status(QMediaPlayer.MediaStatus.InvalidMedia)
+    error(QMediaPlayer.Error.FormatError, "late error")
+    player._timeout(first)
+    assert player.utterance_id == second
+    assert player.busy and backend.playing
+    assert not completed
+
+    backend.mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+    assert completed == [(second, True)]
+    assert not player.busy
+    assert backend.events[-2:] == [("stop", None), ("source", QUrl())]
+    third = play("first")
+    assert third > second
+    backend.errorOccurred.emit(QMediaPlayer.Error.ResourceError, "current error")
+    assert completed == [(second, True), (third, False)]
+    assert not player.busy
+    assert allocations == [player]
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["audio-unavailable", "muted"])
+def test_subtitle_only_fallback_keeps_speaking_until_declared_duration(qtbot, voice_assets, enabled):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip(speakingAction="talkGentle", durationMs=240)])
+    voice = load_voice_pack(directory, pet)
+    allocations = []
+    player = VoicePlayer(backend_factory=lambda owner: allocations.append(owner))
+    bubble = _Bubble()
+    started, stopped = [], []
+    controller = VoiceController(
+        player=player, bubble=bubble, now_ms=lambda: 10,
+        start_speaking=lambda action, token: started.append((action, token)), stop_speaking=stopped.append,
+    )
+    controller.configure(AppSettings(voice_enabled=enabled, voice_subtitles_enabled=True))
+    assert controller.speak(voice, form_id="default")
+    assert controller.busy and not player.busy
+    assert bubble.text == voice.clips[0].text
+    assert len(allocations) == int(enabled)
+    assert started == [("talkGentle", controller.utterance_id)]
+    timer, = controller.findChildren(QTimer)
+    assert timer.interval() == 240
+    qtbot.waitUntil(lambda: not controller.busy, timeout=2000)
+    assert stopped == [started[0][1]]
+    assert bubble.text == "" and bubble.fades[-1]
+
+
+def test_audio_error_falls_back_to_remaining_subtitle_time(qtbot, voice_assets):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip(durationMs=500)])
+    voice = load_voice_pack(directory, pet)
+    backend = _VoiceBackend()
+    bubble = _Bubble()
+    now = [100]
+    player = VoicePlayer(backend_factory=lambda owner: (backend, backend))
+    controller = VoiceController(player=player, bubble=bubble, now_ms=lambda: now[0])
+    assert controller.speak(voice, form_id="default")
+    now[0] += 300
+    backend.errorOccurred.emit(QMediaPlayer.Error.FormatError, "bad audio")
+    assert controller.busy and bubble.text == voice.clips[0].text
+    assert not player.busy
+    timer, = controller.findChildren(QTimer)
+    assert timer.interval() == 200
+    qtbot.waitUntil(lambda: not controller.busy, timeout=2000)
+    assert bubble.text == ""
+
+
+def test_autoplay_respects_busy_and_cooldown_and_manual_speech_replaces(qapp, voice_assets):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip(triggers=["interaction"]), _clip("second")])
+    voice = load_voice_pack(directory, pet)
+    backend = _VoiceBackend()
+    now = [100]
+    bubble = _Bubble()
+    player = VoicePlayer(backend_factory=lambda owner: (backend, backend))
+    controller = VoiceController(player=player, bubble=bubble, now_ms=lambda: now[0])
+
+    def autoplay():
+        return controller.speak(voice, form_id="default", trigger="interaction", autoplay=True)
+
+    assert voice.cooldown_ms == 25_000
+    assert autoplay()
+    token = controller.utterance_id
+    assert not autoplay()
+    assert controller.speak(voice, form_id="default", clip_id="second")
+    assert controller.utterance_id > token
+    assert bubble.text == voice.clips[1].text
+    backend.mediaStatusChanged.emit(QMediaPlayer.MediaStatus.EndOfMedia)
+    assert not controller.busy and not autoplay()
+    now[0] += voice.cooldown_ms
+    controller.configure(AppSettings(voice_autoplay_enabled=False))
+    assert not autoplay()
+    controller.configure(AppSettings())
+    assert autoplay()
+    controller.release_media()
+
+
+class _BodyAnchor(QWidget):
+    def body_global_rect(self):
+        bounds = self.rect().adjusted(38, 12, -8, -6)
+        return QRect(self.mapToGlobal(bounds.topLeft()), bounds.size())
+
+
+def test_speech_bubble_is_click_through_nonactivating_and_clamps_around_pet_body(qapp, qtbot):
+    pet = _BodyAnchor()
+    qtbot.addWidget(pet)
+    work_area = qapp.primaryScreen().availableGeometry()
+    pet.resize(100, 80)
+    pet.move(work_area.center())
+    pet.show()
+    bubble = SpeechBubbleWindow(pet)
+    qtbot.addWidget(bubble)
+    for flag in (
+        Qt.WindowType.Tool, Qt.WindowType.FramelessWindowHint, Qt.WindowType.WindowStaysOnTopHint,
+        Qt.WindowType.WindowTransparentForInput, Qt.WindowType.WindowDoesNotAcceptFocus,
+    ):
+        assert bubble.windowFlags() & flag == flag
+    assert bubble.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    assert bubble.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert bubble.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+    bubble.show_text("桌面灵伴向你问好。")
+    assert bubble.isVisible()
+    assert work_area.contains(bubble.geometry())
+    assert bubble.geometry().bottom() < pet.body_global_rect().top()
+    assert abs(bubble.geometry().center().x() - pet.body_global_rect().center().x()) <= 1
+    initial_height = bubble.height()
+    bubble.show_text("桌面灵伴向你问好。" * 12)
+    assert bubble.height() > initial_height
+    pet.move(QPoint(work_area.left() - 30, work_area.top() - 18))
+    assert work_area.contains(bubble.geometry())
+    pet.move(work_area.center())
+    pet.resize(145, 130)
+    assert bubble.geometry().bottom() < pet.body_global_rect().top()
+    assert abs(bubble.geometry().center().x() - pet.body_global_rect().center().x()) <= 1
+
+    pet.hide()
+    assert not bubble.isVisible()
+    pet.show()
+    assert bubble.isVisible()
+    bubble.dismiss(fade=True)
+    qtbot.waitUntil(lambda: not bubble.isVisible(), timeout=1500)

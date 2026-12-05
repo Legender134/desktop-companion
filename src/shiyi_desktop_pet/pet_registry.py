@@ -94,7 +94,8 @@ class PetRegistry:
         return snapshot
 
     def refresh_with_selected(
-        self, preferred_ids: tuple[str, ...], *, publish: bool = True, validate_all: bool = False
+        self, preferred_ids: tuple[str, ...], *, publish: bool = True, validate_all: bool = False,
+        hd_enabled: frozenset[str] | None = None,
     ) -> tuple[PetRegistrySnapshot, object | None]:
         """Return the snapshot and the selected pack's validator result.
 
@@ -105,7 +106,8 @@ class PetRegistry:
         after header validation, with unused packs' preview decodes deferred.
         Use validate_all=True to eagerly validate every icon during manual refresh.
         """
-        snapshot, result = self._scan(tuple(str(pet_id) for pet_id in preferred_ids), validate_all=validate_all)
+        snapshot, result = self._scan(tuple(str(pet_id) for pet_id in preferred_ids),
+                                      validate_all=validate_all, enabled_hd=hd_enabled)
         if publish:
             self.publish_snapshot(snapshot)
         return snapshot, result
@@ -115,7 +117,8 @@ class PetRegistry:
         self._snapshot = snapshot
 
     def _scan(
-        self, preferred_ids: tuple[str, ...] | None, *, validate_all: bool = False
+        self, preferred_ids: tuple[str, ...] | None, *, validate_all: bool = False,
+        enabled_hd: frozenset[str] | None = None,
     ) -> tuple[PetRegistrySnapshot, object | None]:
         pets: list[PetDefinition] = []
         issues: list[PetLoadIssue] = []
@@ -150,11 +153,12 @@ class PetRegistry:
                 sources.append((self.user_root, False, False))
         if self.hd_root is not None:
             sources.append((self.hd_root, False, True))
-        enabled_hd = (
-            self._hd_enabled_supplier()
-            if self.hd_root is not None and self._hd_enabled_supplier is not None
-            else frozenset()
-        )
+        if enabled_hd is None:
+            enabled_hd = (
+                self._hd_enabled_supplier()
+                if self.hd_root is not None and self._hd_enabled_supplier is not None
+                else frozenset()
+            )
 
         for root, is_bundled, standalone_hd in sources:
             try:
@@ -355,5 +359,6 @@ class PetRegistry:
 
     @staticmethod
     def _load_definition(directory: Path, *, is_bundled: bool) -> PetDefinition:
+        """Validate a pack's manifest, sidecar, and declared asset references."""
         manifest_path, manifest = _read_manifest(directory)
         return _load_manifest(manifest, manifest_path, is_bundled=is_bundled)

@@ -2,10 +2,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QImage
+
+if TYPE_CHECKING:
+    from .voice_pack import VoicePackDefinition
 
 
 class ActionId(StrEnum):
@@ -86,6 +89,7 @@ class PetActionDefinition:
     audio_loop: bool = False
     takeoff_action: ActionKey | None = None
     land_action: ActionKey | None = None
+    speaking_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,6 +107,7 @@ class PetFormDefinition:
     burst_left_action: ActionKey | None = None
     min_duration_ms: int | None = None
     max_duration_ms: int | None = None
+    speaking_action: ActionKey | None = None
 
 
 @dataclass(frozen=True)
@@ -201,10 +206,23 @@ class PetDefinition:
     burst_footprint_width: int | None = None
     pixel_ratio: float = 1.0
     is_hd_pack: bool = False
+    voice_pack: "VoicePackDefinition | None" = None
 
     @property
     def spritesheet_path(self) -> Path:
         return self.atlases[0].path
+
+    @property
+    def has_voice(self) -> bool:
+        return self.voice_pack is not None and bool(self.voice_pack.clips)
+
+    @property
+    def speaking_action_ids(self) -> frozenset[ActionKey]:
+        actions = {action.action_id for action in self.actions if action.speaking_only}
+        actions.update(form.speaking_action for form in self.forms if form.speaking_action is not None)
+        if self.voice_pack is not None:
+            actions.update(self.voice_pack.speaking_action_ids)
+        return frozenset(actions)
 
 
 @dataclass(frozen=True)
