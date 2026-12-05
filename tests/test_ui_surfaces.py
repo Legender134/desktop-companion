@@ -325,7 +325,7 @@ def test_tray_shortcuts_and_live_checked_state(make_app, qtbot):
     next(a for a in menu.pet_menu.actions() if a.text() == "宋玉").trigger()
     menu.aboutToShow.emit()
     assert menu.switches["sound_enabled"].isVisible() and "宋玉" in menu.header.text()
-    assert len([a for a in menu.actions() if a.isEnabled() and a.isVisible() and not a.isSeparator()]) == 7
+    assert len([a for a in menu.actions() if a.isEnabled() and a.isVisible() and not a.isSeparator()]) == 9
 
 
 def test_behavior_preferences_keep_child_values_and_report_failed_hook(make_app, qtbot):

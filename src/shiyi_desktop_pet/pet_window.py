@@ -57,11 +57,10 @@ class PetWindow(QWidget):
         self._pending_press_offset: QPointF | None = None
         self._pending_press_position: QPointF | None = None
         self._drag_active = False
+        self._dispatching_single_click = False
         self._single_click_timer = QTimer(self)
         self._single_click_timer.setSingleShot(True)
-        self._single_click_timer.timeout.connect(
-            lambda: self.action_requested.emit(ActionId.RANDOM)
-        )
+        self._single_click_timer.timeout.connect(self._confirm_single_click)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -77,6 +76,18 @@ class PetWindow(QWidget):
     @property
     def scale_percent(self) -> int:
         return self._scale_percent
+
+    @property
+    def dispatching_single_click(self) -> bool:
+        """True while delivering the confirmed left click's random action."""
+        return self._dispatching_single_click
+
+    def _confirm_single_click(self) -> None:
+        self._dispatching_single_click = True
+        try:
+            self.action_requested.emit(ActionId.RANDOM)
+        finally:
+            self._dispatching_single_click = False
 
     def release_render_buffers(self) -> None:
         """Release the hidden window's composited pixels without scheduling a paint."""

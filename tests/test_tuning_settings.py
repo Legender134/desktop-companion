@@ -38,7 +38,7 @@ def test_legacy_ini_retains_all_preferences_without_new_sections(tmp_path, versi
 
 def test_sparse_overrides_round_trip_per_pet(tmp_path):
     store = SettingsStore(tmp_path / "settings.ini")
-    changed = AppSettings(pet_id="shiyi", pet_overrides={
+    changed = AppSettings(pet_id="shiyi", voice_on_click_enabled=False, pet_overrides={
         "ziling": PetOverrides({"whiteForm": 35, "amethystDance": 20},
                               {"burstLeft": 0, "burstRight": 0, "salute": 18},
                               frozenset({"exitWhite", "enterWhite"})),
@@ -57,6 +57,7 @@ def test_sparse_overrides_round_trip_per_pet(tmp_path):
     assert loaded.overrides_for("shiyi") == PetOverrides()
     store.save(replace(loaded, pet_overrides={}))
     assert set(sections(store.path)) == {"settings"}
+    assert not store.load().voice_on_click_enabled
 
 
 def test_invalid_entries_drop_independently_and_fixed_actions_remain_muteable(tmp_path):

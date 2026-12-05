@@ -114,19 +114,30 @@ class VoiceClipSelector:
         if self._manifest_path != pack.manifest_path:
             self._history.clear()
             self._manifest_path = pack.manifest_path
+        last_text = self._history[-1] if self._history else None
         candidates = [
             clip for clip in pack.clips
             if (not clip.forms or form_id in clip.forms)
             and (category is None or clip.category == category)
-            and (trigger is None or trigger in clip.triggers)
-            and (trigger is None or action_id is None or not clip.actions or action_id in clip.actions)
         ]
+        if trigger is not None:
+            triggered = [
+                clip for clip in candidates
+                if trigger in clip.triggers and (action_id is None or not clip.actions or action_id in clip.actions)
+            ]
+            if trigger == "click" and clip_id is None and not any(
+                clip.weight > 0 and clip.text != last_text for clip in triggered
+            ):
+                # Offer the whole form when no fresh, playable click line matches.
+                action_id = None
+            else:
+                candidates = triggered
         if clip_id is not None:
             chosen = next((clip for clip in candidates if clip.id == clip_id), None)
         else:
             candidates = [clip for clip in candidates if clip.weight > 0]
-            if self._history:
-                candidates = [clip for clip in candidates if clip.text != self._history[-1]] or candidates
+            if last_text is not None:
+                candidates = [clip for clip in candidates if clip.text != last_text] or candidates
             if action_id is not None:
                 candidates = (
                     [clip for clip in candidates if action_id in clip.actions]

@@ -11,9 +11,9 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QTimer, QUrl
 
 try:
-    from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
+    from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer, QSoundEffect
 except (ImportError, OSError):  # pragma: no cover - Qt multimedia may be unavailable
-    QAudioOutput = QMediaDevices = QMediaPlayer = None
+    QAudioOutput = QMediaDevices = QMediaPlayer = QSoundEffect = None
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -24,10 +24,16 @@ Completion = Callable[[int, bool], None]
 BackendFactory = Callable[[QObject], tuple[QMediaPlayer, QAudioOutput] | None]
 
 
+def _audio_available() -> bool:
+    return (
+        QMediaDevices is not None
+        and os.environ.get("QT_QPA_PLATFORM", "").lower() not in {"offscreen", "minimal"}
+        and bool(QMediaDevices.audioOutputs())
+    )
+
+
 def _create_backend(owner: QObject) -> tuple[QMediaPlayer, QAudioOutput] | None:
-    if QMediaPlayer is None or os.environ.get("QT_QPA_PLATFORM", "").lower() in {"offscreen", "minimal"}:
-        return None
-    if not QMediaDevices.audioOutputs():
+    if not _audio_available():
         return None
     player = QMediaPlayer()
     if not player.isAvailable():
@@ -43,7 +49,7 @@ def _create_backend(owner: QObject) -> tuple[QMediaPlayer, QAudioOutput] | None:
 class _Playback:
     id: int
     source: QUrl
-    player: QMediaPlayer
+    player: QMediaPlayer | QSoundEffect
     on_finished: Completion
     playing: bool = False
 
@@ -51,8 +57,8 @@ class _Playback:
 class VoicePlayer(QObject):
     """Scope each signal and timeout to the source that installed its callback.
 
-    The optional backend factory returns a connected, Qt-shaped player/output
-    pair. The factory is called on first playback and the pair is reused.
+    Use on the GUI thread. WAV voice lines share a dedicated sound effect.
+    An injected player/output factory overrides backend selection for all files.
     """
 
     def __init__(
@@ -63,9 +69,10 @@ class VoicePlayer(QObject):
         logger: logging.Logger | None = None,
     ) -> None:
         super().__init__(parent)
-        self._create_backend = backend_factory or _create_backend
+        self._backend_factory = backend_factory
         self._logger = logger or _LOGGER
         self._backend: tuple[QMediaPlayer, QAudioOutput] | None = None
+        self._wav_effect: QSoundEffect | None = None
         self._playback: _Playback | None = None
         self._utterance_id = 0
         self._connections = []
@@ -80,8 +87,20 @@ class VoicePlayer(QObject):
         return self._playback is not None
 
     def set_volume(self, volume: float) -> None:
+        volume = max(0.0, min(1.0, volume))
+        if self._wav_effect is not None:
+            self._wav_effect.setVolume(volume)
         if self._backend is not None:
-            self._backend[1].setVolume(max(0.0, min(1.0, volume)))
+            self._backend[1].setVolume(volume)
+
+    def _player_for(self, path: Path) -> QMediaPlayer | QSoundEffect | None:
+        if path.suffix.lower() == ".wav" and self._backend_factory is None:
+            if self._wav_effect is None and _audio_available():
+                self._wav_effect = QSoundEffect(self)
+            return self._wav_effect
+        if self._backend is None:
+            self._backend = (self._backend_factory or _create_backend)(self)
+        return self._backend[0] if self._backend is not None else None
 
     def play(
         self,
@@ -101,32 +120,37 @@ class VoicePlayer(QObject):
         try:
             if not path.is_file():
                 return None
-            if self._backend is None:
-                self._backend = self._create_backend(self)
-            if self._backend is None:
+            player = self._player_for(path)
+            if player is None:
                 return None
-            player, _ = self._backend
             self._utterance_id += 1
             token = self._utterance_id
             source = QUrl.fromLocalFile(str(path.absolute()))
             self._playback = _Playback(token, source, player, on_finished)
             self.set_volume(volume)
-            # Source replacement may synchronously report the former source's
-            # teardown. The former callbacks have already been disconnected.
-            player.setSource(source)
-            self._connect(player.playbackStateChanged, lambda state: self._state_changed(token, state))
-            self._connect(player.mediaStatusChanged, lambda status: self._status_changed(token, status))
-            self._connect(player.errorOccurred, lambda error, message: self._error(token, error, message))
-            if isinstance(player, QMediaPlayer) and player.mediaStatus() == QMediaPlayer.MediaStatus.InvalidMedia:
-                self.release_media()
-                return None
-
             if self._timer is None:
                 self._timer = QTimer(self)
                 self._timer.setSingleShot(True)
             self._connect(self._timer.timeout, lambda: self._timeout(token))
             self._timer.start(min(_MAX_TIMER_MS, max(1, duration_ms) + _PLAYBACK_GRACE_MS))
-            player.play()
+
+            if player is self._wav_effect:
+                player.setLoopCount(1)
+                self._connect(player.playingChanged, lambda: self._wav_changed(token, playing_changed=True))
+                self._connect(player.statusChanged, lambda: self._wav_changed(token, playing_changed=False))
+                player.setSource(source)
+            else:
+                player.setSource(source)
+                self._connect(player.playbackStateChanged, lambda state: self._state_changed(token, state))
+                self._connect(player.mediaStatusChanged, lambda status: self._status_changed(token, status))
+                self._connect(player.errorOccurred, lambda err, msg: self._error(token, err, msg))
+                if isinstance(player, QMediaPlayer) and player.mediaStatus() == QMediaPlayer.MediaStatus.InvalidMedia:
+                    self.release_media()
+                    return None
+            # QSoundEffect queues play() while loading. A synchronous load error
+            # may already have completed and released this utterance.
+            if self._active(token) is not None:
+                player.play()
         except Exception:
             self._logger.exception("Could not play voice clip %s", path)
             self.release_media()
@@ -135,7 +159,7 @@ class VoicePlayer(QObject):
 
     def release_media(self) -> None:
         """Invalidate in-flight callbacks and drop the file handle immediately."""
-        self._playback = None
+        playback, self._playback = self._playback, None
         if self._timer is not None:
             self._timer.stop()
         connections, self._connections = self._connections, []
@@ -145,8 +169,8 @@ class VoicePlayer(QObject):
             except (RuntimeError, TypeError):
                 # A disposed Qt sender has already disconnected its signals.
                 self._logger.debug("Voice signal was already disconnected", exc_info=True)
-        if self._backend is not None:
-            player, _ = self._backend
+        if playback is not None:
+            player = playback.player
             try:
                 try:
                     player.stop()
@@ -166,11 +190,26 @@ class VoicePlayer(QObject):
     def _event_playback(self, token: int) -> _Playback | None:
         playback = self._active(token)
         if (
-            playback is not None and isinstance(playback.player, QMediaPlayer)
+            playback is not None
+            and (playback.player is self._wav_effect or isinstance(playback.player, QMediaPlayer))
             and playback.player.source() != playback.source
         ):
             return None
         return playback
+
+    def _wav_changed(self, token: int, *, playing_changed: bool) -> None:
+        playback = self._event_playback(token)
+        if playback is None:
+            return
+        status = playback.player.status()
+        if status == QSoundEffect.Status.Error:
+            self._logger.warning("Could not load WAV voice clip %s", playback.source.toLocalFile())
+            self._finish(token, success=False)
+        elif status == QSoundEffect.Status.Ready:
+            if playback.player.isPlaying():
+                playback.playing = True
+            elif playing_changed and playback.playing:
+                self._finish(token, success=True)
 
     def _state_changed(self, token: int, state: QMediaPlayer.PlaybackState) -> None:
         playback = self._event_playback(token)
@@ -207,7 +246,7 @@ class VoicePlayer(QObject):
     def _timeout(self, token: int) -> None:
         playback = self._active(token)
         if playback is not None:
-            self._finish(token, success=playback.playing)
+            self._finish(token, success=playback.player is not self._wav_effect and playback.playing)
 
     def _finish(self, token: int, *, success: bool) -> None:
         playback = self._active(token)

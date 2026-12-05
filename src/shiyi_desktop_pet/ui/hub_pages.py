@@ -538,6 +538,8 @@ class BehaviorPage(HubPage):
     def __init__(self, hub):
         super().__init__(hub, "行为与声音")
         s, cfg = self.state, self.state.settings
+        if s.has_voice:
+            self._add_voice_settings()
         grid = QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setSpacing(9)
@@ -570,8 +572,6 @@ class BehaviorPage(HubPage):
         grid.addWidget(mind, 0, 1)
         for col in (0, 1):
             grid.setColumnStretch(col, 1)
-        if s.has_voice:
-            self._add_voice_settings()
         keys, k = self.group("悬停数字快捷键")
         self.hook_status = label("", "accent")
         self.hook_status.setObjectName("hookStatus")
@@ -609,8 +609,9 @@ class BehaviorPage(HubPage):
         preview.setEnabled(cfg.voice_enabled or cfg.voice_subtitles_enabled)
         panel, layout = self.group("角色语音", accessory=preview)
         self.setting(layout, "播放语音", "", "voice_enabled")
+        self.setting(layout, "左键点击说话", "轻点桌面灵伴时说一句话。", "voice_on_click_enabled")
         self.setting(layout, "语音字幕", "在灵伴上方显示对白。", "voice_subtitles_enabled")
-        self.setting(layout, "自动播放", "在合适的互动或形态切换时播放语音。", "voice_autoplay_enabled")
+        self.setting(layout, "互动自动说话", "在合适的互动或形态切换时播放语音。", "voice_autoplay_enabled")
 
         controls = row()
         controls.addWidget(label("语音音量"))

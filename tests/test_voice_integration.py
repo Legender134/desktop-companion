@@ -5,12 +5,15 @@ from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
 import json
+from random import Random
 from threading import get_ident
 from unittest.mock import Mock
 import wave
 from zipfile import ZipFile
 
 import pytest
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtWidgets import QAbstractButton, QLabel, QSlider, QWidget
 
 from app_support import FakeHook, FakeStartup, FakeTray, MemorySettingsStore, _StaticPetRegistry
 from multiform_app_support import _multiform_definition
@@ -24,7 +27,8 @@ from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.pet_store_service import CloudPackVariant, download_and_install_store_pack
 from shiyi_desktop_pet.settings import AppSettings
 from shiyi_desktop_pet.tuning_catalog import TuningCatalog
-from shiyi_desktop_pet.voice_pack import VoiceClipDefinition, VoicePackDefinition
+from shiyi_desktop_pet.ui.slim_tray_menu import SlimTrayMenu
+from shiyi_desktop_pet.voice_pack import VoiceClipDefinition, VoiceClipSelector, VoicePackDefinition
 from shiyi_desktop_pet.voice_player import VoicePlayer
 
 
@@ -152,6 +156,166 @@ def test_random_request_with_only_speech_reserved_art_is_a_noop(tmp_path, create
     assert app._choose_random_action() is None
     app.trigger_action(ActionId.RANDOM)
     assert app.behavior.current_action is None and not app.voice.busy
+
+
+def test_confirmed_click_replaces_speech_during_cooldown_and_keeps_random_action(
+    tmp_path, create_app, qtbot, monkeypatch,
+):
+    definition = _multiform_definition(tmp_path)
+    pack = VoicePackDefinition(tmp_path / "voice.json", tuple(
+        VoiceClipDefinition(name, tmp_path / f"voice_{name}.wav", name, "greeting", 1_000,
+                            actions=("spell",), triggers=("interaction",))
+        for name in ("first", "second")
+    ))
+    app, player, store = create_app(_StaticPetRegistry(replace(definition, voice_pack=pack)),
+                                    pet_id=definition.pet_id)
+    monkeypatch.setattr(app, "_now_ms", lambda: 1_000)
+
+    def click_body():
+        point = app.window.mapFromGlobal(app.window.body_global_rect().center().toPoint())
+        assert app.window.body_hit_test(point)
+        with qtbot.waitSignal(app.window.action_requested, timeout=app.qapp.doubleClickInterval() + 1_000) as signal:
+            qtbot.mouseClick(app.window, Qt.MouseButton.LeftButton, pos=point)
+        assert signal.args == [ActionId.RANDOM]
+
+    app.dispatch_menu(MenuCommand("speak", {"clip_id": "first"}))
+    player.play.call_args.kwargs["on_finished"](7, True)
+    assert not app._speak(trigger="interaction", action="spell", autoplay=True)
+
+    click_body()
+    assert app.timeline.action == "spell" and player.play.call_count == 2
+    assert player.play.call_args.args[0].stem == "voice_second"
+    prior_finished = player.play.call_args.kwargs["on_finished"]
+    app.dispatch_menu(MenuCommand("toggle", False, "voice_autoplay_enabled"))
+    click_body()
+    assert player.play.call_count == 3 and player.play.call_args.args[0].stem == "voice_first"
+    prior_finished(7, True)
+    assert app.voice.busy
+
+    # Defer the selected action's atlas just as the HD path can. By the time it
+    # starts the voice channel is idle and even the autoplay cooldown is clear.
+    app.dispatch_menu(MenuCommand("toggle", True, "voice_autoplay_enabled"))
+    app.dispatch_menu(MenuCommand("toggle", False, "voice_on_click_enabled"))
+    assert store.saved[-1].voice_on_click_enabled is False
+    app.voice.release_media(reset_context=True)
+    starts = []
+    with monkeypatch.context() as patch:
+        patch.setattr(app, "_start_when_ready", lambda action, owner, start: starts.append(start))
+        click_body()
+    start, = starts
+    start()
+    assert app.timeline.action == "spell" and not app.voice.busy and player.play.call_count == 3
+    app.trigger_action("spell")
+    assert player.play.call_count == 4
+
+
+def test_multiform_popover_and_tray_put_voice_commands_in_reach(repo_root, create_app, qapp, qtbot):
+    registry = PetRegistry(repo_root / "src" / "shiyi_desktop_pet" / "resources" / "pets", None)
+    app, player, _ = create_app(registry, pet_id="ziling")
+    body = app.window.mapFromGlobal(app.window.body_global_rect().center().toPoint())
+    assert app.window.body_hit_test(body)
+    qtbot.mouseClick(app.window, Qt.MouseButton.RightButton, pos=body)
+    popover = app.ui.popover
+    qapp.processEvents()
+    player.play.assert_not_called()
+    viewport = popover.scroll.viewport()
+    assert popover.scroll.verticalScrollBar().value() == 0
+    boxes = {}
+    for name in ("random", "showcase", "speak", "voice_enabled", "voice_subtitles_enabled"):
+        button, = popover.findChildren(QAbstractButton, name)
+        boxes[name] = QRect(button.mapTo(viewport, QPoint()), button.size())
+        assert button.isVisible() and viewport.rect().contains(boxes[name]), name
+    assert boxes["random"].center().y() == boxes["showcase"].center().y() == boxes["speak"].center().y()
+    assert boxes["speak"].bottom() < boxes["voice_enabled"].top()
+    popover.findChild(QAbstractButton, "speak").click()
+    assert player.play.call_count == 1
+    popover.close()
+
+    tray = SlimTrayMenu(app.ui, app.window)
+    actions = {action.text(): action for action in tray.actions() if action.isVisible()}
+    actions["说句话"].trigger()
+    assert player.play.call_count == 2
+    toggle = actions["角色语音"]
+    assert toggle.isCheckable() and toggle.isChecked()
+    toggle.trigger()
+    assert not app.settings.voice_enabled
+    app.dispatch_menu(MenuCommand("pet", "shiyi"))
+    tray.refresh()
+    assert not toggle.isVisible() and not actions["说句话"].isVisible()
+
+
+def test_click_line_continues_through_its_own_rooftop_entrance(repo_root, create_app, monkeypatch):
+    directory = repo_root / "src" / "shiyi_desktop_pet" / "resources" / "pets" / "nangongwan"
+    pet = PetRegistry._load_definition(directory, is_bundled=False)
+    line = next(clip for clip in pet.voice_pack.clips if clip.id == "host_the_assembly")
+    pet = replace(pet, voice_pack=replace(pet.voice_pack, clips=(line,)))
+    app, player, _ = create_app(_StaticPetRegistry(pet), pet_id=pet.pet_id, form_switch_mode="instant")
+    clock = [1_000]
+    monkeypatch.setattr(app, "_now_ms", lambda: clock[0])
+    monkeypatch.setattr(app._playback, "choose_random_action", lambda app, *, manual: "moonlitChestnut")
+    app.window._single_click_timer.timeout.emit()
+    token = app.voice.utterance_id
+    assert app.timeline.action == "moonlitChestnut" and app.voice.busy
+    player.release_media.reset_mock()
+
+    entrance_ms = app.catalog.spec("moonlitChestnut").cycle_ms
+    assert entrance_ms < line.duration_ms
+    clock[0] += entrance_ms + 1
+    app._animation_tick()
+    assert app._current_form() == "moonlitRooftop"
+    assert app.voice.busy and app.voice.utterance_id == token and player.play.call_count == 1
+    player.release_media.assert_not_called()
+
+    app.dispatch_menu(MenuCommand("form", pet.default_form))
+    assert app._current_form() == pet.default_form and not app.voice.busy
+    player.release_media.assert_called_once()
+
+
+def test_voice_settings_at_top_of_both_hub_pages_and_follow_selected_target(tmp_path, create_app, qapp):
+    voice_fixture(tmp_path)
+    silent = dynamic_manifest("silent")
+    write_fixture_atlases(write_manifest(tmp_path, silent), silent)
+    app, player, _ = create_app(PetRegistry(tmp_path, None))
+    hub = app.ui.open_hub("behavior")
+    hub.resize(hub.minimumSize())
+    qapp.processEvents()
+    page = hub.page
+    viewport = hub.scroll.viewport()
+    labels = {label.text(): label for label in page.findChildren(QLabel)}
+    slider = page.findChild(QSlider, "voice_volume")
+    assert slider.orientation() == Qt.Orientation.Horizontal and (slider.minimum(), slider.maximum()) == (0, 100)
+    for key in ("voice_enabled", "voice_on_click_enabled", "voice_subtitles_enabled", "voice_autoplay_enabled",
+                "voice_preview"):
+        button = page.findChild(QAbstractButton, key)
+        assert button.isVisible() and viewport.rect().contains(QRect(button.mapTo(viewport, QPoint()), button.size()))
+    assert labels["角色语音"].mapTo(page, QPoint()).y() < slider.mapTo(page, QPoint()).y()
+    assert slider.mapTo(page, QPoint()).y() < labels["漫游与移动"].mapTo(page, QPoint()).y()
+    page.findChild(QAbstractButton, "voice_on_click_enabled").click()
+    assert not app.settings.voice_on_click_enabled
+
+    hub.show_page("full_settings")
+    qapp.processEvents()
+    page = hub.page
+    bar = page.findChild(QWidget, "tuningVoiceBar")
+    header = page.findChild(QWidget, "tuningTarget")
+    assert page.layout().indexOf(bar) == page.layout().indexOf(header) + 1
+    assert bar.isVisible() and viewport.rect().contains(QRect(bar.mapTo(viewport, QPoint()), bar.size()))
+    for key in ("voice_enabled", "voice_on_click_enabled", "voice_subtitles_enabled"):
+        assert bar.findChild(QAbstractButton, key).isChecked() == getattr(app.settings, key)
+    bar.findChild(QAbstractButton, "voice_on_click_enabled").click()
+    assert app.settings.voice_on_click_enabled
+    bar.findChild(QAbstractButton, "voice_preview").click()
+    assert player.play.call_count == 1
+    app.dispatch_menu(MenuCommand("voice_volume", 0.36))
+    assert "36%" in bar.findChild(QLabel, "tuningVoiceVolume").text()
+    page.choose_target("silent")
+    assert not bar.isVisible()
+    app.dispatch_menu(MenuCommand("pet", "silent"))
+    page.choose_target("speaker")
+    assert bar.isVisible() and app.catalog.pet_id == "silent"
+    assert bar.findChild(QAbstractButton, "voice_enabled").isEnabled()
+    hub.show_page("behavior")
+    assert hub.page.findChild(QAbstractButton, "voice_enabled") is None
 
 
 def test_audio_and_subtitles_leave_untagged_idle_and_underlying_action_alone(tmp_path, create_app):
@@ -362,5 +526,12 @@ def test_local_source_pets_have_complete_voice_libraries(repo_root, pet_id, coun
         repo_root / "src" / "shiyi_desktop_pet" / "resources" / "pets" / pet_id, is_bundled=False,
     )
     assert pet.has_voice and len(pet.voice_pack.clips) == count
+    for form in pet.forms:
+        selector = VoiceClipSelector(rng=Random(7), history_size=count)
+        offered = {
+            selector.select(pet.voice_pack, form_id=form.key, action_id=form.representative_action, trigger="click").id
+            for _ in range(count)
+        }
+        assert offered == {clip.id for clip in pet.voice_pack.clips}
     if pet_id == "nangongwan":
         assert all(action.audio_path is None for action in pet.actions)
