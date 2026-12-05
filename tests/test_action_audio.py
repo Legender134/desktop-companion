@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 import wave
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QObject
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QUrl
 from PySide6.QtGui import QImage
-from PySide6.QtMultimedia import QSoundEffect
+from PySide6.QtMultimedia import QMediaPlayer, QSoundEffect
 from shiboken6 import isValid
 
 import shiyi_desktop_pet.audio_player as audio_module
@@ -28,12 +29,12 @@ from shiyi_desktop_pet.settings import AppSettings, SettingsStore
 from app_support import FakeHook, FakeStartup, FakeTray, MemorySettingsStore, _StaticPetRegistry, _controller
 
 
-def _write_tiny_wav(path: Path, frames: int = 800) -> None:
+def _write_tiny_wav(path: Path, frames: int = 800, *, sample: int = 0) -> None:
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(16000)
-        wf.writeframes(struct.pack("<" + "h" * frames, *([0] * frames)))
+        wf.writeframes(struct.pack("<" + "h" * frames, *([sample] * frames)))
 
 
 def _write_tiny_webp(path: Path, w: int = 32, h: int = 32) -> None:
@@ -249,6 +250,26 @@ def test_clear_cache_detaches_and_deletes_every_preloaded_songyu_effect(qapp, mo
             assert not isValid(effect)
 
 
+def test_clear_cache_releases_the_media_source_before_pack_swap(
+    qapp, qtbot, tmp_path, exclusive_read_lock,
+):
+    path = tmp_path / "clip.wav"
+    _write_tiny_wav(path)
+    parent = QObject()
+    player = ActionAudioPlayer(parent)
+    media = QMediaPlayer(parent)
+    player._media_player = media
+    media.setSource(QUrl.fromLocalFile(str(path)))
+    qtbot.waitUntil(lambda: media.mediaStatus() == QMediaPlayer.MediaStatus.LoadedMedia, timeout=5000)
+
+    player.clear_cache()
+
+    assert media.source().isEmpty()
+    assert media.mediaStatus() == QMediaPlayer.MediaStatus.NoMedia
+    with exclusive_read_lock(path):
+        assert path.is_file()
+
+
 @pytest.fixture
 def recording_effect(monkeypatch):
     class RecordingEffect(QObject):
@@ -281,6 +302,46 @@ def recording_effect(monkeypatch):
     monkeypatch.setattr(audio_module, "QSoundEffect", RecordingEffect)
     monkeypatch.setattr(ActionAudioPlayer, "_detect_backend", staticmethod(lambda: True))
     return RecordingEffect
+
+
+def test_replacement_wav_uses_new_qt_cache_key_at_the_same_path(
+    qapp, tmp_path, monkeypatch, recording_effect,
+):
+    path = tmp_path / "clip.wav"
+    staged_path = tmp_path / "staged.wav"
+    _write_tiny_wav(path)
+    _write_tiny_wav(staged_path, sample=8192)
+    old_info = path.stat()
+    os.utime(staged_path, ns=(old_info.st_atime_ns, old_info.st_mtime_ns))
+    new_bytes = staged_path.read_bytes()
+    old_bytes = path.read_bytes()
+    samples_by_url = {}
+
+    def set_source(effect, url):
+        effect.url = url
+        if not url.isEmpty():
+            effect.samples = samples_by_url.setdefault(url, Path(url.toLocalFile()).read_bytes())
+
+    monkeypatch.setattr(recording_effect, "setSource", set_source)
+    player = ActionAudioPlayer()
+    player.preload(path)
+    old_effect, = recording_effect.instances
+    assert old_effect.samples == old_bytes
+    old_url = old_effect.url
+    player.clear_cache()
+    assert old_effect.url.isEmpty()
+
+    staged_path.replace(path)
+    assert path.stat().st_mtime_ns == old_info.st_mtime_ns
+    assert path.stat().st_size == old_info.st_size
+    candidate = player.prepare_wav_cache((path,))
+    player.install_wav_cache(candidate)
+
+    fresh_effect = candidate[path]
+    assert fresh_effect.url != old_url
+    assert Path(fresh_effect.url.toLocalFile()) == path
+    assert fresh_effect.samples == new_bytes
+    player.clear_cache()
 
 
 def _assert_effect_deleted(effect):

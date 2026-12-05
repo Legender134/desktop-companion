@@ -119,6 +119,8 @@ class GalleryPage(HubPage):
         self.hub.manager.run(MenuCommand("refresh_pets"))
         if self.store is not None:
             self.store.refresh_catalog()
+        if self.hub.hd_packs is not None:
+            self.hub.hd_packs.refresh_catalog()
 
     def _add_migration_banner(self, pet_id):
         entry = self.store.entry_for(pet_id)
@@ -160,6 +162,15 @@ class GalleryPage(HubPage):
         self.body.addWidget(exhibit)
         return content
 
+    def _pack_updates(self, pet):
+        store = self.store
+        hd_packs = self.hub.hd_packs
+        hd_update = (store is not None and store.has_update(pet.pet_id, "hd")) or (
+            hd_packs is not None and hd_packs.has_update(pet.pet_id)
+        )
+        std_update = not pet.is_bundled and store is not None and store.has_update(pet.pet_id, "standard")
+        return hd_update, std_update
+
     def _add_local_exhibit(self, pet):
         s = self.state
         pet_id = pet.pet_id
@@ -173,9 +184,12 @@ class GalleryPage(HubPage):
         )
         store_hd = store is not None and store.is_hd_installed(pet_id)
         installed_hd = pet.is_hd_pack or store_hd or (hd_packs is not None and hd_packs.is_installed(pet_id))
+        hd_update, std_update = self._pack_updates(pet)
         tags = capabilities(pet)
         if installed_hd and not standard:
             tags += ("高清 24fps",)
+        if hd_update or std_update:
+            tags += ("有新版可更新",)
         bio = self._exhibit(pet, s.preview(pet_id), s.theme(pet_id), "浏览中", tags)
         actions = FlowLayout(spacing=8)
         bio.addLayout(actions)
@@ -194,6 +208,25 @@ class GalleryPage(HubPage):
         if self._add_download_progress(bio, hd_task, hd_packs, pet_id, "galleryHd"):
             return
 
+        if hd_update or not installed_hd:
+            if "hd" in variants:
+                self._add_hd_action(
+                    actions, pet_id, variants["hd"], lambda: store.download_variant(pet_id, "hd"),
+                    update=installed_hd,
+                )
+            elif hd_packs is not None and (hd_entry := hd_packs.entry_for(pet_id)) is not None:
+                self._add_hd_action(
+                    actions, pet_id, hd_entry, lambda: hd_packs.download_pack(pet_id), update=installed_hd,
+                )
+        if standard and std_update:
+            size = format_size(variants["standard"].size_bytes)
+            suffix = f"（{size}）" if size else ""
+            actions.addWidget(self.button(
+                f"更新标准版{suffix}", lambda: store.download_variant(pet_id, "standard"),
+                name=f"galleryStandardUpdate_{pet_id}", role="" if hd_update else "primary",
+                symbol="download",
+            ))
+
         if installed_hd and standard:
             command = MenuCommand("store_remove_variant", "hd", pet_id) if store_hd else MenuCommand(
                 "hd_pack_remove", target=pet_id,
@@ -206,15 +239,7 @@ class GalleryPage(HubPage):
                     remove.setAccessibleDescription(remove.toolTip())
             actions.addWidget(remove)
             self._add_hd_mode(bio, pet_id, pet.is_hd_pack)
-        elif not installed_hd:
-            if "hd" in variants:
-                variant = variants["hd"]
-                self._add_hd_download(actions, pet_id, variant, lambda: store.download_variant(pet_id, "hd"))
-            elif hd_packs is not None:
-                entry = hd_packs.entry_for(pet_id)
-                if entry is not None:
-                    self._add_hd_download(actions, pet_id, entry, lambda: hd_packs.download_pack(pet_id))
-        elif "standard" in variants:
+        elif installed_hd and "standard" in variants:
             actions.addWidget(self._store_download_button(pet_id, "standard", variants["standard"], "补充标准版"))
 
         if store is not None and not pet.is_bundled:
@@ -234,10 +259,13 @@ class GalleryPage(HubPage):
         ), 1)
         bio.addLayout(switch_row)
 
-    def _add_hd_download(self, actions, pet_id, variant, download):
+    def _add_hd_action(self, actions, pet_id, variant, download, *, update=False):
         size = f"（{format_size(variant.size_bytes)}）" if variant.size_bytes else ""
-        actions.addWidget(self.button(f"下载高清 {variant.fps}fps 版{size}", download,
-                                      name=f"galleryHdDownload_{pet_id}", symbol="download"))
+        title = "更新" if update else "下载"
+        action = "Update" if update else "Download"
+        actions.addWidget(self.button(f"{title}高清 {variant.fps}fps 版{size}", download,
+                                      name=f"galleryHd{action}_{pet_id}", symbol="download",
+                                      role="primary" if update else ""))
 
     def _add_cloud_exhibit(self, entry):
         pet_id = entry.pet_id
@@ -330,6 +358,8 @@ class GalleryPage(HubPage):
             else:
                 preview = self.state.preview(pet_id)
                 status = "桌面使用中" if pet_id == self.state.pet_id else ("浏览中" if selected else "")
+                if any(self._pack_updates(item)):
+                    status = f"{status} · 有新版" if status else "有新版"
             card = PetChoiceButton(item, preview, self.theme, selected,
                                    lambda key=pet_id: self.hub.browse(key, keep_scroll=not cloud), status=status)
             if cloud:

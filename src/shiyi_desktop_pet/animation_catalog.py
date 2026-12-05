@@ -109,6 +109,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self.rows = self._atlas_size[1] // first_atlas.cell_height
 
         self.pet_id = definition.pet_id
+        self.manifest_path = definition.manifest_path
         self.display_name = definition.display_name
         self.icon_frame = definition.icon_frame
         self.gaze_anchor_ratio = definition.gaze_anchor_ratio

@@ -9,10 +9,13 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
+import stat
 import tempfile
 import threading
+import time
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
@@ -23,14 +26,64 @@ from PySide6.QtCore import QObject, Qt, Signal, Slot
 
 from ._pet_manifest import _load_manifest
 from ._pet_pack_files import _MANIFEST_NAME, _read_manifest, is_valid_pet_id
+from .animation_catalog import AnimationCatalog
 from .product import PRODUCT_VERSION, resolve_server_url
 from .update_service import DownloadCancelledError, format_size
 
 
 _LOGGER = logging.getLogger(__name__)
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
-_PACK_INSTALL_LOCK = threading.Lock()
+_RECEIPT_NAME = ".pack-receipt.json"
+_MAX_RECEIPT_BYTES = 16 * 1024
+_PACK_INSTALL_LOCK = threading.RLock()
 _ACTIVE_PACK_DOWNLOADS: dict[Path, threading.Event] = {}
+
+
+def _is_valid_sha256(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdefABCDEF" for character in value)
+    )
+
+
+def read_installed_pack_sha256(pack_dir: Path | None) -> str:
+    """Read the digest from a regular, app-written pack receipt."""
+    if pack_dir is None:
+        return ""
+    try:
+        # Close the receipt before the installer can rename its directory on Windows.
+        with _PACK_INSTALL_LOCK:
+            pack_info = pack_dir.lstat()
+            if (not stat.S_ISDIR(pack_info.st_mode)
+                    or getattr(pack_info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return ""
+            receipt = pack_dir / _RECEIPT_NAME
+            info = receipt.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_RECEIPT_BYTES
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return ""
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(receipt, flags), "rb") as file:
+                if not (os.path.samestat(info, os.fstat(file.fileno()))
+                        and os.path.samestat(pack_info, pack_dir.lstat())):
+                    return ""
+                raw = file.read(_MAX_RECEIPT_BYTES + 1)
+        if len(raw) > _MAX_RECEIPT_BYTES:
+            return ""
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return ""
+    sha256 = payload.get("sha256") if isinstance(payload, dict) else None
+    return sha256.lower() if _is_valid_sha256(sha256) else ""
+
+
+def pack_has_update(pack_dir: Path | None, remote_sha256: str) -> bool:
+    """Treat legacy installs without a receipt as eligible for an update."""
+    if pack_dir is None or not _is_valid_sha256(remote_sha256):
+        return False
+    return read_installed_pack_sha256(pack_dir) != remote_sha256.strip().lower()
 
 
 @dataclass(slots=True, eq=False)
@@ -53,6 +106,13 @@ class PackFileAccess(QObject):
     def __init__(self, parent: QObject) -> None:
         super().__init__(parent)
         self._handoff.connect(self._release_on_gui)
+
+    @staticmethod
+    @contextmanager
+    def reading() -> Iterator[None]:
+        """Keep pack paths stable while the registry scans and commits its selection."""
+        with _PACK_INSTALL_LOCK:
+            yield
 
     @Slot(object, object, object)
     def _release_on_gui(
@@ -181,6 +241,7 @@ class HdPackTaskState:
     bytes_downloaded: int = 0
     bytes_total: int = 0
     message: str = ""
+    is_update: bool = False
 
 
 def fetch_hd_pack_catalog(
@@ -252,6 +313,8 @@ def _safe_extract_pet_zip(
                 for part in parts
             ):
                 raise ValueError(f"{pack_name}包含非法路径：{info.filename}")
+            if any(part.casefold() == _RECEIPT_NAME for part in parts):
+                raise ValueError(f"{pack_name}不能包含安装收据：{info.filename}")
             if not info.is_dir():
                 infos.append((info, name))
         if not infos:
@@ -280,6 +343,9 @@ def _safe_extract_pet_zip(
     definition = _load_manifest(manifest, manifest_path, is_bundled=is_bundled)
     if definition.pet_id != pet_id:
         raise ValueError(f"资源包内宠物 ID（{definition.pet_id}）与目标（{pet_id}）不匹配。")
+    # Validate the icon and initial frame on the installer thread while the old pack is still live.
+    catalog = AnimationCatalog.load_definition(definition)
+    catalog.rendered_frame(catalog.idle_action, 0)
     return pet_stage
 
 
@@ -321,7 +387,7 @@ def _download_and_install_pet_pack(
 ) -> Path:
     if not is_valid_pet_id(pet_id):
         raise ValueError(f"无效的宠物 ID：{pet_id}")
-    if verify_metadata and (len(sha256) != 64 or any(c not in "0123456789abcdefABCDEF" for c in sha256)):
+    if verify_metadata and not _is_valid_sha256(sha256):
         raise ValueError(f"{pack_name}缺少有效的 SHA-256 校验值。")
     url = _validate_http_url(download_url, pack_name=pack_name)
     request = urllib.request.Request(
@@ -371,10 +437,9 @@ def _download_and_install_pet_pack(
             raise RuntimeError(f"下载的{pack_name}为空。")
         if verify_metadata and size_bytes > 0 and downloaded != size_bytes:
             raise ValueError(f"{pack_name}大小校验失败，已自动清理。")
-        if sha256:
-            actual = hasher.hexdigest().lower()
-            if not hmac.compare_digest(actual, sha256.lower()):
-                raise ValueError(f"{pack_name} SHA-256 校验失败，已自动清理。")
+        actual_zip_sha256 = hasher.hexdigest().lower()
+        if sha256 and not hmac.compare_digest(actual_zip_sha256, sha256.lower()):
+            raise ValueError(f"{pack_name} SHA-256 校验失败，已自动清理。")
 
         if phase_cb is not None:
             phase_cb("extracting")
@@ -384,6 +449,8 @@ def _download_and_install_pet_pack(
             part_path, contents_dir, pet_id, is_bundled=is_bundled, pack_name=pack_name,
             cancel_event=cancel_event,
         )
+        with (pet_stage / _RECEIPT_NAME).open("x", encoding="utf-8") as receipt:
+            json.dump({"sha256": actual_zip_sha256, "size_bytes": downloaded}, receipt)
 
         access = (
             file_access.changing(target_dir, cancel_event)
@@ -444,9 +511,11 @@ class HdPackController(QObject):
         self._fetch_catalog = catalog_fetcher or fetch_hd_pack_catalog
         self._install_pack = installer or download_and_install_hd_pack
         self.file_access: PackFileAccess | None = None
+        self.entry_resolver: Callable[[HdPackEntry], HdPackEntry] | None = None
         self._logger = logger or _LOGGER
 
         self._catalog: tuple[HdPackEntry, ...] = ()
+        self.catalog_received_ns = 0
         self._catalog_loading = False
         self._catalog_loaded = False
         self._catalog_error = ""
@@ -461,6 +530,8 @@ class HdPackController(QObject):
 
     @property
     def catalog(self) -> tuple[HdPackEntry, ...]:
+        if self.entry_resolver is not None:
+            return tuple(self.entry_resolver(entry) for entry in self._catalog)
         return self._catalog
 
     @property
@@ -475,8 +546,14 @@ class HdPackController(QObject):
     def catalog_error(self) -> str:
         return self._catalog_error
 
-    def entry_for(self, pet_id: str) -> HdPackEntry | None:
+    def raw_entry_for(self, pet_id: str) -> HdPackEntry | None:
         return next((item for item in self._catalog if item.pet_id == pet_id), None)
+
+    def entry_for(self, pet_id: str) -> HdPackEntry | None:
+        entry = self.raw_entry_for(pet_id)
+        if entry is not None and self.entry_resolver is not None:
+            return self.entry_resolver(entry)
+        return entry
 
     def task_for(self, pet_id: str) -> HdPackTaskState:
         return self._tasks.get(pet_id, HdPackTaskState())
@@ -484,7 +561,23 @@ class HdPackController(QObject):
     def is_installed(self, pet_id: str) -> bool:
         if not is_valid_pet_id(pet_id):
             return False
-        return (self.hd_root / pet_id / _MANIFEST_NAME).is_file()
+        target = self.hd_root / pet_id
+        manifest = target / _MANIFEST_NAME
+        return not (target.is_symlink() or target.is_junction() or manifest.is_symlink()) and manifest.is_file()
+
+    def installed_sha256(self, pet_id: str) -> str:
+        return read_installed_pack_sha256(self.hd_root / pet_id) if self.is_installed(pet_id) else ""
+
+    def has_update(self, pet_id: str) -> bool:
+        entry = self.entry_for(pet_id)
+        return (
+            entry is not None
+            and self.is_installed(pet_id)
+            and pack_has_update(self.hd_root / pet_id, entry.sha256)
+        )
+
+    def updatable_pet_ids(self) -> tuple[str, ...]:
+        return tuple(entry.pet_id for entry in self._catalog if self.has_update(entry.pet_id))
 
     def installed_size_bytes(self, pet_id: str) -> int:
         target = self.hd_root / pet_id
@@ -527,6 +620,7 @@ class HdPackController(QObject):
             return
         if ok and isinstance(entries, tuple):
             self._catalog = entries
+            self.catalog_received_ns = time.monotonic_ns()
             self._catalog_loaded = True
             self._catalog_error = ""
         else:
@@ -541,15 +635,18 @@ class HdPackController(QObject):
         entry = self.entry_for(pet_id)
         if entry is None:
             return False
+        is_update = self.is_installed(pet_id)
         cancel = threading.Event()
         if not _claim_pack_download(self.hd_root / pet_id, cancel):
             return False
+        operation = "正在更新" if is_update else "正在下载"
         self._cancels[pet_id] = cancel
         self._tasks[pet_id] = HdPackTaskState(
             phase="downloading",
             bytes_downloaded=0,
             bytes_total=entry.size_bytes,
-            message=f"正在下载 {entry.display_name} 高清包…",
+            message=f"{operation} {entry.display_name} 高清资源包…",
+            is_update=is_update,
         )
         self.stateChanged.emit()
         worker = threading.Thread(
@@ -602,12 +699,13 @@ class HdPackController(QObject):
         current = self.task_for(pet_id)
         if current.phase != "downloading":
             return
+        operation = "正在更新" if current.is_update else "正在下载"
         if total > 0:
             pct = min(100, int(done * 100 / total))
-            msg = f"正在下载：{pct}%（{format_size(done)} / {format_size(total)}）"
+            msg = f"{operation}：{pct}%（{format_size(done)} / {format_size(total)}）"
         else:
-            msg = f"正在下载：{format_size(done)}"
-        self._tasks[pet_id] = HdPackTaskState("downloading", done, total, msg)
+            msg = f"{operation}：{format_size(done)}"
+        self._tasks[pet_id] = replace(current, bytes_downloaded=done, bytes_total=total, message=msg)
         self.stateChanged.emit()
 
     def _on_task_phase(self, pet_id: str, phase: str) -> None:
@@ -627,9 +725,12 @@ class HdPackController(QObject):
         if (ok or (cancel is not None and cancel.is_set())) and not self.is_installed(pet_id):
             ok, cancelled = False, True
         if ok:
-            self._tasks.pop(pet_id, None)
+            finished = HdPackTaskState(is_update=self.task_for(pet_id).is_update)
+            self._tasks[pet_id] = finished
             self.stateChanged.emit()
             self.packInstalled.emit(pet_id)
+            if self._tasks.get(pet_id) is finished:
+                self._tasks.pop(pet_id, None)
             return
         if cancelled:
             self._tasks.pop(pet_id, None)

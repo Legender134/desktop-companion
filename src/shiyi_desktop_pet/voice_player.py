@@ -15,6 +15,8 @@ try:
 except (ImportError, OSError):  # pragma: no cover - Qt multimedia may be unavailable
     QAudioOutput = QMediaDevices = QMediaPlayer = QSoundEffect = None
 
+from .audio_player import _wav_source
+
 
 _LOGGER = logging.getLogger(__name__)
 _PLAYBACK_GRACE_MS = 1500
@@ -125,7 +127,9 @@ class VoicePlayer(QObject):
                 return None
             self._utterance_id += 1
             token = self._utterance_id
-            source = QUrl.fromLocalFile(str(path.absolute()))
+            source = (
+                _wav_source(path) if player is self._wav_effect else QUrl.fromLocalFile(str(path.absolute()))
+            )
             self._playback = _Playback(token, source, player, on_finished)
             self.set_volume(volume)
             if self._timer is None:

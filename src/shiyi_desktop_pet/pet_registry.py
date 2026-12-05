@@ -131,6 +131,7 @@ class PetRegistry:
         previews = PetPreviewStore(cache_dir)
         inspections: dict[Path, _AtlasInspection] = {}
         preview_sources: dict[Path, _PreviewSource] = {}
+        selected_overlay: AnimationCatalog | None = None
         selected_result: object | None = None
         selected_rank: tuple[int, bool] | None = None
         release_previous_frames: Callable[[], None] | None = None
@@ -241,7 +242,10 @@ class PetRegistry:
                     previews.capture(definition.pet_id, icon_image())
                 del icon_image
                 pets.append(definition)
-                if preferred_ids is not None and not defer_previews:
+                if defer_previews and preferred_ids and definition.pet_id == preferred_ids[0]:
+                    # An HD overlay was already decoded to validate it against its standard fallback.
+                    selected_overlay = result
+                elif preferred_ids is not None and not defer_previews:
                     rank = self._selection_rank(definition, preferred_ids)
                     if selected_rank is None or rank < selected_rank:
                         selected_rank = rank
@@ -252,7 +256,8 @@ class PetRegistry:
         if defer_previews:
             assert preferred_ids is not None
             selected_result = self._prepare_cached_scan(
-                preferred_ids, pets, issues, unavailable_pet_ids, previews, inspections, preview_sources
+                preferred_ids, pets, issues, unavailable_pet_ids, previews, inspections, preview_sources,
+                selected_overlay,
             )
 
         return (
@@ -276,6 +281,7 @@ class PetRegistry:
         previews: PetPreviewStore,
         inspections: dict[Path, _AtlasInspection],
         preview_sources: dict[Path, _PreviewSource],
+        selected_overlay: AnimationCatalog | None,
     ) -> AnimationCatalog | None:
         def prepare_preview(definition: PetDefinition, inspection: _AtlasInspection) -> None:
             previews.prepare(
@@ -285,6 +291,9 @@ class PetRegistry:
 
         selected = None
         for definition in sorted(pets, key=lambda pet: self._selection_rank(pet, preferred_ids)):
+            if selected_overlay is not None and selected_overlay.manifest_path == definition.manifest_path:
+                selected = selected_overlay
+                break
             pet_id = definition.pet_id
             inspection = inspections[definition.manifest_path]
             prepare_preview(definition, inspection)

@@ -511,9 +511,11 @@ def test_wav_player_reuses_effect_and_ignores_interrupted_callbacks(qapp, tmp_pa
     second = play(second_file)
     assert second > first
     assert wav_effects == [effect]
+    assert Path(effect.url.toLocalFile()) == second_file
+    assert effect.url.hasFragment()
     assert effect.events[-4:] == [
         ("stop", None), ("source", QUrl()),
-        ("source", QUrl.fromLocalFile(str(second_file))), ("play", QSoundEffect.Status.Loading),
+        ("source", effect.url), ("play", QSoundEffect.Status.Loading),
     ]
     first_file.unlink()
     effect.state = QSoundEffect.Status.Error
@@ -636,10 +638,24 @@ def _check_windows_wav(path):
     while elapsed.elapsed() < 2000 and not (effect.isPlaying() and effect.status() == QSoundEffect.Status.Ready):
         QTest.qWait(15)
     assert effect.isPlaying() and effect.status() == QSoundEffect.Status.Ready
+    old_sample = QSoundEffect(app)
+    old_sample.setSource(effect.source())
+    while elapsed.elapsed() < 2500 and not old_sample.isLoaded():
+        QTest.qWait(15)
+    assert old_sample.isLoaded()
+
     player.release_media()
-    interrupted.unlink()
     assert not player.busy and len(completed) == 1
-    print(elapsed_ms)
+    interrupted.with_name("replacement.wav").replace(interrupted)
+    replacement_token = play(interrupted)
+    while player.busy and elapsed.elapsed() < 3500:
+        QTest.qWait(15)
+    assert len(completed) == 2, completed
+    finished_token, succeeded, replacement_ms = completed[1]
+    assert (finished_token, succeeded) == (replacement_token, True), completed
+    assert 350 <= replacement_ms <= 1700, f"600 ms replacement WAV completed at {replacement_ms} ms"
+    interrupted.unlink()
+    print(f"{elapsed_ms} ms, replacement {replacement_ms} ms")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires Windows audio and file sharing")
@@ -649,6 +665,9 @@ def test_windows_wav_plays_full_duration_and_unlocks_both_files(tmp_path):
         audio.setparams((1, 2, 48_000, 0, "NONE", "not compressed"))
         audio.writeframes(b"\0\0" * 115_200)
     path.with_name("interrupt.wav").write_bytes(path.read_bytes())
+    with wave.open(str(path.with_name("replacement.wav")), "wb") as audio:
+        audio.setparams((1, 2, 48_000, 0, "NONE", "not compressed"))
+        audio.writeframes(b"\0\0" * 28_800)
     probe = subprocess.run(
         [sys.executable, "-c", "from test_voice_system import _check_windows_wav; "
          "from pathlib import Path; import sys; _check_windows_wav(Path(sys.argv[1]))", str(path)],
@@ -661,7 +680,7 @@ def test_windows_wav_plays_full_duration_and_unlocks_both_files(tmp_path):
         pytest.skip("Qt found no Windows audio output device")
     assert probe.returncode == 0, probe.stdout + probe.stderr
     assert not path.exists() and not path.with_name("interrupt.wav").exists()
-    print(f"2400 ms WAV completed in {probe.stdout.strip()} ms")
+    print(f"WAV playback completed in {probe.stdout.strip()}")
 
 
 def test_reusable_voice_player_rejects_stale_end_error_state_and_timeout(qapp, voice_assets):
