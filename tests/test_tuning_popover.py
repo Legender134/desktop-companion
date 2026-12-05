@@ -1,10 +1,14 @@
+import json
+
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QPushButton
 
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.ui import theme, widgets
+from shiyi_desktop_pet.ui.state import capabilities
 from shiyi_desktop_pet.ui.widgets import SpiritPillButton
+from test_burst_playback import burst_app, burst_pack
 from test_ui_surfaces import button, library, make_app, quick
 
 
@@ -98,6 +102,31 @@ def test_no_burst_audio_toggle_when_form_has_no_audio(make_app):
     for pet in ("shiyi", "nangongwan"):
         popover = quick(make_app(pet))
         assert popover.findChild(SpiritPillButton, "burst_audio") is None
+
+
+@pytest.mark.parametrize("one_direction", (False, True))
+def test_burst_audio_toggle_tracks_only_playable_directions(
+    burst_pack, burst_app, qtbot, one_direction,
+):
+    path = burst_pack / "burstTest" / "pet.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    del manifest["actions"]["dashLeft"]["audio"]
+    if one_direction:
+        del manifest["actions"]["dashLeft"]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    app, *_ = burst_app(location="center")
+    pet = app.pet_registry.snapshot.by_id("burstTest")
+    labels = capabilities(pet)
+    assert ("遁光" if one_direction else "双向遁光") in labels
+
+    popover = quick(app)
+    audio_button = button(popover, "burst_audio")
+    app.tuning.edit("burstTest", muted_actions={"dashRight": True})
+    assert audio_button._audio_muted
+    qtbot.mouseClick(audio_button, LEFT)
+    assert not app.tuning.overrides("burstTest").muted_actions
+    qtbot.mouseClick(audio_button, LEFT)
+    assert app.tuning.overrides("burstTest").muted_actions == {"dashRight"}
 
 
 def test_real_mouse_clicks_sync_audio_while_both_surfaces_stay_open(make_app, qtbot):

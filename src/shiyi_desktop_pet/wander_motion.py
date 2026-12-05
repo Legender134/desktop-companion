@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 from .animation_catalog import AnimationCatalog
@@ -28,6 +28,22 @@ def interpolate_position(start: Point, target: Point, progress: float) -> Point:
         start.x + (target.x - start.x) * progress,
         start.y + (target.y - start.y) * progress,
     )
+
+
+def _burst_target(
+    current: Point, target: Point, definition: PetActionDefinition, usable_height: float,
+    *, max_distance: float | None = None,
+) -> Point:
+    delta_y = target.y - current.y
+    max_delta_y = abs(delta_y)
+    if definition.max_vertical_ratio is not None:
+        max_delta_y = min(max_delta_y, usable_height * definition.max_vertical_ratio)
+    if max_distance is not None:
+        remaining_y = math.sqrt(max(0.0, max_distance**2 - (target.x - current.x)**2))
+        max_delta_y = min(max_delta_y, remaining_y)
+    if max_delta_y == abs(delta_y):
+        return target
+    return Point(target.x, current.y + math.copysign(max_delta_y, delta_y))
 
 
 def transition_action(
@@ -261,6 +277,12 @@ class WanderMotion:
         self, app: DesktopPetApplication, direction: int, distance: float,
         last_played_ms: Mapping[ActionKey, int],
     ) -> ActionKey | None:
+        return self._choose_action(app, direction, last_played_ms, lambda _: distance)
+
+    def _choose_action(
+        self, app: DesktopPetApplication, direction: int, last_played_ms: Mapping[ActionKey, int],
+        burst_distance: Callable[[PetActionDefinition], float | None],
+    ) -> ActionKey | None:
         now_ms = app._now_ms()
         weighted: list[tuple[ActionKey, int]] = []
         normal_fallbacks: list[PetActionDefinition] = []
@@ -269,7 +291,8 @@ class WanderMotion:
             if weight <= 0:
                 continue
             if definition.role is ActionRole.BURST_MOVE:
-                if distance < definition.min_distance:
+                distance = burst_distance(definition)
+                if distance is None or distance < definition.min_distance:
                     continue
                 last_played = last_played_ms.get(definition.action_id)
                 if (
@@ -315,17 +338,18 @@ class WanderMotion:
 
     def choose_ratio_plan(
         self, app: DesktopPetApplication, current: Point, target: Point,
-        direction: int, area: Rect, last_played_ms: Mapping[ActionKey, int],
+        direction: int, area: Rect, last_played_ms: Mapping[ActionKey, int], *,
+        max_distance: float | None = None,
     ) -> tuple[ActionKey, Point, int] | None:
         pet = app._pet_size()
         min_x = area.x
         max_x = max(area.x, area.x + area.width - pet.width)
-        usable_width = max(0.0, max_x - min_x)
-        if usable_width <= 0:
+        if max_x <= min_x:
             return None
 
         now_ms = app._now_ms()
         burst: PetActionDefinition | None = None
+        burst_distance = 0.0
         for candidate_direction in (direction, -direction):
             room = (
                 max_x - current.x
@@ -340,8 +364,11 @@ class WanderMotion:
                     or self.weight(app, definition) <= 0
                 ):
                     continue
-                distance, _ = self._burst_geometry(app, definition, area.width, pet.width)
-                if distance < definition.min_distance or room + 0.001 < distance:
+                desired_distance, _ = self._burst_geometry(app, definition, area.width, pet.width)
+                if max_distance is not None:
+                    desired_distance = min(desired_distance, max_distance)
+                distance = min(desired_distance, room)
+                if distance <= 0 or distance < definition.min_distance:
                     continue
                 last_played = last_played_ms.get(definition.action_id)
                 if (
@@ -349,10 +376,16 @@ class WanderMotion:
                     and now_ms - last_played < definition.cooldown_ms
                 ):
                     continue
-                burst = definition
-                break
-            if burst is not None:
-                break
+                # First try the full authored distance in either direction. If
+                # neither side fits, use the longest eligible run to the edge.
+                full_distance = distance == desired_distance
+                if full_distance or distance > burst_distance:
+                    burst, burst_distance = definition, distance
+                if full_distance:
+                    break
+            else:
+                continue
+            break
         if burst is None:
             return None
 
@@ -365,22 +398,18 @@ class WanderMotion:
                 return normal.action_id, target, direction
             break
 
-        target_x = current.x + burst.direction * distance
-        target_y = target.y
-        if burst.max_vertical_ratio is not None:
-            min_y = area.y
-            max_y = max(area.y, area.y + area.height - pet.height)
-            usable_height = max(0.0, max_y - min_y)
-            max_delta_y = usable_height * burst.max_vertical_ratio
-            delta_y = min(max_delta_y, max(-max_delta_y, target.y - current.y))
-            target_y = current.y + delta_y
-        planned = clamp_position(Point(target_x, target_y), pet, area)
+        target_x = current.x + burst.direction * burst_distance
+        endpoint = _burst_target(
+            current, Point(target_x, target.y), burst, max(0.0, area.height - pet.height),
+            max_distance=max_distance,
+        )
+        planned = clamp_position(endpoint, pet, area)
         return burst.action_id, planned, burst.direction
 
     def plan(self, app: DesktopPetApplication, distance_ratio: float | None) -> bool:
         area = app._current_screen_area()
-        current = app._pet_position()
         pet_size = app._pet_size()
+        current = clamp_position(app._pet_position(), pet_size, area)
         max_distance = (
             None
             if distance_ratio is None
@@ -392,18 +421,29 @@ class WanderMotion:
         if target.direction == 0:
             self.reset()
             return False
-        distance = math.hypot(
-            target.position.x - current.x, target.position.y - current.y
-        )
         plan = app._choose_ratio_wander_plan(
-            current, target.position, target.direction, area
+            current, target.position, target.direction, area, max_distance=max_distance
         )
         if plan is None:
-            action = app._choose_wander_action(target.direction, distance)
+            destinations: dict[ActionKey, Point] = {}
+
+            def burst_distance(definition: PetActionDefinition) -> float | None:
+                # The ratio planner already checked the available horizontal runway.
+                if definition.travel_distance_ratio is not None:
+                    return None
+                endpoint = _burst_target(
+                    current, target.position, definition, max(0.0, area.height - pet_size.height),
+                )
+                destinations[definition.action_id] = endpoint
+                return math.hypot(endpoint.x - current.x, endpoint.y - current.y)
+
+            action = self._choose_action(
+                app, target.direction, app._last_action_played_ms, burst_distance
+            )
             if action is None:
                 self.reset()
                 return False
-            plan = action, target.position, target.direction
+            plan = action, destinations.get(action, target.position), target.direction
         self.action, self.target, self.direction = plan
         self.area = area
         self.start = current

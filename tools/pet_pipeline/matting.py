@@ -186,6 +186,314 @@ def apply_detached_fx_rescue(
     return Image.fromarray(merged, mode="RGBA")
 
 
+def _closed_optical_loops(
+    bright: np.ndarray, backdrop: np.ndarray, neural_backdrop: np.ndarray
+) -> np.ndarray:
+    """Find narrow bright rims with source backdrop inside and outside."""
+    contours, hierarchy = cv2.findContours(bright, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    loops = np.zeros_like(bright)
+    if hierarchy is None:
+        return loops.astype(bool)
+
+    height, width = bright.shape
+    for index, contour in enumerate(contours):
+        if hierarchy[0, index, 3] < 0:
+            continue
+        x, y, w, h = cv2.boundingRect(contour)
+        if min(w, h) < 4 or not np.any(neural_backdrop[y:y + h, x:x + w]):
+            continue
+        reach = max(3, round(min(w, h) * 0.32))
+        left, top = max(0, x - reach), max(0, y - reach)
+        columns = slice(left, min(width, x + w + reach))
+        rows = slice(top, min(height, y + h + reach))
+        hole = np.zeros_like(bright[rows, columns])
+        cv2.drawContours(hole, [contour], 0, 1, cv2.FILLED, offset=(-left, -top))
+        inner = hole.astype(bool)
+        if np.count_nonzero(inner & neural_backdrop[rows, columns]) < 0.25 * np.count_nonzero(inner):
+            continue
+        distance = cv2.distanceTransform(1 - hole, cv2.DIST_L2, 5)
+        band = ~inner & (distance <= reach)
+        if np.count_nonzero(band & backdrop[rows, columns]) < 0.18 * np.count_nonzero(band):
+            continue
+        loops[rows, columns] |= (distance <= reach) & (inner | (bright[rows, columns] > 0))
+    return loops.astype(bool)
+
+
+def _near_pigment_family(anchors: np.ndarray, family: np.ndarray) -> np.ndarray:
+    """Find nearby opaque support with the same darkest delta channel."""
+    height, width = anchors.shape
+    scale = min(1.0, 1440 / max(height, width))
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    short_side = min(size)
+    radius = max(2, round(short_side * 0.0037))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+    supported = np.zeros_like(anchors)
+    for channel in range(3):
+        channel_family = family == channel
+        samples = cv2.resize((anchors & channel_family).astype(np.uint8), size, interpolation=cv2.INTER_NEAREST)
+        samples = cv2.morphologyEx(samples, cv2.MORPH_OPEN, kernel)
+        nearby = cv2.distanceTransform(1 - samples, cv2.DIST_L2, 5) <= short_side * 0.15
+        full_size = cv2.resize(nearby.astype(np.uint8), (width, height), interpolation=cv2.INTER_NEAREST)
+        supported |= channel_family & full_size.astype(bool)
+    return supported
+
+
+def apply_optical_fx_rescue(
+    rgb_img: Image.Image,
+    matted_rgba: Image.Image,
+    *,
+    bg_rgb: np.ndarray | None = None,
+    signal_lo: float = 8.0,
+    signal_hi: float = 20.0,
+    min_fx_area_at_1440: int = 20,
+    corner_zero_px: int = 4,
+    luminous_glow_clean: bool = False,
+    opaque_glow_regions: tuple[NormalizedRegion, ...] = (),
+) -> Image.Image:
+    """Recover straight-alpha light and detached material from a studio plate."""
+    rgb = np.asarray(rgb_img if rgb_img.mode == "RGB" else rgb_img.convert("RGB"))
+    matte = matted_rgba if matted_rgba.mode == "RGBA" else matted_rgba.convert("RGBA")
+    base_alpha = np.asarray(matte)[:, :, 3]
+    bg = bg_rgb if bg_rgb is not None else sample_corner_bg(rgb)
+    height, width = base_alpha.shape
+
+    # Bound multi-channel float color math to row blocks. Spatial support
+    # uses byte masks and single-channel distances.
+    blocks = [slice(y, y + 128) for y in range(0, height, 128)]
+    alpha = np.zeros_like(base_alpha)
+    color_alpha = np.zeros_like(base_alpha)
+    subject_core = np.zeros(base_alpha.shape, dtype=bool)
+    warm_surface = np.zeros_like(subject_core)
+    subject_seeds = np.zeros_like(subject_core)
+    additive = np.zeros_like(subject_core)
+    bright_rim = np.zeros_like(subject_core, dtype=np.uint8)
+    glow_tinted = np.zeros_like(subject_core)
+    pigment = np.zeros_like(subject_core)
+    pale = np.zeros_like(subject_core)
+    optically_weak = np.zeros_like(subject_core)
+    plain_bg = np.zeros_like(subject_core)
+    panel_color = np.zeros_like(subject_core)
+    color_family = np.zeros_like(base_alpha)
+    distinct_darkest_channel = np.zeros_like(subject_core)
+    sparkle_core = np.zeros_like(subject_core)
+    opaque = base_alpha >= 248
+    headroom = np.maximum(255.0 - bg, 1.0)
+    footroom = np.maximum(bg, 1.0)
+    for rows in blocks:
+        delta = rgb[rows].astype(np.float32) - bg
+        highest, lowest = delta.max(axis=2), delta.min(axis=2)
+        brightening = np.maximum(highest, 0.0)
+        darkening = np.maximum(-lowest, 0.0)
+        # A weak, evenly darkened patch is usually a backdrop shadow around
+        # the glow. Dark props have stronger pigment or a change in hue.
+        spread = highest - lowest
+        material_signal = np.maximum(darkening, spread)
+        light = brightening > darkening
+        material = (darkening > signal_lo) & ((spread >= 1.5 * signal_lo) | (darkening >= 2 * signal_hi))
+        light_confidence = np.clip((brightening - signal_lo) / max(1.0, signal_hi - signal_lo), 0.0, 1.0)
+        # Detached weak material retains its least physical alpha. Supported
+        # material reaches full alpha in the body repair below.
+        material_confidence = np.clip((material_signal - signal_hi) / max(1.0, signal_hi), 0.0, 1.0)
+        least_alpha = np.rint(255.0 * np.maximum(delta / headroom, -delta / footroom).max(axis=2))
+        material_alpha = np.maximum(least_alpha, 255.0 * material_confidence)
+        alpha[rows] = np.rint(np.where(light, least_alpha * light_confidence,
+                                       np.where(material, material_alpha, 0))).astype(np.uint8)
+        color_alpha[rows] = np.where(light, least_alpha, alpha[rows]).astype(np.uint8)
+        pigment[rows] = ~light & material
+        color_family[rows] = delta.argmin(axis=2)
+        second_lowest = delta.sum(axis=2) - highest - lowest
+        distinct_darkest_channel[rows] = second_lowest - lowest >= signal_lo / 2
+        balanced = (lowest >= 2 * signal_lo) & (lowest >= .62 * highest - signal_lo / 2)
+        warm = (delta[:, :, 0] >= highest - 1) & (lowest >= signal_lo) & (highest >= 2 * signal_hi)
+        pale[rows] = light & (balanced | warm)
+        warm_surface[rows] = warm
+        additive[rows] = light & ~balanced & ~warm
+        glow_tinted[rows] = light & (highest >= signal_hi) & (lowest >= -signal_lo) & (
+            (delta[:, :, 2] >= highest - 1) & (highest - lowest >= 2 * signal_lo)
+        )
+        bright_rim[rows] = light & (brightening >= signal_hi)
+        optically_weak[rows] = (highest < 1.25 * signal_hi) & (darkening <= signal_lo)
+        plain_bg[rows] = (brightening <= signal_lo) & (darkening <= signal_lo)
+        panel_color[rows] = (spread >= signal_lo) | (brightening >= signal_hi) | (darkening >= 2 * signal_hi)
+        strong_pigment = (darkening >= 2 * signal_hi) | (spread >= signal_hi + signal_lo)
+        subject_core[rows] = (base_alpha[rows] >= 180) & np.where(
+            light, brightening >= signal_hi, strong_pigment
+        )
+        subject_seeds[rows] = subject_core[rows] & (opaque[rows] | ~light)
+        sparkle_core[rows] = light & (brightening >= 2 * signal_hi)
+
+    short_side = min(height, width)
+    anchor = pigment & (base_alpha >= 180)
+    count, labels = cv2.connectedComponents(pigment.astype(np.uint8), connectivity=8)
+    supported = np.zeros(count, dtype=bool)
+    supported[labels[anchor]] = True
+    material_body = supported[labels]
+    del labels
+    radius = max(1, round(short_side * 0.003))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+    local_radius = max(32, round(short_side * 0.085))
+    distance = cv2.distanceTransform((~anchor).astype(np.uint8), cv2.DIST_L2, 5)
+    pale_core = pale & (base_alpha >= 180) & (distance <= local_radius)
+    away_from_pigment = distance >= short_side * 0.026
+    del distance
+    white = ((rgb.min(axis=2) >= 255 - signal_hi) & opaque).astype(np.uint8)
+    white = cv2.morphologyEx(white, cv2.MORPH_OPEN, kernel).astype(bool)
+    core = anchor | pale_core | white | (warm_surface & opaque)
+    # When there is no shaded pigment, a broad opaque cloth surface is
+    # sufficient support for its own folds. The narrow-rim check below still
+    # handles local enclosed loops touching this material.
+    independent_cloth = False
+    if not np.any(anchor):
+        cloth_radius = max(3, round(short_side * 0.014))
+        cloth_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * cloth_radius + 1,) * 2)
+        cloth = cv2.morphologyEx((pale & opaque).astype(np.uint8), cv2.MORPH_OPEN, cloth_kernel)
+        core |= cloth.astype(bool)
+        independent_cloth = np.count_nonzero(cloth) >= height * width * 0.005
+    # Coherent nearby material supports short gaps in shaded folds.
+    span = max(3, round(short_side * 0.075) | 1)
+    opened = cv2.morphologyEx(core.astype(np.uint8), cv2.MORPH_OPEN, kernel)
+    horizontal = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, np.ones((1, span), np.uint8))
+    vertical = cv2.morphologyEx(opened, cv2.MORPH_CLOSE, np.ones((span, 1), np.uint8))
+    inside = (horizontal & vertical).astype(bool)
+    body = core | (inside & opaque)
+    bridge = np.ones((2 * max(radius, 3) + 1,) * 2, np.uint8)
+    material_mask = material_body.astype(np.uint8)
+    pigment_bridge = cv2.morphologyEx(material_mask, cv2.MORPH_CLOSE, bridge).astype(bool)
+    # Fill a narrow panel between opposing material edges only where the
+    # source has color or brightness distinct from neutral studio shadows.
+    panel_span = max(35, round(short_side * 0.064) | 1)
+    panel_kernel = np.ones((1, panel_span), np.uint8)
+    bounded_panel = cv2.morphologyEx(material_mask, cv2.MORPH_CLOSE, panel_kernel).astype(bool)
+    # A connected sheet of weak color can run from an opaque body into a
+    # translucent ribbon. Nearby opaque pigment of the same hue corroborates
+    # full-alpha repair. The darkest channel of the source delta is stable
+    # through lightening or darkening of a pigmented fold.
+    same_hue = _near_pigment_family(anchor & distinct_darkest_channel, color_family)
+    del distinct_darkest_channel, color_family
+    neural_material = material_body & (base_alpha >= 100)
+    opaque_panel = neural_material | (same_hue & (material_body | (bounded_panel & panel_color)))
+    crossing_light = pigment_bridge & (bright_rim > 0)
+    repair = (base_alpha < 208) & (opaque_panel | (inside & pale) | crossing_light)
+    del material_body, same_hue, pigment_bridge, bounded_panel, panel_color
+    del opaque_panel, neural_material, crossing_light, material_mask
+    edge = cv2.dilate(body.astype(np.uint8), kernel).astype(bool)
+    subject = (body | (edge & ((base_alpha < 217) | ~optically_weak))) & (base_alpha > 0)
+    count, labels = cv2.connectedComponents((subject_core | opaque).astype(np.uint8), connectivity=8)
+    supported = np.zeros(count, dtype=bool)
+    supported[labels[subject_seeds]] = True
+    prior_body = supported[labels].astype(np.uint8)
+    del labels, subject_core, subject_seeds
+    prior = cv2.dilate(prior_body, kernel).astype(bool) & (base_alpha > 0)
+    # Grey leaks have high neural coverage over a broad, unshaded field.
+    suspect = prior & (base_alpha >= 217) & away_from_pigment
+    del prior_body, away_from_pigment
+    suspect &= (additive | optically_weak) & ~inside
+    leak_width = max(2, round(short_side * 0.013))
+    leak_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * leak_width + 1,) * 2)
+    suspect = cv2.morphologyEx(suspect.astype(np.uint8),cv2.MORPH_OPEN,leak_kernel)
+    _, _, leak_stats, _ = cv2.connectedComponentsWithStats(suspect, connectivity=8)
+    largest_leak = max(leak_stats[1:, cv2.CC_STAT_AREA], default=0)
+    feather = None
+    if not independent_cloth and largest_leak >= height * width * 0.0035:
+        leak_dist = cv2.distanceTransform(1 - suspect, cv2.DIST_L2, 5)
+        solid_width = max(3, round(short_side * 0.018))
+        solid_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * solid_width + 1,) * 2)
+        broad_material = cv2.morphologyEx(anchor.astype(np.uint8), cv2.MORPH_OPEN, solid_kernel)
+        material_dist = cv2.distanceTransform(1 - broad_material, cv2.DIST_L2, 5)
+        # Bright cloth remains eligible close to actual matter. The glow
+        # color needs closer corroboration than pale cloth or warm skin.
+        far_from_material = (material_dist > short_side * 0.060) | (
+            glow_tinted & (material_dist > short_side * 0.030)
+        )
+        removed = far_from_material & ~pigment & ~inside & (base_alpha >= 180)
+        subject &= ~removed
+        del material_dist, far_from_material, removed
+        if radius > 1:
+            # Smooth only the transition between the two matte estimates.
+            # Mixed pixels near uncertain cloth edges must not jump from
+            # fully opaque to a light-only estimate from pixel to pixel.
+            feather_width = max(2.0, short_side * 0.018)
+            np.subtract(short_side * 0.28, leak_dist, out=leak_dist)
+            leak_dist /= feather_width
+            clean_weight = np.clip(leak_dist, 0, 1, out=leak_dist)
+            feather = cv2.GaussianBlur(subject.astype(np.float32), (0, 0), 1.8 * radius)
+            feather = np.rint(255 * (clean_weight * feather + (1 - clean_weight) * prior)).astype(np.uint8)
+            feather[pigment | optically_weak] = np.where(
+                feather[pigment | optically_weak] >= 128, 255, 0
+            )
+            del clean_weight
+        else:
+            subject |= prior & (leak_dist >= short_side * 0.23)
+        del leak_dist
+    else:
+        optical_loops = _closed_optical_loops(
+            bright_rim, plain_bg & (base_alpha < 128), optically_weak & (base_alpha >= 217)
+        )
+        subject = (subject | prior) & ~(optical_loops & ~pigment)
+    subject &= ~repair
+    if luminous_glow_clean:
+        matte = clean_luminous_bg_haze(
+            rgb_img, matte, bg_rgb=bg, corner_zero_px=corner_zero_px,
+            opaque_glow_regions=opaque_glow_regions, preserve_edges=subject,
+        )
+        # Authored regions can identify opaque neural artifacts as optical FX.
+        unchanged_alpha = np.asarray(matte)[:, :, 3] == base_alpha
+        subject &= unchanged_alpha
+        if feather is not None:
+            feather[~unchanged_alpha] = 0
+    if feather is not None:
+        feather[repair | (base_alpha == 0)] = 0
+        subject = feather == 255
+    alpha[subject] = 0
+    alpha[repair] = color_alpha[repair] = 255
+
+    area_scale = (height / 1440.0) ** 2
+    min_area = max(10, round(min_fx_area_at_1440 * area_scale))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((alpha > 0).astype(np.uint8), connectivity=8)
+    keep = stats[:, cv2.CC_STAT_AREA] >= min_area
+    # Keep compact sparkles with several strong pixels. A single hot pixel or
+    # a small patch of weak plate noise still falls below the component gates.
+    min_sparkle_area = max(2, round(5 * area_scale))
+    strong_pixel_count = np.bincount(labels[sparkle_core], minlength=len(stats))
+    keep |= strong_pixel_count >= min_sparkle_area
+    keep[0] = False
+    selected = keep[labels]
+    del labels
+
+    out = np.array(matte)
+    if feather is None:
+        out[~(subject | selected)] = 0
+    else:
+        out[~((feather > 0) | selected)] = 0
+    for rows in blocks:
+        mask = selected[rows]
+        if feather is not None:
+            support = feather[rows]
+            mask = mask | ((support > 0) & (support < 255))
+        if not np.any(mask):
+            continue
+
+        pixels = out[rows]
+        delta = rgb[rows][mask].astype(np.float32) - bg
+        straight = np.clip(bg + delta * (255.0 / np.maximum(color_alpha[rows][mask, None], 1)), 0, 255)
+        optical_alpha = np.where(selected[rows][mask], alpha[rows][mask], 0)
+        if feather is not None:
+            # Interpolate premultiplied colors, then store straight RGBA.
+            weights = support[mask].astype(np.float32) / 255.0
+            neural_alpha = pixels[mask, 3] * weights
+            optical_alpha = optical_alpha * (1 - weights)
+            merged_alpha = neural_alpha + optical_alpha
+            rgb_sum = pixels[mask, :3] * neural_alpha[:, None] + straight * optical_alpha[:, None]
+            straight = rgb_sum / np.maximum(merged_alpha[:, None], 1)
+            optical_alpha = merged_alpha
+        pixels[mask, :3] = np.rint(straight).astype(np.uint8)
+        pixels[mask, 3] = np.rint(optical_alpha).astype(np.uint8)
+
+    c = max(1, corner_zero_px)
+    out[:c, :c] = out[:c, -c:] = out[-c:, :c] = out[-c:, -c:] = 0
+    return Image.fromarray(out)
+
+
 def _region_axis_falloff(
     start: float, end: float, length: int, feather_px: float,
 ) -> tuple[slice, np.ndarray]:
@@ -212,62 +520,64 @@ def clean_luminous_bg_haze(
     alpha_cap: float = 248.0,
     corner_zero_px: int = 4,
     opaque_glow_regions: tuple[NormalizedRegion, ...] = (),
+    preserve_edges: np.ndarray | None = None,
 ) -> Image.Image:
     """Remove backdrop haze around translucent VFX and optional opaque mask artifacts."""
-    rgb = np.asarray(rgb_img.convert("RGB"), dtype=np.float32)
-    rgba = np.asarray(matted_rgba.convert("RGBA"), dtype=np.float32)
+    rgb = np.asarray(rgb_img if rgb_img.mode == "RGB" else rgb_img.convert("RGB"))
+    rgba = np.array(matted_rgba if matted_rgba.mode == "RGBA" else matted_rgba.convert("RGBA"))
     bg = bg_rgb if bg_rgb is not None else sample_corner_bg(rgb)
 
-    alpha = rgba[:, :, 3].copy()
-    out_rgb = rgba[:, :, :3].copy()
-    dist = np.linalg.norm(rgb - bg[None, None, :], axis=-1)
+    height, width = rgba.shape[:2]
+    regions = []
+    for left, top, right, bottom in opaque_glow_regions:
+        feather_px = min(
+            max(1.0, min(width, height) * 0.006),
+            (right - left) * width / 2,
+            (bottom - top) * height / 2,
+        )
+        xs, x_weights = _region_axis_falloff(left, right, width, feather_px)
+        ys, y_weights = _region_axis_falloff(top, bottom, height, feather_px)
+        regions.append((xs, ys, x_weights, y_weights))
 
-    haze = (alpha > 0.0) & (alpha < alpha_cap) & (dist < hi_tol)
-    if opaque_glow_regions or np.any(haze):
+    has_cleanup = bool(regions)
+    for start in range(0, height, 128):
+        stop = min(start + 128, height)
+        rows = rgba[start:stop]
+        alpha = rows[:, :, 3].astype(np.float32)
+        delta = rgb[start:stop].astype(np.float32) - bg
+        dist = np.linalg.norm(delta, axis=-1)
+        haze = (alpha > 0.0) & (alpha < alpha_cap) & (dist < hi_tol)
+        if preserve_edges is not None:
+            haze &= ~preserve_edges[start:stop]
+        if not regions and not np.any(haze):
+            continue
         factor = np.clip((dist - lo_tol) / max(1.0, hi_tol - lo_tol), 0.0, 1.0)
-        if opaque_glow_regions:
-            opacity = np.where(haze, factor, 1.0)
-            height, width = alpha.shape
-            for left, top, right, bottom in opaque_glow_regions:
-                feather_px = min(
-                    max(1.0, min(width, height) * 0.006),
-                    (right - left) * width / 2,
-                    (bottom - top) * height / 2,
-                )
-                xs, x_weights = _region_axis_falloff(left, right, width, feather_px)
-                ys, y_weights = _region_axis_falloff(top, bottom, height, feather_px)
-                strength = y_weights[:, None] * x_weights[None, :]
-                region = np.s_[ys, xs]
-                opaque = (alpha[region] >= alpha_cap) & (dist[region] < hi_tol)
-                attenuated = 1.0 - strength * (1.0 - factor[region])
-                # Overlapping regions combine by taking the strongest cleanup once.
-                region_opacity = opacity[region]
-                np.minimum(region_opacity, attenuated, out=region_opacity, where=opaque)
-            haze = opacity < 1.0
-            factor = opacity
-        alpha = np.where(haze, alpha * factor, alpha)
-        alpha[alpha < 10.0] = 0.0
-        # Un-premultiply backdrop out of remaining translucent glow
-        rem = haze & (alpha >= 10.0)
-        if np.any(rem):
-            a_norm = np.clip(alpha[rem, None] / 255.0, 0.0, 1.0)
-            a_safe = np.maximum(a_norm, 0.16)
-            out_rgb[rem] = np.clip((rgb[rem] - (1.0 - a_norm) * bg[None, :]) / a_safe, 0.0, 255.0)
-        out_rgb[alpha == 0.0] = 0.0
+        opacity = np.where(haze, factor, 1.0)
+        for xs, ys, x_weights, y_weights in regions:
+            top, bottom = max(start, ys.start), min(stop, ys.stop)
+            if top >= bottom:
+                continue
+            strength = y_weights[top - ys.start:bottom - ys.start, None] * x_weights[None, :]
+            region = np.s_[top - start:bottom - start, xs]
+            opaque = (alpha[region] >= alpha_cap) & (dist[region] < hi_tol)
+            attenuated = 1.0 - strength * (1.0 - factor[region])
+            # Overlapping regions take the strongest cleanup once.
+            region_opacity = opacity[region]
+            np.minimum(region_opacity, attenuated, out=region_opacity, where=opaque)
+        has_cleanup = True
+        alpha *= opacity
+        remaining = (opacity < 1.0) & (alpha >= 10.0)
+        if np.any(remaining):
+            a_norm = alpha[remaining, None] / 255.0
+            color = (delta[remaining] + a_norm * bg) / np.maximum(a_norm, 0.16)
+            rows[remaining, :3] = np.clip(np.rint(color), 0, 255).astype(np.uint8)
+        rows[:, :, 3] = np.where(alpha < 10.0, 0, np.rint(alpha)).astype(np.uint8)
 
+    if has_cleanup:
+        rgba[rgba[:, :, 3] < 10] = 0
     c = max(1, corner_zero_px)
-    alpha[:c, :c] = 0.0
-    alpha[:c, -c:] = 0.0
-    alpha[-c:, :c] = 0.0
-    alpha[-c:, -c:] = 0.0
-
-    merged = np.dstack(
-        [
-            np.clip(np.rint(out_rgb), 0, 255).astype(np.uint8),
-            np.clip(np.rint(alpha), 0, 255).astype(np.uint8),
-        ]
-    )
-    return Image.fromarray(merged, mode="RGBA")
+    rgba[:c, :c] = rgba[:c, -c:] = rgba[-c:, :c] = rgba[-c:, -c:] = 0
+    return Image.fromarray(rgba)
 
 
 def recover_luminous_trails_from_plate(
@@ -379,6 +689,7 @@ def matte_frames_cached(
     *,
     force: bool = False,
     rescue_detached_fx: bool = False,
+    rescue_optical_fx: bool = False,
     luminous_glow_clean: bool = False,
     opaque_glow_regions: tuple[NormalizedRegion, ...] = (),
     recover_luminous_trails: bool = False,
@@ -387,7 +698,8 @@ def matte_frames_cached(
 ) -> list[Image.Image]:
     paths = matte_frame_paths_cached(
         frames, config, cache_dir, cache_tag, force=force,
-        rescue_detached_fx=rescue_detached_fx, luminous_glow_clean=luminous_glow_clean,
+        rescue_detached_fx=rescue_detached_fx, rescue_optical_fx=rescue_optical_fx,
+        luminous_glow_clean=luminous_glow_clean,
         opaque_glow_regions=opaque_glow_regions,
         recover_luminous_trails=recover_luminous_trails,
         glow_only_regions=glow_only_regions,
@@ -408,6 +720,7 @@ def matte_frame_paths_cached(
     *,
     force: bool = False,
     rescue_detached_fx: bool = False,
+    rescue_optical_fx: bool = False,
     luminous_glow_clean: bool = False,
     opaque_glow_regions: tuple[NormalizedRegion, ...] = (),
     recover_luminous_trails: bool = False,
@@ -418,7 +731,11 @@ def matte_frame_paths_cached(
     if overlay_alpha_mode not in (None, "additive_black"):
         raise ValueError("overlay_alpha_mode must be additive_black")
     sample_digest = hashlib.sha256()
-    if frames:
+    if rescue_optical_fx:
+        # Tiny trails or props can disappear in the thumbnail cache signature.
+        for frame in frames:
+            sample_digest.update(frame.tobytes())
+    elif frames:
         for idx in sorted({0, len(frames) // 2, len(frames) - 1}):
             sample_digest.update(frames[idx].resize((32, 32)).tobytes())
     cfg_dict = {
@@ -433,6 +750,13 @@ def matte_frame_paths_cached(
     }
     if rescue_detached_fx:
         cfg_dict["rescue_detached_fx"] = True
+    if rescue_optical_fx:
+        cfg_dict.update(
+            rescue_optical_fx=4,
+            corner_zero_px=config.corner_zero_px,
+            bg_semi_alpha_cap=config.bg_semi_alpha_cap,
+            min_component_area_ratio=config.min_component_area_ratio,
+        )
     if luminous_glow_clean:
         cfg_dict["luminous_glow_clean"] = True
     if opaque_glow_regions:
@@ -464,18 +788,27 @@ def matte_frame_paths_cached(
         )
         return paths
 
-    bg_rgb = sample_corner_bg(np.asarray(frames[0].convert("RGB"), dtype=np.float32))
+    bg_rgb = sample_corner_bg(np.asarray(frames[0].convert("RGB")))
     for index, (frame, path) in enumerate(zip(frames, paths, strict=True)):
+        if rescue_optical_fx and index:
+            rgb = frame if frame.mode == "RGB" else frame.convert("RGB")
+            bg_rgb = sample_corner_bg(np.asarray(rgb))
         matted = matte_frame(frame, config, bg_rgb=bg_rgb)
-        if luminous_glow_clean:
-            matted = clean_luminous_bg_haze(
+        if rescue_optical_fx:
+            matted = apply_optical_fx_rescue(
                 frame, matted, bg_rgb=bg_rgb, corner_zero_px=config.corner_zero_px,
-                opaque_glow_regions=opaque_glow_regions,
+                luminous_glow_clean=luminous_glow_clean, opaque_glow_regions=opaque_glow_regions,
             )
-        if rescue_detached_fx:
-            matted = apply_detached_fx_rescue(
-                frame, matted, bg_rgb=bg_rgb, corner_zero_px=config.corner_zero_px
-            )
+        else:
+            if luminous_glow_clean:
+                matted = clean_luminous_bg_haze(
+                    frame, matted, bg_rgb=bg_rgb, corner_zero_px=config.corner_zero_px,
+                    opaque_glow_regions=opaque_glow_regions,
+                )
+            if rescue_detached_fx:
+                matted = apply_detached_fx_rescue(
+                    frame, matted, bg_rgb=bg_rgb, corner_zero_px=config.corner_zero_px
+                )
         # Body-free comet and flash frames can use optical alpha after detached-FX
         # rescue. The unmarked character frames keep their original pigment matte.
         frame_regions = glow_only_regions.get(index, ()) if glow_only_regions else ()

@@ -18,7 +18,7 @@ from .resource_locator import resource_root
 from .tuning_catalog import TuningCatalog
 
 
-CURRENT_SCHEMA_VERSION = 8
+CURRENT_SCHEMA_VERSION = 9
 VALID_SCALES = frozenset({75, 100, 125, 150})
 VALID_SPEEDS = frozenset({"slow", "normal", "fast"})
 VALID_WANDER_INTENSITIES = frozenset({"quiet", "standard", "active"})
@@ -89,6 +89,10 @@ class AppSettings:
     form_switch_mode: str = "transition"
     hd_pack_pets: frozenset[str] = frozenset()
     pet_overrides: dict[str, PetOverrides] = field(default_factory=dict)
+    voice_enabled: bool = True
+    voice_volume: float = 0.85
+    voice_subtitles_enabled: bool = True
+    voice_autoplay_enabled: bool = True
 
     def overrides_for(self, pet_id: str) -> PetOverrides:
         return self.pet_overrides.get(pet_id, PetOverrides())
@@ -262,6 +266,16 @@ class SettingsStore:
         )
         values["always_on_top"] = self._read_bool(section, "always_on_top", defaults.always_on_top)
         values["sound_enabled"] = self._read_bool(section, "sound_enabled", defaults.sound_enabled)
+        values["voice_enabled"] = self._read_bool(section, "voice_enabled", defaults.voice_enabled)
+        values["voice_volume"] = self._clamp(
+            self._read_float(section, "voice_volume", defaults.voice_volume), defaults.voice_volume
+        )
+        values["voice_subtitles_enabled"] = self._read_bool(
+            section, "voice_subtitles_enabled", defaults.voice_subtitles_enabled
+        )
+        values["voice_autoplay_enabled"] = self._read_bool(
+            section, "voice_autoplay_enabled", defaults.voice_autoplay_enabled
+        )
         values["menu_details_enabled"] = self._read_bool(
             section, "menu_details_enabled", defaults.menu_details_enabled
         )
@@ -376,6 +390,10 @@ class SettingsStore:
             hover_digits_enabled=bool(settings.hover_digits_enabled),
             always_on_top=bool(settings.always_on_top),
             sound_enabled=bool(settings.sound_enabled),
+            voice_enabled=bool(settings.voice_enabled),
+            voice_volume=SettingsStore._clamp(float(settings.voice_volume), AppSettings.voice_volume),
+            voice_subtitles_enabled=bool(settings.voice_subtitles_enabled),
+            voice_autoplay_enabled=bool(settings.voice_autoplay_enabled),
             menu_details_enabled=bool(settings.menu_details_enabled),
             auto_update_check_enabled=bool(settings.auto_update_check_enabled),
             scale_percent=(

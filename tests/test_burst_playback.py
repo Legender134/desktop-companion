@@ -1,0 +1,351 @@
+"""Burst playback through the controller and real HD row strips."""
+
+import json
+import wave
+from unittest.mock import Mock
+
+import pytest
+from PySide6.QtGui import QColor, QImage
+
+from app_support import _controller
+from pack_support import dynamic_manifest
+from shiyi_desktop_pet.behavior import BehaviorMode
+from shiyi_desktop_pet.geometry import Point, Rect
+from shiyi_desktop_pet.menu_controller import MenuCommand
+from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.settings import AppSettings
+from test_sequence_motion import AnimationClock
+
+
+AREA = Rect(-640, -80, 1920, 1000)
+
+
+@pytest.fixture
+def burst_pack(tmp_path):
+    manifest = dynamic_manifest("burstTest")
+    strips = [f"row{index}.webp" for index in range(5)]
+    manifest["pixelRatio"] = 2.0
+    manifest["atlases"]["character"] = {
+        "path": strips[0], "cellWidth": 16, "cellHeight": 24, "rowStrips": strips,
+    }
+    actions = manifest["actions"]
+    for action in actions.values():
+        action["layers"] = [{**action["layers"][0], "anchorX": 8, "anchorY": 24}]
+    actions["manualShowcase"]["layers"][0]["row"] = 0
+    actions["gaze"] = {
+        **actions["rest"], "role": "gaze", "frameCount": 16, "showInMenu": False,
+    }
+    manifest["forms"]["default"]["gazeAction"] = "gaze"
+    for side, row in (("Right", 3), ("Left", 4)):
+        action = actions["dash" + side]
+        action.pop("mirrorOf", None)
+        del action["frameMs"]
+        action.update(
+            audio=f"dash{side}.wav", holdMs=100,
+            frameDurations=[35, 45, 55, 65, 75, 85, 95, 105],
+        )
+        action["layers"][0]["row"] = row
+
+    def sequence(*action_ids):
+        return {"label": "Dash", "showInMenu": True, "steps": [
+            {"action": action, "repeatCount": 1, "holdMs": 0, "safeStopAfter": True}
+            for action in action_ids
+        ]}
+
+    manifest["sequences"] = {
+        "dunguangDash": sequence("dashRight"),
+        "combo": sequence("manualShowcase", "dashRight"),
+    }
+    pack = tmp_path / manifest["id"]
+    pack.mkdir()
+    (pack / "pet.json").write_text(json.dumps(manifest), encoding="utf-8")
+    for index, name in enumerate(strips):
+        strip = QImage(8 * 16, 24, QImage.Format.Format_RGBA8888)
+        strip.fill(QColor(40 + index * 40, 120, 200, 255))
+        strip.setPixelColor(0, 0, QColor(0, 0, 0, 0))
+        assert strip.save(str(pack / name), "WEBP", 100)
+    for side in ("Right", "Left"):
+        with wave.open(str(pack / f"dash{side}.wav"), "wb") as audio:
+            audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            audio.writeframes(bytes(1600))
+    return tmp_path
+
+
+@pytest.fixture
+def burst_app(qapp, burst_pack, monkeypatch):
+    apps = []
+
+    def create(*, location="right", wander=False):
+        app, *_ = _controller(
+            qapp, pet_registry=PetRegistry(burst_pack, None),
+            settings=AppSettings(
+                pet_id="burstTest", scale_percent=125, gaze_enabled=False,
+                wander_enabled=wander, autonomous_actions_enabled=False,
+                auto_form_switch_enabled=False, auto_update_check_enabled=False,
+            ),
+        )
+        apps.append(app)
+        clock = AnimationClock(app)
+        app._current_screen_area = lambda: AREA
+        app.start()
+        x = {
+            "left": AREA.x, "center": AREA.x + AREA.width // 2,
+            "right": AREA.x + AREA.width - app._pet_size().width,
+        }[location]
+        app._move_window(Point(x, 200))
+        audio = Mock()
+        monkeypatch.setattr(app._audio_player, "play", audio)
+        pending = []
+
+        def defer(work, payload):
+            generation = app._preloader.cancel()
+            pending.append((generation, work, payload))
+            return generation
+
+        monkeypatch.setattr(app._preloader, "request", defer)
+        return app, clock, audio, pending
+
+    yield create
+    for app in apps:
+        app.shutdown()
+
+
+def _complete(app, request, *, decode=True):
+    generation, work, payload = request
+    if decode:
+        work()
+    app._on_preload_finished(generation, payload, None)
+
+
+@pytest.mark.parametrize(
+    ("entry", "location", "performed"), (
+        ("manual", "left", "dashRight"),
+        ("manual", "center", "dashRight"),
+        ("manual", "right", "dashLeft"),
+        ("sequence", "right", "dashLeft"),
+        ("wander", "right", "dashLeft"),
+    ),
+)
+def test_cold_burst_starts_actual_hd_direction_when_its_row_is_ready(
+    burst_app, monkeypatch, entry, location, performed,
+):
+    app, clock, audio, pending = burst_app(location=location, wander=entry == "wander")
+    start = app._pet_position()
+    events = []
+    show = app._show_frame
+
+    def show_frame(frame):
+        if frame.identity[1] == performed:
+            events.append(("frame", frame.identity[3]))
+            if len(events) == 1:
+                clock.now += 200
+        show(frame)
+
+    monkeypatch.setattr(app, "_show_frame", show_frame)
+    audio.side_effect = lambda path, **kwargs: events.append(("audio", path.name))
+    app.animation_timer.setInterval(50)
+    assert app.catalog.needs_async_preload(performed)
+    if entry == "manual":
+        app.dispatch_menu(MenuCommand("action", "dashRight"))
+    elif entry == "sequence":
+        app.dispatch_menu(MenuCommand("sequence", "dunguangDash"))
+    else:
+        monkeypatch.setattr(app._rng, "randint", lambda lower, upper: upper)
+        app.begin_wander()
+    assert len(pending) == 1
+    clock.tick(500)
+    assert not events
+    assert app._pet_position() == start
+    assert performed not in app._last_action_played_ms
+
+    _complete(app, pending[0])
+
+    assert not app.catalog.needs_async_preload(performed)
+    opposite = "dashRight" if performed == "dashLeft" else "dashLeft"
+    assert app.catalog.needs_async_preload(opposite)
+    assert events[:2] == [("frame", 0), ("audio", f"{performed}.wav")]
+    assert app.timeline.started_ms == app._last_action_played_ms[performed] == 700
+    assert app.window.current_frame.identity[1:4:2] == (performed, 0)
+    assert app.animation_timer.interval() == 16
+    assert app._pet_position() == start
+    target = app.wander_target if entry == "wander" else app._manual_burst_target
+    assert target is not None
+    assert (target.x - start.x) * app.catalog.definition(performed).direction > 280
+
+
+def test_warm_manual_burst_draws_first_frame_and_retimes_idle_timer(burst_app):
+    app, clock, audio, pending = burst_app(location="left")
+    app.catalog.preload_action_atlases("dashRight")
+    app.animation_timer.setInterval(50)
+    clock.now = 200
+    app.trigger_action("dashRight")
+    assert not pending
+    assert app.window.current_frame.identity[1:4:2] == ("dashRight", 0)
+    assert app.animation_timer.interval() == 16
+    assert app.timeline.started_ms == 200
+    audio.assert_called_once()
+
+
+@pytest.mark.parametrize("replacement", ("warm_action", "drag"))
+def test_warm_action_and_drag_invalidate_pending_burst(burst_app, replacement):
+    app, clock, audio, pending = burst_app()
+    app.trigger_action("dashRight")
+    assert len(pending) == 1
+    if replacement == "warm_action":
+        app.trigger_action("manualShowcase")
+        assert app.behavior.current_action == "manualShowcase"
+    else:
+        app._begin_drag()
+        assert app.behavior.mode is BehaviorMode.DRAGGING
+    state = app.behavior.mode, app.behavior.current_action, app.timeline.started_ms
+    start = app._pet_position()
+    clock.now = 150
+    _complete(app, pending[0], decode=False)
+    assert (app.behavior.mode, app.behavior.current_action, app.timeline.started_ms) == state
+    assert app._pet_position() == start
+    assert app._manual_burst_target is None
+    audio.assert_not_called()
+
+
+@pytest.mark.parametrize("cold", (False, True))
+def test_fixed_look_interrupts_manual_burst_without_resuming_it(burst_app, monkeypatch, cold):
+    app, clock, audio, pending = burst_app()
+    if not cold:
+        app.catalog.preload_action_atlases("dashLeft")
+    app.trigger_action("dashRight")
+    if not cold:
+        clock.tick(250)
+        assert app._manual_burst_target is not None
+        assert app._pet_position().x > app._manual_burst_target.x
+        audio.assert_called_once()
+
+    position = app._pet_position()
+    audio.reset_mock()
+    stop = Mock(wraps=app._audio_player.stop)
+    monkeypatch.setattr(app._audio_player, "stop", stop)
+    app.dispatch_menu(MenuCommand("look", 0.0))
+    assert app.behavior.mode is BehaviorMode.GAZE
+    assert app.window.current_frame.identity[1] == "gaze"
+    assert app._manual_burst_target is None
+    if cold:
+        _complete(app, pending[0], decode=False)
+    else:
+        stop.assert_called()
+
+    app.dispatch_menu(MenuCommand("free_look"))
+    clock.tick(1500)
+    assert app.current_action == "rest"
+    assert app._pet_position() == position
+    audio.assert_not_called()
+
+
+def test_fixed_look_interrupts_burst_in_a_form_without_gaze(burst_pack, burst_app):
+    manifest_path = burst_pack / "burstTest" / "pet.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    alternate = dict(manifest["forms"]["default"], label="Alternate")
+    del alternate["gazeAction"]
+    manifest["forms"]["alternate"] = alternate
+    manifest["formRotation"] = {"mode": "peerUniform"}
+    manifest["formTransitionEffect"] = {"action": "manualShowcase", "swapFrame": 0}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    app, clock, _, pending = burst_app(location="left")
+    app.dispatch_menu(MenuCommand("form_switch_mode", "instant"))
+    app.dispatch_menu(MenuCommand("form", "alternate"))
+    assert app._current_form() == "alternate" and not app.catalog.supports_gaze_for("alternate")
+    app.trigger_action("dashRight")
+    _complete(app, pending.pop())
+    clock.tick(200)
+    position = app._pet_position()
+    app.dispatch_menu(MenuCommand("look", 0.0))
+    assert app.timeline.action == app.catalog.idle_action_for("alternate")
+    assert app._manual_burst_target is None
+    app.dispatch_menu(MenuCommand("free_look"))
+    clock.tick(1200)
+    assert app._pet_position() == position
+
+
+def test_fixed_look_discards_pending_autonomous_burst(burst_app, monkeypatch):
+    app, clock, audio, pending = burst_app(wander=True)
+    monkeypatch.setattr(app._rng, "randint", lambda lower, upper: upper)
+    app.begin_wander()
+    assert len(pending) == 1
+    assert app.wander_target is not None
+    position = app._pet_position()
+
+    app._playback.request_fixed_look(app, 0.0)
+    _complete(app, pending[0], decode=False)
+    clock.tick(1000)
+
+    assert app.behavior.mode is BehaviorMode.GAZE
+    assert app.window.current_frame.identity[1] == "gaze"
+    assert app.wander_target is None
+    assert app._pet_position() == position
+    assert not {"dashRight", "dashLeft"}.intersection(app._last_action_played_ms)
+    audio.assert_not_called()
+
+
+def test_manual_fixed_distance_burst_reverses_at_edge(burst_pack, burst_app):
+    path = burst_pack / "burstTest" / "pet.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    for action in ("dashRight", "dashLeft"):
+        del manifest["actions"][action]["travelDistanceRatio"]
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    app, clock, audio, pending = burst_app()
+    position = app._pet_position()
+    app.trigger_action("dashRight")
+    _complete(app, pending[0])
+    assert app.behavior.current_action == "dashLeft"
+    target = Point(position.x - 400, position.y)
+    assert app._manual_burst_target == target
+    assert audio.call_args.args[0].name == "dashLeft.wav"
+    clock.finish_action()
+    assert app._pet_position() == target
+
+
+def test_pending_scripted_burst_is_not_advanced_by_completed_clip(burst_app):
+    app, clock, audio, pending = burst_app()
+    app.trigger_sequence("combo")
+    assert app.behavior.current_action == "manualShowcase"
+    clock.finish_action()
+    assert len(pending) == 1
+    clock.tick(clock.now + 75)
+    assert app.multiform.playing_sequence
+    assert len(pending) == 1
+    audio.assert_not_called()
+    _complete(app, pending[0])
+    assert app.behavior.current_action == "dashLeft"
+    assert app.timeline.action == "dashRight"
+    assert app.timeline.started_ms == clock.now
+    audio.assert_called_once()
+    clock.finish_action()
+    assert not app.multiform.playing_sequence
+
+
+def test_autonomous_burst_holds_last_frame_and_arrives(burst_app, monkeypatch):
+    app, clock, _, pending = burst_app(wander=True)
+    monkeypatch.setattr(app._rng, "randint", lambda lower, upper: upper)
+    monkeypatch.setattr(app._rng, "random", lambda: 1.0)
+    app.begin_wander()
+    _complete(app, pending[0])
+    spec = app.catalog.spec("dashLeft")
+    final_frame = spec.frame_count - 1
+    target = app.wander_target
+    assert target is not None
+    start = app.timeline.started_ms
+    shown = Mock(wraps=app._show_frame)
+    monkeypatch.setattr(app, "_show_frame", shown)
+
+    for elapsed in (spec.cycle_ms, spec.cycle_ms + spec.hold_ms - 1):
+        clock.tick(start + elapsed)
+        assert app.window.current_frame.identity[1:4:2] == ("dashLeft", final_frame)
+        assert app.wander_target == target
+        assert app._pet_position() == Point(round(target.x), round(target.y))
+    clock.tick(start + spec.cycle_ms + spec.hold_ms)
+
+    burst_frames = [
+        frame.identity[3] for (frame,), _ in shown.call_args_list
+        if frame.identity[1] == "dashLeft"
+    ]
+    assert burst_frames == [final_frame] * 3
+    assert app.wander_target is None
+    assert app._pet_position() == Point(round(target.x), round(target.y))

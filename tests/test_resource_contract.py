@@ -227,8 +227,10 @@ def test_packaged_ziling_audio_is_sample_synced_and_contains_only_declared_asset
     assert sha256(hashes.encode("ascii")).hexdigest() == (
         "39d9b3dcf7be3a018fe29c03d971c48f934afc7fcf56c317fe52b45471e496b1"
     )
+    assert catalog.has_voice
     assert {path.name for path in root.iterdir()} == {
         "pet.json", *(atlas["path"] for atlas in manifest["atlases"].values()), *audio_actions,
+        *(path.name for path in catalog.voice_pack.files),
     }
 
 

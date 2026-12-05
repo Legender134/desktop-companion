@@ -5,6 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .models import PetDefinition
 
 
 _PERSISTED_PET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -25,6 +29,15 @@ _MAX_AUDIO_BYTES = 8 * 1024 * 1024
 def is_valid_pet_id(value: object) -> bool:
     # Existing settings may store IDs from earlier pack formats.
     return isinstance(value, str) and _PERSISTED_PET_ID.fullmatch(value) is not None
+
+
+def _declared_pack_files(definition: PetDefinition) -> tuple[Path, ...]:
+    files = {definition.manifest_path, *(atlas.path for atlas in definition.atlases)}
+    files.update(path for atlas in definition.atlases for path in atlas.row_strips)
+    files.update(action.audio_path for action in definition.actions if action.audio_path is not None)
+    if definition.voice_pack is not None:
+        files.update(definition.voice_pack.files)
+    return tuple(sorted(files))
 
 
 def _read_manifest(directory: Path) -> tuple[Path, dict[str, object]]:

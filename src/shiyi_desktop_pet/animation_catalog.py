@@ -117,6 +117,8 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self.burst_footprint_width = definition.burst_footprint_width
         self.pixel_ratio = max(1.0, float(definition.pixel_ratio))
         self.is_hd_pack = bool(definition.is_hd_pack)
+        self.voice_pack = definition.voice_pack
+        self._speaking_actions = definition.speaking_action_ids
         self.form_transition_effect = definition.form_transition_effect
         self._overlay_action = self.form_transition_effect.action if self.form_transition_effect else None
         self._last_transition_frame: RenderedFrame | None = None
@@ -145,8 +147,13 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self._rendered_frame_pixels = 0
 
         default_form = self._form_map[self.default_form]
-        first_interaction = next(iter(default_form.interaction_actions), None)
-        shortcuts = dict(definition.digit_shortcuts)
+        first_interaction = next((
+            action for action in default_form.interaction_actions if not self.is_speaking_action(action)
+        ), None)
+        shortcuts = {
+            digit: action for digit, action in definition.digit_shortcuts
+            if not self.is_speaking_action(action)
+        }
         fallback = {
             1: default_form.idle_action,
             2: default_form.move_right_action,
@@ -155,9 +162,9 @@ class AnimationCatalog(_LayeredAnimationFrames):
         }
         for digit, request in KEY_TO_ACTION.items():
             action = fallback.get(digit, first_interaction)
-            if digit not in fallback and request in self._action_map:
+            if digit not in fallback and request in self._action_map and not self.is_speaking_action(request):
                 action = request
-            if action is not None:
+            if action is not None and not self.is_speaking_action(action):
                 shortcuts.setdefault(digit, action)
         self.digit_shortcuts = MappingProxyType(shortcuts)
 
@@ -210,6 +217,10 @@ class AnimationCatalog(_LayeredAnimationFrames):
         )
 
     @property
+    def has_voice(self) -> bool:
+        return self.voice_pack is not None and bool(self.voice_pack.clips)
+
+    @property
     def form_keys(self) -> tuple[str, ...]:
         return tuple(self._form_map)
 
@@ -221,6 +232,12 @@ class AnimationCatalog(_LayeredAnimationFrames):
 
     def idle_action_for(self, form_key: str) -> ActionKey:
         return self._form_definition(form_key).idle_action
+
+    def speaking_action_for(self, form_key: str) -> ActionKey | None:
+        return self._form_definition(form_key).speaking_action
+
+    def is_speaking_action(self, action: ActionKey) -> bool:
+        return action in self._speaking_actions
 
     def base_body_size(self, form_key: str) -> tuple[int, int]:
         """Return the logical idle body size in pixels for the given form."""
@@ -321,7 +338,10 @@ class AnimationCatalog(_LayeredAnimationFrames):
 
     def interaction_actions_for(self, form_key: str) -> tuple[ActionKey, ...]:
         actions = self._form_definition(form_key).interaction_actions
-        return tuple(action for action in actions if action != self._overlay_action)
+        return tuple(
+            action for action in actions
+            if action != self._overlay_action and not self.is_speaking_action(action)
+        )
 
     def representative_action_for(self, form_key: str) -> ActionKey:
         return self._form_definition(form_key).representative_action
@@ -333,6 +353,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
                 form.idle_action,
                 form.gaze_action,
                 form.representative_action,
+                form.speaking_action,
                 *form.interaction_actions,
             }
             for direction in (-1, 1):
@@ -719,7 +740,10 @@ class AnimationCatalog(_LayeredAnimationFrames):
     def action_menu_items(self, form_key: str | None = None) -> tuple[tuple[str, ActionKey], ...]:
         items = []
         for action in self._action_definitions:
-            if not action.show_in_menu or action.role is ActionRole.GAZE or action.action_id == self._overlay_action:
+            if (
+                not action.show_in_menu or action.role is ActionRole.GAZE
+                or action.action_id == self._overlay_action or self.is_speaking_action(action.action_id)
+            ):
                 continue
             if self.has_form_bursts and action.role is ActionRole.BURST_MOVE:
                 owners = self.forms_for_action(action.action_id)
@@ -735,6 +759,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
             for definition in self._action_definitions
             if definition.role is ActionRole.INTERACTION
             and definition.autoplay_weight > 0
+            and not self.is_speaking_action(definition.action_id)
         )
         movement_totals = {
             direction: sum(
@@ -748,7 +773,10 @@ class AnimationCatalog(_LayeredAnimationFrames):
         }
         details: dict[ActionKey, str] = {}
         for definition in self._action_definitions:
-            if not definition.show_in_menu or definition.role is ActionRole.GAZE:
+            if (
+                not definition.show_in_menu or definition.role is ActionRole.GAZE
+                or self.is_speaking_action(definition.action_id)
+            ):
                 continue
             spec = self.spec(definition.action_id)
             timing = _action_timing_text(spec)
@@ -861,6 +889,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
             if definition.role is ActionRole.INTERACTION
             and definition.action_id != self._overlay_action
             and definition.autoplay_weight > 0
+            and not self.is_speaking_action(definition.action_id)
         )
 
     def interaction_actions(self) -> tuple[ActionKey, ...]:
@@ -868,6 +897,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
             definition.action_id
             for definition in self._action_definitions
             if definition.role is ActionRole.INTERACTION
+            and not self.is_speaking_action(definition.action_id)
         )
 
     def showcase_actions(self) -> tuple[ActionKey, ...]:
@@ -883,6 +913,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
             and (definition.show_in_menu or definition.autoplay_weight > 0)
             and definition.include_in_showcase
             and definition.action_id not in resident_entries
+            and not self.is_speaking_action(definition.action_id)
         )
 
     def movement_actions(

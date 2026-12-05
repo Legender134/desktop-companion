@@ -23,7 +23,7 @@ from PySide6.QtGui import QColor, QImageReader
 
 from ._pet_pack_files import _MANIFEST_NAME, is_valid_pet_id
 from .hd_pack_service import (
-    _claim_pack_download, _download_and_install_pet_pack, _release_pack_download,
+    PackFileAccess, _claim_pack_download, _download_and_install_pet_pack, _release_pack_download,
     _remove_pet_pack, _validate_http_url,
 )
 from .product import PRODUCT_VERSION, resolve_server_url
@@ -202,6 +202,7 @@ def download_and_install_store_pack(
     cancel_event: threading.Event | None = None,
     timeout: float = 60,
     opener: Callable[..., Any] | None = None,
+    file_access: PackFileAccess | None = None,
 ) -> Path:
     if variant.tier not in _TIER_LABELS:
         raise ValueError(f"未知的宠物资源包版本：{variant.tier}")
@@ -209,7 +210,7 @@ def download_and_install_store_pack(
         pet_id, variant.download_url, variant.sha256, variant.size_bytes, target_root,
         is_bundled=variant.tier == "hd", pack_name="宠物资源包", verify_metadata=True,
         progress_cb=progress_cb, phase_cb=phase_cb, cancel_event=cancel_event,
-        timeout=timeout, opener=opener,
+        timeout=timeout, opener=opener, file_access=file_access,
     )
 
 
@@ -300,6 +301,7 @@ class PetStoreController(QObject):
         super().__init__(parent)
         self.server_url = resolve_server_url(server_url)
         self.user_pets_root = Path(user_pets_root)
+        self.file_access: PackFileAccess | None = None
         self.hd_root = Path(hd_root)
         self.preview_cache_dir = Path(preview_cache_dir) if preview_cache_dir is not None else None
         self._logger = logger or _LOGGER
@@ -483,7 +485,7 @@ class PetStoreController(QObject):
         ok, error, cancelled = False, "", False
         try:
             download_and_install_store_pack(pet_id, variant, root, progress_cb=on_progress,
-                                            phase_cb=on_phase, cancel_event=cancel)
+                                            phase_cb=on_phase, cancel_event=cancel, file_access=self.file_access)
             ok = True
         except DownloadCancelledError:
             cancelled = True
@@ -540,7 +542,7 @@ class PetStoreController(QObject):
         if pet_id in self._cancels:
             self.cancel_download(pet_id)
         try:
-            removed = _remove_pet_pack(root / pet_id, require_manifest=True)
+            removed = _remove_pet_pack(root / pet_id, require_manifest=True, file_access=self.file_access)
         except OSError as error:
             self._logger.warning("Could not remove store pack for %s (%s): %s", pet_id, tier, error)
             if pet_id not in self._cancels or active:

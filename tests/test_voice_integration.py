@@ -1,0 +1,366 @@
+"""Voice ownership across the application, pack filesystem, and both distribution tiers."""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from hashlib import sha256
+from io import BytesIO
+import json
+from threading import get_ident
+from unittest.mock import Mock
+import wave
+from zipfile import ZipFile
+
+import pytest
+
+from app_support import FakeHook, FakeStartup, FakeTray, MemorySettingsStore, _StaticPetRegistry
+from multiform_app_support import _multiform_definition
+from pack_support import dynamic_manifest, write_fixture_atlases, write_manifest
+from shiyi_desktop_pet.app import DesktopPetApplication
+from shiyi_desktop_pet.audio_player import ActionAudioPlayer
+from shiyi_desktop_pet.hd_pack_service import HdPackEntry, download_and_install_hd_pack
+from shiyi_desktop_pet.menu_controller import MenuCommand
+from shiyi_desktop_pet.models import ActionId
+from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.pet_store_service import CloudPackVariant, download_and_install_store_pack
+from shiyi_desktop_pet.settings import AppSettings
+from shiyi_desktop_pet.tuning_catalog import TuningCatalog
+from shiyi_desktop_pet.voice_pack import VoiceClipDefinition, VoicePackDefinition
+from shiyi_desktop_pet.voice_player import VoicePlayer
+
+
+def wav_bytes():
+    encoded = BytesIO()
+    with wave.open(encoded, "wb") as stream:
+        stream.setparams((1, 2, 8_000, 0, "NONE", "not compressed"))
+        stream.writeframes(bytes(16_000))
+    return encoded.getvalue()
+
+
+def voice_fixture(root, pet_id="speaker", *, talking=True, ratio=1.0):
+    manifest = dynamic_manifest(pet_id)
+    manifest["pixelRatio"] = ratio
+    form = manifest["forms"]["default"]
+    manifest["actions"]["hello"]["autoplayWeight"] = 0
+    clip = {"id": "line", "file": "voice_line.wav", "text": "你好。", "category": "greeting",
+            "durationMs": 1_000, "actions": ["hello"], "triggers": ["interaction", "greeting"]}
+    voice = {"schemaVersion": 1, "clips": [clip]}
+    if talking:
+        for action in ("talkGentle", "talkAlert", "talkPlayful"):
+            manifest["actions"][action] = dict(manifest["actions"]["manualShowcase"],
+                                               label=action, includeInShowcase=True)
+            form["interactionActions"].append(action)
+        form["speakingAction"] = "talkGentle"
+        manifest["actions"]["talkAlert"]["speakingOnly"] = True
+        manifest["actions"]["talkAlert"]["autoplayWeight"] = 9
+        voice["speakingActions"] = {"categories": {"greeting": "talkPlayful"}}
+        manifest["digitShortcuts"] = {"1": "talkGentle", "2": "talkAlert", "3": "talkPlayful", "4": "hello"}
+    directory = write_manifest(root, manifest)
+    write_fixture_atlases(directory, manifest)
+    (directory / "voice.json").write_text(json.dumps(voice, ensure_ascii=False), encoding="utf-8")
+    (directory / "voice_line.wav").write_bytes(wav_bytes())
+    return directory
+
+
+@pytest.fixture
+def create_app(qapp):
+    instances = []
+
+    def create(registry, *, pet_id="speaker", **settings):
+        store = MemorySettingsStore(replace(
+            AppSettings(), pet_id=pet_id, gaze_enabled=False, **settings,
+        ))
+        player = Mock(spec=VoicePlayer)
+        player.play.return_value = 7
+        app = DesktopPetApplication(
+            qapp, settings_store=store, startup_manager=FakeStartup(), pet_registry=registry,
+            hook_factory=FakeHook, tray_factory=FakeTray, voice_player=player,
+            audio_player=Mock(spec=ActionAudioPlayer), auto_check_updates=False,
+        )
+        instances.append(app)
+        app.start(startup=True)
+        app.animation_timer.stop()
+        app.gaze_timer.stop()
+        return app, player, store
+
+    yield create
+    for app in instances:
+        app.shutdown()
+
+
+def test_voice_owns_only_the_talking_frames_and_repeats_past_the_authored_end(tmp_path, create_app):
+    voice_fixture(tmp_path)
+    app, player, _ = create_app(PetRegistry(tmp_path, None), voice_autoplay_enabled=False)
+    now = [100]
+    app._now_ms = lambda: now[0]
+    app.trigger_action("hello")
+    owner = (app.behavior.mode, app.timeline.action, app.timeline.started_ms)
+    app._audio_player.reset_mock()
+    app.dispatch_menu(MenuCommand("speak", "greeting", "category"))
+    assert app.voice.busy
+    assert app._playback.speaking_action == "talkPlayful"
+    spec = app.catalog.spec("talkPlayful")
+    for elapsed in (0, 140, spec.cycle_ms, 2 * spec.cycle_ms + 140):
+        now[0] = 100 + elapsed
+        app._animation_tick()
+        assert app.window.current_frame.identity == app.catalog.rendered_frame(
+            "talkPlayful", spec.frame_index_at(elapsed)
+        ).identity
+        assert (app.behavior.mode, app.timeline.action, app.timeline.started_ms) == owner
+    player.play.call_args.kwargs["on_finished"](7, True)
+    assert not app.voice.busy and app._playback.speaking_action is None
+    app._animation_tick()
+    assert app.window.current_frame.identity[1] == "hello"
+    assert not app._audio_player.mock_calls
+    reserved = {"talkGentle", "talkAlert", "talkPlayful"}
+    for manual in (True, False):
+        allowed = dict(app._playback._interaction_weights(app, manual=manual))
+        assert allowed["hello"] == 1 and reserved.isdisjoint(allowed)
+    assert reserved.isdisjoint(app.catalog.showcase_actions())
+    assert reserved.isdisjoint(app.catalog.hotkey_action(n) for n in range(10))
+    assert {app._choose_random_action() for _ in range(20)}.isdisjoint(reserved)
+    tuning = TuningCatalog(app.pet_registry.snapshot.by_id("speaker"))
+    assert tuning.defaults_for("default")["hello"] == 1
+    assert reserved.isdisjoint(key for row in tuning.rows for key in row.ids)
+
+
+def test_talking_art_keeps_movement_and_action_completion_on_time(tmp_path, create_app, monkeypatch):
+    voice_fixture(tmp_path)
+    app, _, _ = create_app(PetRegistry(tmp_path, None))
+    now = [100]
+    app._now_ms = lambda: now[0]
+    move = Mock(return_value=0)
+    monkeypatch.setattr(app._motion, "advance_horizontal_move", move)
+    app.trigger_action("walkRight")
+    app.dispatch_menu(MenuCommand("speak"))
+    now[0] += 32
+    app._animation_tick()
+    assert move.call_count == 1 and app.window.current_frame.identity[1] == "talkPlayful"
+    assert app._playback.next_frame_delay_ms(app, now[0]) <= 16
+    now[0] += app.catalog.spec("walkRight").cycle_ms
+    app._animation_tick()
+    assert app.current_action == "rest" and app.voice.busy
+    assert app.window.current_frame.identity[1] == "talkPlayful"
+
+
+def test_random_request_with_only_speech_reserved_art_is_a_noop(tmp_path, create_app):
+    directory = voice_fixture(tmp_path)
+    manifest = json.loads((directory / "pet.json").read_bytes())
+    manifest["actions"]["rest"]["speakingOnly"] = True
+    manifest["forms"]["default"]["interactionActions"] = ["talkGentle", "talkAlert", "talkPlayful"]
+    (directory / "pet.json").write_text(json.dumps(manifest))
+    app, _, _ = create_app(PetRegistry(tmp_path, None))
+    assert app._choose_random_action() is None
+    app.trigger_action(ActionId.RANDOM)
+    assert app.behavior.current_action is None and not app.voice.busy
+
+
+def test_audio_and_subtitles_leave_untagged_idle_and_underlying_action_alone(tmp_path, create_app):
+    voice_fixture(tmp_path, talking=False)
+    app, player, _ = create_app(PetRegistry(tmp_path, None))
+    before = (app.window.current_frame, app.timeline.action, app.timeline.started_ms)
+    app.dispatch_menu(MenuCommand("speak", {"clip_id": "line"}))
+    assert app.voice.busy and app._playback.speaking_action is None
+    assert (app.window.current_frame, app.timeline.action, app.timeline.started_ms) == before
+    player.play.call_args.kwargs["on_finished"](7, True)
+    app.trigger_action("hello")
+    assert player.play.call_count == 1  # Manual speech also starts the pack's autoplay cooldown.
+    app.voice.release_media(reset_context=True)
+    app.trigger_action("hello")
+    assert player.play.call_count == 2 and app.timeline.action == "hello"
+    app._begin_drag()
+    assert not app.voice.busy
+    app.dispatch_menu(MenuCommand("speak"))
+    assert player.play.call_count == 2
+
+
+def test_failed_pet_switch_keeps_active_voice_and_committed_switch_releases_it(tmp_path, create_app, monkeypatch):
+    voice_fixture(tmp_path)
+    voice_fixture(tmp_path, "other")
+    app, player, store = create_app(PetRegistry(tmp_path, None))
+    app.dispatch_menu(MenuCommand("speak"))
+    old_token, old_frame = app.voice.utterance_id, app.window.current_frame
+    player.release_media.reset_mock()
+    with monkeypatch.context() as change:
+        change.setattr(store, "save", Mock(side_effect=OSError("settings busy")))
+        with pytest.raises(OSError, match="settings busy"):
+            app.dispatch_menu(MenuCommand("pet", "other"))
+    assert app.voice.busy and app.voice.utterance_id == old_token
+    assert app.window.current_frame is old_frame and app._playback.speaking_action == "talkPlayful"
+    player.release_media.assert_not_called()
+    app.dispatch_menu(MenuCommand("pet", "other"))
+    assert app.catalog.pet_id == "other" and not app.voice.busy
+    player.release_media.assert_called_once()
+    assert app._playback.speaking_action is None
+
+
+def test_committed_form_change_releases_the_old_utterance(tmp_path, create_app):
+    definition = _multiform_definition(tmp_path)
+    voice = VoicePackDefinition(tmp_path / "voice.json", (
+        VoiceClipDefinition("hello", tmp_path / "voice_hello.wav", "你好。", "hello", 2_000),
+    ))
+    definition = replace(definition, voice_pack=voice)
+    app, player, _ = create_app(_StaticPetRegistry(definition), pet_id=definition.pet_id,
+                                form_switch_mode="instant")
+    app.dispatch_menu(MenuCommand("speak"))
+    player.release_media.reset_mock()
+    app.dispatch_menu(MenuCommand("form", "whiteFox"))
+    assert app._current_form() == "whiteFox" and not app.voice.busy
+    player.release_media.assert_called_once()
+
+
+def test_hd_preference_and_voice_commit_only_after_the_new_tier_is_ready(tmp_path, create_app, monkeypatch):
+    standard, hd = tmp_path / "standard", tmp_path / "hd"
+    voice_fixture(standard)
+    high = voice_fixture(hd, ratio=2.0)
+    app, player, store = create_app(PetRegistry(standard, None, hd_root=hd))
+    app.dispatch_menu(MenuCommand("speak"))
+    old_catalog = app.catalog
+    player.release_media.reset_mock()
+    wav = high / "voice_line.wav"
+    valid = wav.read_bytes()
+    wav.write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="资源版本"):
+        app.dispatch_menu(MenuCommand("hd_pack_mode", True, "speaker"))
+    wav.write_bytes(valid)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "save", Mock(side_effect=OSError("settings busy")))
+        with pytest.raises(OSError, match="settings busy"):
+            app.dispatch_menu(MenuCommand("hd_pack_mode", True, "speaker"))
+    assert app.catalog is old_catalog and app.voice.busy and not app.settings.hd_pack_pets
+    assert not store.saved
+    player.release_media.assert_not_called()
+    app.dispatch_menu(MenuCommand("hd_pack_mode", True, "speaker"))
+    assert app.catalog.is_hd_pack and app.settings.hd_pack_pets == {"speaker"}
+    assert not app.voice.busy
+    player.release_media.assert_called_once()
+    app.dispatch_menu(MenuCommand("speak"))
+    app.dispatch_menu(MenuCommand("hd_pack_remove", target="speaker"))
+    assert not app.catalog.is_hd_pack and not app.voice.busy and not high.exists()
+
+
+@pytest.mark.parametrize("tier", ["standard", "hd"])
+def test_verified_replacement_releases_active_file_on_gui_before_rename(
+    tmp_path, qtbot, create_app, exclusive_read_lock, tier,
+):
+    pets = tmp_path / "installed"
+    directory = voice_fixture(pets)
+    package = BytesIO()
+    with ZipFile(package, "w") as archive:
+        for file in directory.iterdir():
+            if file.name == "voice.json":
+                sidecar = json.loads(file.read_bytes())
+                sidecar["clips"][0]["text"] = "新包台词。"
+                archive.writestr("speaker/voice.json", json.dumps(sidecar))
+            else:
+                archive.write(file, "speaker/" + file.name)
+    payload = package.getvalue()
+    metadata = dict(download_url="https://example.invalid/speaker.zip",
+                    sha256=sha256(payload).hexdigest(), size_bytes=len(payload))
+    app, player, _ = create_app(PetRegistry(pets, None))
+    app.dispatch_menu(MenuCommand("speak"))
+    locked = exclusive_read_lock(directory / "voice_line.wav")
+    locked.__enter__()
+    threads = []
+
+    def release():
+        if not threads:
+            threads.append(get_ident())
+            locked.__exit__(None, None, None)
+            # A Qt event or manual request while the old directory is reserved cannot reopen the WAV.
+            assert not app._speak()
+
+    player.release_media.side_effect = release
+    gui_thread = get_ident()
+    kwargs = {"file_access": app._voice_files, "opener": lambda *a, **kw: BytesIO(payload)}
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        if tier == "standard":
+            job = executor.submit(download_and_install_store_pack, "speaker",
+                                  CloudPackVariant(tier=tier, **metadata), pets, **kwargs)
+        else:
+            job = executor.submit(download_and_install_hd_pack,
+                                  HdPackEntry("speaker", "Speaker", **metadata), pets, **kwargs)
+        qtbot.waitUntil(job.done, timeout=10_000)
+        assert job.result() == directory
+    assert threads == [gui_thread] and not app.voice.busy
+    assert not app._speak()  # The old catalog must not play against newly published bytes.
+    with pytest.raises(OSError, match="retry"), app._voice_files.changing(directory, None):
+        raise OSError("retry failed before replacement")
+    assert not app._speak()  # Rolling back a retry leaves the first replacement awaiting refresh.
+    app.dispatch_menu(MenuCommand("refresh_pets"))
+    assert app.catalog.voice_pack.clips[0].text == "新包台词。"
+    with pytest.raises(OSError, match="retry"), app._voice_files.changing(directory, None):
+        raise OSError("retry failed before replacement")
+    assert app._speak()
+
+
+def test_importer_and_both_builders_verify_the_declared_bytes(tmp_path, monkeypatch):
+    from tools import build_hd_packs as hd
+    from tools import build_pet_store_packs as standard
+    from tools.import_voice_library import import_voice_library
+
+    pet_id = "songyu"
+    manifest = dynamic_manifest(pet_id)
+    pets = tmp_path / "package" / "resources" / "pets"
+    directory = write_manifest(pets, manifest)
+    write_fixture_atlases(directory, manifest)
+    clean = tmp_path / "original.wav"
+    clean.write_bytes(wav_bytes())
+    digest = sha256(clean.read_bytes()).hexdigest()
+    approved = {"pet_id": pet_id, "clip_id": "hello", "text": "你好。", "category": "greeting",
+                "ear_qa_status": "passed_round2", "clean_path": clean.name,
+                "suggested_actions": ["hello"], "qa": {"clean": {"sha256": digest}}}
+    catalog = tmp_path / "voice_catalog.json"
+    catalog.write_text(json.dumps({"clips": [dict(approved, qa={"clean": {"sha256": "0" * 64}})]}))
+    with pytest.raises(ValueError, match="SHA-256"):
+        import_voice_library(catalog, directory)
+    assert not list(directory.glob("voice*"))
+    catalog.write_text(json.dumps({"clips": [approved, dict(approved, clip_id="unapproved",
+                                                            ear_qa_status="pending")]}))
+    assert import_voice_library(catalog, directory) == import_voice_library(catalog, directory) == 1
+    (directory / "voice_unapproved.wav").write_bytes(clean.read_bytes())
+
+    monkeypatch.setattr(standard, "PACKAGE", tmp_path / "package")
+    monkeypatch.setattr(standard, "SOURCE_PETS", pets)
+    standard_out = tmp_path / "standard"
+    result = standard.build_catalog([pet_id], standard_out)
+    standard_zip = standard_out / result["pets"][0]["variants"]["standard"]["filename"]
+    monkeypatch.setattr(hd, "REPO_ROOT", tmp_path)
+    manifest["pixelRatio"] = hd.HD_PROFILES[pet_id]["pixel_ratio"]
+    (directory / "pet.json").write_text(json.dumps(manifest))
+    hd_zip = tmp_path / "artifacts" / "hd-packs" / hd.package_hd_zip(pet_id, directory)["filename"]
+    for path in (standard_zip, hd_zip):
+        with ZipFile(path) as archive:
+            assert sha256(archive.read(f"{pet_id}/voice_hello.wav")).hexdigest() == digest
+            clips = json.loads(archive.read(f"{pet_id}/voice.json"))["clips"]
+            assert [clip["id"] for clip in clips] == ["hello"]
+            assert f"{pet_id}/voice_unapproved.wav" not in archive.namelist()
+
+    # Catch a file that changes between validating the source and writing the ZIP.
+    previous_archive = hd_zip.read_bytes()
+    write_member = ZipFile.write
+
+    def write_with_changed_wav(archive, filename, arcname, **kwargs):
+        if arcname == f"{pet_id}/voice_hello.wav":
+            return archive.writestr(arcname, b"bad wav", **kwargs)
+        return write_member(archive, filename, arcname, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ZipFile, "write", write_with_changed_wav)
+        with pytest.raises(ValueError, match="WAVE"):
+            hd.package_hd_zip(pet_id, directory)
+    assert hd_zip.read_bytes() == previous_archive
+    (directory / "voice_hello.wav").write_bytes(b"bad wav")
+    with pytest.raises(ValueError, match="WAVE"):
+        hd.package_hd_zip(pet_id, directory)
+    with pytest.raises(ValueError, match="WAVE"):
+        standard.build_catalog([pet_id], standard_out)
+
+
+@pytest.mark.parametrize("pet_id, count", [("nangongwan", 17), ("songyu", 18), ("ziling", 17)])
+def test_local_source_pets_have_complete_voice_libraries(repo_root, pet_id, count):
+    pet = PetRegistry._load_definition(
+        repo_root / "src" / "shiyi_desktop_pet" / "resources" / "pets" / pet_id, is_bundled=False,
+    )
+    assert pet.has_voice and len(pet.voice_pack.clips) == count
+    if pet_id == "nangongwan":
+        assert all(action.audio_path is None for action in pet.actions)

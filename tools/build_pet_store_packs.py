@@ -22,8 +22,7 @@ if __package__ in ("", None):
     sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-from shiyi_desktop_pet._pet_manifest import _load_manifest
-from shiyi_desktop_pet._pet_pack_files import _read_manifest, is_valid_pet_id
+from shiyi_desktop_pet._pet_pack_files import _declared_pack_files, is_valid_pet_id
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.hd_pack_service import _safe_extract_pet_zip
 from shiyi_desktop_pet.models import PetDefinition
@@ -43,16 +42,13 @@ VERSION = "1.0.0"
 
 
 def _pack_files(definition: PetDefinition, excludes: list[str]) -> list[Path]:
-    files = {definition.manifest_path, *(atlas.path for atlas in definition.atlases)}
-    files.update(path for atlas in definition.atlases for path in atlas.row_strips)
-    files.update(action.audio_path for action in definition.actions if action.audio_path)
     # The whole-pack exclusions only apply to the app's bundled resources.
     archive_excludes = [
         pattern for pattern in excludes
         if pattern != f"resources/pets/{definition.pet_id}/*"
     ]
     return [
-        path for path in sorted(files)
+        path for path in _declared_pack_files(definition)
         if not any(path.relative_to(PACKAGE).match(pattern) for pattern in archive_excludes)
     ]
 
@@ -111,8 +107,7 @@ def build_catalog(pet_ids: list[str] | tuple[str, ...], output: Path = OUTPUT) -
         for pet_id in dict.fromkeys(pet_ids):
             if not is_valid_pet_id(pet_id):
                 raise ValueError(f"Invalid pet ID: {pet_id}")
-            manifest_path, manifest = _read_manifest(SOURCE_PETS / pet_id)
-            source = _load_manifest(manifest, manifest_path, is_bundled=False)
+            source = PetRegistry._load_definition(SOURCE_PETS / pet_id, is_bundled=False)
             archive = work / f"{pet_id}-standard-v{VERSION}.zip"
             _write_pack(archive, pet_id, _pack_files(source, excludes))
             definition, catalog = _validate_pack(archive, pet_id, work / f"extract-{pet_id}")

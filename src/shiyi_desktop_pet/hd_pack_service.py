@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 import hashlib
 import hmac
 import json
@@ -17,7 +19,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, Signal, Slot
 
 from ._pet_manifest import _load_manifest
 from ._pet_pack_files import _MANIFEST_NAME, _read_manifest, is_valid_pet_id
@@ -29,6 +31,56 @@ _LOGGER = logging.getLogger(__name__)
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
 _PACK_INSTALL_LOCK = threading.Lock()
 _ACTIVE_PACK_DOWNLOADS: dict[Path, threading.Event] = {}
+
+
+@dataclass(slots=True, eq=False)
+class PackFileChange:
+    directory: Path
+    finished: threading.Event = field(default_factory=threading.Event)
+    rolled_back: bool = False
+
+    @property
+    def blocks_playback(self) -> bool:
+        return not self.finished.is_set() or not self.rolled_back
+
+
+class PackFileAccess(QObject):
+    """Close GUI-owned media before a worker renames its pack directory."""
+
+    releaseRequested = Signal(object)
+    _handoff = Signal(object, object, object)
+
+    def __init__(self, parent: QObject) -> None:
+        super().__init__(parent)
+        self._handoff.connect(self._release_on_gui)
+
+    @Slot(object, object, object)
+    def _release_on_gui(
+        self, change: PackFileChange, ready: threading.Event, cancel: threading.Event | None,
+    ) -> None:
+        try:
+            if cancel is None or not cancel.is_set():
+                self.releaseRequested.emit(change)
+        finally:
+            ready.set()
+
+    @contextmanager
+    def changing(self, target: Path, cancel: threading.Event | None) -> Iterator[None]:
+        change = PackFileChange(target.parent.resolve() / target.name)
+        ready = threading.Event()
+        try:
+            # AutoConnection runs directly for a GUI removal and queues a worker handoff.
+            # Wait outside the install lock so GUI cancellation/shutdown can always proceed.
+            self._handoff.emit(change, ready, cancel)
+            while not ready.wait(0.05):
+                if cancel is not None and cancel.is_set():
+                    raise DownloadCancelledError("已取消安装。")
+            yield
+        except BaseException:
+            change.rolled_back = True
+            raise
+        finally:
+            change.finished.set()
 
 
 def _validate_http_url(url: str, *, pack_name: str = "高清资源包") -> str:
@@ -53,9 +105,12 @@ def _release_pack_download(target: Path) -> None:
         _ACTIVE_PACK_DOWNLOADS.pop(key, None)
 
 
-def _remove_pet_pack(target: Path, *, require_manifest: bool = False) -> bool:
+def _remove_pet_pack(
+    target: Path, *, require_manifest: bool = False, file_access: PackFileAccess | None = None,
+) -> bool:
     key = target.parent.resolve() / target.name
-    with _PACK_INSTALL_LOCK:
+    access = file_access.changing(target, None) if file_access is not None else nullcontext()
+    with access, _PACK_INSTALL_LOCK:
         active = _ACTIVE_PACK_DOWNLOADS.get(key)
         if active is not None:
             active.set()
@@ -237,12 +292,13 @@ def download_and_install_hd_pack(
     cancel_event: threading.Event | None = None,
     timeout: float = 45.0,
     opener: Callable[..., Any] | None = None,
+    file_access: PackFileAccess | None = None,
 ) -> Path:
     return _download_and_install_pet_pack(
         entry.pet_id, entry.download_url, entry.sha256, entry.size_bytes, hd_root,
         is_bundled=True, pack_name="高清资源包", verify_metadata=False,
         progress_cb=progress_cb, phase_cb=phase_cb, cancel_event=cancel_event,
-        timeout=timeout, opener=opener,
+        timeout=timeout, opener=opener, file_access=file_access,
     )
 
 
@@ -261,6 +317,7 @@ def _download_and_install_pet_pack(
     cancel_event: threading.Event | None,
     timeout: float,
     opener: Callable[..., Any] | None,
+    file_access: PackFileAccess | None = None,
 ) -> Path:
     if not is_valid_pet_id(pet_id):
         raise ValueError(f"无效的宠物 ID：{pet_id}")
@@ -328,7 +385,11 @@ def _download_and_install_pet_pack(
             cancel_event=cancel_event,
         )
 
-        with _PACK_INSTALL_LOCK:
+        access = (
+            file_access.changing(target_dir, cancel_event)
+            if file_access is not None and target_dir.is_dir() else nullcontext()
+        )
+        with access, _PACK_INSTALL_LOCK:
             if cancel_event is not None and cancel_event.is_set():
                 raise DownloadCancelledError("已取消下载。")
             if target_dir.is_symlink() or target_dir.is_junction():
@@ -382,6 +443,7 @@ class HdPackController(QObject):
         self.hd_root = Path(hd_root) if hd_root is not None else Path.cwd() / "hd-packs"
         self._fetch_catalog = catalog_fetcher or fetch_hd_pack_catalog
         self._install_pack = installer or download_and_install_hd_pack
+        self.file_access: PackFileAccess | None = None
         self._logger = logger or _LOGGER
 
         self._catalog: tuple[HdPackEntry, ...] = ()
@@ -521,6 +583,8 @@ class HdPackController(QObject):
                 progress_cb=on_progress,
                 phase_cb=on_phase,
                 cancel_event=cancel,
+                **({"file_access": self.file_access}
+                   if self._install_pack is download_and_install_hd_pack else {}),
             )
             ok = True
         except DownloadCancelledError:
@@ -586,7 +650,7 @@ class HdPackController(QObject):
         if not is_valid_pet_id(pet_id):
             return False
         self.cancel_download(pet_id)
-        _remove_pet_pack(self.hd_root / pet_id)
+        _remove_pet_pack(self.hd_root / pet_id, file_access=self.file_access)
         self._tasks.pop(pet_id, None)
         self.stateChanged.emit()
         self.packRemoved.emit(pet_id)

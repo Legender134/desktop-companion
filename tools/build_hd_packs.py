@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import shutil
 import sys
+from tempfile import TemporaryDirectory
 import zipfile
 
 import yaml
@@ -20,8 +21,12 @@ if str(REPO_ROOT / "src") not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from shiyi_desktop_pet._pet_manifest import _load_manifest
+from shiyi_desktop_pet._pet_pack_files import _declared_pack_files, _read_manifest
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.models import PetDefinition
 from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.voice_pack import load_voice_pack
 from tools.pet_pipeline.cli import build_pet
 from tools.pet_pipeline.spec import load_spec
 from tools.pet_pipeline.video_extract import probe_video
@@ -240,19 +245,35 @@ def generate_hd_spec(pet_id: str) -> Path:
     return hd_spec_path
 
 
+def _write_hd_archive(definition: PetDefinition, destination: Path) -> None:
+    with TemporaryDirectory(prefix=".build-", dir=destination.parent) as temporary:
+        stage = Path(temporary)
+        candidate = stage / destination.name
+        with zipfile.ZipFile(candidate, "w") as archive:
+            for file in _declared_pack_files(definition):
+                compression = zipfile.ZIP_STORED if file.suffix.lower() == ".webp" else zipfile.ZIP_DEFLATED
+                archive.write(file, f"{definition.pet_id}/{file.name}", compress_type=compression)
+
+        # Verify the archived sidecar and WAVs without unpacking the HD atlases again.
+        voice = definition.voice_pack
+        if voice is not None:
+            with zipfile.ZipFile(candidate) as archive:
+                for file in voice.files:
+                    member = f"{definition.pet_id}/{file.name}"
+                    with archive.open(member) as source, (stage / file.name).open("xb") as output:
+                        shutil.copyfileobj(source, output)
+            packaged = load_voice_pack(stage, definition)
+            if packaged is None or {p.name for p in packaged.files} != {p.name for p in voice.files}:
+                raise ValueError("HD archive voice inventory differs from its sidecar")
+        candidate.replace(destination)
+
+
 def package_hd_zip(pet_id: str, pack_dir: Path) -> dict:
     prof = HD_PROFILES[pet_id]
-    # Validate pack through actual runtime PetRegistry + AnimationCatalog!
-    tmp_parent = pack_dir.parent
-    snapshot = PetRegistry(tmp_parent, None, validator=AnimationCatalog.load_definition).refresh()
-    pack_issues = [
-        issue for issue in snapshot.issues if issue.pet_directory.resolve() == pack_dir.resolve()
-    ]
-    if pack_issues:
-        raise RuntimeError(f"Runtime validation issues for {pet_id}: {pack_issues}")
-    defn = snapshot.by_id(pet_id)
-    if defn is None:
-        raise RuntimeError(f"Validated pack missing {pet_id}")
+    if pack_dir.name != pet_id:
+        raise ValueError(f"HD pack directory must be named {pet_id}")
+    defn = PetRegistry._load_definition(pack_dir, is_bundled=False)
+    AnimationCatalog.load_definition(defn)
     if abs(defn.pixel_ratio - float(prof["pixel_ratio"])) > 1e-4:
         raise RuntimeError(f"Unexpected pixel_ratio {defn.pixel_ratio}")
 
@@ -261,14 +282,7 @@ def package_hd_zip(pet_id: str, pack_dir: Path) -> dict:
     zip_name = f"{pet_id}-hd-v{prof['version']}.zip"
     zip_path = out_dir / zip_name
 
-    # WebP & WAV are already compressed/audio; use ZIP_DEFLATED level 1 (fast) or ZIP_STORED for WebP
-    with zipfile.ZipFile(zip_path, "w") as zf:
-        for file_path in sorted(pack_dir.rglob("*")):
-            if not file_path.is_file():
-                continue
-            arc = f"{pet_id}/{file_path.relative_to(pack_dir).as_posix()}"
-            comp = zipfile.ZIP_STORED if file_path.suffix.lower() == ".webp" else zipfile.ZIP_DEFLATED
-            zf.write(file_path, arcname=arc, compress_type=comp)
+    _write_hd_archive(defn, zip_path)
 
     hasher = hashlib.sha256()
     with zip_path.open("rb") as f:
@@ -306,6 +320,12 @@ def shard_existing_pack(pet_id: str) -> Path:
     src_pack = base_dir / prof["output_dir"] / pet_id
     if not (src_pack / "pet.json").is_file():
         raise FileNotFoundError(f"Missing built HD pack: {src_pack}")
+    manifest_path, manifest = _read_manifest(src_pack)
+    definition = _load_manifest(manifest, manifest_path, is_bundled=False)
+    voice_pack = definition.voice_pack
+    if voice_pack is None:
+        # Voice content is independent of the animation resolution tier.
+        voice_pack = load_voice_pack(REPO_ROOT / "src/shiyi_desktop_pet/resources/pets" / pet_id, definition)
 
     dst_root = base_dir / "out" / "hd24_sharded"
     dst_pack = dst_root / pet_id
@@ -313,7 +333,6 @@ def shard_existing_pack(pet_id: str) -> Path:
         shutil.rmtree(dst_pack)
     dst_pack.mkdir(parents=True, exist_ok=True)
 
-    manifest = json.loads((src_pack / "pet.json").read_text(encoding="utf-8"))
     # Fix logical burstFootprintWidth if previously scaled by pixel_ratio
     src_spec_data = yaml.safe_load(prof["source_spec"].read_text(encoding="utf-8"))
     if src_spec_data.get("burst_footprint_width") is not None:
@@ -350,10 +369,11 @@ def shard_existing_pack(pet_id: str) -> Path:
             atlas["path"] = strip_names[0]
             atlas["rowStrips"] = strip_names
 
-    # Copy all non-webp assets (audio WAVs, etc.)
-    for file_path in sorted(src_pack.iterdir()):
-        if file_path.is_file() and file_path.suffix.lower() != ".webp" and file_path.name != "pet.json":
-            shutil.copy2(file_path, dst_pack / file_path.name)
+    audio_paths = {action.audio_path for action in definition.actions if action.audio_path is not None}
+    if voice_pack is not None:
+        audio_paths.update(voice_pack.files)
+    for file_path in sorted(audio_paths):
+        shutil.copy2(file_path, dst_pack / file_path.name)
 
     (dst_pack / "pet.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2),

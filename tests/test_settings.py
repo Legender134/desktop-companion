@@ -99,7 +99,10 @@ def test_invalid_values_are_normalized_and_future_schema_falls_back(tmp_path: Pa
     assert settings.wander_intensity == "standard"
     assert (settings.relative_x, settings.relative_y) == (1.0, 0.0)
 
-    path.write_text("[settings]\nschema_version=9\nwander_enabled=true\n", encoding="utf-8")
+    path.write_text(
+        f"[settings]\nschema_version={CURRENT_SCHEMA_VERSION + 1}\nwander_enabled=true\n",
+        encoding="utf-8",
+    )
     assert SettingsStore(path).load() == AppSettings()
 
 

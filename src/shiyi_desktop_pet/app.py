@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 import logging
 from pathlib import Path
 from random import Random
@@ -43,7 +44,7 @@ from .constants import KEY_TO_ACTION
 from .feedback_service import FeedbackController
 from .gaze import cursor_angle
 from .geometry import Point, Rect, Size, clamp_position
-from .hd_pack_service import HdPackController
+from .hd_pack_service import HdPackController, PackFileAccess, PackFileChange
 from .keyboard_hook import LowLevelKeyboardHook
 from .menu_controller import MenuCommand, MenuController
 from .multiform import MultiformController, RuntimeCommand
@@ -68,6 +69,7 @@ from .pet_store_service import PetStoreController
 from .pet_window import PetWindow
 from .playback_coordinator import (
     PlaybackCoordinator,
+    PlaybackOwner,
     _WANDER_PROFILES,
 )
 from .product import (
@@ -81,6 +83,7 @@ from .product import (
 from .resource_locator import resource_root
 from .settings import AppSettings, PetOverrides, SettingsStore, VALID_FORM_SWITCH_MODES, VALID_UI_THEMES
 from .single_instance import SingleInstanceGuard
+from .speech_bubble import SpeechBubbleWindow
 from .startup import StartupManager
 from .tray_controller import TrayController
 from .tuning_controller import AppSettingsController
@@ -88,11 +91,14 @@ from .tuning_catalog import form_weight_defaults, scripted_weight_override
 from .ui.coordinator import CompanionUIManager
 from .ui.slim_tray_menu import SlimTrayMenu
 from .update_service import ReleaseManifest, UpdateController, cleanup_update_artifacts
+from .voice_controller import VoiceController
+from .voice_player import VoicePlayer
 from .wander import WanderPlanner
 from .wander_motion import WanderMotion
 
 
 _LOGGER = logging.getLogger(__name__)
+_VOICE_TOGGLES = {"voice_enabled", "voice_subtitles_enabled", "voice_autoplay_enabled"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +132,7 @@ class DesktopPetApplication:
         pet_registry: PetRegistry | None = None,
         open_pet_directory: Callable[[Path], object] | None = None,
         audio_player: ActionAudioPlayer | None = None,
+        voice_player: VoicePlayer | None = None,
         initial_pet_id: str | None = None,
         preview_cache_dir: Path | None = None,
         update_controller: UpdateController | None = None,
@@ -210,6 +217,7 @@ class DesktopPetApplication:
         else:
             self.window = window_factory(self.catalog)
         self._preloader = AsyncAtlasPreloader(parent=self.window)
+        self._pending_playback: PlaybackOwner | None = None
         self._preloader.preloadFinished.connect(self._on_preload_finished)
         self._audio_player = audio_player or ActionAudioPlayer(
             self.window,
@@ -217,6 +225,17 @@ class DesktopPetApplication:
             logger=self.logger,
         )
         self._sounding_action: ActionKey | None = None
+        self.voice = VoiceController(
+            self.window, player=voice_player,
+            bubble_factory=lambda: SpeechBubbleWindow(self.window, mode=self._settings.ui_theme),
+            start_speaking=lambda action, token: self._playback.start_speaking(self, action, token),
+            stop_speaking=lambda token: self._playback.stop_speaking(self, token),
+            now_ms=lambda: self._now_ms(),
+        )
+        self.voice.configure(self._settings)
+        self._voice_files = PackFileAccess(self.window)
+        self._voice_pack_changes: set[PackFileChange] = set()
+        self._voice_files.releaseRequested.connect(self._release_pack_voice)
         if qa_window:
             window_flags = self.window.windowFlags()
             window_flags &= ~Qt.WindowType.WindowType_Mask
@@ -251,6 +270,7 @@ class DesktopPetApplication:
             sequence_items_supplier=lambda: self.catalog.sequences,
             effects_quality_available_supplier=lambda: self.catalog.has_optional_effects,
             sound_available_supplier=lambda: self.catalog.has_audio,
+            voice_available_supplier=lambda: self.catalog.has_voice,
             base_size_supplier=lambda: self.catalog.base_body_size(self._current_form()),
         )
         self._body_menu = None
@@ -291,6 +311,8 @@ class DesktopPetApplication:
             logger=self.logger,
             parent=self.window,
         )
+        self.hd_packs.file_access = self._voice_files
+        self.pet_store.file_access = self._voice_files
         self._auto_check_updates = (
             QGuiApplication.platformName() != "offscreen"
             if auto_check_updates is None
@@ -468,16 +490,18 @@ class DesktopPetApplication:
         self._default_idle_frame = prepared.idle_frame
         self._paused_idle_frame: RenderedFrame | None = None
         self.multiform = prepared.multiform
+        self._voice_form = self.multiform.current_form
         self.form_autoplay = prepared.autoplay
 
     def _scan_pets(
-        self, pet_id: str, *, validate_all: bool = False
+        self, pet_id: str, *, validate_all: bool = False, hd_enabled: frozenset[str] | None = None,
     ) -> tuple[PetRegistrySnapshot, PetDefinition | None, AnimationCatalog | None]:
         scan = getattr(self.pet_registry, "refresh_with_selected", None)
         if scan is None:
             snapshot, validated = self.pet_registry.refresh(), None
         elif validate_all and isinstance(self.pet_registry, PetRegistry):
-            snapshot, validated = scan((pet_id, DEFAULT_PET_ID), publish=False, validate_all=True)
+            snapshot, validated = scan((pet_id, DEFAULT_PET_ID), publish=False,
+                                       validate_all=True, hd_enabled=hd_enabled)
         elif hasattr(self.pet_registry, "publish_snapshot"):
             snapshot, validated = scan((pet_id, DEFAULT_PET_ID), publish=False)
         else:
@@ -575,6 +599,7 @@ class DesktopPetApplication:
             forms=catalog.forms,
             transformations=catalog.transformations,
             sequences=catalog.sequences,
+            speaking_actions=definition.speaking_action_ids,
             rng=self._rng,
             form_transition_effect=catalog.form_transition_effect,
             form_rotation_mode=catalog.form_rotation_mode,
@@ -650,6 +675,54 @@ class DesktopPetApplication:
 
     def _current_form(self) -> str:
         return self.multiform.current_form
+
+    def _release_pack_voice(self, change: PackFileChange) -> None:
+        # A later rollback cannot acknowledge bytes published by an earlier install.
+        self._voice_pack_changes = {prior for prior in self._voice_pack_changes if prior.blocks_playback}
+        self._voice_pack_changes.add(change)
+        pack = self.catalog.voice_pack
+        if pack is not None and pack.manifest_path.parent.resolve() == change.directory:
+            self.voice.release_media()
+
+    def _speak(
+        self, *, clip_id: str | None = None, category: str | None = None,
+        trigger: str | None = None, action: ActionKey | None = None, autoplay: bool = False,
+    ) -> bool:
+        pack = self.catalog.voice_pack
+        if (
+            pack is None or self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}
+            or self._paused_idle_frame is not None
+        ):
+            return False
+        if self._voice_pack_changes:
+            directory = pack.manifest_path.parent.resolve()
+            if any(change.directory == directory and change.blocks_playback for change in self._voice_pack_changes):
+                return False
+        form = self._current_form()
+        return self.voice.speak(
+            pack, form_id=form, form_speaking_action=self.catalog.speaking_action_for(form),
+            action_id=action if autoplay else (action or self.current_action), clip_id=clip_id,
+            category=category, trigger=trigger, autoplay=autoplay,
+        )
+
+    def _speak_command(self, command: MenuCommand) -> None:
+        value = command.value
+        if isinstance(value, dict):
+            self._speak(clip_id=value.get("clip_id"), category=value.get("category"))
+        elif command.target == "category":
+            self._speak(category=value)
+        else:
+            self._speak(clip_id=value)
+
+    def _sync_voice_form(self, *, autoplay: bool = False) -> None:
+        if not self.catalog.has_voice:
+            return
+        form = self._current_form()
+        if self._voice_form != form:
+            self._voice_form = form
+            self.voice.release_media()
+            if autoplay and self._started:
+                self._speak(trigger="form_change", autoplay=True)
 
     def _autoplay_candidate(self, kind: str, key: str) -> AutoplayCandidate | None:
         return next(
@@ -836,6 +909,8 @@ class DesktopPetApplication:
             return False
         timed_rotation = self.multiform.peer_rotation or self.multiform.uses_weighted_rotation
         self.multiform.hard_cancel(self._now_ms() if timed_rotation else 0)
+        if hasattr(self, "voice"):
+            self._sync_voice_form()
         self._finish_scripted_playback()
         if hasattr(self, "ui"):
             self.ui.runtime_changed()
@@ -886,6 +961,7 @@ class DesktopPetApplication:
     def _hide_for_shutdown(self, close_ui: Callable[[], None]) -> None:
         self._shut_down = True
         self.behavior.begin_shutdown()
+        self.voice.release_media()
         try:
             self._save_window_position()
         except Exception:
@@ -917,6 +993,7 @@ class DesktopPetApplication:
             self._hide_for_shutdown(self.ui.shutdown)
         self._hard_cancel_runtime(show_cleanup=False)
         self._preloader.shutdown()
+        self._playback.shutdown_speaking()
         self.updater.shutdown()
         self.feedback_client.shutdown()
         self.hd_packs.shutdown()
@@ -945,6 +1022,7 @@ class DesktopPetApplication:
         self.window.raise_()
         self.window.activateWindow()
         self._refresh_hover_snapshot()
+        self._speak(trigger="greeting", autoplay=True)
 
     def request_quit(self) -> None:
         if self._shut_down:
@@ -964,6 +1042,8 @@ class DesktopPetApplication:
     ) -> None:
         if action is ActionId.RANDOM:
             resolved = self._playback.choose_random_action(self, manual=manual)
+            if resolved is None:
+                return
         else:
             resolved = self.catalog.resolve_action(action)
 
@@ -1120,10 +1200,12 @@ class DesktopPetApplication:
         )
 
     def _choose_ratio_wander_plan(
-        self, current: Point, target: Point, direction: int, area: Rect
+        self, current: Point, target: Point, direction: int, area: Rect, *,
+        max_distance: float | None = None,
     ) -> tuple[ActionKey, Point, int] | None:
         return self._motion.choose_ratio_plan(
-            self, current, target, direction, area, self._playback.last_action_played_ms
+            self, current, target, direction, area, self._playback.last_action_played_ms,
+            max_distance=max_distance,
         )
 
     def start_showcase(self) -> None:
@@ -1156,6 +1238,22 @@ class DesktopPetApplication:
                 self.tuning.settingsChanged.emit()
 
     def _dispatch_menu(self, command: MenuCommand) -> None:
+        if command.kind == "speak":
+            self._speak_command(command)
+            return
+        if command.kind == "voice_volume" or (command.kind == "toggle" and command.target in _VOICE_TOGGLES):
+            if command.kind == "voice_volume":
+                volume = float(command.value)
+                if not 0.0 <= volume <= 1.0:
+                    raise ValueError("voice_volume must be between 0 and 1")
+                updated = replace(self._settings, voice_volume=volume)
+            else:
+                updated = replace(self._settings, **{command.target: bool(command.value)})
+            self._save_settings(updated)
+            self._settings = updated
+            self.voice.configure(updated)
+            self.ui.refresh()
+            return
         if command.kind in {
             "pet", "refresh_pets", "about", "ui_theme", "form", "form_switch_mode",
             "open_pets_directory", "hd_pack_mode", "hd_pack_remove",
@@ -1237,6 +1335,7 @@ class DesktopPetApplication:
             updated = replace(self._settings, ui_theme=command.value)
             self._save_settings(updated)
             self._settings = updated
+            self.voice.configure(updated)
             return
         if kind == "form_switch_mode":
             if command.value not in VALID_FORM_SWITCH_MODES:
@@ -1330,7 +1429,6 @@ class DesktopPetApplication:
         raise ValueError(f"unsupported menu command: {kind}")
 
     def _switch_pet(self, pet_id: str, *, force: bool = False) -> None:
-        self._preloader.cancel()
         definition = self._pet_snapshot.by_id(pet_id)
         if definition is None:
             raise ValueError(f"unknown pet: {pet_id}")
@@ -1366,6 +1464,8 @@ class DesktopPetApplication:
             self._rng.setstate(rng_state)
             raise
 
+        self.voice.release_media(reset_context=True)
+        self._cancel_playback_preload()
         self._hard_cancel_runtime(show_cleanup=False)
         self.wander_timer.stop()
         self.autonomous_timer.stop()
@@ -1451,9 +1551,19 @@ class DesktopPetApplication:
             raise
         return presentation
 
-    def _refresh_pets(self, *, notify: bool) -> None:
+    def _refresh_pets(self, *, notify: bool, tier_change: tuple[str, bool] | None = None) -> None:
+        # A scan started before rename can still contain the former sidecar.
+        # Re-enable these paths only after publishing a snapshot read after the change.
+        completed_changes = {change for change in self._voice_pack_changes if change.finished.is_set()}
         requested_pet_id = self._deferred_pet_id or self._settings.pet_id
-        snapshot, selected, scanned_catalog = self._scan_pets(requested_pet_id, validate_all=True)
+        settings = self._settings
+        if tier_change is not None:
+            pet_id, enable_hd = tier_change
+            enabled = settings.hd_pack_pets
+            settings = replace(settings, hd_pack_pets=enabled | {pet_id} if enable_hd else enabled - {pet_id})
+        snapshot, selected, scanned_catalog = self._scan_pets(
+            requested_pet_id, validate_all=True, hd_enabled=settings.hd_pack_pets if tier_change else None,
+        )
         if self._scan_missed_pet(snapshot, requested_pet_id):
             if notify:
                 message = (
@@ -1467,9 +1577,11 @@ class DesktopPetApplication:
             if notify:
                 self.tray.show_message(PRODUCT_NAME, "没有发现可用宠物，继续使用当前宠物。")
             return
-        settings = replace(
-            self._settings, pet_id=selected.pet_id, pet_overrides=self._settings.validated_overrides(snapshot)
-        )
+        if tier_change is not None:
+            target = snapshot.by_id(pet_id)
+            if target is None or target.is_hd_pack != enable_hd:
+                raise ValueError("无法载入所选资源版本。")
+        settings = replace(settings, pet_id=selected.pet_id, pet_overrides=settings.validated_overrides(snapshot))
         prepared = self._prepare_pet(
             selected, catalog=scanned_catalog, overrides=settings.overrides_for(selected.pet_id)
         )
@@ -1478,6 +1590,7 @@ class DesktopPetApplication:
             snapshot.previews.capture(selected.pet_id, prepared.icon)
         self._publish_pets(snapshot)
         self._pet_snapshot = snapshot
+        self._voice_pack_changes.difference_update(completed_changes)
         if self._migrated_missing_pet_id is not None and snapshot.by_id(self._migrated_missing_pet_id):
             self._migrated_missing_pet_id = None
         if isinstance(self.settings_store, SettingsStore):
@@ -1631,7 +1744,8 @@ class DesktopPetApplication:
             self._pause_failed_playback(error)
 
     def _pause_failed_playback(self, error: AtlasFrameError) -> None:
-        self._preloader.cancel()
+        self._cancel_playback_preload()
+        self.voice.release_media()
         now_ms = self._now_ms()
         self.logger.warning("Cannot play pet %s, atlas %s: %s", self.catalog.pet_id, error.atlas_id, error)
         self.animation_timer.stop()
@@ -1679,48 +1793,41 @@ class DesktopPetApplication:
                 self._sync_animation_timer_pacing()
 
     def _sync_animation_timer_pacing(self) -> None:
-        if not self.animation_timer.isActive() or self._paused_idle_frame is not None:
+        if (
+            not self.animation_timer.isActive() or self._paused_idle_frame is not None
+            or self._pending_playback is not None
+        ):
             return
         delay = self._playback.next_frame_delay_ms(self, self._now_ms())
         if self.animation_timer.interval() != delay:
             self.animation_timer.setInterval(delay)
 
-    def _request_async_action_preload(
-        self, action: ActionKey, *, defer_autonomous: bool, preview: bool
-    ) -> bool:
-        if self._shut_down or self._paused_idle_frame is not None:
-            return False
-        quality = self._effects_quality()
-        if not self.catalog.needs_async_preload(action, quality):
-            return False
-        catalog = self.catalog
-        self._preloader.request(
-            lambda: catalog.preload_action_atlases(action, quality),
-            ("manual", catalog, action, defer_autonomous, preview),
-        )
-        return True
+    def _cancel_playback_preload(self) -> None:
+        self._pending_playback = None
+        self._preloader.cancel()
 
-    def _request_async_runtime_preload(self, command: RuntimeCommand) -> bool:
-        if self._shut_down or self._paused_idle_frame is not None or command.action is None:
-            return False
+    def _start_when_ready(
+        self, action: ActionKey, owner: PlaybackOwner, start: Callable[[], None],
+        *, overlay: tuple[str, str] | None = None,
+    ) -> None:
+        """Reserve playback while the performed clip's starting row is decoding."""
+        if self._shut_down or self._paused_idle_frame is not None:
+            return
+        if self._pending_playback is not None:
+            self._cancel_playback_preload()
         quality = self._effects_quality()
         catalog = self.catalog
-        overlay = self.multiform.transition_overlay
-        if overlay is not None:
-            if not catalog.needs_async_transition_preload(overlay[0], overlay[1], quality):
-                return False
-            self._preloader.request(
-                lambda: catalog.preload_transition_atlases(overlay[0], overlay[1], quality),
-                ("runtime", catalog, command),
-            )
-            return True
-        if not catalog.needs_async_preload(command.action, quality):
-            return False
-        self._preloader.request(
-            lambda: catalog.preload_action_atlases(command.action, quality),
-            ("runtime", catalog, command),
-        )
-        return True
+        if overlay is not None and catalog.needs_async_transition_preload(*overlay, quality):
+            decode = partial(catalog.preload_transition_atlases, *overlay, quality)
+        elif overlay is None and catalog.needs_async_preload(action, quality):
+            decode = partial(catalog.preload_action_atlases, action, quality)
+        else:
+            start()
+            return
+        self._pending_playback = owner
+        self._audio_player.stop()
+        self._sounding_action = None
+        self._preloader.request(decode, (catalog, start))
 
     def _on_preload_finished(
         self, generation: int, payload: object, error: object
@@ -1728,34 +1835,25 @@ class DesktopPetApplication:
         if (
             self._shut_down
             or self._paused_idle_frame is not None
+            or self._pending_playback is None
             or generation != self._preloader.generation
         ):
             return
-        if not isinstance(payload, tuple) or len(payload) < 3:
+        if not isinstance(payload, tuple) or len(payload) != 2:
             return
-        kind = payload[0]
-        catalog = payload[1]
+        catalog, start = payload
         if catalog is not self.catalog:
             return
+        self._pending_playback = None
         if isinstance(error, AtlasFrameError):
             self._pause_failed_playback(error)
             return
         if error is not None:
-            self.logger.warning("Async atlas preload failed: %s", error)
-            return
+            self.logger.warning("Async atlas preload failed, retrying on playback: %s", error)
         if self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}:
             return
         with self._recover_atlas_errors():
-            if kind == "manual":
-                _, _, action, defer_autonomous, preview = payload
-                self._playback.play_action(
-                    self, action, defer_autonomous=defer_autonomous, preview=preview
-                )
-            elif kind == "runtime":
-                _, _, command = payload
-                self._playback.execute_runtime_command(self, command)
-            if self.animation_timer.isActive():
-                self.animation_timer.setInterval(16)
+            start()
             self._animation_tick()
 
     def _advance_manual(self, now_ms: int) -> None:
@@ -1868,14 +1966,19 @@ class DesktopPetApplication:
     def _defer_autonomous(self) -> None:
         self._playback.defer_autonomous(self)
 
-    def _choose_random_action(self) -> ActionKey:
+    def _choose_random_action(self) -> ActionKey | None:
         return self._playback.choose_random_action(self, manual=True)
 
     def _interrupt_wander(self, *, reschedule: bool) -> bool:
         return self._playback.interrupt_wander(self, reschedule=reschedule)
 
     def _begin_drag(self) -> None:
-        self._preloader.cancel()
+        was_speaking = self._playback.speaking_action is not None
+        self.voice.release_media()
+        if was_speaking:
+            with self._recover_atlas_errors():
+                self._render_current_frame()
+        self._cancel_playback_preload()
         self._audio_player.stop()
         self._interrupt_wander(reschedule=False)
         self.autonomous_timer.stop()
@@ -2033,8 +2136,7 @@ class DesktopPetApplication:
             raise ValueError("尚未下载该灵伴的高清资源包。")
         if not enable_hd and not self._has_standard_pack(pet_id):
             return
-        self._save_hd_preference(pet_id, enable_hd)
-        self._refresh_pets(notify=False)
+        self._refresh_pets(notify=False, tier_change=(pet_id, enable_hd))
 
     def _save_hd_preference(self, pet_id: str, enable_hd: bool) -> None:
         current = self._settings.hd_pack_pets
@@ -2103,8 +2205,9 @@ class DesktopPetApplication:
         previous = self._settings
         try:
             if tier == "hd":
-                self._save_hd_preference(pet_id, True)
-            self._refresh_pets(notify=False)
+                self._set_hd_pack_mode(pet_id, True)
+            else:
+                self._refresh_pets(notify=False)
             if self._migrated_missing_pet_id == pet_id:
                 self._migrated_missing_pet_id = None
         except (OSError, ValueError):

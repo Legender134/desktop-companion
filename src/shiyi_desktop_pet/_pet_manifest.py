@@ -33,6 +33,7 @@ from ._pet_pack_files import (
     _parse_action_audio,
     _parse_manifest_identity,
 )
+from .voice_pack import load_voice_pack
 
 
 def _load_manifest(
@@ -120,7 +121,7 @@ def _load_manifest(
         icon_atlas,
         effect,
     )
-    return PetDefinition(
+    definition = PetDefinition(
         pet_id=pet_id,
         display_name=display_name,
         description=description,
@@ -142,6 +143,8 @@ def _load_manifest(
         burst_footprint_width=footprint,
         pixel_ratio=float(pixel_ratio),
     )
+    voice_pack = load_voice_pack(directory, definition)
+    return replace(definition, voice_pack=voice_pack) if voice_pack is not None else definition
 
 
 def _parse_transition_effect(
@@ -284,6 +287,7 @@ def _parse_actions(
         "direction",
         "showInMenu",
         "includeInShowcase",
+        "speakingOnly",
         "autoplayWeight",
         "cooldownMs",
         "autoplayGroup",
@@ -399,10 +403,13 @@ def _parse_actions(
             raise ValueError(f"actions.{key}.autoplayWeight must be 0 for its role")
         show = raw_entry.get("showInMenu", role is not ActionRole.GAZE)
         include = raw_entry.get("includeInShowcase", True)
+        speaking_only = raw_entry.get("speakingOnly", False)
         if not isinstance(show, bool):
             raise ValueError(f"actions.{key}.showInMenu must be boolean")
         if not isinstance(include, bool):
             raise ValueError(f"actions.{key}.includeInShowcase must be boolean")
+        if not isinstance(speaking_only, bool):
+            raise ValueError(f"actions.{key}.speakingOnly must be boolean")
         cooldown = raw_entry.get("cooldownMs", 0)
         if not _is_int_between(cooldown, 0, 1_200_000):
             raise ValueError(f"actions.{key}.cooldownMs must be 0 through 1200000")
@@ -512,6 +519,7 @@ def _parse_actions(
                 audio_loop=audio_loop,
                 takeoff_action=raw_entry.get("takeoffAction"),
                 land_action=raw_entry.get("landAction"),
+                speaking_only=speaking_only,
             )
         )
     finite_interactions = {
@@ -625,7 +633,9 @@ def _parse_forms(value: object) -> tuple[PetFormDefinition, ...]:
     movement_fields = {"moveRightAction", "moveLeftAction"}
     burst_fields = {"burstRightAction", "burstLeftAction"}
     duration_fields = {"minDurationMs", "maxDurationMs"}
-    allowed = required | movement_fields | burst_fields | duration_fields | {"gazeAction", "allowWander"}
+    allowed = required | movement_fields | burst_fields | duration_fields | {
+        "gazeAction", "allowWander", "speakingAction",
+    }
     for key, raw_entry in value.items():
         if (
             not isinstance(raw_entry, dict)
@@ -652,8 +662,7 @@ def _parse_forms(value: object) -> tuple[PetFormDefinition, ...]:
                 raise ValueError(f"forms.{key}.minDurationMs cannot exceed maxDurationMs")
 
         reference_names = {"idleAction", "representativeAction"} | movement_keys | burst_fields.intersection(raw_entry)
-        if "gazeAction" in raw_entry:
-            reference_names.add("gazeAction")
+        reference_names.update(raw_entry.keys() & {"gazeAction", "speakingAction"})
         if any(
             not isinstance(raw_entry[name], str)
             or _ACTION_KEY.fullmatch(raw_entry[name]) is None
@@ -688,6 +697,7 @@ def _parse_forms(value: object) -> tuple[PetFormDefinition, ...]:
                 burst_left_action=raw_entry.get("burstLeftAction"),
                 min_duration_ms=minimum,
                 max_duration_ms=maximum,
+                speaking_action=raw_entry.get("speakingAction"),
             )
         )
     return tuple(definitions)
@@ -1059,6 +1069,13 @@ def _validate_references(
         )
         if any(reference not in action_map for reference in references if reference is not None):
             raise ValueError(f"forms.{form.key} references an unknown action")
+        if form.speaking_action is not None:
+            speaking = action_map.get(form.speaking_action)
+            if (
+                speaking is None or speaking.role is not ActionRole.INTERACTION
+                or speaking.spec is None or speaking.spec.loops is None
+            ):
+                raise ValueError(f"forms.{form.key}.speakingAction must reference a finite interaction action")
         for field, key, direction in (
             ("burstRightAction", form.burst_right_action, 1),
             ("burstLeftAction", form.burst_left_action, -1),

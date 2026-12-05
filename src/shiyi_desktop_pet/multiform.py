@@ -86,6 +86,7 @@ class MultiformController:
         transformations: tuple[PetTransformationDefinition, ...],
         sequences: tuple[PetSequenceDefinition, ...],
         rng: random.Random,
+        speaking_actions: frozenset[ActionKey] = frozenset(),
         form_transition_effect: PetFormTransitionEffect | None = None,
         form_rotation_mode: str = "hubDefault",
         now_ms: int = 0,
@@ -126,6 +127,7 @@ class MultiformController:
             )
         self._sequence_map = {sequence.key: sequence for sequence in sequences}
         self._rng = rng
+        self._speaking_actions = speaking_actions
         self._form_weights: dict[str, int] = {}
         self._action_weights: dict[ActionKey, int] = {}
         self._automatic_switch_mode = "transition"
@@ -544,7 +546,7 @@ class MultiformController:
         if transformation is not None:
             return transformation.min_duration_ms, transformation.max_duration_ms
         if self.peer_rotation:
-            interactions = max(1, len(definition.interaction_actions))
+            interactions = max(1, sum(action not in self._speaking_actions for action in definition.interaction_actions))
             return (
                 min(_MAX_RESIDENCE_MS, interactions * _PEER_MIN_MS_PER_INTERACTION),
                 min(_MAX_RESIDENCE_MS, interactions * _PEER_MAX_MS_PER_INTERACTION),
@@ -1041,6 +1043,7 @@ class MultiformController:
         choices = tuple(
             (choice.action_id, weight)
             for choice in transformation.resident_actions
+            if choice.action_id not in self._speaking_actions
             if (weight := self._action_weights.get(choice.action_id, choice.weight)) > 0
         )
         if not choices:

@@ -1,0 +1,284 @@
+{
+  "schemaVersion": 1,
+  "clips": [
+    {
+      "id": "come_in",
+      "file": "voice_come_in.wav",
+      "text": "进来吧。",
+      "category": "greeting",
+      "durationMs": 1200,
+      "speechStartMs": 350,
+      "speechEndMs": 1140,
+      "actions": [
+        "gentleSmile"
+      ],
+      "triggers": [
+        "interaction",
+        "greeting"
+      ]
+    },
+    {
+      "id": "ill_lead_the_team",
+      "file": "voice_ill_lead_the_team.wav",
+      "text": "师兄不必为难，这次就由我带队去吧。",
+      "category": "encourage",
+      "durationMs": 4010,
+      "speechStartMs": 120,
+      "speechEndMs": 3790,
+      "actions": [
+        "gentleSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "ill_pick_the_disciples",
+      "file": "voice_ill_pick_the_disciples.wav",
+      "text": "这最终参赛的弟子，得由我来选。",
+      "category": "click",
+      "durationMs": 3200,
+      "speechStartMs": 80,
+      "speechEndMs": 2980,
+      "actions": [
+        "gentleSmile",
+        "jadeScroll"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "close_the_gates",
+      "file": "voice_close_the_gates.wav",
+      "text": "等此次大会结束，宗门就闭紧山门吧。",
+      "category": "magic_alert",
+      "durationMs": 4360,
+      "speechStartMs": 120,
+      "speechEndMs": 4140,
+      "actions": [
+        "talismanProbe"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "well_guard_you",
+      "file": "voice_well_guard_you.wav",
+      "text": "师兄只管专心闭关，六峰上下一定全力为师兄护法。",
+      "category": "encourage",
+      "durationMs": 5510,
+      "speechStartMs": 120,
+      "speechEndMs": 5290,
+      "actions": [
+        "gentleSmile",
+        "bellIdle"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "is_there_a_problem",
+      "file": "voice_is_there_a_problem.wav",
+      "text": "是有什么问题吗？",
+      "category": "click",
+      "durationMs": 1820,
+      "speechStartMs": 120,
+      "speechEndMs": 1600,
+      "actions": [
+        "gentleSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "yes_martial_uncle",
+      "file": "voice_yes_martial_uncle.wav",
+      "text": "是，韩师叔。",
+      "category": "click",
+      "durationMs": 1490,
+      "speechStartMs": 120,
+      "speechEndMs": 1360,
+      "actions": [
+        "gentleSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "depart_tomorrow",
+      "file": "voice_depart_tomorrow.wav",
+      "text": "慕师侄和其他弟子都已安排妥当，明日便会出发。",
+      "category": "farewell",
+      "durationMs": 5080,
+      "speechStartMs": 120,
+      "speechEndMs": 4860,
+      "actions": [
+        "takeoffRight",
+        "gentleSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "refine_the_spirit_fruit",
+      "file": "voice_refine_the_spirit_fruit.wav",
+      "text": "此书中记载了，灵烛果一旦摘下，须得在半日内入鼎炼化。",
+      "category": "magic_alert",
+      "durationMs": 5650,
+      "speechStartMs": 120,
+      "speechEndMs": 5430,
+      "actions": [
+        "jadeScroll"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "take_the_pill_quickly",
+      "file": "voice_take_the_pill_quickly.wav",
+      "text": "炼制成了造化丹，亦需在成丹后半日内尽速服下。",
+      "category": "magic_alert",
+      "durationMs": 4410,
+      "speechStartMs": 120,
+      "speechEndMs": 4190,
+      "actions": [
+        "jadeScroll"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "your_alchemy",
+      "file": "voice_your_alchemy.wav",
+      "text": "听紫灵姐姐讲，韩师叔在炼丹上也有很高的造诣。",
+      "category": "leisure",
+      "durationMs": 4640,
+      "speechStartMs": 120,
+      "speechEndMs": 4420,
+      "actions": [
+        "jadeScroll",
+        "gentleSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "the_ingredients_are_rare",
+      "file": "voice_the_ingredients_are_rare.wav",
+      "text": "但其中的每种主材料，都不是易得之物。",
+      "category": "leisure",
+      "durationMs": 3800,
+      "speechStartMs": 120,
+      "speechEndMs": 3580,
+      "actions": [
+        "jadeScroll"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "please_keep_the_scroll",
+      "file": "voice_please_keep_the_scroll.wav",
+      "text": "若韩师叔不弃，此籍就赠与韩师叔吧。",
+      "category": "leisure",
+      "durationMs": 4270,
+      "speechStartMs": 120,
+      "speechEndMs": 4050,
+      "actions": [
+        "jadeScroll",
+        "gentleSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "ask_me_anything",
+      "file": "voice_ask_me_anything.wav",
+      "text": "有任何修行上的不解之处，都可以来问我。",
+      "category": "encourage",
+      "durationMs": 4820,
+      "speechStartMs": 0,
+      "speechEndMs": 4600,
+      "actions": [
+        "jadeScroll",
+        "gentleSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "made_progress",
+      "file": "voice_made_progress.wav",
+      "text": "看来最近又有精进。",
+      "category": "playful",
+      "durationMs": 2130,
+      "speechStartMs": 30,
+      "speechEndMs": 2130,
+      "actions": [
+        "gentleSmile",
+        "blowTea"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "powerful_spiritual_sense",
+      "file": "voice_powerful_spiritual_sense.wav",
+      "text": "那人的神识格外强大，且隐藏得十分高明。",
+      "category": "magic_alert",
+      "durationMs": 4090,
+      "speechStartMs": 410,
+      "speechEndMs": 3890,
+      "actions": [
+        "talismanProbe"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "got_along_well",
+      "file": "voice_got_along_well.wav",
+      "text": "相谈之下，竟意外地投缘。",
+      "category": "leisure",
+      "durationMs": 2820,
+      "speechStartMs": 120,
+      "speechEndMs": 2650,
+      "actions": [
+        "blowTea",
+        "gentleSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "please_excuse_me",
+      "file": "voice_please_excuse_me.wav",
+      "text": "让师叔见笑了。",
+      "category": "playful",
+      "durationMs": 1560,
+      "speechStartMs": 120,
+      "speechEndMs": 1550,
+      "actions": [
+        "gentleSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    }
+  ]
+}

@@ -152,6 +152,7 @@ class ActionSpec:
     travel_distance_ratio: float | None = None
     max_vertical_ratio: float | None = None
     rescue_detached_fx: bool = False
+    rescue_optical_fx: bool = False
     luminous_glow_clean: bool = False
     opaque_glow_regions: tuple[NormalizedRegion, ...] = ()
     recover_luminous_trails: bool = False
@@ -168,6 +169,13 @@ class ActionSpec:
     glow_subject_mask: Path | None = None
 
     def __post_init__(self) -> None:
+        if type(self.rescue_optical_fx) is not bool:
+            raise ValueError(f"actions.{self.name}.rescue_optical_fx must be a boolean")
+        if self.rescue_optical_fx and (
+            not self.video or self.mirror_of or self.copy_from
+            or self.rescue_detached_fx or self.recover_luminous_trails
+        ):
+            raise ValueError(f"actions.{self.name}.rescue_optical_fx requires its own video and a single rescue method")
         if self.glow_subject_mask is not None and not (
             self.video and self.luminous_glow_clean and self.rescue_detached_fx
         ):
@@ -221,7 +229,7 @@ class ActionSpec:
         if self.overlay_alpha_mode not in (None, "additive_black"):
             raise ValueError(f"actions.{self.name}.overlay_alpha_mode must be additive_black")
         if self.overlay_alpha_mode and (
-            self.rescue_detached_fx or self.luminous_glow_clean or self.planted_foot_region
+            self.rescue_detached_fx or self.rescue_optical_fx or self.luminous_glow_clean or self.planted_foot_region
         ):
             raise ValueError(f"actions.{self.name} cannot combine overlay alpha with body matting or alignment settings")
 
@@ -431,6 +439,7 @@ def load_spec(spec_path: str | Path) -> PetSpec:
                 travel_distance_ratio=cfg.get("travel_distance_ratio"),
                 max_vertical_ratio=cfg.get("max_vertical_ratio"),
                 rescue_detached_fx=bool(cfg.get("rescue_detached_fx", False)),
+                rescue_optical_fx=cfg.get("rescue_optical_fx", False),
                 luminous_glow_clean=bool(cfg.get("luminous_glow_clean", False)),
                 opaque_glow_regions=_parse_opaque_glow_regions(cfg.get("opaque_glow_regions", []), name),
                 recover_luminous_trails=bool(cfg.get("recover_luminous_trails", False)),

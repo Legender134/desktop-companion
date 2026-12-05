@@ -67,6 +67,7 @@ class TuningCatalog:
 
     def __init__(self, pet: PetDefinition):
         self.pet = pet
+        self._speaking_actions = pet.speaking_action_ids
         self.form_defaults = form_weight_defaults(pet.forms, pet.default_form)
         self.action_defaults: dict[str, int] = {}
         self._forms = {f.key: f for f in pet.forms}
@@ -86,6 +87,7 @@ class TuningCatalog:
         self._unweighted = {f.key for f in pet.forms if not any(
             self._resident.get((f.key, str(k)), self._actions[str(k)].autoplay_weight)
             for k in f.interaction_actions if k != f.idle_action and k not in self._flight
+            and k not in self._speaking_actions
             and (not pet.form_transition_effect or k != pet.form_transition_effect.action)
         )}
         self.rows = tuple(self._make_rows())
@@ -258,10 +260,11 @@ class TuningCatalog:
             seen: set[str] = set()
             rows = []
             for key in self._actions:
-                if key in seen or f.key not in (self._owners[key] or {self.pet.default_form}):
+                if key in seen or key in self._speaking_actions or f.key not in (self._owners[key] or {self.pet.default_form}):
                     continue
                 pair = self._pairs.get((f.key, key), (key,))
-                ids = tuple(k for k in pair if f.key in (self._owners[k] or {self.pet.default_form}))
+                ids = tuple(k for k in pair if k not in self._speaking_actions
+                            and f.key in (self._owners[k] or {self.pet.default_form}))
                 seen.update(ids)
                 rows.append(self._action_row(f, ids))
             yield from sorted(rows, key=lambda row: (bool(row.fixed_label), row.role != "interaction"))

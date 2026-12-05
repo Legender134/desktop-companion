@@ -1,0 +1,277 @@
+{
+  "schemaVersion": 1,
+  "clips": [
+    {
+      "id": "host_the_assembly",
+      "file": "voice_host_the_assembly.wav",
+      "text": "诸位修仙者，本轮大会由我们掩月宗主持。",
+      "category": "greeting",
+      "durationMs": 4560,
+      "speechStartMs": 120,
+      "speechEndMs": 4560,
+      "actions": [
+        "observe"
+      ],
+      "triggers": [
+        "interaction",
+        "greeting"
+      ]
+    },
+    {
+      "id": "stay_on_task",
+      "file": "voice_stay_on_task.wav",
+      "text": "任务要紧，不必横生枝节。",
+      "category": "magic_alert",
+      "durationMs": 2450,
+      "speechStartMs": 120,
+      "speechEndMs": 2230,
+      "actions": [
+        "gatherSleeves",
+        "sealLight"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "secure_the_area",
+      "file": "voice_secure_the_area.wav",
+      "text": "封锁此地，警戒四周。",
+      "category": "magic_alert",
+      "durationMs": 2020,
+      "speechStartMs": 30,
+      "speechEndMs": 2010,
+      "actions": [
+        "sealLight",
+        "moonPulse"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "can_you_protect_me",
+      "file": "voice_can_you_protect_me.wav",
+      "text": "以你炼气期的修为，能保护我吗？",
+      "category": "playful",
+      "durationMs": 3660,
+      "speechStartMs": 120,
+      "speechEndMs": 3440,
+      "actions": [
+        "foldArms",
+        "relievedSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "look_after_yourself",
+      "file": "voice_look_after_yourself.wav",
+      "text": "还是先照顾好自己吧。",
+      "category": "encourage",
+      "durationMs": 1620,
+      "speechStartMs": 120,
+      "speechEndMs": 1400,
+      "actions": [
+        "observe",
+        "relievedSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "secluded_cultivation",
+      "file": "voice_secluded_cultivation.wav",
+      "text": "我要闭关修炼一段时间。",
+      "category": "magic_alert",
+      "durationMs": 1740,
+      "speechStartMs": 120,
+      "speechEndMs": 1590,
+      "actions": [
+        "gatherSleeves",
+        "sealLight"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "you_can_cook",
+      "file": "voice_you_can_cook.wav",
+      "text": "没想到你这小子还会做饭，看来平日没少开小灶啊。",
+      "category": "leisure",
+      "durationMs": 5000,
+      "speechStartMs": 120,
+      "speechEndMs": 4930,
+      "actions": [
+        "tasteCake",
+        "relievedSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "leave_it_here",
+      "file": "voice_leave_it_here.wav",
+      "text": "无妨，东西放下，回去修炼吧。",
+      "category": "encourage",
+      "durationMs": 2820,
+      "speechStartMs": 120,
+      "speechEndMs": 2630,
+      "actions": [
+        "gatherSleeves",
+        "relievedSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "fly_up_to_protect",
+      "file": "voice_fly_up_to_protect.wav",
+      "text": "遇到危险，一念之间，便可自动飞起防身。",
+      "category": "magic_alert",
+      "durationMs": 4560,
+      "speechStartMs": 120,
+      "speechEndMs": 4380,
+      "actions": [
+        "sealLight",
+        "moonHalo"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "go_ahead_and_leave",
+      "file": "voice_go_ahead_and_leave.wav",
+      "text": "好了，你下去吧。",
+      "category": "click",
+      "durationMs": 1200,
+      "speechStartMs": 180,
+      "speechEndMs": 980,
+      "actions": [
+        "foldArms",
+        "gatherSleeves"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "always_have_a_backup",
+      "file": "voice_always_have_a_backup.wav",
+      "text": "我知道，以你的心性，不管面对什么样的强敌，都会留有后手的。",
+      "category": "encourage",
+      "durationMs": 4460,
+      "speechStartMs": 90,
+      "speechEndMs": 4430,
+      "actions": [
+        "observe",
+        "relievedSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "long_companionship",
+      "file": "voice_long_companionship.wav",
+      "text": "化为长久的陪伴与默契。",
+      "category": "leisure",
+      "durationMs": 2380,
+      "speechStartMs": 120,
+      "speechEndMs": 2230,
+      "actions": [
+        "rooftopMoonGaze",
+        "relievedSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "a_world_within",
+      "file": "voice_a_world_within.wav",
+      "text": "内里却别有洞天，倒真像是你会选的地方。",
+      "category": "leisure",
+      "durationMs": 4900,
+      "speechStartMs": 120,
+      "speechEndMs": 4680,
+      "actions": [
+        "rooftopMoonGaze",
+        "observe"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "heard_about_you",
+      "file": "voice_heard_about_you.wav",
+      "text": "你的事情很多都是从别人口中打听而来。",
+      "category": "click",
+      "durationMs": 3080,
+      "speechStartMs": 120,
+      "speechEndMs": 2860,
+      "actions": [
+        "listen",
+        "gatherSleeves"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "left_in_a_hurry",
+      "file": "voice_left_in_a_hurry.wav",
+      "text": "可惜，上次离开得太过匆忙，有好多话还没跟你说。",
+      "category": "farewell",
+      "durationMs": 5760,
+      "speechStartMs": 120,
+      "speechEndMs": 5540,
+      "actions": [
+        "observe",
+        "rooftopExit"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "believe_you_are_alive",
+      "file": "voice_believe_you_are_alive.wav",
+      "text": "我相信你一定还活着。",
+      "category": "encourage",
+      "durationMs": 2340,
+      "speechStartMs": 120,
+      "speechEndMs": 2120,
+      "actions": [
+        "observe",
+        "relievedSmile"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    },
+    {
+      "id": "come_back_safely",
+      "file": "voice_come_back_safely.wav",
+      "text": "无论你遇到了什么事，都要平安归来。",
+      "category": "farewell",
+      "durationMs": 4600,
+      "speechStartMs": 120,
+      "speechEndMs": 4380,
+      "actions": [
+        "observe",
+        "rooftopExit"
+      ],
+      "triggers": [
+        "interaction"
+      ]
+    }
+  ]
+}
