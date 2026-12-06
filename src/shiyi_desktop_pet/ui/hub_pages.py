@@ -12,6 +12,7 @@ from ..models import ActionRole
 from ..product import PRODUCT_NAME, PRODUCT_VERSION
 from ..resource_locator import resource_path
 from ..update_service import format_size
+from ..wallpaper_service import wallpaper_for_pet
 from .gaze_compass import GazeCompassWidget
 from .icons import icon
 from .state import FORM_SWITCH_MODES, INTENSITIES, SCALES, SPEEDS, capabilities
@@ -245,6 +246,7 @@ class GalleryPage(HubPage):
         if store is not None and not pet.is_bundled:
             actions.addWidget(self.button("卸载灵伴", MenuCommand("store_remove_pet", target=pet_id),
                                           name=f"galleryUninstallPet_{pet_id}", role="quiet"))
+        self._add_wallpaper_button(actions, pet_id)
         self._add_download_error(bio, store_task)
         self._add_download_error(bio, hd_task)
 
@@ -288,7 +290,26 @@ class GalleryPage(HubPage):
             actions.addWidget(self._store_download_button(
                 pet_id, "standard", standard, "下载标准版", primary=hd is None,
             ))
+        self._add_wallpaper_button(actions, pet_id)
         self._add_download_error(bio, task)
+
+    def _add_wallpaper_button(self, actions, pet_id):
+        asset = wallpaper_for_pet(pet_id)
+        if asset is None:
+            return
+        wallpapers = getattr(self.hub, "wallpapers", None)
+        busy = wallpapers is not None and wallpapers.active_pet_id == pet_id
+        size = f"（{format_size(asset.size_bytes)}）" if asset.size_bytes else ""
+        text = "壁纸下载中…" if busy else f"下载 4K 原画壁纸{size}"
+        btn = self.button(
+            text,
+            MenuCommand("download_wallpaper", pet_id),
+            name=f"galleryWallpaper_{pet_id}",
+            symbol="download",
+        )
+        btn.setEnabled(not busy)
+        btn.setToolTip(f"直连服务器下载 {asset.title}（{asset.resolution} 无损 PNG 原图，不压缩画质）")
+        actions.addWidget(btn)
 
     def _store_download_button(self, pet_id, tier, variant, title, *, primary=False):
         size = f"（{format_size(variant.size_bytes)}）" if variant.size_bytes else ""
@@ -378,6 +399,21 @@ class ActionsPage(HubPage):
         s = self.state
         self.head.addWidget(self.button("随机动作", s.random_command, name="random", symbol="random"))
         self.head.addWidget(self.button("动作展示", MenuCommand("showcase"), name="showcase", symbol="showcase"))
+        wallpaper_asset = wallpaper_for_pet(s.pet_id)
+        if wallpaper_asset is not None:
+            wallpapers = getattr(hub, "wallpapers", None)
+            busy = wallpapers is not None and wallpapers.active_pet_id == s.pet_id
+            wp_btn = self.button(
+                "壁纸下载中…" if busy else "下载 4K 原画壁纸",
+                MenuCommand("download_wallpaper", s.pet_id),
+                name=f"actionsWallpaper_{s.pet_id}",
+                symbol="download",
+            )
+            wp_btn.setEnabled(not busy)
+            wp_btn.setToolTip(
+                f"直连服务器下载 {wallpaper_asset.title}（{wallpaper_asset.resolution} 无损 PNG 原图，不压缩画质）"
+            )
+            self.head.addWidget(wp_btn)
         if not s.has_multiple_forms and s.app.multiform.engaged:
             self.head.addWidget(self.button("结束演出", MenuCommand("restore_form"), name="restore", symbol="restore"))
         if s.has_multiple_forms or s.sequences:

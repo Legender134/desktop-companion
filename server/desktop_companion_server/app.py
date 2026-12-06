@@ -1304,6 +1304,64 @@ class PetStore:
             return self._catalog(pets, base_url)
 
 
+_WALLPAPER_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+MAX_WALLPAPER_UPLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB lossless 4K/8K image
+
+
+class WallpaperStore:
+    """Lossless character wallpaper storage served directly with Range support."""
+
+    def __init__(self, wallpapers_dir: Path) -> None:
+        self.wallpapers_dir = wallpapers_dir
+        self.wallpapers_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _valid_name(filename: str) -> bool:
+        return (
+            ".." not in filename
+            and _SAFE_FILENAME_RE.fullmatch(filename) is not None
+            and not _WINDOWS_DEVICE_RE.match(filename)
+            and Path(filename).suffix.lower() in _WALLPAPER_EXTENSIONS
+        )
+
+    def resolve_download(self, filename: str) -> Path | None:
+        if not self._valid_name(filename):
+            return None
+        path = self.wallpapers_dir / filename
+        return path if stat.S_ISREG(_path_mode(path)) else None
+
+    def save_upload_stream(self, filename: str, rfile: Any, length: int, limit: int) -> dict[str, Any]:
+        if not self._valid_name(filename):
+            raise ValueError("非法的壁纸文件名（仅支持 png/jpg/jpeg/webp）")
+        if length <= 0:
+            raise ValueError("上传文件不能为空")
+        if length > limit:
+            raise OverflowError("壁纸文件超过大小限制")
+        hasher = hashlib.sha256()
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=self.wallpapers_dir, prefix=".wallpaper.", delete=False
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                remaining = length
+                while remaining:
+                    chunk = rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        raise ValueError("上传数据不完整，连接提前中断")
+                    tmp_file.write(chunk)
+                    hasher.update(chunk)
+                    remaining -= len(chunk)
+            with self._lock:
+                tmp_path.replace(self.wallpapers_dir / filename)
+                tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        return {"filename": filename, "sha256": hasher.hexdigest(), "size_bytes": length}
+
+
 class CompanionServerApp:
     """Application state shared across HTTP handler threads."""
 
@@ -1316,6 +1374,7 @@ class CompanionServerApp:
         )
         self.hd_packs = HdPackStore(self.config.data_dir / "hd_packs")
         self.pet_store = PetStore(self.config.data_dir / "pet_store", self.hd_packs)
+        self.wallpapers = WallpaperStore(self.config.data_dir / "wallpapers")
         self.sessions = SessionManager(self.config.session_secret)
         self.feedback_limiter = SlidingWindowLimiter(
             self.config.rate_limit_max, self.config.rate_limit_window_sec
@@ -1955,6 +2014,11 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                     self._serve_file(handle, filename)
             return
 
+        if path.startswith("/downloads/wallpapers/"):
+            filename = unquote(path.removeprefix("/downloads/wallpapers/"))
+            self._serve_file_path(self.server.app.wallpapers.resolve_download(filename), "原画壁纸不存在")
+            return
+
         if path.startswith("/downloads/hd-packs/"):
             filename = unquote(path[len("/downloads/hd-packs/"):])
             self._serve_file_path(self.server.app.hd_packs.resolve_download(filename), "高清资源包不存在")
@@ -2168,6 +2232,34 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
                 return
             self._send_json(HTTPStatus.OK, {"ok": True, "sha256": digest, "size_bytes": length})
+            return
+        if path.startswith("/admin/api/wallpapers/upload/"):
+            if not self._require_admin():
+                return
+            filename = unquote(path.removeprefix("/admin/api/wallpapers/upload/"))
+            raw_len = self.headers.get("Content-Length", "").strip()
+            if not raw_len.isdigit():
+                self._send_json(HTTPStatus.LENGTH_REQUIRED, {"ok": False, "error": "缺少 Content-Length"})
+                return
+            content_length = int(raw_len)
+            try:
+                info = self.server.app.wallpapers.save_upload_stream(
+                    filename, self.rfile, content_length, MAX_WALLPAPER_UPLOAD_BYTES
+                )
+            except OverflowError as error:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(error)})
+                return
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    **info,
+                    "download_url": f"{self._public_base_url()}/downloads/wallpapers/{info['filename']}",
+                },
+            )
             return
         if path.startswith("/admin/api/hd-packs/upload/"):
             if not self._require_admin():

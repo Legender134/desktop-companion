@@ -36,6 +36,7 @@ class CompanionHubWindow(QWidget):
         self.feedback_client = getattr(self.state.app, "feedback_client", None)
         self.hd_packs = getattr(self.state.app, "hd_packs", None)
         self.pet_store = getattr(self.state.app, "pet_store", None)
+        self.wallpapers = getattr(self.state.app, "wallpapers", None)
         self.tuning_target = self.state.pet_id
         self.theme = None
         self.setObjectName("hub")
@@ -93,6 +94,8 @@ class CompanionHubWindow(QWidget):
                 and getattr(self.state.app, "_auto_check_updates", False)
             ):
                 self.pet_store.refresh_catalog(silent=True)
+        if self.wallpapers is not None:
+            self.wallpapers.stateChanged.connect(self._wallpapers_changed)
 
     def refresh(self):
         if self._action_pet != self.state.pet_id:
@@ -243,6 +246,12 @@ class CompanionHubWindow(QWidget):
         elif isinstance(self.page, GalleryPage):
             self.show_page("gallery", keep_scroll=True)
 
+    def _wallpapers_changed(self):
+        if self.wallpapers is not None and self.wallpapers.message:
+            self.set_status(self.wallpapers.message)
+        if isinstance(self.page, (GalleryPage, ActionsPage)):
+            self.show_page(self.page_key, keep_scroll=True)
+
     def _overrides_changed(self, pet_id):
         if pet_id == self.tuning_target:
             self.update_tuning_badge()
@@ -316,6 +325,11 @@ class CompanionHubWindow(QWidget):
         if self.pet_store is not None:
             try:
                 self.pet_store.stateChanged.disconnect(self._packs_changed)
+            except (RuntimeError, TypeError):
+                pass
+        if self.wallpapers is not None:
+            try:
+                self.wallpapers.stateChanged.disconnect(self._wallpapers_changed)
             except (RuntimeError, TypeError):
                 pass
         self.dismissed.emit()
