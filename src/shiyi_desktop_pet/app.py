@@ -6,8 +6,10 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
 import logging
+import os
 from pathlib import Path
 from random import Random
+import subprocess
 import sys
 from collections.abc import Callable, Collection, Iterator
 
@@ -15,12 +17,13 @@ from PySide6.QtCore import (
     QElapsedTimer,
     QPoint,
     QPointF,
+    QStandardPaths,
     QTimer,
     Qt,
     QUrl,
 )
 from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication, QImage
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from ._animation_atlas import AtlasFrameError
 from ._pet_pack_files import _MANIFEST_NAME, is_valid_pet_id
@@ -67,6 +70,11 @@ from .pet_presentation import (
 )
 from .pet_registry import PetDefinition, PetLoadIssue, PetRegistry, PetRegistrySnapshot
 from .pet_store_service import PetStoreController
+from .wallpaper_service import (
+    WallpaperDownloadController,
+    apply_windows_desktop_wallpaper,
+    wallpaper_for_pet,
+)
 from .pet_window import PetWindow
 from .playback_coordinator import (
     PlaybackCoordinator,
@@ -313,6 +321,12 @@ class DesktopPetApplication:
             parent=self.window,
         )
         self.pet_store.bind_hd_controller(self.hd_packs)
+        self.wallpapers = WallpaperDownloadController(
+            server_url=server_url,
+            logger=self.logger,
+            parent=self.window,
+        )
+        self.wallpapers.completed.connect(self._on_wallpaper_completed)
         self.hd_packs.file_access = self._voice_files
         self.pet_store.file_access = self._voice_files
         self._auto_check_updates = (
@@ -713,6 +727,66 @@ class DesktopPetApplication:
             action_id=action if autoplay or trigger == "click" else (action or self.current_action), clip_id=clip_id,
             category=category, trigger=trigger, autoplay=autoplay,
         )
+
+    def _download_wallpaper_command(self, command: MenuCommand) -> None:
+        pet_id = str(command.value or self.catalog.pet_id)
+        asset = wallpaper_for_pet(pet_id)
+        if asset is None or self.wallpapers.busy:
+            return
+        if command.target:
+            destination = Path(str(command.target))
+        else:
+            parent = self.ui.hub or self.ui.popover or self.window
+            default_dir = (
+                QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
+                or QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+                or str(Path.home())
+            )
+            default_path = str(Path(default_dir) / asset.default_save_name)
+            selected, _ = QFileDialog.getSaveFileName(
+                parent,
+                f"保存 {asset.title}（{asset.resolution} 无损原画）",
+                default_path,
+                "PNG 无损原画 (*.png)",
+            )
+            if not selected:
+                return
+            destination = Path(selected)
+            if destination.suffix.lower() != ".png":
+                destination = destination.with_suffix(".png")
+        self.wallpapers.start_download(pet_id, destination)
+
+    def _on_wallpaper_completed(self, pet_id: str, saved_path: str) -> None:
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() in {"offscreen", "minimal"}:
+            return
+        asset = wallpaper_for_pet(pet_id)
+        title = asset.title if asset else "4K 原画壁纸"
+        resolution = asset.resolution if asset else "3840×2160"
+        parent = self.ui.hub or self.window
+        box = QMessageBox(parent)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(f"{title} 下载完成")
+        box.setText(f"{title}（{resolution} 无损原图）已保存至：\n{saved_path}")
+        set_btn = (
+            box.addButton("设为桌面壁纸", QMessageBox.ButtonRole.AcceptRole)
+            if sys.platform == "win32"
+            else None
+        )
+        open_btn = box.addButton("打开所在目录", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("完成", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if set_btn is not None and clicked is set_btn:
+            if apply_windows_desktop_wallpaper(Path(saved_path)):
+                if self.ui.hub is not None:
+                    self.ui.hub.set_status(f"已将「{title}」设为 Windows 桌面壁纸。")
+            elif self.ui.hub is not None:
+                self.ui.hub.set_status("未能自动设置壁纸，请在图片上右键选择「设置为桌面背景」。")
+        elif clicked is open_btn:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", str(Path(saved_path).resolve())])
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(saved_path).parent)))
 
     def _speak_command(self, command: MenuCommand) -> None:
         value = command.value
@@ -1258,6 +1332,9 @@ class DesktopPetApplication:
                 self.tuning.settingsChanged.emit()
 
     def _dispatch_menu(self, command: MenuCommand) -> None:
+        if command.kind == "download_wallpaper":
+            self._download_wallpaper_command(command)
+            return
         if command.kind == "speak":
             self._speak_command(command)
             return

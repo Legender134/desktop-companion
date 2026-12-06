@@ -1,9 +1,9 @@
-"""Stable product identity for Desktop Companion 3.6.2."""
+"""Stable product identity for Desktop Companion 3.6.3."""
 
 import os
 
 PRODUCT_NAME = "桌面灵伴"
-PRODUCT_VERSION = "3.6.2"
+PRODUCT_VERSION = "3.6.3"
 APP_IDENTIFIER = "DesktopCompanion"
 SETTINGS_DIRECTORY = APP_IDENTIFIER
 LOG_FILENAME = f"{APP_IDENTIFIER}.log"
