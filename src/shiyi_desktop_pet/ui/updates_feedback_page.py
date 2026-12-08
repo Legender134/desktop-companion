@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFrame, QLineEdit, QPlainTextEdit, QProgressBar
 
 from ..feedback_service import FEEDBACK_CATEGORIES, MAX_FEEDBACK_CHARS
 from ..menu_controller import MenuCommand
+from ..pet_store_service import PetStoreTaskState
 from ..product import PRODUCT_NAME, PRODUCT_VERSION
 from ..update_service import format_size
 from .hub_pages import HubPage
@@ -22,13 +25,19 @@ class UpdatesFeedbackPage(HubPage):
         self._updater = getattr(self.state.app, "updater", None)
         self._feedback = getattr(self.state.app, "feedback_client", None)
         self._hd_packs = getattr(self.state.app, "hd_packs", None)
+        self._addon_packs = getattr(self.state.app, "addon_packs", None)
+        self._music_packs = getattr(self.state.app, "music_packs", None)
         self._category = getattr(hub, "feedback_category", "bug")
         self._include_diagnostics = getattr(hub, "feedback_include_diagnostics", True)
         self._last_cleared_ticket = None
         self._hd_signature = None
+        self._addon_signature = None
+        self._music_signature = None
 
         self._build_update_section()
         self._build_hd_packs_section()
+        self._build_addon_packs_section()
+        self._build_music_packs_section()
         self._build_feedback_section()
         self.body.addStretch()
         self.sync()
@@ -150,11 +159,11 @@ class UpdatesFeedbackPage(HubPage):
             symbol="restore",
             role="quiet",
         )
-        card, layout = self.group("高清高帧资源包", gap=8, accessory=self.refresh_hd_btn)
+        card, layout = self.group("基础角色资源包（标准 / 24帧高清）", gap=8, accessory=self.refresh_hd_btn)
         card.setObjectName("hdPacksCard")
         layout.addWidget(
             label(
-                "高清资源包源自 4K 原片（满帧 24 FPS + HiDPI 超清画质），可按需从杭州服务器选择性下载，随时与默认包自由切换。",
+                "按需选择灵伴的标准版或 24 帧高清基础包（不含横幅大招与音乐，体积更轻）。",
                 "caption",
                 wrap=True,
             )
@@ -166,9 +175,71 @@ class UpdatesFeedbackPage(HubPage):
         layout.addLayout(self.hd_list_layout)
         self.body.addWidget(card)
 
+    def _build_addon_packs_section(self) -> None:
+        self.refresh_addon_btn = self.button(
+            "刷新列表",
+            self._refresh_addon_packs,
+            name="refreshAddonPacksButton",
+            symbol="restore",
+            role="quiet",
+        )
+        card, layout = self.group("16:9 横幅大招扩展包", gap=8, accessory=self.refresh_addon_btn)
+        card.setObjectName("addonPacksCard")
+        layout.addWidget(
+            label(
+                "将全屏 16:9 宽幅大招与多幕电影演出拆分为独立扩展包，按需下载，安装后无需重启立即生效。",
+                "caption",
+                wrap=True,
+            )
+        )
+        self.addon_status_label = label("", "caption", wrap=True)
+        self.addon_status_label.setObjectName("addonPacksStatus")
+        layout.addWidget(self.addon_status_label)
+        self.addon_list_layout = column(gap=8)
+        layout.addLayout(self.addon_list_layout)
+        self.body.addWidget(card)
+
+    def _build_music_packs_section(self) -> None:
+        self.refresh_music_btn = self.button(
+            "刷新列表",
+            self._refresh_music_packs,
+            name="refreshMusicPacksButton",
+            symbol="restore",
+            role="quiet",
+        )
+        card, layout = self.group("官方原声音乐包", gap=8, accessory=self.refresh_music_btn)
+        card.setObjectName("musicPacksCard")
+        layout.addWidget(
+            label(
+                "独立下载原声曲库（不占安装包体积），安装后即可在动作与罗盘、宋玉古筝形态随时点播；未下载时仍可导入本地曲目。",
+                "caption",
+                wrap=True,
+            )
+        )
+        self.music_status_label = label("", "caption", wrap=True)
+        self.music_status_label.setObjectName("musicPacksStatus")
+        layout.addWidget(self.music_status_label)
+        self.music_list_layout = column(gap=8)
+        layout.addLayout(self.music_list_layout)
+        self.body.addWidget(card)
+
     def _refresh_hd_packs(self) -> None:
         if self._hd_packs is not None:
             self._hd_packs.refresh_catalog(silent=False)
+        if self.hub.pet_store is not None:
+            self.hub.pet_store.refresh_catalog()
+        if self._addon_packs is not None:
+            self._addon_packs.refresh_catalog(silent=False)
+        if self._music_packs is not None:
+            self._music_packs.refresh_catalog(silent=False)
+
+    def _refresh_addon_packs(self) -> None:
+        if self._addon_packs is not None:
+            self._addon_packs.refresh_catalog(silent=False)
+
+    def _refresh_music_packs(self) -> None:
+        if self._music_packs is not None:
+            self._music_packs.refresh_catalog(silent=False)
 
     def _build_feedback_section(self) -> None:
         card, layout = self.group("问题与建议反馈", gap=8)
@@ -317,6 +388,8 @@ class UpdatesFeedbackPage(HubPage):
         self.diag_switch.setChecked(bool(self._include_diagnostics))
         self._sync_update_section()
         self._sync_hd_packs_section()
+        self._sync_addon_packs_section()
+        self._sync_music_packs_section()
         self._sync_feedback_section()
 
     def _sync_update_section(self) -> None:
@@ -412,58 +485,75 @@ class UpdatesFeedbackPage(HubPage):
         self.hd_status_label.style().polish(self.hd_status_label)
 
         entries_by_id = {entry.pet_id: entry for entry in hd.catalog}
-        # Include any locally installed HD packs even when offline
-        pet_ids = list(entries_by_id.keys())
-        for pet in self.state.snapshot.pets:
-            if pet.pet_id not in entries_by_id and hd.is_installed(pet.pet_id):
-                pet_ids.append(pet.pet_id)
-
-        pack_rows = []
         store = self.hub.pet_store
-        enabled_pets = self.state.settings.hd_pack_pets
+        cloud = {entry.pet_id: entry for entry in store.catalog} if store else {}
+        local = {pet.pet_id: pet for pet in self.state.snapshot.pets}
+        pet_ids = list(dict.fromkeys((*entries_by_id, *cloud, *local)))
+        pack_rows = []
+        signature_rows = []
         for pid in pet_ids:
-            controller = hd
-            task = hd.task_for(pid)
-            if store is not None:
-                store_task = store.task_for(pid)
-                if store_task.tier == "hd" and store_task.phase in {"downloading", "extracting"}:
-                    controller, task = store, store_task
-            installed = hd.is_installed(pid)
-            pack_rows.append((
-                pid, entries_by_id.get(pid), installed, installed and pid in enabled_pets,
-                hd.has_update(pid), task, controller,
-            ))
-        signature = (
-            self.theme,
-            tuple(pack_rows),
-            hd.catalog_loaded,
-            hd.catalog_loading,
-        )
+            pet = local.get(pid)
+            store_entry = store.entry_for(pid) if store else None
+            variants = store_entry.variants if store_entry else {}
+            store_task = store.task_for(pid) if store else None
+            for tier in ("uhd", "hd", "standard"):
+                legacy_installed = tier == "hd" and hd.is_installed(pid)
+                store_busy = store_task and store_task.tier == tier and store_task.phase in {"downloading", "extracting"}
+                legacy = tier == "hd" and not store_busy and (
+                    pid in entries_by_id or (legacy_installed and tier not in variants)
+                    or hd.task_for(pid).phase in {"downloading", "extracting"}
+                )
+                controller = hd if legacy else store
+                installed = ((tier == "standard" and pet is not None and pet.is_bundled)
+                             or legacy_installed or (store is not None and store.is_installed(pid, tier)))
+                entry = hd.entry_for(pid) if legacy else variants.get(tier)
+                if controller is None or (entry is None and not installed):
+                    continue
+                task = controller.task_for(pid)
+                if controller is store and task.tier != tier:
+                    task = PetStoreTaskState()
+                active_tier = pet.pack_tier if pet else None
+                update = hd.has_update(pid) if legacy else store.has_update(pid, tier)
+                row_details = (pid, tier, entry, installed, active_tier, update)
+                pack_rows.append((*row_details, task, controller))
+                # Download progress already updates the existing widgets directly.
+                if task.phase == "downloading":
+                    task = replace(task, bytes_downloaded=0, bytes_total=0, message="")
+                signature_rows.append((*row_details, task, controller))
+        signature = (self.theme, tuple(signature_rows), hd.catalog_loaded, hd.catalog_loading)
         if signature == self._hd_signature:
             return
         self._hd_signature = signature
+        for key in [k for k in self._progress_widgets if k[0] in (hd, store)]:
+            self._progress_widgets.pop(key, None)
 
         while self.hd_list_layout.count():
             item = self.hd_list_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
 
-        if not pet_ids:
+        if not pack_rows:
             if not hd.catalog_loading and not hd.catalog_error:
                 self.hd_list_layout.addWidget(
                     label("点击右上角“刷新列表”查看可用的高清高帧资源包。", "caption", wrap=True)
                 )
             return
 
-        for pid, entry, installed, using_hd, has_update, task, controller in pack_rows:
-            pet_meta = self.state.snapshot.by_id(pid)
-            display_name = (
-                entry.display_name
-                if entry is not None
-                else (pet_meta.display_name if pet_meta is not None else pid)
+        for pid, tier, entry, installed, active_tier, has_update, task, controller in pack_rows:
+            pet_meta = local.get(pid)
+            display_name = cloud[pid].display_name if pid in cloud else (
+                pet_meta.display_name if pet_meta else getattr(entry, "display_name", pid)
             )
+            tier_label = {"hd": "高清", "uhd": "超清", "standard": "标准"}[tier]
+            prefix = {"hd": "hdPack", "uhd": "uhdPack", "standard": "standardPack"}[tier]
+            standard_exists = bool(pet_meta and pet_meta.is_bundled) or (store and store.is_standard_installed(pid))
+            using = active_tier == tier
+            def download(p=pid, t=tier, owner=controller):
+                return owner.download_pack(p) if owner is hd else owner.download_variant(p, t)
+
             updatable = installed and entry is not None and has_update and task.phase not in {
                 "downloading", "extracting",
             }
@@ -473,22 +563,22 @@ class UpdatesFeedbackPage(HubPage):
             inner = column(box, 10, 6)
 
             head = row(gap=8)
-            head.addWidget(label(display_name, "heading"))
+            head.addWidget(label(f"{display_name} · {tier_label}版", "heading"))
             status_text = (
                 "下载中…"
                 if task.phase == "downloading"
                 else (
                     "安装中…"
                     if task.phase == "extracting"
-                    else ("高清使用中" if using_hd else ("已下载 · 默认中" if installed else "未下载"))
+                    else (f"{tier_label}使用中" if using else ("已下载" if installed else "未下载"))
                 )
             )
             status_tag = label(status_text, "tag")
-            status_tag.setObjectName(f"hdPackStatus_{pid}")
+            status_tag.setObjectName(f"{prefix}Status_{pid}")
             head.addWidget(status_tag)
             if updatable:
                 update_tag = label("有新版可更新", "accent")
-                update_tag.setObjectName(f"updatesHdUpdateTag_{pid}")
+                update_tag.setObjectName(f"updates{tier.title()}UpdateTag_{pid}")
                 head.addWidget(update_tag)
 
             spec_parts = []
@@ -499,7 +589,7 @@ class UpdatesFeedbackPage(HubPage):
                 if entry.size_bytes:
                     spec_parts.append(format_size(entry.size_bytes))
             elif installed:
-                local_bytes = hd.installed_size_bytes(pid)
+                local_bytes = hd.installed_size_bytes(pid) if controller is hd else store.installed_size_bytes(pid, tier)
                 if local_bytes:
                     spec_parts.append(f"本地已安装 {format_size(local_bytes)}")
             if spec_parts:
@@ -512,15 +602,11 @@ class UpdatesFeedbackPage(HubPage):
 
             if task.phase in {"downloading", "extracting"}:
                 bar = QProgressBar()
-                bar.setObjectName(f"hdPackProgress_{pid}")
-                if task.phase == "downloading" and task.bytes_total > 0:
-                    bar.setRange(0, 100)
-                    bar.setValue(min(100, int(task.bytes_downloaded * 100 / task.bytes_total)))
-                else:
-                    bar.setRange(0, 0)
+                bar.setObjectName(f"{prefix}Progress_{pid}")
                 inner.addWidget(bar)
-                if task.message:
-                    inner.addWidget(label(task.message, "caption", wrap=True))
+                message = label(task.message, "caption", wrap=True)
+                inner.addWidget(message)
+                self.track_progress(controller, pid, tier, bar, message)
             elif task.phase == "error" and task.message:
                 inner.addWidget(label(task.message, "warning", wrap=True))
 
@@ -529,8 +615,8 @@ class UpdatesFeedbackPage(HubPage):
                 actions.addWidget(
                     self.button(
                         "取消下载",
-                        lambda p=pid, owner=controller: owner.cancel_download(p),
-                        name=f"hdPackCancel_{pid}",
+                        lambda p=pid, t=tier, owner=controller: self.cancel_task(owner, p, t),
+                        name=f"{prefix}Cancel_{pid}",
                         role="quiet",
                     )
                 )
@@ -541,45 +627,38 @@ class UpdatesFeedbackPage(HubPage):
                         suffix = f"（{size}）" if size else ""
                         actions.addWidget(
                             self.button(
-                                f"更新高清包{suffix}",
-                                lambda p=pid: hd.download_pack(p),
-                                name=f"updatesHdUpdate_{pid}",
+                                f"更新{tier_label}包{suffix}", download,
+                                name=f"updates{tier.title()}Update_{pid}",
                                 symbol="download",
                                 role="primary",
                             )
                         )
-                    if using_hd:
+                    if using and tier != "standard" and standard_exists:
                         actions.addWidget(
                             self.button(
                                 "切回默认包",
                                 MenuCommand("hd_pack_mode", False, pid),
-                                name=f"hdPackUseDefault_{pid}",
+                                name=f"{prefix}UseDefault_{pid}",
                             )
                         )
-                    else:
+                    elif not using:
                         actions.addWidget(
                             self.button(
-                                "切换高清版",
-                                MenuCommand("hd_pack_mode", True, pid),
-                                name=f"hdPackUseHd_{pid}",
+                                f"切换{tier_label}版",
+                                MenuCommand("pack_tier_mode", tier, pid),
+                                name=f"{prefix}Use{tier.title()}_{pid}",
                                 symbol="check",
                                 role="" if updatable else "primary",
                             )
                         )
-                    actions.addWidget(
-                        self.button(
-                            "删除高清包",
-                            MenuCommand("hd_pack_remove", None, pid),
-                            name=f"hdPackRemove_{pid}",
-                            role="quiet",
-                        )
-                    )
+                    if tier != "standard" or not (pet_meta and pet_meta.is_bundled):
+                        remove = MenuCommand("hd_pack_remove", None, pid) if controller is hd else MenuCommand("store_remove_variant", tier, pid)
+                        actions.addWidget(self.button(f"删除{tier_label}包", remove, name=f"{prefix}Remove_{pid}", role="quiet"))
                 elif entry is not None:
                     actions.addWidget(
                         self.button(
-                            "下载高清包",
-                            lambda p=pid: hd.download_pack(p),
-                            name=f"hdPackDownload_{pid}",
+                            f"下载{tier_label}包", download,
+                            name=f"{prefix}Download_{pid}",
                             symbol="download",
                             role="primary",
                         )
@@ -587,6 +666,282 @@ class UpdatesFeedbackPage(HubPage):
             actions.addStretch()
             inner.addLayout(actions)
             self.hd_list_layout.addWidget(box)
+
+    @staticmethod
+    def _clear_layout_widgets(layout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+
+    def _sync_addon_packs_section(self) -> None:
+        ctrl = self._addon_packs
+        if ctrl is None:
+            return
+        self.refresh_addon_btn.setEnabled(not ctrl.catalog_loading)
+        if ctrl.catalog_loading:
+            self.addon_status_label.setText("正在获取横幅大招扩展包清单…")
+            self.addon_status_label.setProperty("role", "caption")
+        elif ctrl.catalog_error:
+            self.addon_status_label.setText(ctrl.catalog_error)
+            self.addon_status_label.setProperty("role", "warning")
+        else:
+            self.addon_status_label.setText("")
+            self.addon_status_label.setProperty("role", "caption")
+        self.addon_status_label.setVisible(bool(self.addon_status_label.text()))
+        self.addon_status_label.style().unpolish(self.addon_status_label)
+        self.addon_status_label.style().polish(self.addon_status_label)
+
+        entries = ctrl.all_known_entries()
+        local_pets = {pet.pet_id: pet for pet in self.state.snapshot.pets}
+        rows = []
+        sig_rows = []
+        for entry in entries:
+            installed = ctrl.is_installed(entry.pet_id, entry.addon_id)
+            has_update = ctrl.has_update(entry)
+            task = ctrl.task_for(entry.pet_id, entry.addon_id)
+            pet_present = entry.pet_id in local_pets
+            rows.append((entry, installed, has_update, task, pet_present))
+            t_sig = replace(task, bytes_downloaded=0, bytes_total=0, message="") if task.phase == "downloading" else task
+            sig_rows.append((entry, installed, has_update, t_sig, pet_present))
+        sig = (self.theme, tuple(sig_rows), ctrl.catalog_loaded, ctrl.catalog_loading)
+        if sig == self._addon_signature:
+            return
+        self._addon_signature = sig
+        for k in [k for k in self._progress_widgets if k[0] is ctrl]:
+            self._progress_widgets.pop(k, None)
+        self._clear_layout_widgets(self.addon_list_layout)
+
+        if not rows:
+            if not ctrl.catalog_loading and not ctrl.catalog_error:
+                self.addon_list_layout.addWidget(
+                    label("暂无可用的横幅大招扩展包，点击右上角“刷新列表”查看云端目录。", "caption", wrap=True)
+                )
+            return
+
+        for entry, installed, has_update, task, pet_present in rows:
+            pet_meta = local_pets.get(entry.pet_id)
+            pet_name = pet_meta.display_name if pet_meta is not None else entry.pet_id
+            box = QFrame()
+            box.setObjectName("releaseBox")
+            inner = column(box, 10, 6)
+
+            head = row(gap=8)
+            head.addWidget(label(f"{pet_name} · {entry.display_name}", "heading"))
+            status_text = (
+                "下载中…" if task.phase == "downloading"
+                else ("安装中…" if task.phase == "extracting" else ("已启用" if installed else "未下载"))
+            )
+            tag = label(status_text, "tag")
+            tag.setObjectName(f"addonPackStatus_{entry.pet_id}_{entry.addon_id}")
+            head.addWidget(tag)
+            if installed and has_update and task.phase not in {"downloading", "extracting"}:
+                head.addWidget(label("有新版可更新", "accent"))
+            spec_parts = []
+            if entry.action_count:
+                spec_parts.append(f"{entry.action_count} 个大招动作")
+            if entry.resolution:
+                spec_parts.append(entry.resolution)
+            size_val = entry.size_bytes or ctrl.installed_size_bytes(entry.pet_id, entry.addon_id)
+            if size_val:
+                spec_parts.append(format_size(size_val))
+            if spec_parts:
+                head.addWidget(label(" · ".join(spec_parts), "caption"))
+            head.addStretch()
+            inner.addLayout(head)
+
+            if entry.description:
+                inner.addWidget(label(entry.description, "caption", wrap=True))
+            if not pet_present:
+                inner.addWidget(label(f"提示：请先在灵伴馆下载「{pet_name}」基础包后再启用此扩展。", "caption", wrap=True))
+
+            if task.phase in {"downloading", "extracting"}:
+                bar = QProgressBar()
+                bar.setObjectName(f"addonPackProgress_{entry.pet_id}_{entry.addon_id}")
+                inner.addWidget(bar)
+                msg = label(task.message, "caption", wrap=True)
+                inner.addWidget(msg)
+                self.track_progress(ctrl, entry.key, "modular", bar, msg)
+            elif task.phase == "error" and task.message:
+                inner.addWidget(label(task.message, "warning", wrap=True))
+
+            actions = row(gap=8)
+            if task.phase == "downloading":
+                actions.addWidget(
+                    self.button(
+                        "取消下载",
+                        lambda p=entry.pet_id, a=entry.addon_id: ctrl.cancel_download(p, a),
+                        name=f"addonPackCancel_{entry.pet_id}_{entry.addon_id}",
+                        role="quiet",
+                    )
+                )
+            elif task.phase != "extracting":
+                if installed:
+                    if has_update and entry.download_url:
+                        size_s = f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else ""
+                        actions.addWidget(
+                            self.button(
+                                f"更新扩展包{size_s}",
+                                lambda p=entry.pet_id, a=entry.addon_id: ctrl.start_download(p, a),
+                                name=f"addonPackUpdate_{entry.pet_id}_{entry.addon_id}",
+                                symbol="download",
+                                role="primary",
+                            )
+                        )
+                    actions.addWidget(
+                        self.button(
+                            "删除扩展包",
+                            MenuCommand("addon_pack_remove", entry.addon_id, entry.pet_id),
+                            name=f"addonPackRemove_{entry.pet_id}_{entry.addon_id}",
+                            role="quiet",
+                        )
+                    )
+                elif entry.download_url:
+                    size_s = f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else ""
+                    actions.addWidget(
+                        self.button(
+                            f"下载扩展包{size_s}",
+                            lambda p=entry.pet_id, a=entry.addon_id: ctrl.start_download(p, a),
+                            name=f"addonPackDownload_{entry.pet_id}_{entry.addon_id}",
+                            symbol="download",
+                            role="primary",
+                        )
+                    )
+            actions.addStretch()
+            inner.addLayout(actions)
+            self.addon_list_layout.addWidget(box)
+
+    def _sync_music_packs_section(self) -> None:
+        ctrl = self._music_packs
+        if ctrl is None:
+            return
+        self.refresh_music_btn.setEnabled(not ctrl.catalog_loading)
+        if ctrl.catalog_loading:
+            self.music_status_label.setText("正在获取官方音乐包清单…")
+            self.music_status_label.setProperty("role", "caption")
+        elif ctrl.catalog_error:
+            self.music_status_label.setText(ctrl.catalog_error)
+            self.music_status_label.setProperty("role", "warning")
+        else:
+            self.music_status_label.setText("")
+            self.music_status_label.setProperty("role", "caption")
+        self.music_status_label.setVisible(bool(self.music_status_label.text()))
+        self.music_status_label.style().unpolish(self.music_status_label)
+        self.music_status_label.style().polish(self.music_status_label)
+
+        entries = ctrl.all_known_entries()
+        rows = []
+        sig_rows = []
+        for entry in entries:
+            installed = ctrl.is_installed(entry.pack_id)
+            has_update = ctrl.has_update(entry)
+            task = ctrl.task_for(entry.pack_id)
+            rows.append((entry, installed, has_update, task))
+            t_sig = replace(task, bytes_downloaded=0, bytes_total=0, message="") if task.phase == "downloading" else task
+            sig_rows.append((entry, installed, has_update, t_sig))
+        sig = (self.theme, tuple(sig_rows), ctrl.catalog_loaded, ctrl.catalog_loading)
+        if sig == self._music_signature:
+            return
+        self._music_signature = sig
+        for k in [k for k in self._progress_widgets if k[0] is ctrl]:
+            self._progress_widgets.pop(k, None)
+        self._clear_layout_widgets(self.music_list_layout)
+
+        if not rows:
+            if not ctrl.catalog_loading and not ctrl.catalog_error:
+                self.music_list_layout.addWidget(
+                    label("暂无可用的官方音乐包，点击右上角“刷新列表”查看云端目录。", "caption", wrap=True)
+                )
+            return
+
+        for entry, installed, has_update, task in rows:
+            box = QFrame()
+            box.setObjectName("releaseBox")
+            inner = column(box, 10, 6)
+
+            head = row(gap=8)
+            head.addWidget(label(entry.display_name, "heading"))
+            status_text = (
+                "下载中…" if task.phase == "downloading"
+                else ("安装中…" if task.phase == "extracting" else ("已下载" if installed else "未下载"))
+            )
+            tag = label(status_text, "tag")
+            tag.setObjectName(f"musicPackStatus_{entry.pack_id}")
+            head.addWidget(tag)
+            if installed and has_update and task.phase not in {"downloading", "extracting"}:
+                head.addWidget(label("有新版可更新", "accent"))
+            spec_parts = []
+            if entry.track_count:
+                spec_parts.append(f"{entry.track_count} 首曲目")
+            size_val = entry.size_bytes or ctrl.installed_size_bytes(entry.pack_id)
+            if size_val:
+                spec_parts.append(format_size(size_val))
+            if spec_parts:
+                head.addWidget(label(" · ".join(spec_parts), "caption"))
+            head.addStretch()
+            inner.addLayout(head)
+
+            if entry.description:
+                inner.addWidget(label(entry.description, "caption", wrap=True))
+
+            if task.phase in {"downloading", "extracting"}:
+                bar = QProgressBar()
+                bar.setObjectName(f"musicPackProgress_{entry.pack_id}")
+                inner.addWidget(bar)
+                msg = label(task.message, "caption", wrap=True)
+                inner.addWidget(msg)
+                self.track_progress(ctrl, entry.pack_id, "modular", bar, msg)
+            elif task.phase == "error" and task.message:
+                inner.addWidget(label(task.message, "warning", wrap=True))
+
+            actions = row(gap=8)
+            if task.phase == "downloading":
+                actions.addWidget(
+                    self.button(
+                        "取消下载",
+                        lambda p=entry.pack_id: ctrl.cancel_download(p),
+                        name=f"musicPackCancel_{entry.pack_id}",
+                        role="quiet",
+                    )
+                )
+            elif task.phase != "extracting":
+                if installed:
+                    if has_update and entry.download_url:
+                        size_s = f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else ""
+                        actions.addWidget(
+                            self.button(
+                                f"更新音乐包{size_s}",
+                                lambda p=entry.pack_id: ctrl.start_download(p),
+                                name=f"musicPackUpdate_{entry.pack_id}",
+                                symbol="download",
+                                role="primary",
+                            )
+                        )
+                    actions.addWidget(
+                        self.button(
+                            "删除音乐包",
+                            MenuCommand("music_pack_remove", None, entry.pack_id),
+                            name=f"musicPackRemove_{entry.pack_id}",
+                            role="quiet",
+                        )
+                    )
+                elif entry.download_url:
+                    size_s = f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else ""
+                    actions.addWidget(
+                        self.button(
+                            f"下载音乐包{size_s}",
+                            lambda p=entry.pack_id: ctrl.start_download(p),
+                            name=f"musicPackDownload_{entry.pack_id}",
+                            symbol="download",
+                            role="primary",
+                        )
+                    )
+            actions.addStretch()
+            inner.addLayout(actions)
+            self.music_list_layout.addWidget(box)
 
     def _sync_feedback_section(self) -> None:
         if self._feedback is None:

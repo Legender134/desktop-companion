@@ -33,6 +33,7 @@ _RENDERED_ACTION_CACHE_PIXELS = 48_000_000
 _RENDERED_FRAME_CACHE_LIMIT = 160
 _RENDERED_FRAME_CACHE_PIXELS = 72_000_000
 _ASYNC_PRELOAD_ATLAS_PIXELS = 16_000_000
+_ASYNC_PRELOAD_STRIP_PIXELS = 2_000_000
 
 
 def _seconds(milliseconds: int) -> str:
@@ -90,6 +91,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
     sprite_version: ClassVar[int] = PetDefinition.sprite_version
     pixel_ratio: float = 1.0
     is_hd_pack: bool = False
+    pack_tier: str = "standard"
 
     def __init__(
         self, definition: PetDefinition, *, inspected_atlases: _AtlasInspection | None = None
@@ -118,7 +120,11 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self.burst_footprint_width = definition.burst_footprint_width
         self.pixel_ratio = max(1.0, float(definition.pixel_ratio))
         self.is_hd_pack = bool(definition.is_hd_pack)
+        self.pack_tier = definition.pack_tier if definition.pack_tier in {"standard", "hd", "uhd"} else (
+            "hd" if self.is_hd_pack else "standard"
+        )
         self.voice_pack = definition.voice_pack
+        self.music_pack = definition.music_pack
         self._speaking_actions = definition.speaking_action_ids
         self.form_transition_effect = definition.form_transition_effect
         self._overlay_action = self.form_transition_effect.action if self.form_transition_effect else None
@@ -146,6 +152,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
             tuple[ActionKey, str, int], RenderedFrame
         ] = OrderedDict()
         self._rendered_frame_pixels = 0
+        self._last_streamed_frame = None
 
         default_form = self._form_map[self.default_form]
         first_interaction = next((
@@ -220,6 +227,10 @@ class AnimationCatalog(_LayeredAnimationFrames):
     @property
     def has_voice(self) -> bool:
         return self.voice_pack is not None and bool(self.voice_pack.clips)
+
+    @property
+    def has_music(self) -> bool:
+        return self.music_pack is not None and bool(self.music_pack.forms)
 
     @property
     def form_keys(self) -> tuple[str, ...]:
@@ -439,7 +450,12 @@ class AnimationCatalog(_LayeredAnimationFrames):
             self._rendered_frame_cache.move_to_end(key)
             return frame
 
+        if self._last_streamed_frame is not None and self._last_streamed_frame[0] == key:
+            return self._last_streamed_frame[1]
         frame = self._compose_frame(action, index, effects_quality)
+        if not frame.cacheable:
+            self._last_streamed_frame = key, frame
+            return frame
         pixels = _frame_pixels(frame)
         if pixels <= _RENDERED_FRAME_CACHE_PIXELS:
             while self._rendered_frame_cache and (
@@ -558,7 +574,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
         frame = RenderedFrame(
             image, idle.body_image, idle.body_rect.translated(idle_rect.topLeft() - origin),
             -origin, identity,
-            getattr(self, "pixel_ratio", 1.0),
+            getattr(self, "pixel_ratio", 1.0), cacheable=overlay.cacheable,
         )
         self._last_transition_frame = frame
         return frame
@@ -567,8 +583,6 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self, action: ActionKey, effects_quality: str = "full"
     ) -> bool:
         """Return True when *action* requires decoding a large non-resident HD atlas or strip."""
-        if getattr(self, "pixel_ratio", 1.0) <= 1.0:
-            return False
         if (action, effects_quality) in self._rendered_actions:
             return False
         if (action, effects_quality, 0) in self._rendered_frame_cache:
@@ -589,10 +603,11 @@ class AnimationCatalog(_LayeredAnimationFrames):
                 if local_idx is None:
                     continue
                 row, _ = self._cell_coordinates(layer, local_idx)
-                if not self._atlas_cache.is_cell_resident(aid, row):
+                large = self._atlas_cache.strip_pixel_size(aid) >= _ASYNC_PRELOAD_STRIP_PIXELS
+                if (self.pixel_ratio > 1 or large) and not self._atlas_cache.is_cell_resident(aid, row):
                     return True
             elif (
-                self._atlas_cache.pixel_size(aid) >= _ASYNC_PRELOAD_ATLAS_PIXELS
+                self.pixel_ratio > 1 and self._atlas_cache.pixel_size(aid) >= _ASYNC_PRELOAD_ATLAS_PIXELS
                 and not self._atlas_cache.is_resident(aid)
             ):
                 return True
@@ -636,22 +651,32 @@ class AnimationCatalog(_LayeredAnimationFrames):
                 except (OSError, ValueError) as error:
                     raise AtlasFrameError(aid, error) from error
 
-    def next_unloaded_row_for_action(
+    def upcoming_rows_for_action(
         self,
         action: ActionKey,
         frame_index: int,
         effects_quality: str = "full",
         *,
-        lookahead_frames: int = 16,
-    ) -> tuple[str, int] | None:
+        lookahead_frames: int | None = None,
+    ) -> tuple[tuple[str, int], ...]:
         """Return the next non-resident (atlas_id, row) strip needed within *lookahead_frames*."""
         definition = self._action_map.get(action)
         if definition is None or definition.spec is None:
-            return None
+            return ()
         frame_count = definition.spec.frame_count
         if frame_count <= 1:
-            return None
-        looping = definition.spec.loops is None
+            return ()
+        layers = tuple(
+            layer for layer in definition.layers
+            if self._atlas_cache.has_row_strips(layer.atlas_id)
+            and (effects_quality != "simplified" or not layer.optional_in_simplified or layer.hit_test)
+        )
+        if not layers:
+            return ()
+        looping = definition.spec.loops is None or self.is_speaking_action(action)
+        if lookahead_frames is None:
+            lookahead_frames = min(64, max(1, round(600 * frame_count / definition.spec.cycle_ms)))
+        upcoming = []
         checked: set[tuple[str, int]] = set()
         for step in range(1, min(lookahead_frames, frame_count) + 1):
             idx = frame_index + step
@@ -659,16 +684,8 @@ class AnimationCatalog(_LayeredAnimationFrames):
                 if not looping:
                     break
                 idx %= frame_count
-            for layer in definition.layers:
-                if (
-                    effects_quality == "simplified"
-                    and layer.optional_in_simplified
-                    and not layer.hit_test
-                ):
-                    continue
+            for layer in layers:
                 aid = layer.atlas_id
-                if not self._atlas_cache.has_row_strips(aid):
-                    continue
                 local_idx = _local_frame_index(layer, idx)
                 if local_idx is None:
                     continue
@@ -677,9 +694,15 @@ class AnimationCatalog(_LayeredAnimationFrames):
                 if key in checked:
                     continue
                 checked.add(key)
-                if not self._atlas_cache.is_cell_resident(aid, row):
-                    return key
-        return None
+                if not self._atlas_cache.is_cell_resident(aid, row) and not self._atlas_cache.row_pending(aid, row):
+                    upcoming.append(key)
+                    if len(upcoming) == 6:
+                        return tuple(upcoming)
+        return tuple(upcoming)
+
+    def next_unloaded_row_for_action(self, action, frame_index, effects_quality="full", *, lookahead_frames=None):
+        rows = self.upcoming_rows_for_action(action, frame_index, effects_quality, lookahead_frames=lookahead_frames)
+        return rows[0] if rows else None
 
     def preload_row(self, atlas_id: str, row: int) -> None:
         self._atlas_cache.preload_row(atlas_id, row)
@@ -688,7 +711,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self, from_form: str, to_form: str, effects_quality: str = "full"
     ) -> bool:
         effect = self.form_transition_effect
-        if effect is None or getattr(self, "pixel_ratio", 1.0) <= 1.0:
+        if effect is None:
             return False
         if self.needs_async_preload(effect.action, effects_quality):
             return True
@@ -728,6 +751,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self._rendered_actions.clear()
         self._rendered_frame_cache.clear()
         self._rendered_frame_pixels = 0
+        self._last_streamed_frame = None
         self._prefetched_chunk = None
         self._last_transition_frame = None
 

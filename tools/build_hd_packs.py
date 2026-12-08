@@ -1,9 +1,8 @@
-"""Build 24 FPS + HiDPI optional HD resource packs for Song Yu and Ziling."""
+"""Build 24 FPS HD and 60 FPS UHD HiDPI optional resource packs."""
 
 from __future__ import annotations
 
 import argparse
-import copy
 import hashlib
 import json
 import math
@@ -26,6 +25,7 @@ from shiyi_desktop_pet._pet_pack_files import _declared_pack_files, _read_manife
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.models import PetDefinition
 from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.music_pack import load_music_pack
 from shiyi_desktop_pet.voice_pack import load_voice_pack
 from tools.pet_pipeline.cli import build_pet
 from tools.pet_pipeline.spec import load_spec
@@ -41,13 +41,14 @@ HD_PROFILES = {
         "cell_width": 592,
         "cell_height": 764,
         "columns_per_row": 12,
-        "max_rows_per_atlas": 12,
+        "max_rows_per_atlas": 20,
+        "row_strips": True,
         "webp_quality": 88,
         "target_frame_ms": 42,
-        "max_frames_per_action": 144,
+        "max_frames_per_action": 216,
         "version": "2.0.0",
         "resolution_label": "592×764 (2× HiDPI)",
-        "description": "4K 原片满帧 24 FPS + 2× HiDPI 逐行极速分片版（白凤常服 / 宝莲铃 / 抚古筝全 3 形态与 10 段同步原声）",
+        "description": "4K 原片满帧 24 FPS + 2× HiDPI 逐行极速分片版（白凤常服 / 宝莲铃 / 抚古筝全 3 形态、40+ 官方原片语音与 42 首正片 OST）",
     },
     "ziling": {
         "source_spec": REPO_ROOT / "work/pet-runs/ziling/pet_spec_v5_1.yaml",
@@ -57,28 +58,144 @@ HD_PROFILES = {
         "cell_width": 576,
         "cell_height": 744,
         "columns_per_row": 13,
-        "max_rows_per_atlas": 12,
+        "max_rows_per_atlas": 20,
+        "row_strips": True,
         "webp_quality": 86,
         "target_frame_ms": 42,
-        "max_frames_per_action": 150,
+        "fps": 24,
+        "max_frames_per_action": 200,
         "version": "2.0.0",
         "resolution_label": "576×744 (1.5× HiDPI)",
-        "description": "4K 原片满帧 24 FPS + 1.5× HiDPI 逐行极速分片版（紫灵全 5 形态、御风飞行与 33 段同步原声）",
+        "description": "4K 原片满帧 24 FPS + 1.5× HiDPI 逐行极速分片版（紫灵全 5 形态、御风飞行与 55+ 官方原片语音精准同步）",
+    },
+    "nangongwan3d": {
+        "source_spec": REPO_ROOT / "work/pet-runs/nangongwan3d/pet_spec.yaml",
+        "hd_spec_path": REPO_ROOT / "work/pet-runs/nangongwan3d/pet_spec_hd24.yaml",
+        "output_dir": "out/hd24",
+        "pixel_ratio": 1.5,
+        "cell_width": 576,
+        "cell_height": 744,
+        "columns_per_row": 14,
+        "max_rows_per_atlas": 32,
+        "row_strips": True,
+        "webp_quality": 88,
+        "target_frame_ms": 42,
+        "fps": 24,
+        "max_frames_per_action": 300,
+        "version": "1.0.0",
+        "resolution_label": "576×744 (1.5× HiDPI)",
+        "description": "4K 原片满帧 24 FPS + 1.5× HiDPI 逐行极速分片版（南宫婉三形态 7 大 16:9 宽画幅元婴大招含轮回神光巨月+天柱双幕连招与 49 条官方原声精准同步）",
     },
 }
 
+UHD_PROFILES = {
+    "songyu": {
+        "source_spec": REPO_ROOT / "work/pet-runs/songyu-video-poc/pet_spec.yaml",
+        "hd_spec_path": REPO_ROOT / "work/pet-runs/songyu-video-poc/pet_spec_uhd60.yaml",
+        "output_dir": "out/uhd60",
+        "pixel_ratio": 2.0,
+        "cell_width": 592,
+        "cell_height": 764,
+        "columns_per_row": 16,
+        "max_rows_per_atlas": 24,
+        "row_strips": True,
+        "webp_quality": 86,
+        "target_frame_ms": 17,
+        "fps": 60,
+        "max_frames_per_action": 384,
+        "version": "2.0.0",
+        "resolution_label": "592×764 (2× HiDPI)",
+        "description": "4K 60 FPS 超清丝滑 + 2× HiDPI 逐行极速分片版（白凤常服 / 宝莲铃 / 抚古筝全 3 形态与 10 段同步原声）",
+    },
+    "ziling": {
+        "source_spec": REPO_ROOT / "work/pet-runs/ziling/pet_spec_v5_1.yaml",
+        "hd_spec_path": REPO_ROOT / "work/pet-runs/ziling/pet_spec_uhd60.yaml",
+        "output_dir": "out/uhd60",
+        "pixel_ratio": 1.5,
+        "cell_width": 576,
+        "cell_height": 744,
+        "columns_per_row": 16,
+        "max_rows_per_atlas": 24,
+        "row_strips": True,
+        "webp_quality": 85,
+        "target_frame_ms": 17,
+        "fps": 60,
+        "max_frames_per_action": 384,
+        "version": "2.0.0",
+        "resolution_label": "576×744 (1.5× HiDPI)",
+        "description": "4K 60 FPS 超清丝滑 + 1.5× HiDPI 逐行极速分片版（紫灵全 5 形态、御风飞行与 33 段同步原声）",
+    },
+    "nangongwan3d": {
+        "source_spec": REPO_ROOT / "work/pet-runs/nangongwan3d/pet_spec.yaml",
+        "hd_spec_path": REPO_ROOT / "work/pet-runs/nangongwan3d/pet_spec_uhd60.yaml",
+        "output_dir": "out/uhd60",
+        "pixel_ratio": 1.5,
+        "cell_width": 576,
+        "cell_height": 744,
+        "columns_per_row": 16,
+        "max_rows_per_atlas": 64,
+        "row_strips": True,
+        "webp_quality": 86,
+        "target_frame_ms": 17,
+        "fps": 60,
+        "max_frames_per_action": 720,
+        "version": "1.0.0",
+        "resolution_label": "576×744 (1.5× HiDPI)",
+        "description": "4K 60 FPS 超清丝滑 + 1.5× HiDPI 逐行极速分片版（南宫婉三形态 7 大 16:9 宽画幅元婴大招含轮回神光巨月+天柱双幕连招与 49 条官方原声精准同步）",
+    },
+}
 
-def _remap_glow_regions(regions: dict, old_count: int, new_count: int) -> dict[int, list]:
-    mapped: dict[int, list] = {}
-    if old_count <= 0 or new_count <= 0:
-        return mapped
-    for old_key, boxes in regions.items():
-        idx = int(old_key)
-        start = math.floor(idx * new_count / old_count)
-        end = max(start + 1, math.ceil((idx + 1) * new_count / old_count))
-        for new_idx in range(start, min(new_count, end)):
-            mapped[new_idx] = copy.deepcopy(boxes)
-    return mapped
+TIER_PROFILES = {"hd": HD_PROFILES, "uhd": UHD_PROFILES}
+
+
+def _profile_for(pet_id: str, tier: str = "hd") -> dict:
+    if tier not in TIER_PROFILES:
+        raise ValueError(f"Unsupported pack tier: {tier}")
+    return TIER_PROFILES[tier][pet_id]
+
+
+def _frame_boundaries(old_count: int, new_count: int, samples=None, expanded=None) -> list[int]:
+    if samples and expanded:
+        # Every authored anchor survives explicit-sample densification.
+        from bisect import bisect_left
+        return [bisect_left(expanded, value) for value in samples] + [new_count]
+    return [round(index * new_count / old_count) for index in range(old_count)] + [new_count]
+
+
+def _rescale_events(action: dict, effect: dict | None, name: str, boundaries: list[int]) -> None:
+    if action.get("travel_start_frame") is not None:
+        action["travel_start_frame"] = boundaries[action["travel_start_frame"]]
+    if action.get("travel_end_frame") is not None:
+        action["travel_end_frame"] = boundaries[action["travel_end_frame"]]
+    if regions := action.get("glow_only_regions"):
+        action["glow_only_regions"] = {
+            frame: boxes for key, boxes in regions.items()
+            for frame in range(boundaries[int(key)], boundaries[int(key) + 1])
+        }
+    if effect and effect["action"] == name:
+        effect["swap_frame"] = boundaries[effect["swap_frame"]]
+
+
+def _sixty_fps_durations(count: int) -> list[int]:
+    return [(17, 17, 16)[index % 3] for index in range(count)]
+
+
+def _require_pack_qa(report: dict) -> None:
+    qt = report.get("qt_webp", {})
+    if not (report.get("schema_ok") and report.get("manifest_ok") and report.get("all_gates_pass")
+            and qt.get("checked") and qt.get("ok")):
+        failed_actions = [
+            f"{k}: { {fk: fv for fk, fv in v.items() if fv is False} } {v.get('metrics')}"
+            for k, v in (report.get("actions") or {}).items()
+            if not v.get("pass")
+        ]
+        detail = (
+            f"schema_ok={report.get('schema_ok')} schema_errors={report.get('schema_errors')} "
+            f"manifest_ok={report.get('manifest_ok')} manifest_errors={report.get('manifest_errors')} "
+            f"capacity_errors={report.get('capacity_errors')} qt={qt} "
+            f"failed_actions={failed_actions[:12]}"
+        )
+        raise ValueError(f"Pack failed schema, manifest, Qt decode or action QA | {detail}")
 
 
 def _expand_sample_frames(sample_frames: list[int], old_ms: int, target_ms: int, max_frames: int) -> tuple[list[int], int]:
@@ -122,18 +239,18 @@ def _expand_sample_frames(sample_frames: list[int], old_ms: int, target_ms: int,
             if val < b:
                 picked.append(val)
         picked.append(b)
-    new_ms = max(33, round(total_ms / len(picked)))
+    new_ms = max(16, round(total_ms / len(picked)))
     return picked, new_ms
 
 
-def generate_hd_spec(pet_id: str) -> Path:
-    prof = HD_PROFILES[pet_id]
+def generate_hd_spec(pet_id: str, *, tier: str = "hd") -> Path:
+    prof = _profile_for(pet_id, tier)
     src_path: Path = prof["source_spec"]
     base_dir = src_path.parent
     data = yaml.safe_load(src_path.read_text(encoding="utf-8"))
 
     ratio = float(prof["pixel_ratio"])
-    target_ms = int(prof["target_frame_ms"])
+    target_ms = 1000 / 60 if tier == "uhd" else int(prof["target_frame_ms"])
     max_fc = int(prof["max_frames_per_action"])
 
     data["output_dir"] = prof["output_dir"]
@@ -145,6 +262,10 @@ def generate_hd_spec(pet_id: str) -> Path:
     atlas["webp_quality"] = int(prof["webp_quality"])
     atlas["webp_lossless"] = False
     atlas["pixel_ratio"] = ratio
+    if prof.get("row_strips"):
+        atlas["row_strips"] = True
+    else:
+        atlas.pop("row_strips", None)
     atlas["highres_preview_size"] = [int(prof["cell_width"]), int(prof["cell_height"])]
 
     align = data.setdefault("align", {})
@@ -162,14 +283,20 @@ def generate_hd_spec(pet_id: str) -> Path:
             qa[key] = round(float(qa[key]) * ratio * 1.25, 2)
 
     actions: dict = data.get("actions", {})
+    for act in actions.values():
+        if isinstance(act, dict) and act.get("cell_size"):
+            w_raw, h_raw = act["cell_size"]
+            act["cell_size"] = [round(int(w_raw) * ratio), round(int(h_raw) * ratio)]
     upgraded_timings: dict[str, tuple[int, int | None, list[int] | None]] = {}
+
+    boundaries = {}
 
     # Pass 1: upgrade direct video actions
     for name, act in actions.items():
         if not isinstance(act, dict) or not act.get("video"):
             continue
         old_fc = int(act.get("frame_count", 16))
-        old_ms = act.get("frame_ms")
+        old_ms = act.get("frame_ms", 120)
         old_durs = act.get("frame_durations")
 
         # Keep custom frame_durations actions (fast bursts / lands) at original frame timing, just 2x crisp!
@@ -182,7 +309,7 @@ def generate_hd_spec(pet_id: str) -> Path:
             upgraded_timings[name] = (old_fc, int(old_ms or 60), None)
             continue
 
-        if old_ms is None or int(old_ms) <= target_ms + 4:
+        if old_ms is None or int(old_ms) <= target_ms + (2 if target_ms <= 20 else 4):
             upgraded_timings[name] = (old_fc, int(old_ms or target_ms), None)
             continue
 
@@ -191,6 +318,7 @@ def generate_hd_spec(pet_id: str) -> Path:
             new_samples, new_ms = _expand_sample_frames(
                 list(act["sample_frames"]), old_ms_int, target_ms, max_fc
             )
+            boundaries[name] = _frame_boundaries(old_fc, len(new_samples), act["sample_frames"], new_samples)
             act["sample_frames"] = new_samples
             act["frame_count"] = len(new_samples)
             act["frame_ms"] = new_ms
@@ -206,21 +334,21 @@ def generate_hd_spec(pet_id: str) -> Path:
         total_ms = old_fc * old_ms_int
         desired_fc = round(total_ms / target_ms)
         new_fc = max(old_fc, min(max_fc, avail_raw_frames, desired_fc))
-        new_ms = max(33, round(total_ms / new_fc))
+        new_ms = max(16, round(total_ms / new_fc))
 
         act["frame_count"] = new_fc
         act["frame_ms"] = new_ms
-        if act.get("glow_only_regions"):
-            act["glow_only_regions"] = _remap_glow_regions(act["glow_only_regions"], old_fc, new_fc)
-        if (
-            data.get("form_transition_effect")
-            and data["form_transition_effect"].get("action") == name
-        ):
-            old_swap = int(data["form_transition_effect"]["swap_frame"])
-            data["form_transition_effect"]["swap_frame"] = min(
-                new_fc - 1, round(old_swap * new_fc / old_fc)
-            )
+        boundaries[name] = _frame_boundaries(old_fc, new_fc)
         upgraded_timings[name] = (new_fc, new_ms, None)
+
+    for name, act in actions.items():
+        if name in boundaries:
+            _rescale_events(act, data.get("form_transition_effect"), name, boundaries[name])
+        if tier == "uhd" and name in upgraded_timings and act.get("frame_ms") in (16, 17) and not act.get("frame_durations"):
+            fc = upgraded_timings[name][0]
+            act["frame_durations"] = _sixty_fps_durations(fc)
+            act.pop("frame_ms")
+            upgraded_timings[name] = (fc, None, act["frame_durations"])
 
     # Pass 2: keep mirrored and copied actions in lockstep with their source
     for name, act in actions.items():
@@ -228,7 +356,11 @@ def generate_hd_spec(pet_id: str) -> Path:
             continue
         source_name = act.get("mirror_of") or act.get("copy_from")
         if source_name and source_name in upgraded_timings:
+            if source_name in boundaries:
+                _rescale_events(act, data.get("form_transition_effect"), name, boundaries[source_name])
+                boundaries[name] = boundaries[source_name]
             fc, ms, durs = upgraded_timings[source_name]
+            upgraded_timings[name] = (fc, ms, durs)
             act["frame_count"] = fc
             if durs is not None:
                 act["frame_durations"] = list(durs)
@@ -265,21 +397,25 @@ def _write_hd_archive(definition: PetDefinition, destination: Path) -> None:
             packaged = load_voice_pack(stage, definition)
             if packaged is None or {p.name for p in packaged.files} != {p.name for p in voice.files}:
                 raise ValueError("HD archive voice inventory differs from its sidecar")
+            if any((stage / file.name).read_bytes() != file.read_bytes() for file in voice.files):
+                raise ValueError("Archived voice files differ from their source")
         candidate.replace(destination)
 
 
-def package_hd_zip(pet_id: str, pack_dir: Path) -> dict:
-    prof = HD_PROFILES[pet_id]
+def package_hd_zip(pet_id: str, pack_dir: Path, *, tier: str = "hd", out_dir: Path | None = None) -> dict:
+    prof = _profile_for(pet_id, tier)
     if pack_dir.name != pet_id:
-        raise ValueError(f"HD pack directory must be named {pet_id}")
+        raise ValueError(f"{tier.upper()} pack directory must be named {pet_id}")
     defn = PetRegistry._load_definition(pack_dir, is_bundled=False)
-    AnimationCatalog.load_definition(defn)
+    catalog = AnimationCatalog.load_definition(defn)
+    catalog.validate_atlases()
+    idle = catalog.spec(catalog.idle_action)
     if abs(defn.pixel_ratio - float(prof["pixel_ratio"])) > 1e-4:
         raise RuntimeError(f"Unexpected pixel_ratio {defn.pixel_ratio}")
 
-    out_dir = REPO_ROOT / "artifacts" / "hd-packs"
+    out_dir = out_dir or REPO_ROOT / "artifacts" / ("uhd-packs" if tier == "uhd" else "hd-packs")
     out_dir.mkdir(parents=True, exist_ok=True)
-    zip_name = f"{pet_id}-hd-v{prof['version']}.zip"
+    zip_name = f"{pet_id}-{tier}-v{prof['version']}.zip"
     zip_path = out_dir / zip_name
 
     _write_hd_archive(defn, zip_path)
@@ -291,43 +427,49 @@ def package_hd_zip(pet_id: str, pack_dir: Path) -> dict:
     sha = hasher.hexdigest()
     size = zip_path.stat().st_size
 
+    fps = round(1000 * idle.frame_count / idle.cycle_ms)
     meta = {
         "pet_id": pet_id,
+        "tier": tier,
         "display_name": defn.display_name,
         "version": prof["version"],
-        "fps": 24,
+        "fps": fps,
         "resolution": prof["resolution_label"],
         "pixel_ratio": float(prof["pixel_ratio"]),
-        "description": prof["description"],
+        "description": prof["description"].replace("60 FPS", f"{fps} FPS") if tier == "uhd" else prof["description"],
         "filename": zip_name,
         "sha256": sha,
         "size_bytes": size,
         "atlases": len(defn.atlases),
     }
-    (out_dir / f"{pet_id}-hd.meta.json").write_text(
+    (out_dir / f"{pet_id}-{tier}.meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     print(f"[PACKAGED] {zip_path.name}: {size / (1024*1024):.2f} MiB, sha256={sha}, atlases={len(defn.atlases)}")
     return meta
 
 
-def shard_existing_pack(pet_id: str) -> Path:
-    """Slice an already-built monolithic HD pack into fast 1-row WebP strips."""
+def shard_existing_pack(pet_id: str, *, tier: str = "hd") -> Path:
+    """Slice an already-built monolithic HD/UHD pack into fast 1-row WebP strips."""
     from PIL import Image
 
-    prof = HD_PROFILES[pet_id]
+    prof = _profile_for(pet_id, tier)
     base_dir = prof["source_spec"].parent
     src_pack = base_dir / prof["output_dir"] / pet_id
     if not (src_pack / "pet.json").is_file():
-        raise FileNotFoundError(f"Missing built HD pack: {src_pack}")
+        raise FileNotFoundError(f"Missing built {tier.upper()} pack: {src_pack}")
     manifest_path, manifest = _read_manifest(src_pack)
     definition = _load_manifest(manifest, manifest_path, is_bundled=False)
     voice_pack = definition.voice_pack
     if voice_pack is None:
         # Voice content is independent of the animation resolution tier.
         voice_pack = load_voice_pack(REPO_ROOT / "src/shiyi_desktop_pet/resources/pets" / pet_id, definition)
+    music_pack = definition.music_pack
+    if music_pack is None:
+        music_pack = load_music_pack(REPO_ROOT / "src/shiyi_desktop_pet/resources/pets" / pet_id, definition)
 
-    dst_root = base_dir / "out" / "hd24_sharded"
+    shard_dir_name = "uhd60_sharded" if tier == "uhd" else "hd24_sharded"
+    dst_root = base_dir / "out" / shard_dir_name
     dst_pack = dst_root / pet_id
     if dst_pack.exists():
         shutil.rmtree(dst_pack)
@@ -341,6 +483,13 @@ def shard_existing_pack(pet_id: str) -> Path:
     quality = int(prof["webp_quality"])
     total_strips = 0
     for key, atlas in manifest["atlases"].items():
+        existing_strips = atlas.get("rowStrips")
+        if existing_strips:
+            for strip_name in existing_strips:
+                shutil.copy2(src_pack / strip_name, dst_pack / strip_name)
+                total_strips += 1
+            atlas["path"] = existing_strips[0]
+            continue
         src_webp = src_pack / atlas["path"]
         cell_h = int(atlas["cellHeight"])
         stem = Path(atlas["path"]).stem
@@ -372,6 +521,9 @@ def shard_existing_pack(pet_id: str) -> Path:
     audio_paths = {action.audio_path for action in definition.actions if action.audio_path is not None}
     if voice_pack is not None:
         audio_paths.update(voice_pack.files)
+    if music_pack is not None:
+        audio_paths.add(music_pack.manifest_path)
+        audio_paths.update(music_pack.all_files)
     for file_path in sorted(audio_paths):
         shutil.copy2(file_path, dst_pack / file_path.name)
 
@@ -379,27 +531,34 @@ def shard_existing_pack(pet_id: str) -> Path:
         json.dumps(manifest, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    print(f"[sharded] {pet_id}: {len(manifest['atlases'])} atlases -> {total_strips} row strips in {dst_pack}")
+    print(f"[sharded] {pet_id} ({tier}): {len(manifest['atlases'])} atlases -> {total_strips} row strips in {dst_pack}")
     return dst_pack
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build 24 FPS HiDPI HD packs")
+    parser = argparse.ArgumentParser(description="Build 24 FPS HD or 60 FPS UHD HiDPI resource packs")
     parser.add_argument("pets", nargs="+", choices=sorted(HD_PROFILES))
+    parser.add_argument(
+        "--tier",
+        choices=("hd", "uhd"),
+        default="hd",
+        help="Resource pack tier: hd (24 FPS HiDPI) or uhd (60 FPS HiDPI).",
+    )
     parser.add_argument(
         "--shard-existing",
         action="store_true",
-        help="Slice already-built HD packs in out/hd24 into fast per-row WebP strips and repack.",
+        help="Slice already-built HD/UHD packs into fast per-row WebP strips and repack.",
     )
     args = parser.parse_args()
+    tier = args.tier
     for pet_id in args.pets:
         if args.shard_existing:
-            print(f"\n==================== SHARDING HD PACK: {pet_id} ====================")
-            pack_dir = shard_existing_pack(pet_id)
-            package_hd_zip(pet_id, pack_dir)
+            print(f"\n==================== SHARDING {tier.upper()} PACK: {pet_id} ====================")
+            pack_dir = shard_existing_pack(pet_id, tier=tier)
+            package_hd_zip(pet_id, pack_dir, tier=tier)
             continue
-        print(f"\n==================== BUILDING HD PACK: {pet_id} ====================")
-        spec_path = generate_hd_spec(pet_id)
+        print(f"\n==================== BUILDING {tier.upper()} PACK: {pet_id} ====================")
+        spec_path = generate_hd_spec(pet_id, tier=tier)
         print(f"[spec] generated {spec_path}")
         spec = load_spec(spec_path)
         report = build_pet(spec, force=False, skip_previews=True, max_extract_height=1440)
@@ -408,8 +567,9 @@ def main() -> int:
             f"[qa] schema_ok={report.get('schema_ok')} manifest_ok={report.get('manifest_ok')} "
             f"qt_ok={report.get('qt_webp', {}).get('ok')} atlases={len(report.get('atlases', {}))}"
         )
-        sharded_dir = shard_existing_pack(pet_id)
-        package_hd_zip(pet_id, sharded_dir)
+        _require_pack_qa(report)
+        sharded_dir = shard_existing_pack(pet_id, tier=tier)
+        package_hd_zip(pet_id, sharded_dir, tier=tier)
     return 0
 
 

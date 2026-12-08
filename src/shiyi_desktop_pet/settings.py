@@ -18,7 +18,7 @@ from .resource_locator import resource_root
 from .tuning_catalog import TuningCatalog
 
 
-CURRENT_SCHEMA_VERSION = 9
+CURRENT_SCHEMA_VERSION = 10
 VALID_SCALES = frozenset({75, 100, 125, 150})
 VALID_SPEEDS = frozenset({"slow", "normal", "fast"})
 VALID_WANDER_INTENSITIES = frozenset({"quiet", "standard", "active"})
@@ -88,12 +88,14 @@ class AppSettings:
     ui_theme: str = "system"
     form_switch_mode: str = "transition"
     hd_pack_pets: frozenset[str] = frozenset()
+    uhd_pack_pets: frozenset[str] = frozenset()
     pet_overrides: dict[str, PetOverrides] = field(default_factory=dict)
     voice_enabled: bool = True
     voice_volume: float = 0.85
     voice_subtitles_enabled: bool = True
     voice_autoplay_enabled: bool = True
     voice_on_click_enabled: bool = True
+    pack_storage_dir: str = ""
 
     def overrides_for(self, pet_id: str) -> PetOverrides:
         return self.pet_overrides.get(pet_id, PetOverrides())
@@ -146,9 +148,27 @@ class SettingsStore:
         finally:
             self.pet_snapshot = previous
 
-    def _installed_catalog(self, pet_id: str) -> TuningCatalog | None:
-        # Standalone stores have no published registry. Read only metadata for edited pets.
-        for root, bundled in ((resource_root() / "pets", True), (self.path.parent / "pets", False)):
+    def _installed_catalog(self, pet_id: str, settings: AppSettings | None = None) -> TuningCatalog | None:
+        # Standalone stores have no published registry. Prefer the selected tier.
+        base_root = self.path.parent
+        custom = (settings.pack_storage_dir.strip() if settings is not None else "")
+        if custom:
+            try:
+                candidate = Path(custom)
+                if candidate.is_absolute() and candidate.is_dir():
+                    base_root = candidate
+            except OSError:
+                pass
+        uhd = (base_root / "uhd-packs", False)
+        hd = (base_root / "hd-packs", False)
+        roots = [(resource_root() / "pets", True), (base_root / "pets", False)]
+        if base_root != self.path.parent:
+            roots.append((self.path.parent / "pets", False))
+        if settings and pet_id in settings.uhd_pack_pets:
+            roots.insert(0, uhd)
+        elif settings and pet_id in settings.hd_pack_pets:
+            roots.insert(0, hd)
+        for root, bundled in dict.fromkeys([*roots, uhd, hd]):
             try:
                 pet = PetRegistry._load_definition(root / pet_id, is_bundled=bundled)
             except (OSError, UnicodeError, ValueError, TypeError):
@@ -164,7 +184,7 @@ class SettingsStore:
         for pet_id, overrides in settings.pet_overrides.items():
             if not is_valid_pet_id(pet_id) or not isinstance(overrides, PetOverrides):
                 continue
-            catalog = self._installed_catalog(pet_id)
+            catalog = self._installed_catalog(pet_id, settings)
             if catalog is not None:
                 tuning = overrides.normalized(catalog)
                 if tuning.count:
@@ -196,8 +216,8 @@ class SettingsStore:
         parser = configparser.ConfigParser(interpolation=None)
         parser["settings"] = {
             item.name: (
-                ",".join(sorted(normalized.hd_pack_pets))
-                if item.name == "hd_pack_pets"
+                ",".join(sorted(getattr(normalized, item.name)))
+                if item.name in {"hd_pack_pets", "uhd_pack_pets"}
                 else str(getattr(normalized, item.name))
             )
             for item in fields(normalized)
@@ -315,6 +335,13 @@ class SettingsStore:
         values["hd_pack_pets"] = frozenset(
             item.strip() for item in raw_hd.split(",") if item.strip() and is_valid_pet_id(item.strip())
         )
+        raw_uhd = section.get("uhd_pack_pets", "")
+        values["uhd_pack_pets"] = frozenset(
+            item.strip() for item in raw_uhd.split(",") if item.strip() and is_valid_pet_id(item.strip())
+        )
+        values["hd_pack_pets"] -= values["uhd_pack_pets"]
+        raw_storage_dir = section.get("pack_storage_dir", defaults.pack_storage_dir).strip()
+        values["pack_storage_dir"] = SettingsStore._normalize_storage_dir(raw_storage_dir)
         overrides = {}
         for name in parser.sections():
             if not name.startswith("pet.") or not is_valid_pet_id(pet_id := name[4:]):
@@ -374,6 +401,10 @@ class SettingsStore:
     @staticmethod
     def _normalize(settings: AppSettings) -> AppSettings:
         """Ensure programmatic callers persist only supported current settings."""
+        def valid_pets(values):
+            return frozenset(p.strip() for p in values if isinstance(p, str) and is_valid_pet_id(p.strip()))
+
+        uhd_pets = valid_pets(settings.uhd_pack_pets)
         return AppSettings(
             schema_version=CURRENT_SCHEMA_VERSION,
             pet_id=SettingsStore._normalize_pet_id(settings.pet_id),
@@ -428,10 +459,19 @@ class SettingsStore:
             screen_name=str(settings.screen_name),
             relative_x=SettingsStore._clamp(float(settings.relative_x), AppSettings.relative_x),
             relative_y=SettingsStore._clamp(float(settings.relative_y), AppSettings.relative_y),
-            hd_pack_pets=frozenset(
-                p.strip() for p in settings.hd_pack_pets if isinstance(p, str) and is_valid_pet_id(p.strip())
-            ),
+            hd_pack_pets=valid_pets(settings.hd_pack_pets) - uhd_pets,
+            uhd_pack_pets=uhd_pets,
+            pack_storage_dir=SettingsStore._normalize_storage_dir(settings.pack_storage_dir),
         )
+
+    @staticmethod
+    def _normalize_storage_dir(value: object) -> str:
+        if not isinstance(value, str):
+            return ""
+        text = value.strip()
+        if not text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            return ""
+        return text
 
     @staticmethod
     def _normalize_pet_id(value: object) -> str:

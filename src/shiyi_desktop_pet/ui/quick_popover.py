@@ -162,6 +162,7 @@ class PetQuickPopover(GlassPanel):
         if state.has_voice:
             self._primary_actions(layout)
         self._forms(layout)
+        self._form_music(layout)
         self._sequences(layout)
         self._actions(layout)
         self._controls(layout)
@@ -300,6 +301,52 @@ class PetQuickPopover(GlassPanel):
                                 hint=f"切换至「{form.label}」", elide=True)
             pill.setAccessibleName(form.label)
             flow.addWidget(pill)
+        content.addLayout(flow)
+        layout.addWidget(section)
+
+    def _form_music(self, layout):
+        s = self.state
+        if not s.has_music:
+            return
+        section = QWidget()
+        section.setObjectName("musicSection")
+        content = column(section, gap=4)
+        bar = row()
+        track = s.current_music_track
+        if s.music_playing and track is not None:
+            artist = f" - {track.artist}" if track.artist else ""
+            status = f"♪ 《{track.title}》{artist}"
+        elif s.music_paused and track is not None:
+            status = f"已暂停 · 《{track.title}》"
+        else:
+            status = f"内置 {len(s.form_music_tracks)} 首"
+        bar.addWidget(ElidedLabel(f"{s.form_music_label} · {status}", "caption"), 1)
+        content.addLayout(bar)
+        flow = FlowLayout()
+        toggle_label = "暂停" if s.music_playing else ("继续" if (s.music_paused and track is not None) else "播放")
+        flow.addWidget(self._button(
+            toggle_label, MenuCommand("music_toggle"), name="music_toggle",
+            checked=s.music_playing,
+            hint=f"{toggle_label}内置背景音乐",
+            detail="播放或暂停《凡人修仙传》内置原声与本地导入曲目。",
+        ))
+        flow.addWidget(self._button(
+            "换一首", MenuCommand("music_next"), name="music_next", symbol="random",
+            hint="随机切换下一首曲目", detail="从《凡人修仙传》内置曲库与已导入曲目中随机切歌。",
+        ))
+        if s.app.music.allow_custom_import:
+            flow.addWidget(self._button(
+                "导入曲目", MenuCommand("music_import"), name="music_import", symbol="folder",
+                hint="导入本地音频文件（mp3/wav/ogg/flac/m4a）",
+                detail="可将本地曲目永久加入曲库并立即播放。",
+            ))
+        if len(s.form_music_tracks) > 6:
+            flow.addWidget(self._button(
+                "选曲", callback=lambda: self.manager.open_hub("actions"),
+                name="music_browse", role="subtle",
+                hint="在主控台浏览全部曲库并点播",
+                detail="查看主题曲、原声配乐与本地导入列表。",
+            ))
         content.addLayout(flow)
         layout.addWidget(section)
 

@@ -1,3 +1,6 @@
+from bisect import bisect_right
+from functools import cached_property
+from itertools import accumulate
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -8,6 +11,7 @@ from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QImage
 
 if TYPE_CHECKING:
+    from .music_pack import MusicPackDefinition
     from .voice_pack import VoicePackDefinition
 
 
@@ -206,7 +210,10 @@ class PetDefinition:
     burst_footprint_width: int | None = None
     pixel_ratio: float = 1.0
     is_hd_pack: bool = False
+    pack_tier: str = "standard"
     voice_pack: "VoicePackDefinition | None" = None
+    music_pack: "MusicPackDefinition | None" = None
+    installed_addons: tuple[str, ...] = ()
 
     @property
     def spritesheet_path(self) -> Path:
@@ -215,6 +222,10 @@ class PetDefinition:
     @property
     def has_voice(self) -> bool:
         return self.voice_pack is not None and bool(self.voice_pack.clips)
+
+    @property
+    def has_music(self) -> bool:
+        return self.music_pack is not None and bool(self.music_pack.forms)
 
     @property
     def speaking_action_ids(self) -> frozenset[ActionKey]:
@@ -240,23 +251,26 @@ class AnimationSpec:
     def durations(self) -> tuple[int, ...]:
         return self.frame_durations or (self.frame_ms,) * self.frame_count
 
+    @cached_property
+    def _boundaries(self) -> tuple[int, ...]:
+        return tuple(accumulate(self.frame_durations or ()))
+
     @property
     def cycle_ms(self) -> int:
-        return sum(self.durations)
+        return self._boundaries[-1] if self.frame_durations else self.frame_ms * self.frame_count
 
     def frame_start_ms(self, frame_index: int) -> int:
         if not 0 <= frame_index <= self.frame_count:
             raise ValueError("frame index is outside the animation")
-        return sum(self.durations[:frame_index])
+        if self.frame_durations and frame_index:
+            return self._boundaries[frame_index - 1]
+        return self.frame_ms * frame_index
 
     def frame_index_at(self, elapsed_ms: int) -> int:
         offset = max(0, elapsed_ms) % self.cycle_ms
-        boundary = 0
-        for index, duration in enumerate(self.durations):
-            boundary += duration
-            if offset < boundary:
-                return index
-        return self.frame_count - 1
+        if self.frame_durations:
+            return bisect_right(self._boundaries, offset)
+        return offset // self.frame_ms
 
     def ms_until_next_frame(self, elapsed_ms: int) -> int:
         """Return milliseconds remaining from *elapsed_ms* until the next frame boundary."""
@@ -268,12 +282,7 @@ class AnimationSpec:
             rem = step - (max(0, elapsed_ms) % step)
             return rem if rem > 0 else step
         offset = max(0, elapsed_ms) % cycle
-        boundary = 0
-        for duration in self.durations:
-            boundary += duration
-            if offset < boundary:
-                return max(1, boundary - offset)
-        return max(1, self.durations[-1])
+        return self._boundaries[bisect_right(self._boundaries, offset)] - offset
 
 
 @dataclass(frozen=True)
@@ -292,10 +301,11 @@ class RenderedFrame:
     anchor: QPoint
     identity: tuple[object, ...]
     pixel_ratio: float = 1.0
+    cacheable: bool = True
 
     def body_only(self) -> "RenderedFrame":
         return RenderedFrame(
             self.body_image, self.body_image, self.body_image.rect(),
             self.anchor - self.body_rect.topLeft(), ("form-cleanup", self.identity),
-            self.pixel_ratio,
+            self.pixel_ratio, self.cacheable,
         )

@@ -1,10 +1,14 @@
 [Setup]
 AppId={{024D8DE0-D8D7-46BD-B09D-CB89484282B4}
 AppName=桌面灵伴
-AppVersion=3.6.2
+AppVersion=3.7.0
 AppPublisher=桌面灵伴
 DefaultDirName={localappdata}\Programs\DesktopCompanion
 DefaultGroupName=桌面灵伴
+DisableWelcomePage=no
+DisableDirPage=no
+UsePreviousAppDir=yes
+DirExistsWarning=no
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 OutputDir=..\artifacts
@@ -18,7 +22,7 @@ CloseApplications=force
 RestartApplications=no
 UninstallDisplayIcon={app}\DesktopCompanion.exe
 SetupIconFile=..\src\shiyi_desktop_pet\resources\app.ico
-VersionInfoVersion=3.6.2.0
+VersionInfoVersion=3.7.0.0
 
 [Languages]
 Name: chinesesimplified; MessagesFile: "languages\ChineseSimplified.isl"
@@ -108,7 +112,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExistingExe: String;
-  InstallDir, Ancestor, ParentDir: String;
+  InstallDir, CustomStorageDir, Ancestor, ParentDir: String;
   ResultCode: Integer;
 begin
   Result := '';
@@ -117,6 +121,19 @@ begin
     PathsOverlap(InstallDir, ExpandConstant('{localappdata}\DesktopCompanion')) then
   begin
     Result := '程序安装目录不能与用户数据或更新缓存目录重叠。';
+    Exit;
+  end;
+  CustomStorageDir := Trim(
+    GetIniString(
+      'settings',
+      'pack_storage_dir',
+      '',
+      ExpandConstant('{userappdata}\DesktopCompanion\settings.ini')
+    )
+  );
+  if (CustomStorageDir <> '') and PathsOverlap(InstallDir, CustomStorageDir) then
+  begin
+    Result := '程序安装目录不能与自定义灵宠资源存储目录重叠。';
     Exit;
   end;
   Ancestor := InstallDir;

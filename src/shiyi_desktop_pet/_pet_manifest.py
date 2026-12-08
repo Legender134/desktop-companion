@@ -33,6 +33,7 @@ from ._pet_pack_files import (
     _parse_action_audio,
     _parse_manifest_identity,
 )
+from .music_pack import load_music_pack
 from .voice_pack import load_voice_pack
 
 
@@ -144,7 +145,10 @@ def _load_manifest(
         pixel_ratio=float(pixel_ratio),
     )
     voice_pack = load_voice_pack(directory, definition)
-    return replace(definition, voice_pack=voice_pack) if voice_pack is not None else definition
+    music_pack = load_music_pack(directory, definition)
+    if voice_pack is not None or music_pack is not None:
+        return replace(definition, voice_pack=voice_pack, music_pack=music_pack)
+    return definition
 
 
 def _parse_transition_effect(
@@ -235,8 +239,8 @@ def _parse_atlases(
         row_strips: list[Path] = []
         raw_strips = raw_entry.get("rowStrips")
         if raw_strips is not None:
-            if not isinstance(raw_strips, list) or not 1 <= len(raw_strips) <= 64:
-                raise ValueError(f"atlases.{key}.rowStrips must list 1 through 64 bare WebP filenames")
+            if not isinstance(raw_strips, list) or not 1 <= len(raw_strips) <= 128:
+                raise ValueError(f"atlases.{key}.rowStrips must list 1 through 128 bare WebP filenames")
             seen_in_atlas: set[str] = set()
             for idx, strip_name in enumerate(raw_strips):
                 if (
@@ -347,8 +351,8 @@ def _parse_actions(
                 raise ValueError(f"actions.{key}.{field} must be a safe action id")
 
         frame_count = raw_entry["frameCount"]
-        if not _is_int_between(frame_count, 1, 512):
-            raise ValueError(f"actions.{key}.frameCount must be 1 through 512")
+        if not _is_int_between(frame_count, 1, 600):
+            raise ValueError(f"actions.{key}.frameCount must be 1 through 600")
         frame_ms = raw_entry.get("frameMs")
         durations_value = raw_entry.get("frameDurations")
         if (frame_ms is None) == (durations_value is None):
@@ -357,19 +361,19 @@ def _parse_actions(
             )
         durations: tuple[int, ...] | None = None
         if frame_ms is not None:
-            if not _is_int_between(frame_ms, 33, 2_000):
-                raise ValueError(f"actions.{key}.frameMs must be 33 through 2000")
+            if not _is_int_between(frame_ms, 16, 2_000):
+                raise ValueError(f"actions.{key}.frameMs must be 16 through 2000")
         else:
             if (
                 not isinstance(durations_value, list)
                 or len(durations_value) != frame_count
                 or any(
-                    not _is_int_between(item, 33, 2_000)
+                    not _is_int_between(item, 16, 2_000)
                     for item in durations_value
                 )
             ):
                 raise ValueError(
-                    f"actions.{key}.frameDurations must match frameCount with values 33 through 2000"
+                    f"actions.{key}.frameDurations must match frameCount with values 16 through 2000"
                 )
             durations = tuple(durations_value)
             frame_ms = durations[0]
@@ -595,12 +599,12 @@ def _parse_layer(
             raise ValueError(f"{prefix}.frameMap length must match frameCount")
         if any(
             item is not None
-            and not _is_int_between(item, 0, 511)
+            and not _is_int_between(item, 0, 599)
             for item in frame_map_value
         ):
             raise ValueError(
                 f"{prefix}.frameMap entries must be null or integers "
-                "from 0 through 511"
+                "from 0 through 599"
             )
         frame_map = tuple(frame_map_value)
     return PetActionLayerDefinition(

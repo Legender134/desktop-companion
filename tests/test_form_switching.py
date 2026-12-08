@@ -1,4 +1,5 @@
 from dataclasses import replace
+from PySide6.QtCore import QPoint
 from unittest.mock import Mock
 
 import pytest
@@ -61,7 +62,7 @@ def test_form_switch_mode_settings_remain_compatible_with_schema_7(tmp_path):
     assert path.read_bytes() == saved_bytes
     store.save(replace(store.load(), form_switch_mode="transition"))
     assert store.load().form_switch_mode == "transition"
-    assert store.load().schema_version == CURRENT_SCHEMA_VERSION == 9
+    assert store.load().schema_version == CURRENT_SCHEMA_VERSION == 10
     assert store.load().ui_theme == "dark"
 
     invalid = path.read_text(encoding="utf8").replace("transition", "unsupported")
@@ -213,7 +214,9 @@ def test_instant_default_pill_clears_old_playback_and_refreshes_hover(resident_s
     assert app.behavior.gaze_degrees is None
     assert app.hover_snapshot is not old_hover
     frame = app.catalog.rendered_frames(app.catalog.idle_action)[0]
-    assert app.hover_snapshot.alpha == app._alpha_bytes(frame)[0]
+    snapshot = app.hover_snapshot
+    assert snapshot.alpha == b"" and snapshot.width == frame.body_image.width()
+    assert snapshot.hit_test() == app.window.body_hit_test(app.window.mapFromGlobal(QPoint(int(snapshot.cursor_x), int(snapshot.cursor_y))))
 
 
 def test_active_and_entering_pill_reselection_preserves_transition(resident_songyu):

@@ -52,6 +52,7 @@ class AtlasConfig:
     highres_preview_size: tuple[int, int] = (320, 480)
     max_rows_per_atlas: int = 30
     pixel_ratio: float = 1.0
+    row_strips: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,7 @@ class ActionSpec:
     include_in_showcase: bool | None = None
     allow_vertical_motion: bool = False
     audio: bool = False
+    audio_file: Path | None = None
     audio_volume: float = 0.85
     audio_loop: bool = False
     min_distance: int | None = None
@@ -167,6 +169,8 @@ class ActionSpec:
     stabilize_body_motion: bool = False
     start_pose_fit: EndPoseFit | None = None
     glow_subject_mask: Path | None = None
+    cell_size: tuple[int, int] | None = None
+    anchor_bottom_pad_px: int = 0
 
     def __post_init__(self) -> None:
         if type(self.rescue_optical_fx) is not bool:
@@ -226,8 +230,18 @@ class ActionSpec:
                 raise ValueError(f"actions.{self.name}.fx_edge_feather requires a video with an optical effect")
             object.__setattr__(self, "fx_edge_feather", tuple(float(v) for v in widths))
 
-        if self.overlay_alpha_mode not in (None, "additive_black"):
-            raise ValueError(f"actions.{self.name}.overlay_alpha_mode must be additive_black")
+        if self.cell_size is not None:
+            cs = self.cell_size
+            if (
+                not isinstance(cs, (list, tuple))
+                or len(cs) != 2
+                or any(type(v) is not int or not 1 <= v <= 16383 for v in cs)
+            ):
+                raise ValueError(f"actions.{self.name}.cell_size must be [width, height] positive integers <= 16383")
+            object.__setattr__(self, "cell_size", (int(cs[0]), int(cs[1])))
+
+        if self.overlay_alpha_mode not in (None, "additive_black", "cosmic_domain"):
+            raise ValueError(f"actions.{self.name}.overlay_alpha_mode must be additive_black or cosmic_domain")
         if self.overlay_alpha_mode and (
             self.rescue_detached_fx or self.rescue_optical_fx or self.luminous_glow_clean or self.planted_foot_region
         ):
@@ -280,8 +294,8 @@ class PetSpec:
                 raise ValueError("form_transition_effect.action references an unknown action")
             if action.stabilize_body_motion:
                 raise ValueError(f"actions.{action.name}.stabilize_body_motion requires a body video")
-            if type(effect.swap_frame) is not int or not 0 <= effect.swap_frame <= 511:
-                raise ValueError("form_transition_effect.swap_frame must be an integer from 0 to 511")
+            if type(effect.swap_frame) is not int or not 0 <= effect.swap_frame <= 599:
+                raise ValueError("form_transition_effect.swap_frame must be an integer from 0 to 599")
 
     @property
     def transition_effect_action(self) -> str | None:
@@ -365,6 +379,7 @@ def load_spec(spec_path: str | Path) -> PetSpec:
         highres_preview_size=(int(hr[0]), int(hr[1])),
         max_rows_per_atlas=int(atlas_raw.get("max_rows_per_atlas", atlas_defaults.max_rows_per_atlas)),
         pixel_ratio=float(atlas_raw.get("pixel_ratio", atlas_defaults.pixel_ratio)),
+        row_strips=bool(atlas_raw.get("row_strips", atlas_defaults.row_strips)),
     )
 
     mat_raw = data.get("matting", {})
@@ -431,6 +446,7 @@ def load_spec(spec_path: str | Path) -> PetSpec:
                 allow_vertical_motion=bool(cfg.get("allow_vertical_motion", False)),
                 stabilize_body_motion=cfg.get("stabilize_body_motion", False),
                 audio=bool(cfg.get("audio", False)),
+                audio_file=_resolve(base_dir, cfg.get("audio_file")),
                 audio_volume=float(cfg.get("audio_volume", 0.85)),
                 audio_loop=bool(cfg.get("audio_loop", False)),
                 min_distance=cfg.get("min_distance"),
@@ -451,6 +467,8 @@ def load_spec(spec_path: str | Path) -> PetSpec:
                 end_pose_fit=_pose_fit(cfg, name, "end_pose_fit"),
                 start_pose_fit=_pose_fit(cfg, name, "start_pose_fit"),
                 glow_subject_mask=_resolve(base_dir, cfg.get("glow_subject_mask")),
+                cell_size=cfg.get("cell_size"),
+                anchor_bottom_pad_px=int(cfg.get("anchor_bottom_pad_px", 0)),
                 sample_frames=cfg.get("sample_frames"),
                 planted_foot_region=(
                     _normalized_region(cfg["planted_foot_region"], f"actions.{name}.planted_foot_region")

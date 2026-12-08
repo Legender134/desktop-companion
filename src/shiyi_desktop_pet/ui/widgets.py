@@ -446,9 +446,10 @@ class SegmentedPill(QWidget):
         layout = row(self, 3)
         self.buttons = []
         for value, text in options:
-            button = SpiritPillButton(text, lambda v=value: callback(v), checked=current == value,
+            button = SpiritPillButton(text, checked=current == value,
                                       name=f"{key}_{value}", hint=hints(value) if hints else text,
                                       detail=detail(value) if detail else "")
+            button.clicked.connect(lambda checked=False, b=button, v=value: None if b.isChecked() else callback(v))
             button.setAccessibleName(text)
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             layout.addWidget(button, 1)

@@ -18,9 +18,9 @@ _ATLAS_PATH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.webp$")
 _ACTION_AUDIO_PATH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:wav|ogg|mp3)$")
 _MANIFEST_NAME = "pet.json"
 _MAX_MANIFEST_BYTES = 1024 * 1024
-_MAX_ATLASES = 64
+_MAX_ATLASES = 128
 _MAX_ATLAS_BYTES = 1024 * 1024 * 1024
-_MAX_DECODED_PIXELS = 4_000_000_000
+_MAX_DECODED_PIXELS = 16_000_000_000
 _MAX_ATLAS_DIMENSION = 16_383
 _MAX_ATLAS_PIXELS = 128_000_000
 _MAX_AUDIO_BYTES = 8 * 1024 * 1024
@@ -37,6 +37,9 @@ def _declared_pack_files(definition: PetDefinition) -> tuple[Path, ...]:
     files.update(action.audio_path for action in definition.actions if action.audio_path is not None)
     if definition.voice_pack is not None:
         files.update(definition.voice_pack.files)
+    if definition.music_pack is not None:
+        files.add(definition.music_pack.manifest_path)
+        files.update(definition.music_pack.all_files)
     return tuple(sorted(files))
 
 

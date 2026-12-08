@@ -245,6 +245,7 @@ class WanderMotion:
         self.area: Rect | None = None
         self.action: ActionKey | None = None
         self.phase: str | None = None
+        self.position: Point | None = None
         self.start: Point | None = None
         self.manual_burst_start: Point | None = None
         self.manual_burst_target: Point | None = None
@@ -255,6 +256,7 @@ class WanderMotion:
         self.area = None
         self.action = None
         self.phase = None
+        self.position = None
         self.start = None
 
     @staticmethod
@@ -446,7 +448,7 @@ class WanderMotion:
             plan = action, destinations.get(action, target.position), target.direction
         self.action, self.target, self.direction = plan
         self.area = area
-        self.start = current
+        self.position = self.start = current
         return True
 
     def advance_horizontal_move(
@@ -571,8 +573,9 @@ class WanderMotion:
     ) -> float:
         spec = app.catalog.spec(definition.action_id)
         start_frame = definition.travel_start_frame or 0
-        end_frame = definition.travel_end_frame or spec.frame_count - 1
+        end_frame = definition.travel_end_frame if definition.travel_end_frame is not None else spec.frame_count - 1
         start_ms = spec.frame_start_ms(start_frame)
+        # The pack contract holds the endpoint from the start of travelEndFrame.
         end_ms = spec.frame_start_ms(end_frame)
         if end_ms <= start_ms:
             return 1.0

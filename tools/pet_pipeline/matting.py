@@ -205,6 +205,89 @@ def extract_additive_black(frame: Image.Image) -> Image.Image:
     return Image.fromarray(np.rint(np.dstack((straight, alpha))).astype(np.uint8))
 
 
+def _cosmic_domain_vignette(height: int, width: int) -> np.ndarray:
+    """Soft rounded-superellipse full-bleed mask: 1.0 over inner ~86%, 0.0 on outer 4px rim."""
+    yy = np.linspace(-1.0, 1.0, height, dtype=np.float32)[:, None]
+    xx = np.linspace(-1.0, 1.0, width, dtype=np.float32)[None, :]
+    # Leave a strict 4px zero border so reaches_edge() is guaranteed False (zero hard clipping)
+    sx = max(0.5, (width - 8) / width)
+    sy = max(0.5, (height - 8) / height)
+    # p=6 superellipse keeps almost the entire 16:9 cosmic background intact while softening corners
+    dist = np.power(np.power(np.abs(xx / sx), 6.0) + np.power(np.abs(yy / sy), 6.0), 1.0 / 6.0)
+    t = np.clip((1.0 - dist) / 0.14, 0.0, 1.0)
+    mask = t * t * (3.0 - 2.0 * t)
+    mask[:4, :] = 0.0
+    mask[-4:, :] = 0.0
+    mask[:, :4] = 0.0
+    mask[:, -4:] = 0.0
+    return mask
+
+
+def _border_stats(rgb: np.ndarray, studio_gray: np.ndarray) -> tuple[float, float]:
+    b = 20
+    border = np.concatenate(
+        [rgb[:b].reshape(-1, 3), rgb[-b:].reshape(-1, 3), rgb[:, :b].reshape(-1, 3), rgb[:, -b:].reshape(-1, 3)],
+        axis=0,
+    )
+    return float(np.abs(border - studio_gray).mean()), float(border.std())
+
+
+def extract_cosmic_domain(
+    frame: Image.Image,
+    *,
+    studio_gray: np.ndarray,
+    config: MattingConfig,
+    vignette: np.ndarray | None = None,
+) -> Image.Image:
+    """Preserve full-frame cosmic domain scenes with a soft outer edge while using BiRefNet on studio-gray transitions."""
+    rgb_img = frame.convert("RGB")
+    rgb = np.asarray(rgb_img, dtype=np.float32)
+    h, w = rgb.shape[:2]
+    vig = vignette if (vignette is not None and vignette.shape == (h, w)) else _cosmic_domain_vignette(h, w)
+
+    b_dist, b_std = _border_stats(rgb, studio_gray)
+    border_energy = 0.65 * b_dist + 0.55 * b_std
+    t = float(np.clip((border_energy - 7.5) / 24.0, 0.0, 1.0))
+    domain_mix = t * t * (3.0 - 2.0 * t)
+
+    if domain_mix >= 0.99:
+        alpha_u8 = np.rint(vig * 255.0).clip(0, 255).astype(np.uint8)
+        return Image.fromarray(np.dstack((rgb.astype(np.uint8), alpha_u8)))
+
+    if config.model_name == _BIREFNET_MODEL:
+        subj = compose_birefnet_matte(
+            rgb_img,
+            _predict_birefnet_alpha(rgb_img),
+            bg_rgb=studio_gray,
+            rescue_optical_fx=True,
+            corner_zero_px=config.corner_zero_px,
+        )
+    else:
+        subj = matte_frame(rgb_img, config, bg_rgb=studio_gray)
+    subj_rgba = np.asarray(subj.convert("RGBA"), dtype=np.float32)
+    # Enforce 4px clean zero rim so even studio-gray frames never trigger reaches_edge
+    subj_rgba[:4, :, 3] = subj_rgba[-4:, :, 3] = subj_rgba[:, :4, 3] = subj_rgba[:, -4:, 3] = 0.0
+
+    if domain_mix <= 0.01:
+        return Image.fromarray(np.rint(subj_rgba).clip(0, 255).astype(np.uint8))
+
+    # Smooth blooming/dissolving transition between transparent character and full-frame cosmic nebula
+    gray_diff = np.abs(rgb - studio_gray[None, None, :]).max(axis=2)
+    nt = np.clip((gray_diff - 12.0) / 34.0, 0.0, 1.0)
+    non_gray = nt * nt * (3.0 - 2.0 * nt)
+    # As domain_mix approaches 1, fill even dim cosmic voids cleanly so the full domain locks smoothly
+    domain_fill = np.maximum(non_gray, np.clip((domain_mix - 0.55) / 0.45, 0.0, 1.0))
+    cosmic_a = domain_fill * vig * domain_mix
+    subj_a = subj_rgba[:, :, 3] / 255.0
+
+    out_a = np.maximum(subj_a, cosmic_a)
+    # Blend RGB toward raw cosmic plate wherever cosmic_a contributes
+    w_cos = np.clip(cosmic_a / np.maximum(out_a, 1e-4), 0.0, 1.0) * domain_mix
+    out_rgb = subj_rgba[:, :, :3] * (1.0 - w_cos[:, :, None]) + rgb * w_cos[:, :, None]
+    out = np.dstack((out_rgb, out_a * 255.0))
+    return Image.fromarray(np.rint(out).clip(0, 255).astype(np.uint8))
+
+
 def matte_frame(
     frame: Image.Image,
     config: MattingConfig,
@@ -880,8 +963,8 @@ def matte_frame_paths_cached(
     overlay_alpha_mode: str | None = None,
 ) -> list[Path]:
     """Populate the matte cache and return paths so the build can stream frames."""
-    if overlay_alpha_mode not in (None, "additive_black"):
-        raise ValueError("overlay_alpha_mode must be additive_black")
+    if overlay_alpha_mode not in (None, "additive_black", "cosmic_domain"):
+        raise ValueError("overlay_alpha_mode must be additive_black or cosmic_domain")
     use_birefnet = config.model_name == _BIREFNET_MODEL
     sample_digest = hashlib.sha256()
     if use_birefnet or rescue_optical_fx:
@@ -939,6 +1022,32 @@ def matte_frame_paths_cached(
             extract_additive_black(frame).save(path, compress_level=1)
         done_marker.write_text(
             json.dumps({"count": len(paths), "overlay_alpha_mode": overlay_alpha_mode}, indent=2),
+            encoding="utf-8",
+        )
+        return paths
+
+    if overlay_alpha_mode == "cosmic_domain":
+        # Pick the studio-gray reference from whichever endpoint frame has a uniform studio border
+        first_rgb = np.asarray(frames[0].convert("RGB"), dtype=np.float32)
+        last_rgb = np.asarray(frames[-1].convert("RGB"), dtype=np.float32)
+        default_gray = np.array([142.0, 142.0, 152.0], dtype=np.float32)
+        _, std0 = _border_stats(first_rgb, default_gray)
+        _, std1 = _border_stats(last_rgb, default_gray)
+        if min(std0, std1) < 12.0:
+            studio_gray = sample_corner_bg(first_rgb if std0 <= std1 else last_rgb).astype(np.float32)
+        else:
+            studio_gray = default_gray
+        h0, w0 = first_rgb.shape[:2]
+        vignette = _cosmic_domain_vignette(h0, w0)
+        for frame, path in zip(frames, paths, strict=True):
+            extract_cosmic_domain(
+                frame, studio_gray=studio_gray, config=config, vignette=vignette
+            ).save(path, compress_level=1)
+        done_marker.write_text(
+            json.dumps(
+                {"count": len(paths), "overlay_alpha_mode": overlay_alpha_mode, "studio_gray": studio_gray.tolist()},
+                indent=2,
+            ),
             encoding="utf-8",
         )
         return paths

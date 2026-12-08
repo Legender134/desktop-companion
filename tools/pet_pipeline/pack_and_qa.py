@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
 from contextlib import closing
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -188,9 +189,12 @@ def _write_atlas(
     atlas_key: str,
     owners: dict[str, tuple[str, int, int]],
     aligned_actions: dict[str, AlignedAction],
+    *,
+    cell_size: tuple[int, int] | None = None,
+    cols: int | None = None,
 ) -> None:
-    cw, ch = spec.atlas.cell_width, spec.atlas.cell_height
-    cols = spec.atlas.columns_per_row
+    cw, ch = cell_size if cell_size is not None else (spec.atlas.cell_width, spec.atlas.cell_height)
+    cols = cols if cols is not None else spec.atlas.columns_per_row
     with closing(Image.new("RGBA", size)) as sheet:
         for name, (key, row, _) in owners.items():
             if key != atlas_key:
@@ -213,9 +217,12 @@ def _verify_atlas(
     spec: PetSpec,
     atlas_key: str,
     body_locations: tuple[tuple[int, int], ...],
+    *,
+    cell_size: tuple[int, int] | None = None,
+    cols: int | None = None,
 ) -> dict[str, Any]:
-    cw, ch = spec.atlas.cell_width, spec.atlas.cell_height
-    cols = spec.atlas.columns_per_row
+    cw, ch = cell_size if cell_size is not None else (spec.atlas.cell_width, spec.atlas.cell_height)
+    cols = cols if cols is not None else spec.atlas.columns_per_row
     pillow_error = None
     try:
         with closing(Image.open(path)) as decoded:
@@ -241,6 +248,105 @@ def _verify_atlas(
         "pillow_ok": pillow_ok,
         "pillow_error": pillow_error,
         "qt_webp": _verify_qt_webp(path, size),
+    }
+
+
+def _write_atlas_strips(
+    pack_dir: Path,
+    stem: str,
+    sheet_w: int,
+    rows: int,
+    spec: PetSpec,
+    atlas_key: str,
+    owners: dict[str, tuple[str, int, int]],
+    aligned_actions: dict[str, AlignedAction],
+    *,
+    cell_size: tuple[int, int] | None = None,
+    cols: int | None = None,
+) -> list[str]:
+    cw, ch = cell_size if cell_size is not None else (spec.atlas.cell_width, spec.atlas.cell_height)
+    cols = cols if cols is not None else spec.atlas.columns_per_row
+    row_frames: dict[int, list[tuple[int, Image.Image]]] = {}
+    for name, (key, start_row, _) in owners.items():
+        if key != atlas_key:
+            continue
+        for idx, frame in enumerate(aligned_actions[name].frames):
+            dr, dc = divmod(idx, cols)
+            row_frames.setdefault(start_row + dr, []).append((dc, frame))
+    strip_names: list[str] = []
+    for row_idx in range(rows):
+        strip_name = f"{stem}_r{row_idx:02d}.webp"
+        with closing(Image.new("RGBA", (sheet_w, ch))) as strip:
+            for dc, frame in row_frames.get(row_idx, ()):
+                strip.paste(frame, (dc * cw, 0))
+            strip.save(
+                pack_dir / strip_name,
+                format="WEBP",
+                lossless=spec.atlas.webp_lossless,
+                quality=spec.atlas.webp_quality,
+                method=4 if spec.atlas.pixel_ratio > 1.0 else 6,
+            )
+        strip_names.append(strip_name)
+    return strip_names
+
+
+def _verify_atlas_strips(
+    strip_paths: list[Path],
+    sheet_w: int,
+    rows: int,
+    spec: PetSpec,
+    atlas_key: str,
+    body_locations: tuple[tuple[int, int], ...],
+    *,
+    cell_size: tuple[int, int] | None = None,
+    cols: int | None = None,
+) -> dict[str, Any]:
+    cw, ch = cell_size if cell_size is not None else (spec.atlas.cell_width, spec.atlas.cell_height)
+    cols = cols if cols is not None else spec.atlas.columns_per_row
+    body_by_row: dict[int, list[int]] = {}
+    for start_row, frames in body_locations:
+        for index in range(frames):
+            row, column = divmod(start_row * cols + index, cols)
+            body_by_row.setdefault(row, []).append(column)
+
+    pillow_ok = True
+    pillow_error = None
+    qt_checked = True
+    qt_ok = True
+    first_qt: dict[str, Any] = {"checked": True, "ok": True}
+    total_bytes = 0
+    for row_idx, path in enumerate(strip_paths):
+        total_bytes += path.stat().st_size
+        try:
+            with closing(Image.open(path)) as decoded:
+                decoded.load()
+                if decoded.size != (sheet_w, ch) or decoded.mode != "RGBA":
+                    raise ValueError(f"row strip {row_idx} must have size {(sheet_w, ch)} and RGBA mode")
+                for column in body_by_row.get(row_idx, ()):
+                    x = column * cw
+                    cell = decoded.crop((x, 0, x + cw, ch))
+                    if cell.getchannel("A").getbbox() is None:
+                        raise ValueError(
+                            f"atlas {atlas_key} body cell at row {row_idx} column {column} is empty"
+                        )
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            pillow_ok = False
+            pillow_error = str(exc)
+        qt_res = _verify_qt_webp(path, (sheet_w, ch))
+        if row_idx == 0:
+            first_qt = qt_res
+        qt_checked = qt_checked and bool(qt_res.get("checked"))
+        qt_ok = qt_ok and bool(qt_res.get("ok"))
+
+    return {
+        "path": str(strip_paths[0]),
+        "row_strips": [str(p) for p in strip_paths],
+        "size": [sheet_w, rows * ch],
+        "bytes": total_bytes,
+        "decoded_pixels": sheet_w * rows * ch,
+        "pillow_ok": pillow_ok,
+        "pillow_error": pillow_error,
+        "qt_webp": {**first_qt, "checked": qt_checked, "ok": qt_ok},
     }
 
 
@@ -273,45 +379,94 @@ def pack_and_verify(
     # Keep each RGBA image decodable by stock Qt, even if the build host allows more.
     qt_limit = QImageReader.allocationLimit() or _QT_DEFAULT_ALLOCATION_MIB
     qt_pixels = min(qt_limit, _QT_DEFAULT_ALLOCATION_MIB) * 1024 * 1024 // 4
-    row_limit = min(
-        spec.atlas.max_rows_per_atlas,
-        _MAX_ATLAS_DIMENSION // ch,
-        min(_MAX_ATLAS_PIXELS, qt_pixels) // (sheet_w * ch),
-    )
-    if row_limit < 1:
-        raise ValueError("one atlas row exceeds the WebP height or Qt decode limit")
+    max_single_pixels = min(_MAX_ATLAS_PIXELS, qt_pixels)
 
-    # Keep all frames of each direct action together; aliases reuse the same placement.
-    atlas_key = "main"
-    atlas_rows = {atlas_key: 0}
+    def _layout_for_cell(cell_w: int, cell_h: int, *, is_default: bool) -> tuple[int, int, int]:
+        if is_default:
+            g_cols = cols
+            g_sheet_w = g_cols * cell_w
+            if g_sheet_w > _MAX_ATLAS_DIMENSION:
+                raise ValueError(f"atlas width exceeds {_MAX_ATLAS_DIMENSION:,} px; reduce columns_per_row")
+        else:
+            g_cols = min(
+                cols,
+                _MAX_ATLAS_DIMENSION // cell_w,
+                max_single_pixels // (cell_w * cell_h),
+            )
+            if g_cols < 1:
+                raise ValueError(f"wide cell {cell_w}x{cell_h} exceeds WebP or Qt decode limit")
+            g_sheet_w = g_cols * cell_w
+        if spec.atlas.row_strips:
+            if cell_h > _MAX_ATLAS_DIMENSION or g_sheet_w * cell_h > max_single_pixels:
+                raise ValueError("one atlas row exceeds the WebP dimension or Qt decode limit")
+            g_row_limit = min(spec.atlas.max_rows_per_atlas, 128)
+        else:
+            g_row_limit = min(
+                spec.atlas.max_rows_per_atlas,
+                _MAX_ATLAS_DIMENSION // cell_h,
+                max_single_pixels // (g_sheet_w * cell_h),
+            )
+        if g_row_limit < 1:
+            raise ValueError("one atlas row exceeds the WebP height or Qt decode limit")
+        return g_cols, g_sheet_w, g_row_limit
+
+    default_cell = (cw, ch)
+    _layout_for_cell(cw, ch, is_default=True)
+
+    # Keep all frames of each direct action together; actions with distinct cell_size get dedicated atlases.
+    atlas_rows: dict[str, int] = {}
+    atlas_layout: dict[str, tuple[int, int, int, int, int]] = {}  # key -> (cw, ch, cols, sheet_w, row_limit)
+    active_key_by_size: dict[tuple[int, int], str] = {}
+    size_counter: dict[str, int] = {"main": 0, "wide": 0}
     owners: dict[str, tuple[str, int, int]] = {}  # action -> (atlas, row, frames)
     atlas_aliases: dict[str, str] = {}
+
+    def _open_atlas_for(cell_size: tuple[int, int]) -> str:
+        if len(atlas_rows) == _MAX_ATLASES:
+            raise ValueError(f"pack needs more than {_MAX_ATLASES} atlases; adjust the atlas layout")
+        prefix = "main" if cell_size == default_cell else "wide"
+        size_counter[prefix] += 1
+        idx = size_counter[prefix]
+        key = prefix if idx == 1 else f"{prefix}{idx}"
+        g_cols, g_sheet_w, g_row_limit = _layout_for_cell(
+            cell_size[0], cell_size[1], is_default=(cell_size == default_cell),
+        )
+        atlas_rows[key] = 0
+        atlas_layout[key] = (cell_size[0], cell_size[1], g_cols, g_sheet_w, g_row_limit)
+        active_key_by_size[cell_size] = key
+        return key
+
     for act in spec.actions:
         source_action = act.mirror_of or (None if act.flip_horizontal else act.copy_from)
         if source_action is not None:
             atlas_aliases[act.name] = source_action
             continue
-        n = len(aligned_actions[act.name].frames)
-        rows = math.ceil(n / cols)
-        if not rows:
+        frames = aligned_actions[act.name].frames
+        n = len(frames)
+        if not n:
             raise ValueError(f"action {act.name} has no aligned frames")
-        if rows > row_limit:
+        act_size = frames[0].size
+        atlas_key = active_key_by_size.get(act_size) or _open_atlas_for(act_size)
+        _, _, g_cols, _, g_row_limit = atlas_layout[atlas_key]
+        rows = math.ceil(n / g_cols)
+        if rows > g_row_limit:
             raise ValueError(
-                f"action {act.name} needs {rows} rows but an atlas fits {row_limit}; "
+                f"action {act.name} needs {rows} rows but an atlas fits {g_row_limit}; "
                 "adjust the atlas layout to keep the action together"
             )
         start_row = atlas_rows[atlas_key]
-        if start_row + rows > row_limit:
-            if len(atlas_rows) == _MAX_ATLASES:
-                raise ValueError(f"pack needs more than {_MAX_ATLASES} atlases; adjust the atlas layout")
-            atlas_key = f"main{len(atlas_rows) + 1}"
+        if start_row + rows > g_row_limit:
+            atlas_key = _open_atlas_for(act_size)
             start_row = 0
         owners[act.name] = (atlas_key, start_row, n)
         atlas_rows[atlas_key] = start_row + rows
 
     if not owners:
         raise ValueError("pack must contain a direct action")
-    total_decoded_pixels = sheet_w * ch * sum(atlas_rows.values())
+    total_decoded_pixels = sum(
+        atlas_layout[key][3] * atlas_layout[key][1] * rows
+        for key, rows in atlas_rows.items()
+    )
     if total_decoded_pixels > _MAX_DECODED_PIXELS:
         raise ValueError(f"atlases may contain at most {_MAX_DECODED_PIXELS:,} decoded pixels")
 
@@ -323,8 +478,9 @@ def pack_and_verify(
         placements[action_id] = owners[source_id]
 
     overlay_actions = {act.name for act in spec.actions if spec.is_overlay_action(act)}
-    icon_atlas, icon_row, _ = "main", 0, 0
-    if next(iter(owners)) in overlay_actions:
+    first_owner = next(iter(owners))
+    icon_atlas, icon_row, _ = owners[first_owner]
+    if first_owner in overlay_actions or atlas_layout[icon_atlas][:2] != default_cell:
         default_form = forms_json.get(spec.default_form, {}) if isinstance(forms_json, dict) else {}
         idle_action = default_form.get("idleAction") if isinstance(default_form, dict) else None
         if isinstance(idle_action, str) and idle_action in placements:
@@ -337,28 +493,58 @@ def pack_and_verify(
 
     atlases_json: dict[str, Any] = {}
     for number, (key, rows) in enumerate(atlas_rows.items(), start=1):
+        g_cw, g_ch, g_cols, g_sheet_w, _ = atlas_layout[key]
         filename = "spritesheet.webp" if number == 1 else f"spritesheet_{number}.webp"
-        atlases_json[key] = {"path": filename, "cellWidth": cw, "cellHeight": ch}
-        _write_atlas(
-            pack_dir / filename, (sheet_w, rows * ch), spec, key, owners, aligned_actions,
-        )
+        if spec.atlas.row_strips and rows > 1:
+            strip_names = _write_atlas_strips(
+                pack_dir, Path(filename).stem, g_sheet_w, rows, spec, key, owners, aligned_actions,
+                cell_size=(g_cw, g_ch), cols=g_cols,
+            )
+            atlases_json[key] = {
+                "path": strip_names[0],
+                "cellWidth": g_cw,
+                "cellHeight": g_ch,
+                "rowStrips": strip_names,
+            }
+        else:
+            atlases_json[key] = {"path": filename, "cellWidth": g_cw, "cellHeight": g_ch}
+            _write_atlas(
+                pack_dir / filename, (g_sheet_w, rows * g_ch), spec, key, owners, aligned_actions,
+                cell_size=(g_cw, g_ch), cols=g_cols,
+            )
 
     # Extract tempo-synced WAV audio for actions that enable audio
     audio_files: dict[str, str] = {}
     audio_timings: dict[str, list[int]] = {}
     for act in spec.actions:
-        if not act.audio or act.video is None or act.name not in aligned_actions:
+        if not act.audio or act.name not in aligned_actions:
+            continue
+        if act.audio_file is None and act.video is None:
             continue
         durs = _durations_for(act, len(aligned_actions[act.name].frames))
         target_sec = sum(durs) / 1000.0
         audio_name = f"audio_{act.name}.wav"
-        ok = extract_synced_audio(
-            act.video,
-            pack_dir / audio_name,
-            target_duration_sec=target_sec,
-            trim_start_sec=act.trim_start_sec,
-            trim_end_sec=act.trim_end_sec,
-        )
+        if act.audio_file is not None:
+            if not act.audio_file.is_file():
+                raise FileNotFoundError(f"audio_file not found for action '{act.name}': {act.audio_file}")
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error", "-i", str(act.audio_file),
+                    "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le",
+                    str(pack_dir / audio_name),
+                ],
+                check=True,
+            )
+            ok = True
+        else:
+            assert act.video is not None
+            ok = extract_synced_audio(
+                act.video,
+                pack_dir / audio_name,
+                target_duration_sec=target_sec,
+                trim_start_sec=act.trim_start_sec,
+                trim_end_sec=act.trim_end_sec,
+            )
         if ok:
             audio_files[act.name] = audio_name
             audio_timings[act.name] = durs
@@ -366,6 +552,7 @@ def pack_and_verify(
     actions_json: dict[str, Any] = {}
     for act in spec.actions:
         key, start_row, n = placements[act.name]
+        act_cw, act_ch = atlas_layout[key][:2]
         entry = {
             "label": act.label,
             "role": act.role,
@@ -375,8 +562,8 @@ def pack_and_verify(
                     "atlas": key,
                     "row": start_row,
                     "startColumn": 0,
-                    "anchorX": cw // 2,
-                    "anchorY": ch - spec.align.bottom_margin_px,
+                    "anchorX": act_cw // 2,
+                    "anchorY": act_ch - spec.align.bottom_margin_px - act.anchor_bottom_pad_px,
                     "hitTest": True,
                 }
             ],
@@ -477,12 +664,16 @@ def pack_and_verify(
         schema_errors.append(str(exc.message))
 
     atlas_paths = {key: pack_dir / atlas["path"] for key, atlas in atlases_json.items()}
-    total_atlas_bytes = sum(path.stat().st_size for path in atlas_paths.values())
+    all_atlas_files: set[Path] = set(atlas_paths.values())
+    for atlas in atlases_json.values():
+        for strip_name in atlas.get("rowStrips", ()):
+            all_atlas_files.add(pack_dir / strip_name)
+    total_atlas_bytes = sum(path.stat().st_size for path in all_atlas_files)
     capacity_errors = []
     if total_atlas_bytes > _MAX_ATLAS_BYTES:
         capacity_errors.append(f"encoded atlas files may total at most {_MAX_ATLAS_BYTES // (1024 * 1024)} MiB")
     if manifest_path.stat().st_size > _MAX_MANIFEST_BYTES:
-        capacity_errors.append("pet.json is too large (maximum 256 KiB)")
+        capacity_errors.append(f"pet.json is too large (maximum {_MAX_MANIFEST_BYTES // 1024} KiB)")
 
     manifest_ok = False
     manifest_errors: list[str] = []
@@ -503,11 +694,20 @@ def pack_and_verify(
     })
     atlas_reports = {}
     for key, rows in atlas_rows.items():
+        g_cw, g_ch, g_cols, g_sheet_w, _ = atlas_layout[key]
         body_locations = tuple((row, n) for atlas, row, n in body_placements if atlas == key)
-        atlas_reports[key] = _verify_atlas(
-            atlas_paths[key], (sheet_w, rows * ch), spec, key, body_locations,
-        )
-    primary_atlas = atlas_reports["main"]
+        strip_names = atlases_json[key].get("rowStrips")
+        if strip_names:
+            atlas_reports[key] = _verify_atlas_strips(
+                [pack_dir / name for name in strip_names], g_sheet_w, rows, spec, key, body_locations,
+                cell_size=(g_cw, g_ch), cols=g_cols,
+            )
+        else:
+            atlas_reports[key] = _verify_atlas(
+                atlas_paths[key], (g_sheet_w, rows * g_ch), spec, key, body_locations,
+                cell_size=(g_cw, g_ch), cols=g_cols,
+            )
+    primary_atlas = atlas_reports.get("main") or next(iter(atlas_reports.values()))
     pil_ok = all(atlas["pillow_ok"] for atlas in atlas_reports.values())
     qt_check = {
         **primary_atlas["qt_webp"],
@@ -540,8 +740,9 @@ def pack_and_verify(
             if source.planted_foot_region is None and body_motion.upper_body_x and body_motion.lower_body_y:
                 m = replace(m, max_anchor_x_drift_px=body_motion.upper_body_x.span_px,
                             max_footline_drift_px=body_motion.lower_body_y.span_px)
+        is_wide = act.cell_size is not None
         corners_ok = _check_corners_transparent(aligned.frames)
-        ground_drift_exempt = overlay or act.allow_vertical_motion or stabilized
+        ground_drift_exempt = overlay or act.allow_vertical_motion or stabilized or is_wide
         foot_ok = ground_drift_exempt or m.max_footline_drift_px <= spec.qa.max_footline_drift_px
         x_ok = ground_drift_exempt or m.max_anchor_x_drift_px <= spec.qa.max_anchor_x_drift_px
         stabilization_ok = not stabilized or (
@@ -551,7 +752,7 @@ def pack_and_verify(
             and body_motion.upper_body_x.span_px <= spec.qa.max_anchor_x_drift_px
             and body_motion.upper_body_y.span_px <= spec.qa.max_footline_drift_px
         )
-        area_ok = overlay or m.area_cv <= spec.qa.max_area_cv
+        area_ok = overlay or is_wide or m.area_cv <= spec.qa.max_area_cv
         clip_ok = m.edge_clipped_frames <= spec.qa.allow_edge_clipped_frames
         visible_ok = not overlay or any(frame.getchannel("A").getbbox() for frame in aligned.frames)
         act_pass = corners_ok and foot_ok and x_ok and area_ok and clip_ok and visible_ok and stabilization_ok
@@ -567,6 +768,7 @@ def pack_and_verify(
                             f"{body_motion.upper_body_y.span_px:.1f}px ({body_motion.upper_body_method})")
         # Render contact sheets & animations for primary video actions (skip mirror/copy duplicates)
         if act.video is not None and not skip_previews:
+            act_w, act_h = aligned.frames[0].size
             for bg_mode in ("checker", "light", "dark"):
                 _render_contact_sheet(
                     act.name,
@@ -577,13 +779,14 @@ def pack_and_verify(
                     cols=min(8, len(aligned.frames)),
                 )
             durs = _durations_for(act, len(aligned.frames))
-            _save_animated_previews(act.name, aligned.frames, durs, qa_dir, f"cell_{cw}x{ch}")
+            _save_animated_previews(act.name, aligned.frames, durs, qa_dir, f"cell_{act_w}x{act_h}")
+            prev_w, prev_h = aligned.highres_frames[0].size
             _save_animated_previews(
                 act.name,
                 aligned.highres_frames,
                 durs,
                 qa_dir,
-                f"highres_{spec.atlas.highres_preview_size[0]}x{spec.atlas.highres_preview_size[1]}",
+                f"highres_{prev_w}x{prev_h}",
             )
 
         action_reports[act.name] = {

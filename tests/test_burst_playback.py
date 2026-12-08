@@ -5,6 +5,7 @@ import wave
 from unittest.mock import Mock
 
 import pytest
+from PySide6.QtCore import QEvent, QPointF, Qt
 from PySide6.QtGui import QColor, QImage
 
 from app_support import _controller
@@ -13,6 +14,7 @@ from shiyi_desktop_pet.behavior import BehaviorMode
 from shiyi_desktop_pet.geometry import Point, Rect
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.playback_coordinator import PlaybackOwner
 from shiyi_desktop_pet.settings import AppSettings
 from test_sequence_motion import AnimationClock
 
@@ -207,6 +209,70 @@ def test_warm_action_and_drag_invalidate_pending_burst(burst_app, replacement):
     audio.assert_not_called()
 
 
+def test_finish_drag_restarts_animation_after_cancelling_preload(burst_app):
+    app, clock, _, pending = burst_app(location="left")
+    app.trigger_action("dashRight")
+    assert len(pending) == 1
+    assert app._pending_playback is PlaybackOwner.MANUAL
+
+    # Qt deactivates a single-shot timer before calling its timeout slot.
+    app.animation_timer.stop()
+    clock.tick(500)
+    assert not app.animation_timer.isActive()
+
+    app._begin_drag()
+    assert app.behavior.mode is BehaviorMode.DRAGGING
+    assert app._pending_playback is None
+    assert app._preloader.generation != pending[0][0]
+
+    app._finish_drag(app.window.pet_position().toPoint())
+
+    assert app.behavior.mode is BehaviorMode.IDLE
+    assert app.animation_timer.isActive()
+
+
+def test_finish_drag_restarts_animation_after_preload_finishes_during_drag(burst_app):
+    app, clock, _, pending = burst_app(location="left")
+    start = Mock()
+    app._begin_drag()
+    app._start_when_ready("dashRight", PlaybackOwner.MANUAL, start)
+    assert len(pending) == 1
+    assert app._pending_playback is PlaybackOwner.MANUAL
+    assert app._preloader.generation == pending[0][0]
+
+    app.animation_timer.stop()
+    clock.tick(500)
+    assert not app.animation_timer.isActive()
+    _complete(app, pending[0])
+    assert app.behavior.mode is BehaviorMode.DRAGGING
+    assert app._pending_playback is None
+    start.assert_not_called()
+
+    app._finish_drag(app.window.pet_position().toPoint())
+
+    assert app.behavior.mode is BehaviorMode.IDLE
+    assert app.animation_timer.isActive()
+
+
+def test_interrupt_wander_restarts_animation_after_cancelling_preload(burst_app, monkeypatch):
+    app, clock, _, pending = burst_app(wander=True)
+    monkeypatch.setattr(app._rng, "randint", lambda lower, upper: upper)
+    app.begin_wander()
+    assert len(pending) == 1
+    assert app._pending_playback is PlaybackOwner.WANDER
+
+    app.animation_timer.stop()
+    clock.tick(500)
+    assert not app.animation_timer.isActive()
+
+    assert app._interrupt_wander(reschedule=False)
+
+    assert app._pending_playback is None
+    assert app.wander_target is None
+    assert not app.wander_timer.isActive()
+    assert app.animation_timer.isActive()
+
+
 @pytest.mark.parametrize("cold", (False, True))
 def test_fixed_look_interrupts_manual_burst_without_resuming_it(burst_app, monkeypatch, cold):
     app, clock, audio, pending = burst_app()
@@ -349,3 +415,92 @@ def test_autonomous_burst_holds_last_frame_and_arrives(burst_app, monkeypatch):
     assert burst_frames == [final_frame] * 3
     assert app.wander_target is None
     assert app._pet_position() == Point(round(target.x), round(target.y))
+
+
+def test_single_shot_deadline_snaps_early_and_static_gaze_sleeps(burst_app, monkeypatch):
+    app, clock, _, _ = burst_app()
+    assert app.animation_timer.isSingleShot()
+    assert app.animation_timer.timerType() == Qt.TimerType.PreciseTimer
+    app._animation_deadline = 17
+    tick = Mock()
+    monkeypatch.setattr(app._playback, "tick", tick)
+    app._fixed_look_degrees = 90
+    clock.tick(16)
+    tick.assert_called_once_with(app, 17)
+    assert app.animation_timer.interval() == 251
+
+
+def test_frame_and_move_share_geometry_commit_and_dpr_rasterizes(burst_app, monkeypatch):
+    app, _, _, _ = burst_app()
+    window = app.window
+    geometry = Mock(wraps=window.setGeometry)
+    monkeypatch.setattr(window, "setGeometry", geometry)
+    frame = window.current_frame
+    with window.presentation_tick():
+        window.set_frame(frame, 150)
+        window.move_pet(QPointF(300, 145))
+        geometry.assert_not_called()
+    geometry.assert_called_once()
+    assert window.pet_position() == QPointF(300, 145)
+    monkeypatch.setattr(window, "devicePixelRatioF", lambda: 2.0)
+    window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
+    assert window.current_frame is frame
+    assert window._scaled_image.devicePixelRatio() == 2.0
+
+
+def test_slow_shallow_wander_accumulates_fractional_pixels(burst_app, monkeypatch):
+    app, clock, _, _ = burst_app(location="center", wander=True)
+    start = app._pet_position()
+    motion = app._motion
+    motion.target = Point(start.x + 100, start.y + 10)
+    motion.area = AREA
+    motion.action = "walkRight"
+    motion.direction = 1
+    motion.phase = "travel"
+    monkeypatch.setattr("shiyi_desktop_pet.wander_motion.movement_speed", lambda app: 10.0)
+    for tick in range(1, 61):
+        clock.tick(round(tick * 1000 / 60))
+    assert app._pet_position() == Point(start.x + 10, start.y + 1)
+    assert motion.position.x == pytest.approx(start.x + 10 / (1.01 ** 0.5))
+
+
+def test_gaze_timer_follows_both_input_settings(burst_app):
+    app, *_ = burst_app()
+    app.dispatch_menu(MenuCommand("toggle", False, "hover_digits_enabled"))
+    assert not app.gaze_timer.isActive()
+    app.dispatch_menu(MenuCommand("toggle", True, "gaze_enabled"))
+    assert app.gaze_timer.isActive()
+    app.dispatch_menu(MenuCommand("toggle", False, "gaze_enabled"))
+    assert not app.gaze_timer.isActive()
+    app.dispatch_menu(MenuCommand("toggle", True, "hover_digits_enabled"))
+    assert app.gaze_timer.isActive()
+
+
+def test_pack_swap_waits_for_both_decoders_and_recovers_from_rollback(burst_app, monkeypatch):
+    from threading import Event
+    from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader
+    from shiyi_desktop_pet.hd_pack_service import PackFileChange
+
+    app, *_ = burst_app()
+    app._playback._voice_preloader = AsyncAtlasPreloader(app.window)
+    for loader in (app._preloader, app._playback._voice_preloader):
+        started, release = Event(), Event()
+        def decode(started=started, release=release):
+            started.set()
+            assert release.wait(5)
+        def cancel(release=release, original=loader.cancel):
+            release.set()
+            return original()
+        monkeypatch.setattr(loader, "cancel", cancel)
+        loader.request_lookahead("pending", decode)
+        assert started.wait(5)
+    change = PackFileChange(app.catalog.manifest_path.parent.resolve())
+    app._release_pack_media(change)
+    for loader in (app._preloader, app._playback._voice_preloader):
+        assert not loader._thread.is_alive()
+    assert not app.animation_timer.isActive()
+    assert app.catalog._atlas_cache._pixel_count == 0
+    change.rolled_back = True
+    change.finished.set()
+    app._pack_change_finished(change)
+    assert app.animation_timer.isActive() and not app._pack_media_blocked(app.catalog.manifest_path)

@@ -30,7 +30,7 @@ Battle-tested browser automation procedure using `chrome-devtools` MCP.
 
 ## 3. Mandatory `4K 已高清重塑` Sequential Download (No 1080p Compromise)
 
-- **ALWAYS download `4K 已高清重塑 · 消耗 50 个点数`** (true `2160×3840`, high bitrate, 48kHz stereo synchronized audio) for every winning final clip. Never downgrade production clips to 1080p/720p to save credits — the 4× pixel density produces dramatically cleaner `isnet-anime` matting on fine hair strands, sheer sleeves, and glowing FX, and keeps `296×382` / `420×540` desktop cells razor-sharp even at 125%–150% scale.
+- **ALWAYS download `4K 已高清重塑 · 消耗 50 个点数`** (true `2160×3840`, high bitrate, 48kHz stereo synchronized audio) for every winning final clip. Never downgrade production clips to 1080p/720p to save credits — the 4× pixel density produces dramatically cleaner `BiRefNet_HR-matting` 2K alpha matting on fine hair strands, sheer sleeves, and glowing FX, and keeps `296×382` / `420×540` desktop cells and 2× HiDPI HD packs razor-sharp.
 - **NEVER trigger multiple HD/4K upscales concurrently** — Flow displays `"不要同时启动多个高清重塑作业"` and drops/fails concurrent jobs. Trigger one, wait ~60–90s via `schedule`, verify the `*_4k.mp4` file landed in `C:\Users\<user>\Downloads\`, then trigger the next.
 
 ## 4. Verify & Stage Downloaded Videos

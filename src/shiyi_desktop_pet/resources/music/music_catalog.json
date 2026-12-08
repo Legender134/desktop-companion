@@ -1,0 +1,342 @@
+{
+  "schemaVersion": 1,
+  "label": "凡人修仙传内置曲库",
+  "tracks": [
+    {
+      "id": "rmji_34",
+      "title": "不凡",
+      "artist": "王铮亮",
+      "category": "vocal",
+      "file": "rmji_34.m4a",
+      "durationMs": 211802
+    },
+    {
+      "id": "rmji_35",
+      "title": "不凡2024",
+      "artist": "王铮亮",
+      "category": "vocal",
+      "file": "rmji_35.m4a",
+      "durationMs": 252133
+    },
+    {
+      "id": "rmji_33",
+      "title": "凡人",
+      "artist": "段奥娟",
+      "category": "vocal",
+      "file": "rmji_33.m4a",
+      "durationMs": 258784
+    },
+    {
+      "id": "rmji_36",
+      "title": "凡心",
+      "artist": "王铮亮",
+      "category": "vocal",
+      "file": "rmji_36.m4a",
+      "durationMs": 206037
+    },
+    {
+      "id": "rmji_32",
+      "title": "少年不凡",
+      "artist": "刘美麟",
+      "category": "vocal",
+      "file": "rmji_32.m4a",
+      "durationMs": 271395
+    },
+    {
+      "id": "rmji_39",
+      "title": "归期",
+      "artist": "钱润玉Runyu",
+      "category": "vocal",
+      "file": "rmji_39.m4a",
+      "durationMs": 279878
+    },
+    {
+      "id": "rmji_38",
+      "title": "归潮",
+      "artist": "蔡明希-不才",
+      "category": "vocal",
+      "file": "rmji_38.m4a",
+      "durationMs": 227253
+    },
+    {
+      "id": "rmji_37",
+      "title": "旅人",
+      "artist": "王铮亮",
+      "category": "vocal",
+      "file": "rmji_37.m4a",
+      "durationMs": 277785
+    },
+    {
+      "id": "rmji_40",
+      "title": "棠梨煎雪",
+      "artist": "银临",
+      "category": "vocal",
+      "file": "rmji_40.m4a",
+      "durationMs": 245760
+    },
+    {
+      "id": "rmji_41",
+      "title": "沧海飞尘",
+      "artist": "银临",
+      "category": "vocal",
+      "file": "rmji_41.m4a",
+      "durationMs": 225306
+    },
+    {
+      "id": "rmji_42",
+      "title": "落英",
+      "artist": "银临",
+      "category": "vocal",
+      "file": "rmji_42.m4a",
+      "durationMs": 268000
+    },
+    {
+      "id": "rmji_01",
+      "title": "临星海",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_01.m4a",
+      "durationMs": 73142
+    },
+    {
+      "id": "rmji_02",
+      "title": "人世间",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_02.m4a",
+      "durationMs": 151000
+    },
+    {
+      "id": "rmji_03",
+      "title": "似乡关",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_03.m4a",
+      "durationMs": 64869
+    },
+    {
+      "id": "rmji_04",
+      "title": "冲斗牛",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_04.m4a",
+      "durationMs": 72672
+    },
+    {
+      "id": "rmji_05",
+      "title": "君莫问",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_05.m4a",
+      "durationMs": 128406
+    },
+    {
+      "id": "rmji_06",
+      "title": "岁月催",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_06.m4a",
+      "durationMs": 120000
+    },
+    {
+      "id": "rmji_07",
+      "title": "干戚舞",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_07.m4a",
+      "durationMs": 122483
+    },
+    {
+      "id": "rmji_08",
+      "title": "归何处",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_08.m4a",
+      "durationMs": 39000
+    },
+    {
+      "id": "rmji_09",
+      "title": "归故里",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_09.m4a",
+      "durationMs": 214000
+    },
+    {
+      "id": "rmji_10",
+      "title": "快哉风",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_10.m4a",
+      "durationMs": 116000
+    },
+    {
+      "id": "rmji_11",
+      "title": "战尤酣",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_11.m4a",
+      "durationMs": 93292
+    },
+    {
+      "id": "rmji_12",
+      "title": "掌天机",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_12.m4a",
+      "durationMs": 92000
+    },
+    {
+      "id": "rmji_13",
+      "title": "时之埃",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_13.m4a",
+      "durationMs": 157000
+    },
+    {
+      "id": "rmji_14",
+      "title": "曾记否",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_14.m4a",
+      "durationMs": 118000
+    },
+    {
+      "id": "rmji_15",
+      "title": "梦归尘",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_15.m4a",
+      "durationMs": 132000
+    },
+    {
+      "id": "rmji_16",
+      "title": "登临渊",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_16.m4a",
+      "durationMs": 89000
+    },
+    {
+      "id": "rmji_17",
+      "title": "登天路",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_17.m4a",
+      "durationMs": 90000
+    },
+    {
+      "id": "rmji_18",
+      "title": "白玉京",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_18.m4a",
+      "durationMs": 78000
+    },
+    {
+      "id": "rmji_19",
+      "title": "砺锋寒",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_19.m4a",
+      "durationMs": 97509
+    },
+    {
+      "id": "rmji_20",
+      "title": "落阴霾",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_20.m4a",
+      "durationMs": 89745
+    },
+    {
+      "id": "rmji_21",
+      "title": "葬归墟",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_21.m4a",
+      "durationMs": 144000
+    },
+    {
+      "id": "rmji_22",
+      "title": "谪仙居",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_22.m4a",
+      "durationMs": 88000
+    },
+    {
+      "id": "rmji_23",
+      "title": "适风物",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_23.m4a",
+      "durationMs": 62000
+    },
+    {
+      "id": "rmji_24",
+      "title": "逍遥游",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_24.m4a",
+      "durationMs": 192000
+    },
+    {
+      "id": "rmji_25",
+      "title": "道不孤",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_25.m4a",
+      "durationMs": 166000
+    },
+    {
+      "id": "rmji_26",
+      "title": "金风露",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_26.m4a",
+      "durationMs": 92868
+    },
+    {
+      "id": "rmji_27",
+      "title": "锋刃疾",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_27.m4a",
+      "durationMs": 112000
+    },
+    {
+      "id": "rmji_28",
+      "title": "陷修罗",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_28.m4a",
+      "durationMs": 102128
+    },
+    {
+      "id": "rmji_29",
+      "title": "雷光绽",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_29.m4a",
+      "durationMs": 81999
+    },
+    {
+      "id": "rmji_30",
+      "title": "青竹谣",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_30.m4a",
+      "durationMs": 118000
+    },
+    {
+      "id": "rmji_31",
+      "title": "风雷疾",
+      "artist": "Björn Shen 沈必昂、后藤友理",
+      "category": "ost",
+      "file": "rmji_31.m4a",
+      "durationMs": 172500
+    }
+  ]
+}

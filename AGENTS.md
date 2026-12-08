@@ -1,7 +1,7 @@
 # DesktopCompanion pet production
 
 Apply these instructions to pet work, not unrelated runtime development.
-Use the installed `crafting-desktop-companion-pets` skill. Read the chosen run's
+Use the installed `video-to-desktop-pet` skill (`.agents/skills/video-to-desktop-pet/SKILL.md`). Read the chosen run's
 existing state record first, then its brief, selected contracts and relevant skill
 references. Preserve completed work; do not restart because a task resumed.
 

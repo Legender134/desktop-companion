@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, QTimer, Qt
 
+from .voice_envelope import SpeechEnvelope, load_speech_envelope
 from .voice_pack import VoiceClipDefinition, VoiceClipSelector, VoicePackDefinition
 from .voice_player import VoicePlayer
 
@@ -23,6 +24,7 @@ class _Utterance:
     clip: VoiceClipDefinition
     started_ms: int
     gain: float
+    envelope: SpeechEnvelope
     visual_started: bool = False
 
 
@@ -36,8 +38,9 @@ class VoiceController(QObject):
         player: VoicePlayer | None = None,
         bubble: SpeechBubbleWindow | None = None,
         bubble_factory: Callable[[], SpeechBubbleWindow] | None = None,
-        start_speaking: Callable[[str, int], None] | None = None,
+        start_speaking: Callable[[str, int], bool | None] | None = None,
         stop_speaking: Callable[[int], None] | None = None,
+        on_busy_changed: Callable[[bool], None] | None = None,
         now_ms: Callable[[], int] | None = None,
     ) -> None:
         super().__init__(parent)
@@ -46,7 +49,13 @@ class VoiceController(QObject):
         self._bubble_factory = bubble_factory
         self._start_speaking = start_speaking
         self._stop_speaking = stop_speaking
+        self._on_busy_changed = on_busy_changed
         self._now_ms = now_ms if now_ms is not None else lambda: monotonic_ns() // 1_000_000
+        self._speech_timer = QTimer(self)
+        self._speech_timer.setSingleShot(True)
+        self._speech_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._speech_timer.timeout.connect(self._sync_speech_visual)
+        self._speaking_action: str | None = None
         self._selector = VoiceClipSelector()
         self._utterance: _Utterance | None = None
         self._utterance_id = 0
@@ -109,6 +118,7 @@ class VoiceController(QObject):
         category: str | None = None,
         trigger: str | None = None,
         autoplay: bool = False,
+        allow_speaking_action: bool = True,
     ) -> bool:
         """Request a line. Automatic requests leave busy or cooling voice alone."""
         if pack is None or not (self.voice_enabled or self.voice_subtitles_enabled):
@@ -124,8 +134,11 @@ class VoiceController(QObject):
             return False
         self.release_media()
         self._utterance_id += 1
-        utterance = _Utterance(self._utterance_id, clip, now, pack.volume * clip.volume)
+        envelope = load_speech_envelope(clip.file)
+        utterance = _Utterance(self._utterance_id, clip, now, pack.volume * clip.volume, envelope)
         self._utterance = utterance
+        if self._on_busy_changed is not None:
+            self._on_busy_changed(True)
 
         audio_id = None
         if self.voice_enabled:
@@ -145,12 +158,57 @@ class VoiceController(QObject):
         if self.voice_subtitles_enabled:
             self._show_subtitle(clip.text)
 
-        speaking_action = pack.resolve_speaking_action(clip, form_id, form_speaking_action)
-        if speaking_action is not None and self._start_speaking is not None:
-            utterance.visual_started = True
-            self._start_speaking(speaking_action, utterance.id)
+        self._speaking_action = (
+            pack.resolve_speaking_action(clip, form_id, form_speaking_action)
+            if allow_speaking_action
+            else None
+        )
+        self._sync_speech_visual()
         self._next_autoplay_ms = now + pack.cooldown_ms
         return True
+
+    def speech_visual_state(self, token: int, now_ms: int) -> tuple[bool, int]:
+        """Return (mouth_active, active_speech_ms) for the active speaking utterance."""
+        utterance = self._utterance
+        if utterance is None or utterance.id != token:
+            return False, 0
+        elapsed = max(0, now_ms - utterance.started_ms)
+        clip = utterance.clip
+        end = clip.speech_end_ms if clip.speech_end_ms is not None else clip.duration_ms
+        if elapsed < clip.speech_start_ms or elapsed >= end:
+            return False, 0
+        return utterance.envelope.sample(elapsed, speech_start_ms=clip.speech_start_ms)
+
+    def retire_visual(self) -> None:
+        """Yield speaking visuals to an explicit action while letting audio and subtitles finish."""
+        utterance = self._utterance
+        self._speech_timer.stop()
+        self._speaking_action = None
+        if utterance is not None and utterance.visual_started:
+            utterance.visual_started = False
+            if self._stop_speaking is not None:
+                self._stop_speaking(utterance.id)
+
+    def _sync_speech_visual(self) -> None:
+        utterance = self._utterance
+        if utterance is None or self._speaking_action is None:
+            return
+        clip = utterance.clip
+        elapsed = self._now_ms() - utterance.started_ms
+        end = clip.speech_end_ms if clip.speech_end_ms is not None else clip.duration_ms
+        if elapsed < clip.speech_start_ms:
+            self._speech_timer.start(clip.speech_start_ms - elapsed)
+        elif elapsed < end:
+            if not utterance.visual_started and self._start_speaking is not None:
+                started = self._start_speaking(self._speaking_action, utterance.id)
+                if started is False:
+                    self._speaking_action = None
+                    return
+                utterance.visual_started = True
+            self._speech_timer.start(max(1, end - elapsed))
+        elif utterance.visual_started and self._stop_speaking is not None:
+            utterance.visual_started = False
+            self._stop_speaking(utterance.id)
 
     def continue_in_form(self, token: int, form_id: str) -> bool:
         """Keep eligible audio and subtitles while retiring the preceding form's animation."""
@@ -159,6 +217,8 @@ class VoiceController(QObject):
             return False
         if utterance.clip.forms and form_id not in utterance.clip.forms:
             return False
+        self._speech_timer.stop()
+        self._speaking_action = None
         if utterance.visual_started and self._stop_speaking is not None:
             self._stop_speaking(token)
             utterance.visual_started = False
@@ -215,9 +275,13 @@ class VoiceController(QObject):
             self._clear_utterance(fade=True)
 
     def _clear_utterance(self, *, fade: bool) -> None:
+        self._speech_timer.stop()
+        self._speaking_action = None
         utterance, self._utterance = self._utterance, None
         self._cancel_fallback()
         if self._bubble is not None:
             self._bubble.dismiss(fade=fade)
         if utterance is not None and utterance.visual_started and self._stop_speaking is not None:
             self._stop_speaking(utterance.id)
+        if utterance is not None and self._on_busy_changed is not None:
+            self._on_busy_changed(False)

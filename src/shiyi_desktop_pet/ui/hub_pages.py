@@ -1,6 +1,6 @@
 """The companion gallery and control-room pages."""
 
-from PySide6.QtCore import QRect, QSize, Qt
+from PySide6.QtCore import QTimer, QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter
 from PySide6.QtWidgets import (
     QFrame, QGridLayout, QListWidget, QListWidgetItem, QProgressBar, QSlider, QStyle,
@@ -11,7 +11,9 @@ from ..menu_controller import MenuCommand
 from ..models import ActionRole
 from ..product import PRODUCT_NAME, PRODUCT_VERSION
 from ..resource_locator import resource_path
+from ..storage_service import format_storage_size
 from ..update_service import format_size
+from ..wallpaper_service import wallpaper_for_pet
 from .gaze_compass import GazeCompassWidget
 from .icons import icon
 from .state import FORM_SWITCH_MODES, INTENSITIES, SCALES, SPEEDS, capabilities
@@ -26,6 +28,7 @@ class HubPage(QWidget):
     def __init__(self, hub, title):
         super().__init__()
         self.hub, self.state, self.theme = hub, hub.manager.state, hub.theme
+        self._progress_widgets = {}
         self.setObjectName("page")
         self.body = column(self, 21, 13)
         self.head = row(gap=6)
@@ -34,10 +37,57 @@ class HubPage(QWidget):
 
     def button(self, text, command, *, name="", symbol="", role="", checked=None, elide=False):
         callback = command if callable(command) else lambda: self.hub.manager.run(command)
-        b = SpiritPillButton(text, callback, name=name, role=role, checked=checked,
+        destructive = getattr(command, "kind", None) in {
+            "hd_pack_remove", "store_remove_variant", "store_remove_pet",
+            "addon_pack_remove", "music_pack_remove",
+        }
+        b = SpiritPillButton(text, None if destructive else callback, name=name, role=role, checked=checked,
                              symbol=symbol, theme=self.theme, elide=elide)
+        if destructive:
+            timer = QTimer(b)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda: b.setText(text))
+
+            def confirm():
+                if timer.isActive():
+                    timer.stop()
+                    b.setText(text)
+                    callback()
+                else:
+                    b.setText("确认删除？")
+                    timer.start(3000)
+
+            b.clicked.connect(confirm)
         b.setAccessibleName(text)
         return b
+
+    def cancel_task(self, controller, pet_id, tier):
+        if controller is self.hub.pet_store:
+            controller.cancel_download(pet_id, tier)
+        else:
+            controller.cancel_download(pet_id)
+
+    def track_progress(self, controller, pet_id, tier, bar, message):
+        self._progress_widgets[controller, pet_id, tier] = bar, message
+        self.update_progress(controller, pet_id)
+
+    def update_progress(self, controller, pet_id):
+        task_fn = getattr(controller, "task_for_key", None)
+        if callable(task_fn):
+            task = task_fn(pet_id)
+            tier = "modular"
+        else:
+            task = controller.task_for(pet_id)
+            tier = getattr(task, "tier", "hd")
+        widgets = self._progress_widgets.get((controller, pet_id, tier))
+        if widgets is not None:
+            bar, message = widgets
+            if task.phase == "downloading" and task.bytes_total > 0:
+                bar.setRange(0, 100)
+                bar.setValue(min(100, task.bytes_downloaded * 100 // task.bytes_total))
+            else:
+                bar.setRange(0, 0)
+            message.setText(task.message)
 
     def group(self, title, *, gap=6, accessory=None):
         frame = surface()
@@ -121,6 +171,10 @@ class GalleryPage(HubPage):
             self.store.refresh_catalog()
         if self.hub.hd_packs is not None:
             self.hub.hd_packs.refresh_catalog()
+        if getattr(self.hub, "addon_packs", None) is not None:
+            self.hub.addon_packs.refresh_catalog()
+        if getattr(self.hub, "music_packs", None) is not None:
+            self.hub.music_packs.refresh_catalog()
 
     def _add_migration_banner(self, pet_id):
         entry = self.store.entry_for(pet_id)
@@ -165,11 +219,12 @@ class GalleryPage(HubPage):
     def _pack_updates(self, pet):
         store = self.store
         hd_packs = self.hub.hd_packs
+        uhd_update = store is not None and store.has_update(pet.pet_id, "uhd")
         hd_update = (store is not None and store.has_update(pet.pet_id, "hd")) or (
             hd_packs is not None and hd_packs.has_update(pet.pet_id)
         )
         std_update = not pet.is_bundled and store is not None and store.has_update(pet.pet_id, "standard")
-        return hd_update, std_update
+        return uhd_update, hd_update, std_update
 
     def _add_local_exhibit(self, pet):
         s = self.state
@@ -179,16 +234,23 @@ class GalleryPage(HubPage):
         entry = store.entry_for(pet_id) if store is not None else None
         variants = entry.variants if entry is not None else {}
         standard = (
-            pet.is_bundled or not pet.is_hd_pack
+            pet.is_bundled or pet.pack_tier == "standard"
             or (store is not None and store.is_standard_installed(pet_id))
         )
         store_hd = store is not None and store.is_hd_installed(pet_id)
-        installed_hd = pet.is_hd_pack or store_hd or (hd_packs is not None and hd_packs.is_installed(pet_id))
-        hd_update, std_update = self._pack_updates(pet)
+        installed_hd = (
+            pet.pack_tier == "hd" or store_hd
+            or (hd_packs is not None and hd_packs.is_installed(pet_id))
+        )
+        store_uhd = store is not None and store.is_uhd_installed(pet_id)
+        installed_uhd = pet.pack_tier == "uhd" or store_uhd
+        uhd_update, hd_update, std_update = self._pack_updates(pet)
         tags = capabilities(pet)
-        if installed_hd and not standard:
+        if installed_uhd and not standard and not installed_hd and "超清 60fps" not in tags:
+            tags += ("超清 60fps",)
+        elif installed_hd and not standard and "高清 24fps" not in tags:
             tags += ("高清 24fps",)
-        if hd_update or std_update:
+        if uhd_update or hd_update or std_update:
             tags += ("有新版可更新",)
         bio = self._exhibit(pet, s.preview(pet_id), s.theme(pet_id), "浏览中", tags)
         actions = FlowLayout(spacing=8)
@@ -203,11 +265,16 @@ class GalleryPage(HubPage):
 
         store_task = store.tasks.get(pet_id) if store is not None else None
         hd_task = hd_packs.task_for(pet_id) if hd_packs is not None else None
-        if self._add_download_progress(bio, store_task, store, pet_id, "galleryHd"):
-            return
-        if self._add_download_progress(bio, hd_task, hd_packs, pet_id, "galleryHd"):
+        store_busy = self._add_download_progress(bio, store_task, store, pet_id, "galleryHd")
+        hd_busy = self._add_download_progress(bio, hd_task, hd_packs, pet_id, "galleryLegacy" if store_busy else "galleryHd")
+        if store_busy or hd_busy:
             return
 
+        if (uhd_update or not installed_uhd) and "uhd" in variants:
+            self._add_uhd_action(
+                actions, pet_id, variants["uhd"], lambda: store.download_variant(pet_id, "uhd"),
+                update=installed_uhd,
+            )
         if hd_update or not installed_hd:
             if "hd" in variants:
                 self._add_hd_action(
@@ -223,41 +290,137 @@ class GalleryPage(HubPage):
             suffix = f"（{size}）" if size else ""
             actions.addWidget(self.button(
                 f"更新标准版{suffix}", lambda: store.download_variant(pet_id, "standard"),
-                name=f"galleryStandardUpdate_{pet_id}", role="" if hd_update else "primary",
+                name=f"galleryStandardUpdate_{pet_id}", role="" if (uhd_update or hd_update) else "primary",
                 symbol="download",
             ))
 
-        if installed_hd and standard:
-            command = MenuCommand("store_remove_variant", "hd", pet_id) if store_hd else MenuCommand(
-                "hd_pack_remove", target=pet_id,
+        installed_tiers = []
+        if standard:
+            installed_tiers.append(("default", "标准版"))
+        if installed_hd:
+            installed_tiers.append(("hd", "高清 24fps"))
+        if installed_uhd:
+            installed_tiers.append(("uhd", "超清 60fps"))
+
+        if standard and not pet.is_bundled:
+            actions.addWidget(self.button(
+                "删除标准版", MenuCommand("store_remove_variant", "standard", pet_id),
+                name=f"galleryStandardRemove_{pet_id}", role="quiet",
+            ))
+        if len(installed_tiers) >= 2:
+            if installed_uhd:
+                remove_uhd = self.button(
+                    "删除超清包", MenuCommand("store_remove_variant", "uhd", pet_id),
+                    name=f"galleryUhdRemove_{pet_id}", role="quiet",
+                )
+                if store_uhd:
+                    size = store.installed_size_bytes(pet_id, "uhd")
+                    if size:
+                        remove_uhd.setToolTip(f"已占用 {format_size(size)}")
+                        remove_uhd.setAccessibleDescription(remove_uhd.toolTip())
+                actions.addWidget(remove_uhd)
+            if installed_hd:
+                command = MenuCommand("store_remove_variant", "hd", pet_id) if store_hd else MenuCommand(
+                    "hd_pack_remove", target=pet_id,
+                )
+                remove = self.button("删除高清包", command, name=f"galleryHdRemove_{pet_id}", role="quiet")
+                if store_hd:
+                    size = store.installed_size_bytes(pet_id, "hd")
+                    if size:
+                        remove.setToolTip(f"已占用 {format_size(size)}")
+                        remove.setAccessibleDescription(remove.toolTip())
+                actions.addWidget(remove)
+            active_mode = (
+                "uhd" if pet.pack_tier == "uhd" else ("hd" if pet.is_hd_pack else "default")
             )
-            remove = self.button("删除高清包", command, name=f"galleryHdRemove_{pet_id}", role="quiet")
-            if store_hd:
-                size = store.installed_size_bytes(pet_id, "hd")
-                if size:
-                    remove.setToolTip(f"已占用 {format_size(size)}")
-                    remove.setAccessibleDescription(remove.toolTip())
-            actions.addWidget(remove)
-            self._add_hd_mode(bio, pet_id, pet.is_hd_pack)
-        elif installed_hd and "standard" in variants:
+            self._add_tier_mode(bio, pet_id, tuple(installed_tiers), active_mode)
+        if not standard and "standard" in variants:
             actions.addWidget(self._store_download_button(pet_id, "standard", variants["standard"], "补充标准版"))
 
         if store is not None and not pet.is_bundled:
             actions.addWidget(self.button("卸载灵伴", MenuCommand("store_remove_pet", target=pet_id),
                                           name=f"galleryUninstallPet_{pet_id}", role="quiet"))
+        self._add_wallpaper_button(actions, pet_id)
+        self._add_pet_addon_controls(bio, actions, pet_id)
         self._add_download_error(bio, store_task)
         self._add_download_error(bio, hd_task)
 
-    def _add_hd_mode(self, bio, pet_id, using_hd):
+    def _add_pet_addon_controls(self, bio, actions, pet_id):
+        addon_ctrl = getattr(self.hub, "addon_packs", None)
+        if addon_ctrl is None:
+            return
+        for entry in addon_ctrl.entries_for_pet(pet_id):
+            task = addon_ctrl.task_for(pet_id, entry.addon_id)
+            if task.phase in {"downloading", "extracting"}:
+                dl_row = row(gap=6)
+                bar = QProgressBar()
+                bar.setObjectName(f"galleryAddonProgress_{pet_id}_{entry.addon_id}")
+                dl_row.addWidget(bar, 1)
+                if task.phase == "downloading":
+                    dl_row.addWidget(self.button(
+                        "取消",
+                        lambda p=pet_id, a=entry.addon_id: addon_ctrl.cancel_download(p, a),
+                        name=f"galleryAddonCancel_{pet_id}_{entry.addon_id}",
+                        role="quiet",
+                    ))
+                bio.addLayout(dl_row)
+                msg = label(task.message, "caption", wrap=True)
+                bio.addWidget(msg)
+                self.track_progress(addon_ctrl, entry.key, "modular", bar, msg)
+                continue
+            installed = addon_ctrl.is_installed(pet_id, entry.addon_id)
+            size_s = f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else ""
+            if installed:
+                if addon_ctrl.has_update(entry) and entry.download_url:
+                    actions.addWidget(self.button(
+                        f"更新{entry.display_name}{size_s}",
+                        lambda p=pet_id, a=entry.addon_id: addon_ctrl.start_download(p, a),
+                        name=f"galleryAddonUpdate_{pet_id}_{entry.addon_id}",
+                        symbol="download",
+                        role="primary",
+                    ))
+                actions.addWidget(self.button(
+                    f"删除{entry.display_name}",
+                    MenuCommand("addon_pack_remove", entry.addon_id, pet_id),
+                    name=f"galleryAddonRemove_{pet_id}_{entry.addon_id}",
+                    role="quiet",
+                ))
+            elif entry.download_url:
+                actions.addWidget(self.button(
+                    f"下载{entry.display_name}{size_s}",
+                    lambda p=pet_id, a=entry.addon_id: addon_ctrl.start_download(p, a),
+                    name=f"galleryAddonDownload_{pet_id}_{entry.addon_id}",
+                    symbol="download",
+                ))
+            if task.phase == "error" and task.message:
+                bio.addWidget(label(task.message, "warning", wrap=True))
+
+    def _add_tier_mode(self, bio, pet_id, options, current_mode):
         switch_row = row(gap=6)
         switch_row.addWidget(label("资源画质", "caption"))
         switch_row.addWidget(SegmentedPill(
-            (("default", "标准版"), ("hd", "高清 24fps")),
-            "hd" if using_hd else "default",
-            lambda mode: self.hub.manager.run(MenuCommand("hd_pack_mode", mode == "hd", pet_id)),
+            options,
+            current_mode,
+            lambda mode: self.hub.manager.run(
+                MenuCommand("pack_tier_mode", "standard" if mode == "default" else mode, pet_id)
+            ),
             key=f"gallery_hd_mode_{pet_id}",
         ), 1)
         bio.addLayout(switch_row)
+
+    def _add_hd_mode(self, bio, pet_id, using_hd):
+        self._add_tier_mode(
+            bio, pet_id, (("default", "标准版"), ("hd", "高清 24fps")),
+            "hd" if using_hd else "default",
+        )
+
+    def _add_uhd_action(self, actions, pet_id, variant, download, *, update=False):
+        size = f"（{format_size(variant.size_bytes)}）" if variant.size_bytes else ""
+        title = "更新" if update else "下载"
+        action = "Update" if update else "Download"
+        actions.addWidget(self.button(f"{title}超清 {variant.fps}fps 版{size}", download,
+                                      name=f"galleryUhd{action}_{pet_id}", symbol="download",
+                                      role="primary" if update else ""))
 
     def _add_hd_action(self, actions, pet_id, variant, download, *, update=False):
         size = f"（{format_size(variant.size_bytes)}）" if variant.size_bytes else ""
@@ -278,21 +441,45 @@ class GalleryPage(HubPage):
             return
         actions = FlowLayout(spacing=8)
         bio.addLayout(actions)
+        uhd = entry.variants.get("uhd")
         hd = entry.variants.get("hd")
         standard = entry.variants.get("standard")
+        if uhd is not None:
+            actions.addWidget(self._store_download_button(
+                pet_id, "uhd", uhd, f"下载超清 {uhd.fps}fps 版", primary=True,
+            ))
         if hd is not None:
             actions.addWidget(self._store_download_button(
-                pet_id, "hd", hd, f"下载高清 {hd.fps}fps 版", primary=True,
+                pet_id, "hd", hd, f"下载高清 {hd.fps}fps 版", primary=uhd is None,
             ))
         if standard is not None:
             actions.addWidget(self._store_download_button(
-                pet_id, "standard", standard, "下载标准版", primary=hd is None,
+                pet_id, "standard", standard, "下载标准版", primary=uhd is None and hd is None,
             ))
+        self._add_wallpaper_button(actions, pet_id)
         self._add_download_error(bio, task)
+
+    def _add_wallpaper_button(self, actions, pet_id):
+        asset = wallpaper_for_pet(pet_id)
+        if asset is None:
+            return
+        wallpapers = getattr(self.hub, "wallpapers", None)
+        busy = wallpapers is not None and wallpapers.active_pet_id == pet_id
+        size = f"（{format_size(asset.size_bytes)}）" if asset.size_bytes else ""
+        text = "壁纸下载中…" if busy else f"下载 4K 原画壁纸{size}"
+        btn = self.button(
+            text,
+            MenuCommand("download_wallpaper", pet_id),
+            name=f"galleryWallpaper_{pet_id}",
+            symbol="download",
+        )
+        btn.setEnabled(not busy)
+        btn.setToolTip(f"直连服务器下载 {asset.title}（{asset.resolution} 无损 PNG 原图，不压缩画质）")
+        actions.addWidget(btn)
 
     def _store_download_button(self, pet_id, tier, variant, title, *, primary=False):
         size = f"（{format_size(variant.size_bytes)}）" if variant.size_bytes else ""
-        suffix = "Hd" if tier == "hd" else "Std"
+        suffix = {"uhd": "Uhd", "hd": "Hd", "standard": "Std"}.get(tier, "Std")
         return self.button(f"{title}{size}", lambda: self.store.download_variant(pet_id, tier),
                            name=f"galleryStoreDownload{suffix}_{pet_id}", symbol="download",
                            role="primary" if primary else "")
@@ -304,16 +491,13 @@ class GalleryPage(HubPage):
         bar = QProgressBar()
         bar.setObjectName(f"{prefix}Progress")
         bar.setAccessibleName("灵伴下载进度")
-        if task.phase == "downloading" and task.bytes_total > 0:
-            bar.setRange(0, 100)
-            bar.setValue(min(100, int(task.bytes_downloaded * 100 / task.bytes_total)))
-        else:
-            bar.setRange(0, 0)
         dl_row.addWidget(bar, 1)
-        dl_row.addWidget(self.button("取消", lambda: controller.cancel_download(pet_id),
+        dl_row.addWidget(self.button("取消", lambda: self.cancel_task(controller, pet_id, getattr(task, "tier", "hd")),
                                      name=f"{prefix}Cancel", role="quiet"))
         bio.addLayout(dl_row)
-        bio.addWidget(label(task.message, "caption", wrap=True))
+        message = label(task.message, "caption", wrap=True)
+        bio.addWidget(message)
+        self.track_progress(controller, pet_id, getattr(task, "tier", "hd"), bar, message)
         return True
 
     def _add_download_error(self, bio, task):
@@ -378,10 +562,29 @@ class ActionsPage(HubPage):
         s = self.state
         self.head.addWidget(self.button("随机动作", s.random_command, name="random", symbol="random"))
         self.head.addWidget(self.button("动作展示", MenuCommand("showcase"), name="showcase", symbol="showcase"))
+        wallpaper_asset = wallpaper_for_pet(s.pet_id)
+        if wallpaper_asset is not None:
+            wallpapers = getattr(hub, "wallpapers", None)
+            busy = wallpapers is not None and wallpapers.active_pet_id == s.pet_id
+            wp_btn = self.button(
+                "壁纸下载中…" if busy else "下载 4K 原画壁纸",
+                MenuCommand("download_wallpaper", s.pet_id),
+                name=f"actionsWallpaper_{s.pet_id}",
+                symbol="download",
+            )
+            wp_btn.setEnabled(not busy)
+            wp_btn.setToolTip(
+                f"直连服务器下载 {wallpaper_asset.title}（{wallpaper_asset.resolution} 无损 PNG 原图，不压缩画质）"
+            )
+            self.head.addWidget(wp_btn)
         if not s.has_multiple_forms and s.app.multiform.engaged:
             self.head.addWidget(self.button("结束演出", MenuCommand("restore_form"), name="restore", symbol="restore"))
         if s.has_multiple_forms or s.sequences:
             self._form_and_sequence_controls()
+        if s.has_music:
+            self._form_music_controls()
+        elif getattr(hub, "music_packs", None) is not None and hub.music_packs.all_known_entries():
+            self._music_pack_download_prompt()
 
         main = row(gap=10)
         self.body.addLayout(main)
@@ -490,6 +693,213 @@ class ActionsPage(HubPage):
             line.addLayout(flow, 1)
             clips.addWidget(section)
         self.body.addWidget(block)
+
+    def _form_music_controls(self):
+        s = self.state
+        cfg = s.app.music.active_config
+        if cfg is None:
+            return
+        tracks = s.form_music_tracks
+        track = s.current_music_track
+        if s.music_playing and track is not None:
+            artist = f" — {track.artist}" if track.artist else ""
+            now_playing = f"正在播放：《{track.title}》{artist}"
+        elif s.music_paused and track is not None:
+            now_playing = f"已暂停：《{track.title}》"
+        else:
+            now_playing = f"共 {len(tracks)} 首 · 点击点播或随机播放"
+        panel, group = self.group(f"{s.form_music_label}　·　{now_playing}")
+        controls = FlowLayout(spacing=6)
+        toggle_text = "暂停播放" if s.music_playing else ("继续播放" if (s.music_paused and track is not None) else "开始播放")
+        controls.addWidget(self.button(
+            toggle_text, MenuCommand("music_toggle"), name="hubMusicToggle",
+            checked=s.music_playing, role="primary" if not s.music_playing else "",
+        ))
+        controls.addWidget(self.button(
+            "换一首", MenuCommand("music_next"), name="hubMusicNext", symbol="random",
+            role="primary" if s.music_playing else "",
+        ))
+        if cfg.allow_custom_import:
+            controls.addWidget(self.button("导入本地曲目", MenuCommand("music_import"), name="hubMusicImport", symbol="folder"))
+        music_ctrl = getattr(self.hub, "music_packs", None)
+        if music_ctrl is not None:
+            for entry in music_ctrl.all_known_entries():
+                task = music_ctrl.task_for(entry.pack_id)
+                if task.phase in {"downloading", "extracting"}:
+                    continue
+                if not music_ctrl.is_installed(entry.pack_id) and entry.download_url:
+                    size_s = f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else ""
+                    controls.addWidget(self.button(
+                        f"下载官方音乐包{size_s}",
+                        lambda p=entry.pack_id: music_ctrl.start_download(p),
+                        name=f"actionsMusicPackDownload_{entry.pack_id}",
+                        symbol="download",
+                        role="primary" if not tracks else "",
+                    ))
+                elif music_ctrl.has_update(entry) and entry.download_url:
+                    controls.addWidget(self.button(
+                        "更新官方音乐包",
+                        lambda p=entry.pack_id: music_ctrl.start_download(p),
+                        name=f"actionsMusicPackUpdate_{entry.pack_id}",
+                        symbol="download",
+                    ))
+        group.addLayout(controls)
+        if music_ctrl is not None:
+            for entry in music_ctrl.all_known_entries():
+                task = music_ctrl.task_for(entry.pack_id)
+                if task.phase in {"downloading", "extracting"}:
+                    dl_row = row(gap=6)
+                    bar = QProgressBar()
+                    bar.setObjectName(f"actionsMusicPackProgress_{entry.pack_id}")
+                    dl_row.addWidget(bar, 1)
+                    if task.phase == "downloading":
+                        dl_row.addWidget(self.button(
+                            "取消",
+                            lambda p=entry.pack_id: music_ctrl.cancel_download(p),
+                            name=f"actionsMusicPackCancel_{entry.pack_id}",
+                            role="quiet",
+                        ))
+                    group.addLayout(dl_row)
+                    msg = label(task.message, "caption", wrap=True)
+                    group.addWidget(msg)
+                    self.track_progress(music_ctrl, entry.pack_id, "modular", bar, msg)
+                elif task.phase == "error" and task.message:
+                    group.addWidget(label(task.message, "warning", wrap=True))
+
+        vocal_tracks = tuple(t for t in tracks if not t.is_custom and t.category == "vocal")
+        ost_tracks = tuple(t for t in tracks if not t.is_custom and t.category != "vocal")
+        custom_tracks = tuple(t for t in tracks if t.is_custom)
+        cat_options = [("all", f"全部 ({len(tracks)})")]
+        if vocal_tracks:
+            cat_options.append(("vocal", f"主题曲 ({len(vocal_tracks)})"))
+        if ost_tracks:
+            cat_options.append(("ost", f"原声配乐 ({len(ost_tracks)})"))
+        if custom_tracks:
+            cat_options.append(("custom", f"本地导入 ({len(custom_tracks)})"))
+
+        active_cat = getattr(self.hub, "music_category", "all")
+        if active_cat not in dict(cat_options):
+            active_cat = "all"
+            self.hub.music_category = "all"
+        if len(cat_options) > 2:
+            group.addWidget(SegmentedPill(
+                cat_options, active_cat, self.hub.choose_music_category, key="music_category",
+            ))
+
+        if active_cat == "vocal":
+            shown = vocal_tracks
+        elif active_cat == "ost":
+            shown = ost_tracks
+        elif active_cat == "custom":
+            shown = custom_tracks
+        else:
+            shown = tracks
+
+        if len(tracks) > 6:
+            track_list = QListWidget()
+            track_list.setObjectName("musicTrackList")
+            track_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            item_height = max(27, self.fontMetrics().height() + 7)
+            track_list.setFixedHeight(item_height * max(1, min(6, len(shown))) + 2)
+            active_row = -1
+            for idx, item in enumerate(shown):
+                is_current = track is not None and track.id == item.id
+                prefix = "♪ " if is_current else ""
+                artist_part = f" · {item.artist}" if item.artist else ""
+                if item.duration_ms > 0:
+                    mins, secs = divmod(item.duration_ms // 1000, 60)
+                    dur_part = f"  [{mins:02d}:{secs:02d}]"
+                else:
+                    dur_part = ""
+                badge = " [自导]" if item.is_custom else (" [主题曲]" if item.category == "vocal" else "")
+                row_item = QListWidgetItem(f"{prefix}{item.title}{artist_part}{badge}{dur_part}")
+                row_item.setSizeHint(QSize(0, item_height))
+                row_item.setData(Qt.ItemDataRole.UserRole, item.id)
+                track_list.addItem(row_item)
+                if is_current:
+                    active_row = idx
+            if active_row >= 0:
+                track_list.setCurrentRow(active_row)
+            track_list.itemClicked.connect(
+                lambda li: self.hub.manager.run(MenuCommand("music_select", li.data(Qt.ItemDataRole.UserRole)))
+            )
+            track_list.itemActivated.connect(
+                lambda li: self.hub.manager.run(MenuCommand("music_select", li.data(Qt.ItemDataRole.UserRole)))
+            )
+            group.addWidget(track_list)
+            if custom_tracks:
+                custom_flow = FlowLayout(spacing=6)
+                for item in custom_tracks:
+                    rm = self.button(
+                        f"删《{item.title}》", MenuCommand("music_remove", item.id),
+                        name=f"musicRemove_{item.id}", role="quiet", elide=True,
+                    )
+                    rm.setToolTip(f"移除自定义曲目《{item.title}》")
+                    custom_flow.addWidget(rm)
+                group.addLayout(custom_flow)
+        else:
+            tracks_flow = FlowLayout(spacing=6)
+            for item in shown:
+                active = track is not None and track.id == item.id
+                tag = " [自导]" if item.is_custom else ""
+                tracks_flow.addWidget(self.button(
+                    f"{item.title}{tag}", MenuCommand("music_select", item.id),
+                    name=f"musicTrack_{item.id}", checked=active, elide=True,
+                ))
+                if item.is_custom:
+                    rm = self.button(
+                        "删", MenuCommand("music_remove", item.id),
+                        name=f"musicRemove_{item.id}", role="quiet",
+                    )
+                    rm.setToolTip(f"移除自定义曲目《{item.title}》")
+                    tracks_flow.addWidget(rm)
+            group.addLayout(tracks_flow)
+        self.body.addWidget(panel)
+
+    def _music_pack_download_prompt(self):
+        music_ctrl = getattr(self.hub, "music_packs", None)
+        if music_ctrl is None:
+            return
+        entries = music_ctrl.all_known_entries()
+        if not entries:
+            return
+        panel, group = self.group("凡人音乐　·　按需下载官方原声曲库")
+        group.addWidget(label("官方原声曲库已拆分为独立音乐包，下载后可随时点播或供宋玉古筝形态自动奏乐；也可直接导入本地音乐。", "caption", wrap=True))
+        controls = FlowLayout(spacing=6)
+        for entry in entries:
+            task = music_ctrl.task_for(entry.pack_id)
+            if task.phase in {"downloading", "extracting"}:
+                dl_row = row(gap=6)
+                bar = QProgressBar()
+                bar.setObjectName(f"actionsMusicPackProgress_{entry.pack_id}")
+                dl_row.addWidget(bar, 1)
+                if task.phase == "downloading":
+                    dl_row.addWidget(self.button(
+                        "取消",
+                        lambda p=entry.pack_id: music_ctrl.cancel_download(p),
+                        name=f"actionsMusicPackCancel_{entry.pack_id}",
+                        role="quiet",
+                    ))
+                group.addLayout(dl_row)
+                msg = label(task.message, "caption", wrap=True)
+                group.addWidget(msg)
+                self.track_progress(music_ctrl, entry.pack_id, "modular", bar, msg)
+                continue
+            if entry.download_url:
+                size_s = f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else ""
+                count_s = f" · {entry.track_count} 首" if entry.track_count else ""
+                controls.addWidget(self.button(
+                    f"下载{entry.display_name}{count_s}{size_s}",
+                    lambda p=entry.pack_id: music_ctrl.start_download(p),
+                    name=f"actionsMusicPackDownload_{entry.pack_id}",
+                    symbol="download",
+                    role="primary",
+                ))
+            if task.phase == "error" and task.message:
+                group.addWidget(label(task.message, "warning", wrap=True))
+        controls.addWidget(self.button("导入本地曲目", MenuCommand("music_import"), name="hubMusicImport", symbol="folder"))
+        group.addLayout(controls)
+        self.body.addWidget(panel)
 
     def _select(self, index):
         item = self.action_list.item(index)
@@ -710,6 +1120,8 @@ class DisplayPage(HubPage):
         settings.addStretch()
         pair.addWidget(system, 1)
 
+        self._add_storage_card()
+
         about = surface()
         self.about_card = about
         about.setObjectName("aboutCard")
@@ -733,3 +1145,115 @@ class DisplayPage(HubPage):
         about_layout.addLayout(links)
         self.body.addWidget(about)
         self.body.addStretch()
+
+    def _add_storage_card(self):
+        app = self.state.app
+        migration = getattr(app, "storage_migration", None)
+        mig_state = migration.state if migration is not None else None
+        busy = bool(
+            (migration is not None and migration.is_busy)
+            or (getattr(app, "pet_store", None) is not None and app.pet_store.is_busy)
+            or (getattr(app, "hd_packs", None) is not None and app.hd_packs.is_busy)
+            or (getattr(app, "addon_packs", None) is not None and app.addon_packs.is_busy)
+            or (getattr(app, "music_packs", None) is not None and app.music_packs.is_busy)
+        )
+        fallback_reason = getattr(app, "storage_fallback_reason", "")
+        is_custom = bool(getattr(app, "is_custom_storage", False))
+        badge_text = "盘符离线 · 已回退" if fallback_reason else ("自定义路径" if is_custom else "默认路径")
+        badge = label(badge_text, "tag")
+        badge.setObjectName("storageModeBadge")
+        card, layout = self.group("灵宠资源存储", accessory=badge)
+        self.storage_card = card
+        card.setObjectName("storageCard")
+
+        active_root = app.active_storage_root()
+        path_lbl = label(f"当前目录：{active_root}", wrap=True)
+        path_lbl.setObjectName("storagePathLabel")
+        layout.addWidget(path_lbl)
+
+        usage = app.storage_usage()
+        if usage.total_bytes > 0:
+            parts = []
+            if usage.standard_bytes > 0:
+                parts.append(f"标准版 {format_storage_size(usage.standard_bytes)}")
+            if usage.hd_bytes > 0:
+                parts.append(f"高清 24fps {format_storage_size(usage.hd_bytes)}")
+            if usage.uhd_bytes > 0:
+                parts.append(f"超清 60fps {format_storage_size(usage.uhd_bytes)}")
+            if usage.addon_bytes > 0:
+                parts.append(f"横幅大招 {format_storage_size(usage.addon_bytes)}")
+            if usage.music_bytes > 0:
+                parts.append(f"官方音乐 {format_storage_size(usage.music_bytes)}")
+            breakdown = f"（共 {usage.pack_count} 个资源包 · {' · '.join(parts)}）" if parts else ""
+            usage_text = f"当前总占用：{format_storage_size(usage.total_bytes)}{breakdown}"
+        else:
+            usage_text = "当前总占用：0 B（尚未下载云端资源包，配置文件 settings.ini 仍保存在默认目录）"
+        usage_lbl = label(usage_text, "caption", wrap=True)
+        usage_lbl.setObjectName("storageUsageLabel")
+        layout.addWidget(usage_lbl)
+
+        if fallback_reason:
+            warn = label(fallback_reason, "warning", wrap=True)
+            warn.setObjectName("storageFallbackNotice")
+            layout.addWidget(warn)
+
+        self.storage_progress_label = label("", "accent", wrap=True)
+        self.storage_progress_label.setObjectName("storageMigrationStatus")
+        self.storage_progress_bar = QProgressBar()
+        self.storage_progress_bar.setObjectName("storageMigrationProgress")
+        self.storage_progress_bar.setTextVisible(False)
+        self.storage_progress_bar.setFixedHeight(6)
+        layout.addWidget(self.storage_progress_label)
+        layout.addWidget(self.storage_progress_bar)
+        self._sync_storage_progress(mig_state)
+
+        actions = row(gap=6)
+        self.storage_change_btn = self.button(
+            "更改存储路径",
+            MenuCommand("change_storage_directory"),
+            name="changeStorageDir",
+            symbol="folder",
+        )
+        self.storage_change_btn.setEnabled(not busy)
+        open_btn = self.button(
+            "打开目录",
+            MenuCommand("open_storage_directory"),
+            name="openStorageDir",
+            symbol="folder",
+            role="quiet",
+        )
+        self.storage_reset_btn = self.button(
+            "恢复默认",
+            MenuCommand("reset_storage_directory"),
+            name="resetStorageDir",
+            role="quiet",
+        )
+        self.storage_reset_btn.setEnabled(is_custom and not busy)
+        actions.addWidget(self.storage_change_btn)
+        actions.addWidget(open_btn)
+        actions.addWidget(self.storage_reset_btn)
+        actions.addStretch()
+        layout.addLayout(actions)
+        self.body.addWidget(card)
+
+    def _sync_storage_progress(self, mig_state):
+        active = mig_state is not None and mig_state.phase in {"copying", "switching", "cleaning"}
+        self.storage_progress_label.setVisible(active)
+        self.storage_progress_bar.setVisible(active)
+        if not active:
+            return
+        self.storage_progress_label.setText(mig_state.message)
+        if mig_state.bytes_total > 0 and mig_state.phase == "copying":
+            self.storage_progress_bar.setRange(0, 1000)
+            pct = min(1000, round(mig_state.bytes_copied * 1000 / mig_state.bytes_total))
+            self.storage_progress_bar.setValue(pct)
+        else:
+            self.storage_progress_bar.setRange(0, 0)
+
+    def sync_storage(self):
+        migration = getattr(self.state.app, "storage_migration", None)
+        if migration is not None:
+            self._sync_storage_progress(migration.state)
+            busy = migration.is_busy
+            self.storage_change_btn.setEnabled(not busy)
+            self.storage_reset_btn.setEnabled(bool(getattr(self.state.app, "is_custom_storage", False)) and not busy)

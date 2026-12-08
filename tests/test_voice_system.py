@@ -259,7 +259,7 @@ def test_schema_8_voice_settings_migrate_persist_and_keep_sfx_independent(tmp_pa
     store = SettingsStore(tmp_path / "settings.ini")
     store.path.write_text("[settings]\nschema_version=8\nsound_enabled=false\n", encoding="utf-8")
     migrated = store.load()
-    assert migrated.schema_version == 9
+    assert migrated.schema_version == 10
     assert migrated.voice_enabled and migrated.voice_subtitles_enabled and migrated.voice_autoplay_enabled
     assert migrated.voice_volume == 0.85
     assert not migrated.sound_enabled
@@ -754,8 +754,8 @@ def test_subtitle_only_fallback_keeps_speaking_until_declared_duration(qtbot, vo
     assert bubble.text == voice.clips[0].text
     assert len(allocations) == int(enabled)
     assert started == [("talkGentle", controller.utterance_id)]
-    timer, = controller.findChildren(QTimer)
-    assert timer.interval() == 240
+    assert controller._fallback_timer.isActive()
+    assert controller._fallback_timer.interval() == 240
     qtbot.waitUntil(lambda: not controller.busy, timeout=2000)
     assert stopped == [started[0][1]]
     assert bubble.text == "" and bubble.fades[-1]
@@ -775,8 +775,8 @@ def test_audio_error_falls_back_to_remaining_subtitle_time(qtbot, voice_assets):
     backend.errorOccurred.emit(QMediaPlayer.Error.FormatError, "bad audio")
     assert controller.busy and bubble.text == voice.clips[0].text
     assert not player.busy
-    timer, = controller.findChildren(QTimer)
-    assert timer.interval() == 200
+    assert controller._fallback_timer.isActive()
+    assert controller._fallback_timer.interval() == 200
     qtbot.waitUntil(lambda: not controller.busy, timeout=2000)
     assert bubble.text == ""
 
