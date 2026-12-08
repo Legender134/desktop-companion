@@ -10,6 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from .addon_pack import apply_installed_addons
 from ._animation_atlas import _inspect_atlases
 from ._pet_manifest import _load_manifest
 from ._pet_pack_files import _MANIFEST_NAME, _read_manifest, is_valid_pet_id
@@ -74,11 +75,17 @@ class PetRegistry:
         preview_cache_dir: Path | None = None,
         hd_root: Path | None = None,
         hd_enabled_supplier: Callable[[], frozenset[str]] | None = None,
+        uhd_root: Path | None = None,
+        uhd_enabled_supplier: Callable[[], frozenset[str]] | None = None,
+        addon_root: Path | None = None,
     ) -> None:
         self.bundled_root = Path(bundled_root)
         self.user_root = Path(user_root) if user_root is not None else None
         self.hd_root = Path(hd_root) if hd_root is not None else None
         self._hd_enabled_supplier = hd_enabled_supplier
+        self.uhd_root = Path(uhd_root) if uhd_root is not None else None
+        self._uhd_enabled_supplier = uhd_enabled_supplier
+        self.addon_root = Path(addon_root) if addon_root is not None else None
         self._validator = validator
         self._logger = logger or logging.getLogger(__name__)
         self._preview_cache_dir = preview_cache_dir
@@ -88,6 +95,19 @@ class PetRegistry:
     def snapshot(self) -> PetRegistrySnapshot:
         return self._snapshot
 
+    def set_storage_roots(
+        self,
+        user_root: Path | None,
+        hd_root: Path | None,
+        uhd_root: Path | None,
+        addon_root: Path | None = None,
+    ) -> None:
+        self.user_root = Path(user_root) if user_root is not None else None
+        self.hd_root = Path(hd_root) if hd_root is not None else None
+        self.uhd_root = Path(uhd_root) if uhd_root is not None else None
+        if addon_root is not None:
+            self.addon_root = Path(addon_root)
+
     def refresh(self) -> PetRegistrySnapshot:
         snapshot, _ = self._scan(None)
         self.publish_snapshot(snapshot)
@@ -96,6 +116,7 @@ class PetRegistry:
     def refresh_with_selected(
         self, preferred_ids: tuple[str, ...], *, publish: bool = True, validate_all: bool = False,
         hd_enabled: frozenset[str] | None = None,
+        uhd_enabled: frozenset[str] | None = None,
     ) -> tuple[PetRegistrySnapshot, object | None]:
         """Return the snapshot and the selected pack's validator result.
 
@@ -107,7 +128,8 @@ class PetRegistry:
         Use validate_all=True to eagerly validate every icon during manual refresh.
         """
         snapshot, result = self._scan(tuple(str(pet_id) for pet_id in preferred_ids),
-                                      validate_all=validate_all, enabled_hd=hd_enabled)
+                                      validate_all=validate_all, enabled_hd=hd_enabled,
+                                      enabled_uhd=uhd_enabled)
         if publish:
             self.publish_snapshot(snapshot)
         return snapshot, result
@@ -119,6 +141,7 @@ class PetRegistry:
     def _scan(
         self, preferred_ids: tuple[str, ...] | None, *, validate_all: bool = False,
         enabled_hd: frozenset[str] | None = None,
+        enabled_uhd: frozenset[str] | None = None,
     ) -> tuple[PetRegistrySnapshot, object | None]:
         pets: list[PetDefinition] = []
         issues: list[PetLoadIssue] = []
@@ -137,7 +160,7 @@ class PetRegistry:
         release_previous_frames: Callable[[], None] | None = None
         scan_complete = True
         unavailable_pet_ids: set[str] = set()
-        sources = [(self.bundled_root, True, False)]
+        sources: list[tuple[Path, bool, str]] = [(self.bundled_root, True, "standard")]
         if self.user_root is not None:
             try:
                 self.user_root.mkdir(parents=True, exist_ok=True)
@@ -151,20 +174,29 @@ class PetRegistry:
                     error,
                 )
             else:
-                sources.append((self.user_root, False, False))
+                sources.append((self.user_root, False, "standard"))
+        if self.uhd_root is not None:
+            sources.append((self.uhd_root, False, "uhd"))
         if self.hd_root is not None:
-            sources.append((self.hd_root, False, True))
+            sources.append((self.hd_root, False, "hd"))
         if enabled_hd is None:
             enabled_hd = (
                 self._hd_enabled_supplier()
                 if self.hd_root is not None and self._hd_enabled_supplier is not None
                 else frozenset()
             )
+        if enabled_uhd is None:
+            enabled_uhd = (
+                self._uhd_enabled_supplier()
+                if self.uhd_root is not None and self._uhd_enabled_supplier is not None
+                else frozenset()
+            )
 
-        for root, is_bundled, standalone_hd in sources:
+        for root, is_bundled, source_tier in sources:
+            standalone_overlay = source_tier != "standard"
             try:
                 if not root.is_dir():
-                    if standalone_hd:
+                    if standalone_overlay:
                         continue
                     scan_complete = False
                     issues.append(PetLoadIssue(root, "pet root is missing"))
@@ -175,7 +207,7 @@ class PetRegistry:
                 issues.append(PetLoadIssue(root, str(error)))
                 continue
             for directory in directories:
-                if directory.name.startswith(".") or (standalone_hd and directory.name in seen):
+                if directory.name.startswith(".") or (standalone_overlay and directory.name in seen):
                     continue
                 try:
                     if not directory.is_dir():
@@ -184,21 +216,39 @@ class PetRegistry:
                     scan_complete = False
                     issues.append(PetLoadIssue(directory, str(error)))
                     continue
-                candidates = [(directory, standalone_hd)]
-                if not standalone_hd and self.hd_root is not None and directory.name in enabled_hd:
+                candidates: list[tuple[Path, str]] = [(directory, source_tier)]
+                if not standalone_overlay and self.hd_root is not None and directory.name in enabled_hd:
                     overlay = self.hd_root / directory.name
                     try:
                         if (overlay / _MANIFEST_NAME).is_file():
-                            candidates.insert(0, (overlay, True))
+                            candidates.insert(0, (overlay, "hd"))
+                    except OSError as error:
+                        self._logger.warning("Cannot inspect HD pack %s: %s", overlay, error)
+                if not standalone_overlay and self.uhd_root is not None and directory.name in enabled_uhd:
+                    overlay = self.uhd_root / directory.name
+                    try:
+                        if (overlay / _MANIFEST_NAME).is_file():
+                            candidates.insert(0, (overlay, "uhd"))
+                    except OSError as error:
+                        self._logger.warning("Cannot inspect UHD pack %s: %s", overlay, error)
+                elif source_tier == "uhd" and self.hd_root is not None and directory.name in enabled_hd and directory.name not in enabled_uhd:
+                    overlay = self.hd_root / directory.name
+                    try:
+                        if (overlay / _MANIFEST_NAME).is_file():
+                            candidates.insert(0, (overlay, "hd"))
                     except OSError as error:
                         self._logger.warning("Cannot inspect HD pack %s: %s", overlay, error)
 
-                for effective_dir, using_hd in candidates:
+                for effective_dir, effective_tier in candidates:
                     try:
                         manifest_stamp = _file_stamp(effective_dir / _MANIFEST_NAME) if cache_dir is not None else None
                         definition = self._load_definition(effective_dir, is_bundled=is_bundled)
-                        if using_hd:
-                            definition = replace(definition, is_hd_pack=True)
+                        if effective_tier != "standard":
+                            definition = replace(definition, is_hd_pack=True, pack_tier=effective_tier)
+                        if self.addon_root is not None:
+                            definition = apply_installed_addons(
+                                definition, self.addon_root, logger=self._logger
+                            )
                         if not defer_previews and definition.pet_id in seen:
                             raise ValueError(f"duplicate pet id: {definition.pet_id}")
                         icon_atlas = definition.icon_atlas or definition.atlases[0].key
@@ -212,7 +262,7 @@ class PetRegistry:
                         inspection = _inspect_atlases(definition, icon_atlas)
                         result = None
                         # An overlay must be usable before it can mask its standard pack.
-                        if not defer_previews or effective_dir != directory:
+                        if not defer_previews or (effective_dir != directory and preferred_ids and definition.pet_id == preferred_ids[0]):
                             if callable(release_previous_frames):
                                 release_previous_frames()
                                 release_previous_frames = None

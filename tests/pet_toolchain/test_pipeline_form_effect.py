@@ -337,18 +337,18 @@ def test_pipeline_uses_expanded_atlas_count(tmp_path) -> None:
             ActionSpec("idle", "Idle", "idle"),
             ActionSpec("moveRight", "Right", "move", direction="right"),
             ActionSpec("moveLeft", "Left", "move", direction="left"),
-            *(ActionSpec(f"gesture{i}", f"Gesture {i}", "interaction") for i in range(61)),
+            *(ActionSpec(f"gesture{i}", f"Gesture {i}", "interaction") for i in range(125)),
         ),
     )
     frame = _body()
     aligned = AlignedAction((frame,), (), StabilizationMetrics(0, 0, 0, 0), False)
     report = pack_and_qa.pack_and_verify(spec, {action.name: aligned for action in spec.actions})
     assert report["all_gates_pass"], report
-    assert len(report["atlases"]) == 64
+    assert len(report["atlases"]) == 128
 
     overflow = ActionSpec("overflow", "Overflow", "interaction")
     overflow_spec = replace(spec, actions=(*spec.actions, overflow), output_dir=tmp_path / "overflow")
-    with pytest.raises(ValueError, match="more than 64 atlases"):
+    with pytest.raises(ValueError, match="more than 128 atlases"):
         pack_and_qa.pack_and_verify(
             overflow_spec, {action.name: aligned for action in overflow_spec.actions}
         )

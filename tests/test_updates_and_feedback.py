@@ -553,3 +553,27 @@ def test_real_powershell_relaunches_new_executable(qtbot, tmp_path, windows_prob
     marker = install / "started.marker"
     qtbot.waitUntil(lambda: marker.is_file() and not stage.exists() and not script.exists(), timeout=15000)
     assert exe.read_bytes() == windows_probe_exe
+
+def test_cached_installer_digest_is_checked_on_worker(qapp, qtbot, tmp_path, monkeypatch):
+    import threading
+    from shiyi_desktop_pet import update_service as updates
+    payload = b"cached test installer"
+    candidate = tmp_path / "cached.exe"
+    candidate.write_bytes(payload)
+    manifest = updates.ReleaseManifest(version="99.0.0", download_url="https://example.org/cached.exe",
+        filename=candidate.name, sha256=hashlib.sha256(payload).hexdigest(), size_bytes=len(payload))
+    worker_threads = []
+    original = updates._hash_file
+
+    def record(path):
+        worker_threads.append(threading.get_ident())
+        return original(path)
+
+    monkeypatch.setattr(updates, "_hash_file", record)
+    controller = updates.UpdateController(updates_dir=tmp_path, manifest_fetcher=lambda _: manifest)
+    try:
+        assert controller.check_for_updates()
+        qtbot.waitUntil(lambda: controller.snapshot.phase == "ready")
+        assert worker_threads and threading.get_ident() not in worker_threads
+    finally:
+        controller.shutdown()

@@ -17,10 +17,11 @@ myPet\
 └─ effects.webp
 ```
 
-- `pet.json` 必须是 UTF-8，最大 256 KiB。
-- 允许 1–24 个静态 WebP 图集。编码文件合计最多 512 MiB。
-- 每张图集的每边最多 16,383 像素，面积最多 128,000,000 像素。将各图集的 `width × height` 相加，全包最多 1,200,000,000 像素。
+- `pet.json` 必须是 UTF-8，最大 1 MiB。
+- 允许 1–128 个静态 WebP 图集。编码文件合计最多 1 GiB。
+- 每个物理 WebP 文件（整张图集或单个行分片）的每边最多 16,383 像素，面积最多 128,000,000 像素。将各图集的 `width × height` 相加，全包最多 16,000,000,000 像素。
 - 图集必须是 Qt 可解码、带 alpha 通道的 WebP。宽和高必须分别是该图集 `cellWidth`、`cellHeight` 的正整数倍。
+- 60 fps 动作可让 `frameDurations` 循环使用 `[17, 17, 16]` 毫秒，每三帧合计 50 毫秒。
 - 宠物目录、`pet.json` 和图集文件不能是符号链接；宠物目录也不能是目录联接。
 - 图集文件名必须是当前目录中的裸文件名，匹配 `[A-Za-z0-9][A-Za-z0-9._-]*\.webp`；后缀必须写成小写 `.webp`。不接受绝对路径、子目录或 `..`。
 - 不同 atlas ID 必须指向不同文件。
@@ -45,12 +46,13 @@ myPet\
 | `displayName` | 是 | 去除首尾空白后 1–80 个可打印字符；不能含 C0、DEL 或 C1 控制字符 |
 | `description` | 否 | 最多 500 字符；不能含 C0 或 DEL 控制字符；默认空字符串 |
 | `spriteVersionNumber` | 是 | 必须是数字 `4`，布尔值无效 |
+| `pixelRatio` | 否 | 1–4 的数值，默认 1。物理图像尺寸除以该值即为 100% 缩放下的逻辑尺寸。 |
 | `defaultForm` | 是 | 已声明的 form ID |
 | `burstFootprintWidth` | 否 | 遁光的逻辑角色宽度，100% 显示比例下的像素数，取整数 1–16384。省略时沿用身体格宽。 |
 | `gazeAnchorRatio` | 否 | 恰好包含 `x` 和 `y` 的对象，两项均为 0–1 的数值；默认 `{ "x": 0.5, "y": 0.5 }` |
 | `digitShortcuts` | 否 | 用字符串键 `1`–`9` 指定已声明的非注视动作，数字 `0` 始终触发随机互动 |
 | `iconFrame` | 否 | `atlas`、`row`、`column`；省略时使用第一项 atlas 的第 0 行第 0 列 |
-| `atlases` | 是 | 1–24 项 |
+| `atlases` | 是 | 1–128 项 |
 | `cooldownGroups` | 否 | 0–32 项 |
 | `actions` | 是 | 1–128 项 |
 | `forms` | 是 | 1–16 项 |
@@ -65,7 +67,7 @@ JSON 字段名固定使用表中所示的 camelCase，且区分大小写。例�
 
 ## 图集与托盘代表帧
 
-`atlases` 的每一项恰好包含：
+普通图集的声明示例：
 
 ```json
 "character": {
@@ -80,6 +82,9 @@ JSON 字段名固定使用表中所示的 camelCase，且区分大小写。例�
 | `path` | 当前目录中唯一的裸 `.webp` 文件名 |
 | `cellWidth` | 1–2,147,483,647 的整数 |
 | `cellHeight` | 1–2,147,483,647 的整数 |
+| `rowStrips`（可选） | 按行排列的 1–128 个互不重复的 WebP 裸文件名。每个分片宽度相同，高度等于 `cellHeight`。生成器将 `path` 指向首行。 |
+
+分片以独立文件解码，逻辑行号贯穿整个列表。例如每格 592 × 764、每行 16 格、共 24 行的动作包含 384 帧，每次解码一张 9472 × 764 的 WebP。全部分片的编码字节和解码像素均计入全包预算。
 
 不同图集可以采用不同单格尺寸，例如身体格 `192 × 208`，宽特效格 `384 × 208`。图集按固定格网切分；行、列从 0 开始。
 
@@ -100,9 +105,9 @@ JSON 字段名固定使用表中所示的 camelCase，且区分大小写。例�
 | `label` | 是 | 1–80 个可打印字符 |
 | `role` | 是 | `idle`、`move`、`interaction`、`burstMove` 或 `gaze` |
 | `direction` | 移动类是 | `left` 或 `right`；只能用于 `move`、`burstMove` |
-| `frameCount` | 是 | 1–512 |
-| `frameMs` | 二选一 | 33–2000 毫秒，所有帧相同 |
-| `frameDurations` | 二选一 | 长度必须等于 `frameCount`，每项 33–2000 毫秒 |
+| `frameCount` | 是 | 1–600 |
+| `frameMs` | 二选一 | 16–2000 毫秒，所有帧相同 |
+| `frameDurations` | 二选一 | 长度必须等于 `frameCount`，每项 16–2000 毫秒 |
 | `loop` | 否 | `idle` 默认 `true`，其余默认 `false` |
 | `repeatCount` | 否 | 1–20，默认 1；只用于非循环动作，不能与 `loop: true` 同时出现 |
 | `holdMs` | 否 | 0–10000，默认 0；动作轮次结束后保持末帧 |
@@ -179,7 +184,7 @@ role 限制按有效值判断：非 `interaction` action 可以显式写 `autopl
 
 `frameMap` 字段整体显式写为 `null` 与省略该字段完全相同：第 N 个 action 帧读取该 layer 的第 N 个本地帧。从 `row`、`startColumn` 开始按从左到右读取，超过本行列数后继续下一行。
 
-`frameMap` 为数组时，数组长度必须恰好等于 action 的 `frameCount`。整数是本地图层帧索引，必须在 `0..511` 内；可以映射到 action 帧数之外的本地格，也可以重复以复用一格。只有 `frameMap` 数组中的某一项为 `null` 时，对应的 action 帧才不绘制此 layer。被引用格最终还必须位于对应 atlas 内，否则图像目录加载阶段失败。
+`frameMap` 为数组时，数组长度必须恰好等于 action 的 `frameCount`。整数是本地图层帧索引，必须在 `0..599` 内；可以映射到 action 帧数之外的本地格，也可以重复以复用一格。只有 `frameMap` 数组中的某一项为 `null` 时，对应的 action 帧才不绘制此 layer。被引用格最终还必须位于对应 atlas 内，否则图像目录加载阶段失败。
 
 `mirrorOf` 动作必须完整声明自己的 `frameCount`、时长和 `layers`，可以在两侧图层中引用同一组图格。源 action 必须存在、不能自身也是镜像，并且两者 role 相同、方向相反。运行时先正常合成镜像 action 自己的全部层，再把整张合成图、身体图和身体几何一起水平翻转。
 
@@ -506,13 +511,13 @@ sequence 可声明 1–128 个显式 step，也可通过 `currentFormAction` 调
 | `pet id must match its directory name` | ID 与目录名的字符或大小写不同 |
 | `manifest contains unknown fields: spritesheetPath` | 根对象包含旧字段或拼写有误 |
 | `atlases.effects atlas file is missing` | atlas 文件不存在 |
-| `pet.json is too large (maximum 256 KiB)` | 清单文件大小超限 |
-| `encoded atlas files may total at most 512 MiB` | 所有 WebP 编码大小超限 |
-| `atlases may contain at most 1,200,000,000 decoded pixels` | 解码像素总量超限 |
+| `pet.json is too large (maximum 1024 KiB)` | 清单文件大小超限 |
+| `encoded atlas files may total at most 1024 MiB` | 所有 WebP 编码大小超限 |
+| `atlases may contain at most 16,000,000,000 decoded pixels` | 解码像素总量超限 |
 | `actions.wideSpell must contain exactly one of frameMs or frameDurations` | 时长字段缺失或同时出现 |
 | `actions.wideSpell must contain exactly one hitTest layer` | 没有身体层或有多个身体层 |
 | `actions.wideSpell.layers[0].frameMap length must match frameCount` | 映射长度错误 |
-| `actions.wideSpell.layers[0].frameMap entries must be null or integers from 0 through 511` | 映射值不是 `null` 或超出本地索引范围 |
+| `actions.wideSpell.layers[0].frameMap entries must be null or integers from 0 through 599` | 映射值不是 `null` 或超出本地索引范围 |
 | `action layer references an unavailable effects atlas cell` | 取帧越过 atlas 格网 |
 | `action wideSpell frame has no rendered layers` | 当前质量下该帧所有 layer 都被 `frameMap` 数组项 `null` 或 optional 规则跳过 |
 | `forms.smallAnimal references an unknown action` | form action 引用不存在 |

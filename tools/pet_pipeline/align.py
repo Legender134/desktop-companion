@@ -675,6 +675,112 @@ class FrameAligner:
             tuple(rendered), tuple(previews), metrics, allow_vertical_motion, stabilize_body_motion
         )
 
+    def align_wide_action(
+        self,
+        frames: Iterable[Image.Image],
+        wide_cell_size: tuple[int, int],
+        *,
+        allow_vertical_motion: bool = True,
+        stabilize_body_motion: bool = False,
+        moving_body: bool = False,
+        anchor_bottom_pad_px: int = 0,
+    ) -> AlignedAction:
+        """Register a wide-canvas spell action at exact 1:1 canonical body scale & stationary feet anchor."""
+        wide_w, wide_h = wide_cell_size
+        normal_w, normal_h = self.cell_size
+        if wide_w < 1 or wide_h < 1:
+            raise ValueError("wide_cell_size must be positive")
+
+        preview_scale = min(
+            self.highres_size[0] / normal_w,
+            self.highres_size[1] / normal_h,
+        )
+        preview_size = (
+            max(1, round(wide_w * preview_scale)),
+            max(1, round(wide_h * preview_scale)),
+        )
+
+        rendered: list[Image.Image] = []
+        previews: list[Image.Image] = []
+        measurements: list[FrameGeometry] = []
+        clipped_count = 0
+        src_w = src_h = out_w = out_h = left = top = p_out_w = p_out_h = p_left = p_top = 0
+
+        for index, frame in enumerate(frames):
+            if index == 0:
+                # Frame 0 carries the clean standing master pose (before spell eruption).
+                # Lock uniform scale strictly to canonical standing body height, and lock
+                # feet to the exact same offset above anchorY as idle so PetWindow has 0px jump.
+                f0_geom = measure_geometry(frame)
+                canonical_body_h = self.reference_geometry.height * self.canonical_scale
+                wide_scale = canonical_body_h / max(1, f0_geom.height)
+
+                # Anchor alignment: pet.json writes anchorX = cw // 2, anchorY = ch - bottom_margin_px - anchor_bottom_pad_px.
+                # Preserve exact delta between (anchorX, anchorY) and (self.anchor_x, self.anchor_y).
+                target_x = (wide_w // 2) - (normal_w // 2 - self.anchor_x)
+                target_y = (wide_h - self.config.bottom_margin_px - anchor_bottom_pad_px) - (
+                    (normal_h - self.config.bottom_margin_px) - self.anchor_y
+                )
+
+                src_w, src_h = frame.size
+                out_w = max(1, round(src_w * wide_scale))
+                out_h = max(1, round(src_h * wide_scale))
+                left = round(target_x - f0_geom.anchor_x * wide_scale)
+                top = round(target_y - f0_geom.footline_y * wide_scale)
+
+                p_out_w = max(1, round(src_w * wide_scale * preview_scale))
+                p_out_h = max(1, round(src_h * wide_scale * preview_scale))
+                p_left = round(left * preview_scale)
+                p_top = round(top * preview_scale)
+            elif frame.size != (src_w, src_h):
+                raise ValueError(f"frame {index}: wide action frames must share the same source dimensions")
+            scaled = _resize_rgba(frame, (out_w, out_h))
+            bx0, by0, bx1, by1 = _opaque_bbox(scaled)
+            clipped = (
+                left + bx0 <= 0
+                or top + by0 <= 0
+                or left + bx1 >= wide_w
+                or top + by1 >= wide_h
+            )
+            cell = Image.new("RGBA", wide_cell_size)
+            cell.paste(scaled, (left, top))
+
+            if preview_size == wide_cell_size:
+                preview = cell
+            else:
+                p_scaled = _resize_rgba(frame, (p_out_w, p_out_h))
+                preview = Image.new("RGBA", preview_size)
+                preview.paste(p_scaled, (p_left, p_top))
+
+            rendered.append(cell)
+            previews.append(preview)
+            measurements.append(measure_geometry(cell))
+            clipped_count += int(clipped)
+
+        if not rendered:
+            raise ValueError("wide action has no frames")
+
+        if stabilize_body_motion:
+            _stabilize_body_motion(rendered, previews)
+            measurements = [measure_geometry(frame) for frame in rendered]
+
+        areas = np.array([item.area for item in measurements], dtype=np.float64)
+        footlines = [item.footline_y for item in measurements]
+        anchors = [item.anchor_x for item in measurements]
+        metrics = StabilizationMetrics(
+            max_footline_drift_px=max(footlines) - min(footlines),
+            max_anchor_x_drift_px=max(anchors) - min(anchors),
+            area_cv=float(areas.std() / max(areas.mean(), 1e-6)),
+            edge_clipped_frames=clipped_count,
+        )
+        return AlignedAction(
+            tuple(rendered),
+            tuple(previews),
+            metrics,
+            allow_vertical_motion,
+            stabilize_body_motion,
+        )
+
     def _scale(self, canvas_height: int, body_height: int, vertical_motion: bool) -> float:
         # Source videos can be a different resolution from the master image.
         base_scale = self.canonical_scale * self.reference_height / canvas_height

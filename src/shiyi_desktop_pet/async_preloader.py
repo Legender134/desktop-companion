@@ -77,6 +77,15 @@ class AsyncAtlasPreloader(QObject):
                     break
             return self._generation
 
+    def cancel_and_join(self) -> None:
+        self.cancel()
+        with self._lock:
+            thread = self._thread
+            if thread is not None and thread.is_alive():
+                self._queue.put(None)
+        if thread is not None:
+            thread.join()
+
     def shutdown(self) -> None:
         with self._lock:
             self._closed = True

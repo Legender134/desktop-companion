@@ -21,8 +21,12 @@ def toggle(target: str, checked: bool) -> MenuCommand:
 
 def capabilities(pet: PetDefinition) -> tuple[str, ...]:
     labels = []
-    if pet.is_hd_pack:
+    if pet.pack_tier == "uhd":
+        labels.append("超清 60fps")
+    elif pet.is_hd_pack:
         labels.append("高清 24fps")
+    if getattr(pet, "installed_addons", ()):
+        labels.append("横幅大招")
     for form in pet.forms:
         if form.gaze_action:
             action = next(a for a in pet.actions if a.action_id == form.gaze_action)
@@ -36,6 +40,8 @@ def capabilities(pet: PetDefinition) -> tuple[str, ...]:
         labels.append("动作音效")
     if pet.has_voice:
         labels.append("角色语音")
+    if pet.has_music:
+        labels.append("形态曲库")
     burst_directions = {a.direction for a in pet.actions if a.role == ActionRole.BURST_MOVE}
     if burst_directions:
         labels.append("双向遁光" if len(burst_directions) == 2 else "遁光")
@@ -84,6 +90,35 @@ class UIState:
     @property
     def has_voice(self) -> bool:
         return self.catalog.has_voice
+
+    @property
+    def has_music(self) -> bool:
+        return self.app.music.has_music
+
+    @property
+    def has_form_music(self) -> bool:
+        return self.app.music.has_form_music
+
+    @property
+    def form_music_label(self) -> str:
+        cfg = self.app.music.active_config
+        return cfg.label if cfg is not None else "凡人音乐"
+
+    @property
+    def form_music_tracks(self):
+        return self.app.music.tracks
+
+    @property
+    def current_music_track(self):
+        return self.app.music.current_track
+
+    @property
+    def music_paused(self) -> bool:
+        return self.app.music.paused
+
+    @property
+    def music_playing(self) -> bool:
+        return self.app.music.playing
 
     def label_for_form(self, key):
         return next(form.label for form in self.catalog.forms if form.key == key)

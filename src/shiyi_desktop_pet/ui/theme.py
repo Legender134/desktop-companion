@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication, QPalette
 
 
 PET_ACCENTS = {
+    "nangongwan3d": {"default": "#B577A9"},
     "songyu": {"default": "#4FD1C5", "bell": "#AE93FA", "guzheng": "#DFB072"},
     "nangongwan": {"default": "#7AA2F7", "moonlitRooftop": "#E8B87D"},
     "ziling": {

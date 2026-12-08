@@ -102,7 +102,7 @@ def build_pet(
             print(f"[align]   {act.name}: fitting the overlay plate to a fixed canvas")
             aligned[act.name] = align_overlay_action(
                 _matte_images(paths, act.fx_edge_feather, act.end_pose_fit, act.start_pose_fit),
-                (spec.atlas.cell_width, spec.atlas.cell_height),
+                act.cell_size or (spec.atlas.cell_width, spec.atlas.cell_height),
                 spec.atlas.highres_preview_size,
             )
         else:
@@ -126,7 +126,8 @@ def build_pet(
         fixed_camera = spec.align.mode == "fixed_camera"
         envelope_frames = (
             frame
-            for act in spec.actions if fixed_camera or not act.allow_vertical_motion
+            for act in spec.actions
+            if act.cell_size is None and (fixed_camera or not act.allow_vertical_motion)
             for frame in _matte_images(body_paths.get(act.name, ()), act.fx_edge_feather, act.end_pose_fit, act.start_pose_fit)
         )
         with Image.open(ref_path) as reference:
@@ -140,18 +141,30 @@ def build_pet(
 
         for act in spec.actions:
             if act.name in body_paths:
-                alignment = (
-                    "stabilizing head and chest"
-                    if act.stabilize_body_motion else "registering body to the cell"
-                )
-                print(f"[align]   {act.name}: {alignment}")
-                aligned[act.name] = aligner.align_action(
-                    _matte_images(body_paths[act.name], act.fx_edge_feather, act.end_pose_fit, act.start_pose_fit),
-                    allow_vertical_motion=act.allow_vertical_motion,
-                    planted_foot_region=act.planted_foot_region,
-                    stabilize_body_motion=act.stabilize_body_motion,
-                    moving_body=act.role == "move",
-                )
+                stream = _matte_images(body_paths[act.name], act.fx_edge_feather, act.end_pose_fit, act.start_pose_fit)
+                if act.cell_size is not None:
+                    print(f"[align]   {act.name}: wide-canvas 1:1 anchor registration -> {act.cell_size[0]}x{act.cell_size[1]}")
+                    aligned[act.name] = aligner.align_wide_action(
+                        stream,
+                        act.cell_size,
+                        allow_vertical_motion=True,
+                        stabilize_body_motion=act.stabilize_body_motion,
+                        moving_body=act.role == "move",
+                        anchor_bottom_pad_px=act.anchor_bottom_pad_px,
+                    )
+                else:
+                    alignment = (
+                        "stabilizing head and chest"
+                        if act.stabilize_body_motion else "registering body to the cell"
+                    )
+                    print(f"[align]   {act.name}: {alignment}")
+                    aligned[act.name] = aligner.align_action(
+                        stream,
+                        allow_vertical_motion=act.allow_vertical_motion,
+                        planted_foot_region=act.planted_foot_region,
+                        stabilize_body_motion=act.stabilize_body_motion,
+                        moving_body=act.role == "move",
+                    )
 
     for act in spec.actions:
         if act.warm_rgb_gain is not None and act.name in aligned:
@@ -236,6 +249,8 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument("--force", action="store_true", help="Bypass extract/matte cache")
     p_build.add_argument("--max-extract-height", type=int, metavar="PIXELS",
                          help="Downscale taller video frames before matting (e.g. 1440)")
+    p_build.add_argument("--skip-previews", action="store_true",
+                         help="Skip generating slow animated GIF/contact-sheet QA previews")
 
     p_prev = sub.add_parser("stage-preview", help="Stage clean preview_pets/, verify DesktopCompanion runtime, and generate .bat launcher")
     p_prev.add_argument("--spec", required=True, help="Path to pet_spec.yaml")
@@ -281,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
             p_build.error("--max-extract-height must be positive")
         spec = load_spec(args.spec)
         report = build_pet(spec, only_action=args.only_action, force=args.force,
+                           skip_previews=args.skip_previews,
                            max_extract_height=args.max_extract_height)
         return 0 if report.get("all_gates_pass", True) else 2
 

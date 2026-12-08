@@ -47,6 +47,7 @@ class ActionAudioPlayer:
         self._active_wav: object | None = None
         self._media_player: object | None = None
         self._audio_output: object | None = None
+        self._pending_media_play: bool = False
 
     @staticmethod
     def _detect_backend() -> bool:
@@ -153,12 +154,16 @@ class ActionAudioPlayer:
                 player.setLoops(
                     QMediaPlayer.Loops.Infinite if loop else 1
                 )
+                self._pending_media_play = True
                 player.setSource(QUrl.fromLocalFile(str(resolved)))
-                player.play()
+                status = player.mediaStatus() if hasattr(player, "mediaStatus") else None
+                if status is None or status != QMediaPlayer.MediaStatus.LoadingMedia:
+                    player.play()
         except Exception as error:
             self._logger.warning("Could not play action audio %s: %s", resolved, error)
 
     def stop(self) -> None:
+        self._pending_media_play = False
         if self._active_wav is not None:
             try:
                 self._active_wav.stop()
@@ -224,8 +229,23 @@ class ActionAudioPlayer:
     def _ensure_media_player(self) -> tuple[object, object]:
         if self._media_player is None or self._audio_output is None:
             player = QMediaPlayer(self._parent)
-            output = QAudioOutput(self._parent)
+            output = (
+                QAudioOutput(QMediaDevices.defaultAudioOutput(), self._parent)
+                if QMediaDevices is not None
+                else QAudioOutput(self._parent)
+            )
             player.setAudioOutput(output)
+            if hasattr(player, "mediaStatusChanged"):
+                player.mediaStatusChanged.connect(self._on_media_status_changed)
             self._media_player = player
             self._audio_output = output
         return self._media_player, self._audio_output
+
+    def _on_media_status_changed(self, status: object) -> None:
+        if QMediaPlayer is None:
+            return
+        if status == QMediaPlayer.MediaStatus.LoadedMedia:
+            if self._pending_media_play and self._enabled and self._media_player is not None:
+                self._media_player.play()
+        elif status in (QMediaPlayer.MediaStatus.BufferedMedia, QMediaPlayer.MediaStatus.EndOfMedia):
+            self._pending_media_play = False

@@ -1,6 +1,6 @@
 # Character Dossier & Choreography Plan Template (`character_dossier.md`)
 
-Fill this dossier during **Stage 0 (Pre-Production Research)** before capturing 4K references or generating images. Every downstream GPT master prompt and Google Flow video prompt MUST inherit visual facts strictly from this file (Single Source of Truth).
+Fill this dossier during **Stage 0 (Pre-Production Research)** before capturing 4K references or generating images. Every downstream GPT-Image master prompt and Google Flow video prompt MUST inherit visual facts strictly from this file (Single Source of Truth).
 
 ---
 
@@ -12,9 +12,12 @@ Fill this dossier during **Stage 0 (Pre-Production Research)** before capturing 
 
 ---
 
-## 1. 线性成长时间线与阶段定版（Era & Model Lock）
+## 1. 线性成长时间线与全量官方考据范围（Era & Model Lock）
 
-> 长篇作品角色存在换装与建模迭代；必须先锁定唯一锚定时期，禁止跨时期混模或穿帮。
+> **考据纪律**：
+> - **官方正片全量必看**：只要官方正片/官方片段中出现该角色，无论播放量高低、戏份长短，均须全部系统性排查，确保不遗漏任何时期的建模、服饰、法宝、招式与原声台词。
+> - **同人二创按高播放精选**：同人剪辑/二创（严禁 AI 合成假图/假视频）仅参考**高播放量**作品以把握人气名场面与互动偏好；所有视觉造型、法宝和台词定版以官方正片为唯一准绳。
+> - 长篇作品角色存在换装与建模迭代；必须先锁定唯一锚定时期，禁止跨时期混模或穿帮。
 
 | 时期 / 篇章 | 动画集数范围 | 核心外观与服装特征 | 代表法宝 / 物件 | 推荐度 |
 | --- | --- | --- | --- | --- |
@@ -27,7 +30,7 @@ Fill this dossier during **Stage 0 (Pre-Production Research)** before capturing 
 
 ## 2. 视觉考据事实表（Visual Identity Sheet）
 
-> 严格按**观众视角左右（`viewer's LEFT` / `viewer's RIGHT`）**记录不对称细节，供 Stage 2 GPT 母版与 Stage 3 Flow 提示词直接复用。
+> 严格按**观众视角左右（`viewer's LEFT` / `viewer's RIGHT`）**记录不对称细节，供 Stage 2 GPT-Image 基准立绘与 Stage 3 Google Flow 视频提示词直接复用。
 
 - **渲染风格**：<如：3D 国漫 CG 高精 PBR 丝绸与通透肌肤 / 2D 日系赛璐璐平涂>（100% 忠实原片，不二次风格化）
 - **脸型与五官**：<脸型、眉形、眼型、**准确瞳色**、唇色、神态气质>
@@ -51,17 +54,34 @@ Fill this dossier during **Stage 0 (Pre-Production Research)** before capturing 
 
 ## 4. 动作企划与道具生命周期表（Action & Prop Choreography Plan）
 
+> **角色导向原则与容量提示**：运行时支持多图集自动分片（最多 `64` 张图集、`1 GiB` 编码体积、`40 亿` 解码像素、`pet.json ≤ 1 MiB`），且 24 FPS 高清包采用 `rowStrips` 按行懒加载。**动作企划完全按角色本身的动漫正片调研结果灵活设计，不强求固定比例的日常动作**——某些角色可以几乎全是法术斗法与法宝招式，某些角色则是日常互动与大招并重；只要正片里有依据、适合做成桌宠演出的动作与形态都应纳入（高强度法术挂 `autoplayGroup: "spell"` + 冷却避免日常晃眼）。同时可按需配置口型轻语动作（`speakingOnly: true`, `showInMenu: false`），配合 `voice.json` 实现“绑定动作专属播报 + 通用名台词随机池播报且开口动嘴”。
+
 | 动作 Key | 菜单显示名 | Role | 帧数 × 帧时长（总长） | 道具来源 → 动作核心 → 回收闭环 | 原声同步（`audio`） | 优先级 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `idle` | 静立微风 | `idle` | `32 × 95ms`（3.04s 循环） | 无道具；呼吸、自然眨眼、微风轻拂袖摆裙摆发丝 | `false`（常驻静音） | 必做 |
-| `<interactKey>` | `<动作名>` | `interaction` | `40 × 145ms`（5.80s） | **来源**：<画面左/右具体锚点> → **显化**：掌心凝出<物件> → **高光**：<核心表演> → **回收**：掌心原地缩化为光珠送回原锚点，6.7s 前 100% 熄灭后再双手归位 | `true`（`vol=0.85`） | 必做 |
+| `idle` | 静立微风 | `idle` | `28 × 110ms`（3.08s 循环） | 无道具；呼吸、自然眨眼、微风轻拂袖摆裙摆发丝 | `false`（常驻静音） | 必做 |
+| `<dailyKey>` | `<日常陪伴动作>` | `interaction` | `28 × 195ms`（5.46s） | **来源**：<画面左/右具体锚点> → **显化**：掌心凝出<日常物件> → **高光**：<核心陪伴表演> → **回收**：原地缩化光珠送回原锚点，6.7s 前 100% 熄灭后归位 | `true`（`vol=0.82`） | 必做 |
+| `<spellKey>` | `<招牌法术/法宝大招>` | `interaction`（`autoplayGroup: "spell"`） | `28 × 200ms`（5.60s） | **来源**：结印/祭宝 → **高光**：画幅内完整收束零裁切的招牌法术特效/法宝神通 → **回收**：特效 100% 散尽熄灭后稳归站姿 | `true`（`vol=0.88`） | 必做（战斗/修仙角色推荐 2–5 招） |
 | `moveRight` / `moveLeft` | 御风向右 / 向左（或轻步向右 / 向左） | `move` | `14 × 72ms` + 镜像 | 修仙角色优先御风飞行（配 `takeoffAction`/`landAction` 与 `mirrorOf` 左向）；常驻静坐形态设 `autoplayWeight: 0` | `false` | 必做 |
-| `burstRight` / `burstLeft` | 遁光向右 / 向左 | `burstMove` | `14` 帧（`~0.55s`）+ 镜像 | `F → F` 瞬化长虹遁光横穿半屏，贴边自动换向 | `true`（`vol=0.88`） | 推荐 |
-| `<sequenceKey>` | `<演出名>`（如 `御风起落巡游`） | `sequence` | 多步编排 | 独立展示于右键/主控台「演出」区，飞行/遁光步骤真实横移并自动贴边镜像 | 按步骤 | 可选 |
+| `burstRight` / `burstLeft` | 遁光向右 / 向左 | `burstMove` | `14` 帧（`~0.58s`）+ 镜像 | `F → F` 瞬化长虹遁光横穿半屏，贴边自动换向 | `true`（`vol=0.88`） | 推荐 |
+| `<sequenceKey>` | `<演出名>`（如 `御风起落巡游`） | `sequence` | 多步编排 | 独立展示于右键/主控台「演出」区，飞行/遁光步骤真实横移并自动贴边镜像 | 按步骤 | 推荐 |
 
 ---
 
-## 5. 4K 白昼参考镜头导航（Reference Shot List）
+## 5. 角色语音与经典台词调研（必做 · Mandatory Voice Pack Plan）
+
+> 角色语音为**必选项**（`voice.json` + 干净人声 `voice_*.wav`，标准版与 24fps 高清包均须内置）。需在官方正片全量排查阶段同步收集该角色的经典台词与精确出处，后续经人声分离、降噪与人耳质检后由 `tools/import_voice_library.py` 导入。
+
+| `clip_id` | 分类（`category`） | 原始台词文本（字幕逐字一致） | 官方出处（集数与时间戳） | 情绪 / 语调说明 | 建议绑定动作 / 触发时机 |
+| --- | --- | --- | --- | --- | --- |
+| `<pet>_01` | `greeting` | <开场问候台词> | Ep xx mm:ss–mm:ss | <如：清冷淡然 / 温婉轻笑> | 启动问候 / 切宠打招呼 |
+| `<pet>_02` | `interaction` | <招牌招式或互动台词> | Ep xx mm:ss–mm:ss | <如：凌厉果决 / 轻声低语> | `<interactKey>` / 左键点击 |
+| `<pet>_03` | `chat` | <日常闲聊/名台词> | Ep xx mm:ss–mm:ss | <情绪描述> | 左键点击 / 随机闲聊 |
+
+- **语音采集与清洗方案**：记录源音轨获取方式、人声分离去 BGM 策略及人耳 QA 验收标准（清晰无底噪、无 BGM 串音、首尾不吞字、单条 `≤ 8 MiB`）。
+
+---
+
+## 6. 4K 白昼参考镜头导航（Reference Shot List）
 
 > 优先锁定**白昼/中性自然光**镜头，避开蓝调夜景、强逆光、强滤镜或字幕遮挡脸部/鞋履的画面。
 
@@ -71,10 +91,11 @@ Fill this dossier during **Stage 0 (Pre-Production Research)** before capturing 
 
 ---
 
-## 6. 用户确认门禁 #1（请确认后启动自动生产）
+## 7. 用户确认门禁 #1（请确认后启动自动生产）
 
-- [ ] **阶段与服装定版**：确认采用 `<时期 B>`
+- [ ] **阶段与服装定版**：确认采用 `<时期 B>`（已确认覆盖官方正片全部出场）
 - [ ] **视觉细节核对**：确认瞳色、服饰、画面左右挂件无误
 - [ ] **首期制作动作清单**：确认制作 `<idle + interactKey + move>`（是否追加扩展动作）
-- [ ] **音效策略**：确认常驻 `idle` 静音、招牌互动开启 Flow 同步原声
+- [ ] **动作音效策略**：确认常驻 `idle` 静音、招牌互动开启 Flow 同步原声
+- [ ] **角色语音清单（必选）**：确认上述经典台词选段、字幕文本与触发绑定方案
 ```

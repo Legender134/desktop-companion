@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from concurrent.futures import Future
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,7 +24,7 @@ from ._pet_pack_files import (
 from .models import ActionKey, ActionRole, PetActionLayerDefinition, PetAtlasDefinition, PetDefinition
 
 
-_ATLAS_CACHE_PIXELS = 250_000_000
+_ATLAS_CACHE_PIXELS = 96_000_000
 _ATLAS_CACHE_COUNT = 2
 _STRIP_CACHE_COUNT = 24
 _MIB = 1024 * 1024
@@ -165,6 +166,8 @@ def _inspect_atlases(
     encoded_bytes = decoded_pixels = 0
     for atlas in definition.atlases:
         if atlas.row_strips:
+            if len(atlas.row_strips) > 128:
+                raise ValueError(f"atlas {atlas.key} exceeds 128 row strips")
             strip_width: int | None = None
             for row_idx, strip_path in enumerate(atlas.row_strips):
                 with _open_webp_path_reader(strip_path, f"{atlas.key}[row {row_idx}]") as (reader, size):
@@ -184,10 +187,6 @@ def _inspect_atlases(
             assert strip_width is not None
             width = strip_width
             height = atlas.cell_height * len(atlas.row_strips)
-            if max(width, height) > _MAX_ATLAS_DIMENSION:
-                raise ValueError(f"atlas {atlas.key} may be at most {_MAX_ATLAS_DIMENSION:,} pixels per side")
-            if width * height > _MAX_ATLAS_PIXELS:
-                raise ValueError(f"atlas {atlas.key} may contain at most {_MAX_ATLAS_PIXELS:,} decoded pixels")
         else:
             with _open_atlas_reader(atlas) as (reader, size):
                 width, height = _atlas_dimensions(atlas, reader)
@@ -329,17 +328,18 @@ class _AtlasCache:
         self.dimensions, self._body_cells = inspected_atlases
         self._icon_atlas = icon_atlas
         self._icon_frame = definition.icon_frame
-        self._images: OrderedDict[str, QImage] = OrderedDict()
+        self._images: OrderedDict[str | tuple[str, int], QImage] = OrderedDict()
         self._pixel_count = 0
-        self._strips: OrderedDict[tuple[str, int], QImage] = OrderedDict()
-        self._strip_pixels = 0
+        self._inflight: dict[str | tuple[str, int], Future[QImage]] = {}
+        self._verified_rows: dict[tuple[str, int], tuple[Path, int, int]] = {}
+        self._generation = 0
         self._lock = RLock()
 
     def _pixel_size(self, key: str) -> int:
         width, height = self.dimensions[key]
         return width * height
 
-    def _strip_pixel_size(self, key: str) -> int:
+    def strip_pixel_size(self, key: str) -> int:
         atlas = self.definitions[key]
         return self.dimensions[key][0] * atlas.cell_height
 
@@ -356,17 +356,27 @@ class _AtlasCache:
     def is_cell_resident(self, key: str, row: int) -> bool:
         with self._lock:
             if self.definitions[key].row_strips:
-                return (key, row) in self._strips
+                return (key, row) in self._images
             return key in self._images
+
+    def row_pending(self, key: str, row: int) -> bool:
+        with self._lock:
+            return (key, row) in self._inflight
 
     def _read_strip(self, key: str, row: int) -> QImage:
         atlas = self.definitions[key]
         if not 0 <= row < len(atlas.row_strips):
             raise ValueError(f"atlas {key} row {row} is outside rowStrips")
         strip_dims = (self.dimensions[key][0], atlas.cell_height)
+        path = atlas.row_strips[row]
+        stat_result = path.stat()
+        stamp = (path, stat_result.st_mtime_ns, stat_result.st_size)
         image = _decode_webp_path_image(
-            atlas.row_strips[row], atlas, f"{key}[row {row}]", strip_dims
+            path, atlas, f"{key}[row {row}]", strip_dims
         )
+        with self._lock:
+            if self._verified_rows.get((key, row)) == stamp:
+                return image
         row_cells = [col for r, col in self._body_cells[key] if r == row]
         is_icon_row = key == self._icon_atlas and self._icon_frame[0] == row
         if not is_icon_row and not row_cells:
@@ -383,78 +393,60 @@ class _AtlasCache:
                 raise ValueError(
                     f"atlas {key} body cell at row {row} column {col} is empty"
                 )
+        with self._lock:
+            self._verified_rows[key, row] = stamp
         return image
 
     def preload_row(self, key: str, row: int) -> None:
         """Decode and cache a single row strip (or full atlas if unsharded) off the GUI thread."""
-        if not self.definitions[key].row_strips:
-            self.preload(key)
-            return
-        strip_key = (key, row)
-        with self._lock:
-            if strip_key in self._strips:
-                self._strips.move_to_end(strip_key)
-                return
-        image = self._read_strip(key, row)
-        pixels = self._strip_pixel_size(key)
-        with self._lock:
-            if strip_key in self._strips:
-                self._strips.move_to_end(strip_key)
-                return
-            while self._strips and (
-                len(self._strips) >= _STRIP_CACHE_COUNT
-                or self._strip_pixels + pixels > _ATLAS_CACHE_PIXELS
-            ):
-                oldest_key, oldest_img = self._strips.popitem(last=False)
-                self._strip_pixels -= oldest_img.width() * oldest_img.height()
-            if pixels <= _ATLAS_CACHE_PIXELS:
-                self._strips[strip_key] = image
-                self._strip_pixels += pixels
+        self._get_image(key, row if self.definitions[key].row_strips else None)
 
     def _strip_image(self, key: str, row: int) -> QImage:
-        strip_key = (key, row)
-        with self._lock:
-            image = self._strips.get(strip_key)
-            if image is not None:
-                self._strips.move_to_end(strip_key)
-                return image
         try:
-            self.preload_row(key, row)
-        except (OSError, ValueError) as error:
-            raise AtlasFrameError(key, error) from error
-        with self._lock:
-            image = self._strips.get(strip_key)
-            if image is not None:
-                return image
-        # Fallback if strip exceeds pixel budget
-        try:
-            return self._read_strip(key, row)
+            return self._get_image(key, row)
         except (OSError, ValueError) as error:
             raise AtlasFrameError(key, error) from error
 
     def preload(self, key: str) -> None:
-        """Decode and validate *key* into the LRU cache safely from a worker thread."""
+        self._get_image(key)
+
+    def _get_image(self, key: str, row: int | None = None) -> QImage:
+        cache_key = key if row is None else (key, row)
         with self._lock:
-            if key in self._images:
-                self._images.move_to_end(key)
-                return
-        # Decode outside the cache lock so GUI cache lookups never stall on WebP decoding!
-        image = self._read(key)
-        pixels = self._pixel_size(key)
-        with self._lock:
-            if key in self._images:
-                self._images.move_to_end(key)
-                return
-            while self._images and (
-                len(self._images) >= _ATLAS_CACHE_COUNT
-                or self._pixel_count + pixels > _ATLAS_CACHE_PIXELS
-            ):
-                oldest = next(iter(self._images))
-                del self._images[oldest]
-                self._pixel_count -= self._pixel_size(oldest)
-            if pixels <= _ATLAS_CACHE_PIXELS:
-                self._images[key] = image
-                self._pixel_count += pixels
+            image = self._images.get(cache_key)
+            if image is not None:
+                self._images.move_to_end(cache_key)
+                return image
+            future = self._inflight.get(cache_key)
+            owner = future is None
+            if owner:
+                future = self._inflight[cache_key] = Future()
+            generation = self._generation
+        if not owner:
+            return future.result()
+        try:
+            image = self._read(key) if row is None else self._read_strip(key, row)
+            pixels = image.width() * image.height()
+            with self._lock:
+                if pixels <= _ATLAS_CACHE_PIXELS and generation == self._generation:
+                    same_kind = [k for k in self._images if isinstance(k, str) == (row is None)]
+                    limit = _ATLAS_CACHE_COUNT if row is None else _STRIP_CACHE_COUNT
+                    if len(same_kind) >= limit:
+                        oldest = self._images.pop(same_kind[0])
+                        self._pixel_count -= oldest.width() * oldest.height()
+                    while self._pixel_count + pixels > _ATLAS_CACHE_PIXELS:
+                        _, oldest = self._images.popitem(last=False)
+                        self._pixel_count -= oldest.width() * oldest.height()
+                    self._images[cache_key] = image
+                    self._pixel_count += pixels
+                future.set_result(image)
+            return image
+        except BaseException as error:
+            future.set_exception(error)
+            raise
+        finally:
+            with self._lock:
+                self._inflight.pop(cache_key, None)
 
     def _read(self, key: str) -> QImage:
         atlas = self.definitions[key]
@@ -485,24 +477,7 @@ class _AtlasCache:
         )
 
     def _image(self, key: str) -> QImage:
-        with self._lock:
-            image = self._images.get(key)
-            if image is not None:
-                self._images.move_to_end(key)
-                return image
-            pixels = self._pixel_size(key)
-            while self._images and (
-                len(self._images) >= _ATLAS_CACHE_COUNT
-                or self._pixel_count + pixels > _ATLAS_CACHE_PIXELS
-            ):
-                oldest = next(iter(self._images))
-                del self._images[oldest]
-                self._pixel_count -= self._pixel_size(oldest)
-            image = self._read(key)
-            if pixels <= _ATLAS_CACHE_PIXELS:
-                self._images[key] = image
-                self._pixel_count += pixels
-            return image
+        return self._get_image(key)
 
     def icon(self) -> QImage:
         key = self._icon_atlas
@@ -549,8 +524,7 @@ class _AtlasCache:
         with self._lock:
             self._images.clear()
             self._pixel_count = 0
-            self._strips.clear()
-            self._strip_pixels = 0
+            self._generation += 1
 
     def validate(self) -> None:
         self.clear()

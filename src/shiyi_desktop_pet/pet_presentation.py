@@ -33,6 +33,8 @@ class HoverSnapshot:
     cursor_x: float
     cursor_y: float
 
+    cursor_hit: bool | None = None
+
     def hit_test(self) -> bool:
         if not self.visible or self.scale <= 0:
             return False
@@ -47,6 +49,8 @@ class HoverSnapshot:
         source_y = int(local_y / self.scale)
         if not (0 <= source_x < self.width and 0 <= source_y < self.height):
             return False
+        if self.cursor_hit is not None:
+            return self.cursor_hit
         offset = source_y * self.bytes_per_line + source_x
         return offset < len(self.alpha) and self.alpha[offset] > 0
 
@@ -183,7 +187,6 @@ class PetPresentation:
         if frame is None:
             self.hover_snapshot = _EMPTY_HOVER_SNAPSHOT
             return
-        alpha, stride = self.alpha_bytes(frame)
         body_global = self.window.body_global_rect()
         body_rect = frame.body_rect
         scale = (
@@ -191,11 +194,18 @@ class PetPresentation:
             if body_rect.width() > 0
             else 0.0
         )
+        x, y = cursor.x() - body_global.x(), cursor.y() - body_global.y()
+        hit = False
+        if scale > 0 and 0 <= x < body_global.width() and 0 <= y < body_global.height():
+            sx, sy = int(x / scale), int(y / scale)
+            if sx < frame.body_image.width() and sy < frame.body_image.height():
+                hit = frame.body_image.pixelColor(sx, sy).alpha() > 0
         self.hover_snapshot = HoverSnapshot(
-            alpha=alpha,
+            alpha=b"",
+            cursor_hit=hit,
             width=frame.body_image.width(),
             height=frame.body_image.height(),
-            bytes_per_line=stride,
+            bytes_per_line=0,
             scale=scale,
             window_x=body_global.x(),
             window_y=body_global.y(),

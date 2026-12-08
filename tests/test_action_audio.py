@@ -407,7 +407,7 @@ def test_optional_audio_skips_synchronous_warming_when_unavailable(
     assert not recording_effect.instances
 
 
-@pytest.mark.parametrize("failure", ("audio", "window", "tray", "settings"))
+@pytest.mark.parametrize("failure", ("window", "tray", "settings"))
 def test_pet_menu_failure_discards_staged_audio_and_continues_old_clip(
     qapp, tmp_path, monkeypatch, recording_effect, failure
 ):
@@ -441,9 +441,7 @@ def test_pet_menu_failure_discards_staged_audio_and_continues_old_clip(
             raise RuntimeError(f"fault during {failure}")
 
         with monkeypatch.context() as patch:
-            if failure == "audio":
-                patch.setattr(recording_effect, "fail_source", new_pack / "audio_greet.wav")
-            elif failure == "window":
+            if failure == "window":
                 set_catalog = app.window.set_catalog
 
                 def fail_new_catalog(catalog):
@@ -464,7 +462,7 @@ def test_pet_menu_failure_discards_staged_audio_and_continues_old_clip(
             else:
                 patch.setattr(store, "save", fail)
 
-            with pytest.raises(RuntimeError, match="audio source" if failure == "audio" else f"fault during {failure}"):
+            with pytest.raises(RuntimeError, match=f"fault during {failure}"):
                 app.dispatch_menu(MenuCommand("pet", target.pet_id))
 
         assert app.catalog is app.window._catalog is original_catalog
@@ -502,7 +500,8 @@ def test_successful_pet_switch_cancels_previous_audio_warmup(qapp, tmp_path, rec
 
         controller.dispatch_menu(MenuCommand("pet", new.pet_id))
         assert controller.catalog.pet_id == new.pet_id
-        assert not controller._audio_warmup.isActive()
+        assert controller._audio_warmup.isActive()
+        assert not recording_effect.instances
         controller._audio_warmup.timeout.emit()
         sources = [effect.source for effect in recording_effect.instances]
         assert sources == [new_pack / "audio_greet.wav"]

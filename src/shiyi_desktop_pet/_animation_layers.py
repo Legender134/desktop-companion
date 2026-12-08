@@ -5,7 +5,8 @@ from __future__ import annotations
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QImage, QPainter
 
-from ._animation_atlas import _cell_coordinates
+from ._animation_atlas import AtlasFrameError, _cell_coordinates
+from ._pet_pack_files import _MAX_ATLAS_DIMENSION, _MAX_ATLAS_PIXELS
 from .models import (
     ActionKey, PetActionDefinition, PetActionLayerDefinition, PetAtlasDefinition, RenderedFrame,
 )
@@ -55,6 +56,25 @@ class _LayeredAnimationFrames:
             or not layer.optional_in_simplified
             or layer is body_layer
         )
+        bounds = []
+        for layer in layers:
+            visible = _local_frame_index(layer, frame_index) is not None
+            if not visible and layer is not body_layer:
+                continue
+            atlas = self._atlas_definitions[layer.atlas_id]
+            width, height = _scaled_layer_size(atlas.cell_width, atlas.cell_height, layer.scale_percent)
+            x, y = _layer_position(layer)
+            if visible:
+                bounds.append((x, y, x + width, y + height))
+            if not (0 < width <= _MAX_ATLAS_DIMENSION and 0 < height <= _MAX_ATLAS_DIMENSION
+                    and width * height <= _MAX_ATLAS_PIXELS):
+                raise AtlasFrameError(layer.atlas_id, ValueError("scaled layer exceeds supported dimensions"))
+        if bounds:
+            left, top, right, bottom = zip(*bounds)
+            width, height = max(right) - min(left), max(bottom) - min(top)
+            if (width > _MAX_ATLAS_DIMENSION or height > _MAX_ATLAS_DIMENSION or width * height > _MAX_ATLAS_PIXELS
+                    or min(*left, *top) < -(2**31 - 1) or max(*right, *bottom) > 2**31 - 1):
+                raise AtlasFrameError(body_layer.atlas_id, ValueError(f"layer canvas {width} x {height} exceeds supported dimensions"))
         prefetched = self._prefetch_layer_cells(definition, layers, frame_index, effects_quality)
         drawn_layers: list[tuple[PetActionLayerDefinition, int, QRect, QImage]] = []
         body_rect: QRect | None = None
@@ -89,6 +109,8 @@ class _LayeredAnimationFrames:
             composed = QImage(
                 union.width(), union.height(), QImage.Format.Format_RGBA8888
             )
+            if composed.isNull():
+                raise AtlasFrameError(body_layer.atlas_id, ValueError("could not allocate layer canvas"))
             composed.fill(Qt.GlobalColor.transparent)
             painter = QPainter(composed)
             for layer, _, rect, layer_image in drawn_layers:
@@ -130,7 +152,7 @@ class _LayeredAnimationFrames:
         )
         return RenderedFrame(
             composed, body_image, translated_body, anchor, identity,
-            getattr(self, "pixel_ratio", 1.0),
+            getattr(self, "pixel_ratio", 1.0), cacheable=self.spec(action).frame_count <= 64,
         )
 
     def _prefetch_layer_cells(

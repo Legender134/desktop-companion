@@ -127,6 +127,27 @@ def test_hd_zip_slip_is_rejected(local_hd_backend, tmp_path: Path):
     assert not (tmp_path / "hd-packs" / "shiyi").exists()
 
 
+def test_hd_download_rejects_oversize_stream_without_catalog_size(tmp_path, monkeypatch):
+    from shiyi_desktop_pet import hd_pack_service as packs
+
+    payload = b"oversized"
+    monkeypatch.setattr(packs, "_MAX_EXTRACTED_BYTES", 8)
+    monkeypatch.setattr(packs, "_DOWNLOAD_CHUNK_BYTES", 4)
+    entry = HdPackEntry(
+        "songyu", "宋玉", download_url="http://localhost/songyu-hd.zip",
+        sha256=hashlib.sha256(payload).hexdigest(), size_bytes=0,
+    )
+    root = tmp_path / "hd-packs"
+    progress = []
+    with pytest.raises(ValueError, match="超过下载大小上限"):
+        download_and_install_hd_pack(
+            entry, root, opener=lambda *args, **kwargs: io.BytesIO(payload),
+            progress_cb=lambda downloaded, total: progress.append((downloaded, total)),
+        )
+    assert progress == [(4, 0), (8, 0)]
+    assert list(root.iterdir()) == []
+
+
 @pytest.mark.parametrize("member", [".pack-receipt.json", "songyu/.PACK-RECEIPT.JSON/"])
 def test_hd_archive_cannot_supply_install_receipt(member, tmp_path):
     raw = io.BytesIO()
@@ -373,7 +394,10 @@ def test_hd_pack_download_live_switch_hidpi_and_delete(qapp, qtbot, local_hd_bac
         qtbot.mouseClick(dl_btn, Qt.MouseButton.LeftButton)
         qtbot.waitUntil(lambda: app.catalog.is_hd_pack is True, timeout=10000)
         receipt = hd_root / "shiyi" / ".pack-receipt.json"
-        assert json.loads(receipt.read_text(encoding="utf-8")) == {"sha256": sha_hex, "size_bytes": size_bytes}
+        assert json.loads(receipt.read_text(encoding="utf-8")) == {
+            "sha256": sha_hex, "size_bytes": size_bytes,
+            "installed_size_bytes": sum(f.stat().st_size for f in receipt.parent.iterdir() if f != receipt),
+        }
         assert hd_controller.installed_sha256("shiyi") == sha_hex
         assert not hd_controller.has_update("shiyi")
 
@@ -414,6 +438,8 @@ def test_hd_pack_download_live_switch_hidpi_and_delete(qapp, qtbot, local_hd_bac
         # Delete HD pack -> seamlessly falls back to default and removes directory
         remove_btn = hub.page.findChild(QAbstractButton, "galleryHdRemove_shiyi")
         assert remove_btn is not None
+        qtbot.mouseClick(remove_btn, Qt.MouseButton.LeftButton)
+        assert remove_btn.text() == "确认删除？" and app.catalog.is_hd_pack
         qtbot.mouseClick(remove_btn, Qt.MouseButton.LeftButton)
         assert app.catalog.is_hd_pack is False
         assert not (hd_root / "shiyi").exists()
@@ -591,3 +617,64 @@ def test_row_strip_atlas_decodes_only_needed_row_and_reports_lookahead(qapp, tmp
     assert f_row2.image.pixelColor(0, 0).red() == 160
     assert cat._atlas_cache.is_cell_resident("main", 2)
     assert cat.next_unloaded_row_for_action("idle", 4) is None
+
+def test_zip_limits_apply_to_entries_declared_and_streamed_size(tmp_path, monkeypatch):
+    from shiyi_desktop_pet import hd_pack_service as packs
+    path = tmp_path / "pack.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("tiny/file.dat", b"data")
+    def extract(name):
+        stage = tmp_path / name
+        stage.mkdir()
+        packs._safe_extract_pet_zip(path, stage, "tiny", is_bundled=False, pack_name="test")
+    monkeypatch.setattr(packs, "_MAX_ZIP_ENTRIES", 0)
+    with pytest.raises(ValueError, match="archive limits"):
+        extract("entries")
+    monkeypatch.setattr(packs, "_MAX_ZIP_ENTRIES", 1)
+    monkeypatch.setattr(packs, "_MAX_EXTRACTED_BYTES", 3)
+    with pytest.raises(ValueError, match="archive limits"):
+        extract("declared")
+    monkeypatch.setattr(packs, "_MAX_EXTRACTED_BYTES", 4)
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda *args: io.BytesIO(b"12345"))
+    with pytest.raises(ValueError, match="extraction limit"):
+        extract("stream")
+    assert (tmp_path / "stream/tiny/file.dat").stat().st_size == 0
+
+
+def test_cleanup_previous_pack_preserves_only_recovery_copy(tmp_path):
+    from shiyi_desktop_pet.hd_pack_service import cleanup_previous_packs
+    backup = tmp_path / ".previous-cat-01234567"
+    backup.mkdir()
+    (backup / "pet.json").write_text('{"id":"cat"}')
+    cleanup_previous_packs(tmp_path)
+    assert backup.exists()
+    target = tmp_path / "cat"
+    target.mkdir()
+    (target / "pet.json").write_text('{"id":"cat"}')
+    (target / ".pack-receipt.json").write_text(json.dumps({"sha256": "a" * 64}))
+    cleanup_previous_packs(tmp_path)
+    assert backup.is_dir()  # A receipt alone cannot rescue a broken installation.
+    manifest = dynamic_manifest("cat")
+    (target / "pet.json").write_text(json.dumps(manifest), encoding="utf-8")
+    write_fixture_atlases(target, manifest)
+    cleanup_previous_packs(tmp_path)
+    assert target.is_dir() and not backup.exists()
+
+def test_hd_progress_throttles_and_preserves_large_counters(qapp, tmp_path, monkeypatch):
+    from shiyi_desktop_pet import hd_pack_service as packs
+
+    total = 2**33
+    now = [0.0]
+    def install(entry, root, *, progress_cb, **kwargs):
+        for tick in range(251):
+            now[0] = tick / 1000
+            progress_cb(tick, total)
+        progress_cb(total, total)
+
+    hd = HdPackController(hd_root=tmp_path, installer=install)
+    monkeypatch.setattr(packs, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    samples = []
+    hd._taskProgress.connect(lambda pet, done, size: samples.append((done, size)))
+    hd._run_download(HdPackEntry("cat", "Cat"), threading.Event())
+    assert samples == [(0, total), (100, total), (200, total), (total, total)]
+    hd.shutdown()

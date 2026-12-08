@@ -365,7 +365,7 @@ def test_queued_form_uses_latest_auto_form_setting(tmp_path, hold_after_queue):
         assert next_boundary.action in {choice.action_id for choice in first.resident_actions}
 
 
-@pytest.mark.parametrize("failure", ("catalog", "multiform", "scheduler", "audio", "window", "tray", "settings"))
+@pytest.mark.parametrize("failure", ("catalog", "multiform", "scheduler", "window", "tray", "settings"))
 def test_pet_menu_rolls_back_failed_switch_without_interrupting_wander(
     qapp, tmp_path, monkeypatch, failure
 ):
@@ -424,8 +424,6 @@ def test_pet_menu_rolls_back_failed_switch_without_interrupting_wander(
         with monkeypatch.context() as patch:
             if failure == "scheduler":
                 patch.setattr(app_module, "AutoplayBucketScheduler", fail)
-            elif failure == "audio":
-                patch.setattr(audio, "prepare_wav_cache", Mock(side_effect=fail))
             elif failure == "window":
                 set_frame = controller.window.set_frame
 
@@ -471,8 +469,7 @@ def test_pet_menu_rolls_back_failed_switch_without_interrupting_wander(
         audio.play.assert_not_called()
         audio.clear_cache.assert_not_called()
         audio.install_wav_cache.assert_not_called()
-        if failure in {"window", "tray", "settings"}:
-            audio.discard_wav_cache.assert_called_once_with(audio.prepare_wav_cache.return_value)
+        audio.prepare_wav_cache.assert_not_called()
     finally:
         controller.shutdown()
 

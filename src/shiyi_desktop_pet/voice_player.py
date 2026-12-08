@@ -40,7 +40,7 @@ def _create_backend(owner: QObject) -> tuple[QMediaPlayer, QAudioOutput] | None:
     player = QMediaPlayer()
     if not player.isAvailable():
         return None
-    output = QAudioOutput()
+    output = QAudioOutput(QMediaDevices.defaultAudioOutput())
     player.setAudioOutput(output)
     player.setParent(owner)
     output.setParent(owner)
@@ -154,7 +154,13 @@ class VoicePlayer(QObject):
             # QSoundEffect queues play() while loading. A synchronous load error
             # may already have completed and released this utterance.
             if self._active(token) is not None:
-                player.play()
+                if (
+                    isinstance(player, QMediaPlayer)
+                    and player.mediaStatus() == QMediaPlayer.MediaStatus.LoadingMedia
+                ):
+                    pass
+                else:
+                    player.play()
         except Exception:
             self._logger.exception("Could not play voice clip %s", path)
             self.release_media()
@@ -232,7 +238,10 @@ class VoicePlayer(QObject):
         player = playback.player
         if isinstance(player, QMediaPlayer) and player.mediaStatus() != status:
             return
-        if status == QMediaPlayer.MediaStatus.EndOfMedia:
+        if status == QMediaPlayer.MediaStatus.LoadedMedia:
+            if not playback.playing:
+                player.play()
+        elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             self._finish(token, success=True)
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
             self._finish(token, success=False)

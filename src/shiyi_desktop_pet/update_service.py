@@ -505,10 +505,19 @@ def launch_delta_apply_helper(
 
 
 def cleanup_update_artifacts(
-    updates_dir: Path, *, hd_packs_dir: Path | None = None, user_pets_dir: Path | None = None
+    updates_dir: Path,
+    *,
+    hd_packs_dir: Path | None = None,
+    uhd_packs_dir: Path | None = None,
+    user_pets_dir: Path | None = None,
 ) -> None:
     """Sweep interrupted updates and pack installs while preserving installed pets."""
-    roots = [(updates_dir, "updates"), (hd_packs_dir, "hd"), (user_pets_dir, "user")]
+    roots = [
+        (updates_dir, "updates"),
+        (hd_packs_dir, "hd"),
+        (uhd_packs_dir, "hd"),
+        (user_pets_dir, "user"),
+    ]
     locked_installers: dict[Path, os.stat_result] = {}
     for directory, kind in roots:
         if directory is None:
@@ -812,7 +821,8 @@ class UpdateController(QObject):
             except Exception as error:
                 self._logger.info("Delta update planning failed, using installer: %s", error)
         if not self._stopped:
-            self._checkFinished.emit(True, manifest, plan, "", silent)
+            cached = self._existing_verified_installer(manifest) if is_newer_version(manifest.version, self.current_version) else None
+            self._checkFinished.emit(True, manifest, cached or plan, "", silent)
 
     def _on_check_finished(self, ok: bool, manifest: object, plan: object, error: str, silent: bool) -> None:
         self._checking = False
@@ -837,8 +847,14 @@ class UpdateController(QObject):
             return
 
         if is_newer_version(manifest.version, self.current_version):
-            cached = self._existing_verified_installer(manifest)
-            self._delta_plan = plan if cached is None and isinstance(plan, DeltaUpdatePlan) else None
+            cached = plan if isinstance(plan, Path) else None
+            cached_size = 0
+            if cached is not None:
+                try:
+                    cached_size = cached.stat().st_size
+                except OSError:
+                    cached = None
+            self._delta_plan = plan if isinstance(plan, DeltaUpdatePlan) else None
             delta = self._delta_plan
             phase = "ready" if cached is not None else "available"
             message = (
@@ -852,7 +868,7 @@ class UpdateController(QObject):
                     current_version=self.current_version,
                     release=manifest,
                     downloaded_path=cached,
-                    bytes_downloaded=cached.stat().st_size if cached is not None else 0,
+                    bytes_downloaded=cached_size,
                     bytes_total=delta.download_bytes if delta else manifest.size_bytes,
                     message=message,
                     checked_at=checked_at,

@@ -24,7 +24,8 @@ def test_ziling_shutdown_hides_before_teardown_without_decoding_atlases(qapp, mo
         cache = app.catalog._atlas_cache
         cache._image("main2")
         cache._image("main3")
-        assert set(cache._images) == {"main2", "main3"}
+        assert "main3" in cache._images and "main" not in cache._images
+        assert cache._pixel_count <= _animation_atlas._ATLAS_CACHE_PIXELS
         assert not app.catalog._rendered_frame_cache
 
         def unexpected_decode(atlas, dimensions):

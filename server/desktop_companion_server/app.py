@@ -53,7 +53,11 @@ MAX_RELEASE_FILES_BODY_BYTES = 4 * 1024 * 1024
 MAX_RELEASE_FILES = 10000
 MAX_PET_PREVIEW_BYTES = 4 * 1024 * 1024
 _PET_PREVIEW_TYPES = {".png": "image/png", ".webp": "image/webp"}
-_PET_TIER_LABELS = {"standard": "标准轻享版", "hd": "高清 24fps 极速版"}
+_PET_TIER_LABELS = {
+    "standard": "标准轻享版",
+    "hd": "高清 24fps 极速版",
+    "uhd": "超清 60fps 极速版",
+}
 
 
 def _now_iso() -> str:
@@ -114,12 +118,14 @@ class ServerConfig:
     admin_password: str = ""
     session_secret: str = ""
     public_base_url: str = ""
-    max_upload_mb: int = 512
+    max_upload_mb: int = 1536
     initial_version: str = "3.0.0"
     rate_limit_max: int = 10
     rate_limit_window_sec: int = 600
     login_limit_max: int = 10
     login_limit_window_sec: int = 900
+
+    trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
 
     @classmethod
     def from_env(cls) -> ServerConfig:
@@ -130,7 +136,8 @@ class ServerConfig:
             admin_password=os.environ.get("COMPANION_ADMIN_PASSWORD", ""),
             session_secret=os.environ.get("COMPANION_SESSION_SECRET", "") or secrets.token_hex(32),
             public_base_url=os.environ.get("COMPANION_PUBLIC_BASE_URL", "").strip().rstrip("/"),
-            max_upload_mb=max(1, int(os.environ.get("COMPANION_MAX_UPLOAD_MB", "512"))),
+            trusted_proxies=tuple(ip.strip() for ip in os.environ.get("COMPANION_TRUSTED_PROXIES", "127.0.0.1,::1").split(",") if ip.strip()),
+            max_upload_mb=max(1, int(os.environ.get("COMPANION_MAX_UPLOAD_MB", "1536"))),
             initial_version=os.environ.get("COMPANION_INITIAL_VERSION", "3.0.0").strip() or "3.0.0",
             rate_limit_max=max(1, int(os.environ.get("COMPANION_RATE_LIMIT_MAX", "10"))),
             rate_limit_window_sec=max(1, int(os.environ.get("COMPANION_RATE_LIMIT_WINDOW_SEC", "600"))),
@@ -146,12 +153,21 @@ class SlidingWindowLimiter:
         self._max = max(1, max_events)
         self._window = max(1, window_seconds)
         self._lock = threading.Lock()
+        self._next_prune = 0.0
         self._buckets: dict[str, deque[float]] = {}
+
+    def _prune(self, now: float) -> None:
+        if now >= self._next_prune:
+            cutoff = now - self._window
+            self._buckets = {key: values for key, values in self._buckets.items()
+                             if values and values[-1] > cutoff}
+            self._next_prune = now + self._window
 
     def allow(self, key: str) -> bool:
         now = time.monotonic()
         cutoff = now - self._window
         with self._lock:
+            self._prune(now)
             bucket = self._buckets.setdefault(key, deque())
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
@@ -164,8 +180,11 @@ class SlidingWindowLimiter:
         now = time.monotonic()
         cutoff = now - self._window
         with self._lock:
+            self._prune(now)
             bucket = self._buckets.setdefault(key, deque())
             while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self._max:
                 bucket.popleft()
             bucket.append(now)
 
@@ -173,6 +192,7 @@ class SlidingWindowLimiter:
         now = time.monotonic()
         cutoff = now - self._window
         with self._lock:
+            self._prune(now)
             bucket = self._buckets.get(key)
             if not bucket:
                 return False
@@ -204,7 +224,7 @@ class SessionManager:
         if len(parts) != 3:
             return False
         issued_raw, nonce, sig = parts
-        if not issued_raw.isdigit() or not nonce or len(sig) != 64:
+        if not (issued_raw.isascii() and issued_raw.isdecimal() and len(issued_raw) <= 20) or not nonce or len(sig) != 64:
             return False
         issued = int(issued_raw)
         now = int(time.time())
@@ -580,20 +600,28 @@ class ReleaseStore:
             for path in self.objects_dir.iterdir():
                 if _SHA256_RE.fullmatch(path.name) and path.name not in sizes:
                     if path.is_symlink() or stat.S_ISREG(_path_mode(path)):
-                        path.unlink()
+                        try:
+                            path.unlink()
+                        except PermissionError:
+                            # Windows keeps a streamed object open until the transfer ends.
+                            pass
         return manifest
 
     def write_delta(self, output: Any, hashes: list[str], version: str | None) -> bool:
-        with self._lock:
-            manifest = self.current_files()
-            if manifest is None or (version is not None and manifest["version"] != version):
-                return False
-            available = {entry["sha256"] for entry in manifest["files"]}
-            if not available.issuperset(hashes):
-                return False
+        with tempfile.TemporaryDirectory(dir=self.objects_dir) as temporary:
+            snapshot = Path(temporary)
+            with self._lock:
+                manifest = self.current_files()
+                if manifest is None or (version is not None and manifest["version"] != version):
+                    return False
+                available = {entry["sha256"] for entry in manifest["files"]}
+                if not available.issuperset(hashes):
+                    return False
+                for digest in set(hashes):
+                    os.link(self._object_path(digest), snapshot / digest)
             with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
                 for digest in hashes:
-                    archive.write(self._object_path(digest), digest)
+                    archive.write(snapshot / digest, digest)
         return True
 
     def resolve_object(self, digest: str) -> Path | None:
@@ -1174,13 +1202,13 @@ class PetStore:
 
         raw_variants = data.get("variants", {})
         if not isinstance(raw_variants, dict) or raw_variants.keys() - _PET_TIER_LABELS.keys():
-            raise ValueError("variants 只接受 standard 和 hd")
+            raise ValueError("variants 只接受 standard、hd 和 uhd")
         updated_at = _now_iso()
         variants = {}
         for tier, variant in raw_variants.items():
             if not isinstance(variant, dict):
                 raise ValueError(f"无效的 {tier} 版本")
-            fps = variant.get("fps", 24)
+            fps = variant.get("fps", 60 if tier == "uhd" else 24)
             if type(fps) is not int or not 1 <= fps <= 120:
                 raise ValueError("fps 必须是 1 到 120 的整数")
             pixel_ratio = variant.get("pixel_ratio", 1 if tier == "standard" else 2)
@@ -1304,6 +1332,494 @@ class PetStore:
             return self._catalog(pets, base_url)
 
 
+_WALLPAPER_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+MAX_WALLPAPER_UPLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB lossless 4K/8K image
+
+
+class WallpaperStore:
+    """Lossless character wallpaper storage served directly with Range support."""
+
+    def __init__(self, wallpapers_dir: Path) -> None:
+        self.wallpapers_dir = wallpapers_dir
+        self.wallpapers_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _valid_name(filename: str) -> bool:
+        return (
+            ".." not in filename
+            and _SAFE_FILENAME_RE.fullmatch(filename) is not None
+            and not _WINDOWS_DEVICE_RE.match(filename)
+            and Path(filename).suffix.lower() in _WALLPAPER_EXTENSIONS
+        )
+
+    def resolve_download(self, filename: str) -> Path | None:
+        if not self._valid_name(filename):
+            return None
+        path = self.wallpapers_dir / filename
+        return path if stat.S_ISREG(_path_mode(path)) else None
+
+    def save_upload_stream(self, filename: str, rfile: Any, length: int, limit: int) -> dict[str, Any]:
+        if not self._valid_name(filename):
+            raise ValueError("非法的壁纸文件名（仅支持 png/jpg/jpeg/webp）")
+        if length <= 0:
+            raise ValueError("上传文件不能为空")
+        if length > limit:
+            raise OverflowError("壁纸文件超过大小限制")
+        hasher = hashlib.sha256()
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=self.wallpapers_dir, prefix=".wallpaper.", delete=False
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                remaining = length
+                while remaining:
+                    chunk = rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        raise ValueError("上传数据不完整，连接提前中断")
+                    tmp_file.write(chunk)
+                    hasher.update(chunk)
+                    remaining -= len(chunk)
+            with self._lock:
+                tmp_path.replace(self.wallpapers_dir / filename)
+                tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        return {"filename": filename, "sha256": hasher.hexdigest(), "size_bytes": length}
+
+
+class AddonPackStore:
+    """Manage optional per-pet modular addon packs (e.g. widescreen spells) under <data_dir>/addon_packs."""
+
+    def __init__(self, addon_dir: Path) -> None:
+        self.addon_dir = Path(addon_dir)
+        self.addon_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    @property
+    def manifest_path(self) -> Path:
+        return self.addon_dir / "manifest.json"
+
+    def _read_raw_packs(self) -> list[dict[str, Any]]:
+        if not self.manifest_path.is_file():
+            return []
+        try:
+            raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        packs = raw.get("packs") if isinstance(raw, dict) else None
+        return [item for item in packs if isinstance(item, dict)] if isinstance(packs, list) else []
+
+    def _write_raw_packs(self, packs: list[dict[str, Any]]) -> None:
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.addon_dir,
+                prefix=".manifest.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                json.dump({"packs": packs}, tmp_file, ensure_ascii=False, indent=2)
+                tmp_file.write("\n")
+            tmp_path.replace(self.manifest_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    def get_catalog(self, public_base_url: str) -> list[dict[str, Any]]:
+        with self._lock:
+            packs = self._read_raw_packs()
+        resolved: list[dict[str, Any]] = []
+        for entry in packs:
+            item = dict(entry)
+            filename = str(item.get("filename", "") or "").strip()
+            download_url = str(item.get("download_url", "") or "").strip()
+            if filename and _is_safe_filename(filename):
+                if not download_url:
+                    download_url = f"{public_base_url}/downloads/addon-packs/{filename}"
+                elif download_url.startswith("/"):
+                    download_url = f"{public_base_url}{download_url}"
+            item["download_url"] = download_url
+            resolved.append(item)
+        return resolved
+
+    def list_files(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        with self._lock:
+            for entry in sorted(self.addon_dir.iterdir(), key=lambda p: p.name):
+                if not entry.is_file() or entry.name == "manifest.json" or entry.name.endswith(".tmp"):
+                    continue
+                info = entry.stat()
+                items.append(
+                    {
+                        "filename": entry.name,
+                        "size_bytes": info.st_size,
+                        "modified_at": datetime.fromtimestamp(info.st_mtime, _TZ_SHANGHAI).isoformat(
+                            timespec="seconds"
+                        ),
+                    }
+                )
+        return items
+
+    def resolve_download(self, filename: str) -> Path | None:
+        if not _is_safe_filename(filename) or filename == "manifest.json":
+            return None
+        candidate = (self.addon_dir / filename).resolve()
+        try:
+            candidate.relative_to(self.addon_dir.resolve())
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() else None
+
+    def save_upload_stream(
+        self, filename: str, rfile: Any, content_length: int, max_bytes: int
+    ) -> dict[str, Any]:
+        if not _is_safe_filename(filename) or filename == "manifest.json" or not filename.lower().endswith(".zip"):
+            raise ValueError("非法的扩展包文件名（仅支持 .zip）")
+        if content_length <= 0:
+            raise ValueError("上传文件不能为空")
+        if content_length > max_bytes:
+            raise OverflowError("上传文件超过大小限制")
+
+        hasher = hashlib.sha256()
+        written = 0
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=self.addon_dir,
+                prefix=f".{filename}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                remaining = content_length
+                while remaining > 0:
+                    chunk = rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    tmp_file.write(chunk)
+                    hasher.update(chunk)
+                    written += len(chunk)
+                    remaining -= len(chunk)
+            if written != content_length:
+                raise ValueError("上传数据不完整，连接提前中断")
+            target = self.addon_dir / filename
+            with self._lock:
+                tmp_path.replace(target)
+                tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        return {
+            "filename": filename,
+            "sha256": hasher.hexdigest(),
+            "size_bytes": written,
+        }
+
+    def upsert_pack(self, payload: dict[str, Any], public_base_url: str) -> list[dict[str, Any]]:
+        pet_id = str(payload.get("pet_id", "") or "").strip()
+        addon_id = str(payload.get("addon_id", "") or "").strip()
+        if not _SAFE_PET_ID_RE.match(pet_id):
+            raise ValueError("无效的 pet_id")
+        if not _SAFE_PET_ID_RE.match(addon_id):
+            raise ValueError("无效的 addon_id")
+        display_name = str(payload.get("display_name", addon_id) or addon_id).strip()[:80]
+        category = str(payload.get("category", "wide-spells") or "wide-spells").strip()[:40]
+        version = str(payload.get("version", "1.0.0") or "1.0.0").strip()[:40]
+        description = str(payload.get("description", "") or "").strip()[:500]
+        action_count = max(0, min(1000, int(payload.get("action_count", 0) or 0)))
+        resolution = str(payload.get("resolution", "") or "").strip()[:80]
+        filename = str(payload.get("filename", "") or "").strip()
+        if not _is_safe_filename(filename) or filename == "manifest.json" or not filename.lower().endswith(".zip"):
+            raise ValueError("扩展包文件名非法")
+        sha256_hex = str(payload.get("sha256", "") or "").strip().lower()
+        size_bytes = max(0, int(payload.get("size_bytes", 0) or 0))
+        file_path = self.resolve_download(filename)
+        if file_path is not None:
+            size_bytes = file_path.stat().st_size
+            if not sha256_hex:
+                hasher = hashlib.sha256()
+                with file_path.open("rb") as f:
+                    while chunk := f.read(STREAM_CHUNK_BYTES):
+                        hasher.update(chunk)
+                sha256_hex = hasher.hexdigest()
+
+        entry = {
+            "pet_id": pet_id,
+            "addon_id": addon_id,
+            "display_name": display_name,
+            "category": category,
+            "version": version,
+            "description": description,
+            "action_count": action_count,
+            "resolution": resolution,
+            "filename": filename,
+            "download_url": f"/downloads/addon-packs/{filename}",
+            "sha256": sha256_hex,
+            "size_bytes": size_bytes,
+            "updated_at": str(payload.get("updated_at") or _now_iso()),
+        }
+        with self._lock:
+            packs = [
+                p for p in self._read_raw_packs()
+                if not (str(p.get("pet_id", "")) == pet_id and str(p.get("addon_id", "")) == addon_id)
+            ]
+            packs.append(entry)
+            packs.sort(key=lambda item: (str(item.get("pet_id", "")), str(item.get("addon_id", ""))))
+            self._write_raw_packs(packs)
+            keep_files = {
+                str(p.get("filename", "")).strip()
+                for p in packs
+                if str(p.get("filename", "")).strip()
+            }
+            for existing in self.addon_dir.iterdir():
+                if (
+                    existing.is_file()
+                    and existing.name != "manifest.json"
+                    and existing.name not in keep_files
+                    and not existing.name.endswith(".tmp")
+                ):
+                    try:
+                        existing.unlink()
+                    except OSError:
+                        _LOGGER.warning("Could not remove old addon pack file: %s", existing)
+        return self.get_catalog(public_base_url)
+
+    def delete_pack(self, pet_id: str, addon_id: str, public_base_url: str) -> list[dict[str, Any]]:
+        with self._lock:
+            packs = self._read_raw_packs()
+            kept = [
+                p for p in packs
+                if not (str(p.get("pet_id", "")) == pet_id and str(p.get("addon_id", "")) == addon_id)
+            ]
+            self._write_raw_packs(kept)
+            keep_files = {str(p.get("filename", "")).strip() for p in kept}
+            for existing in self.addon_dir.iterdir():
+                if (
+                    existing.is_file()
+                    and existing.name != "manifest.json"
+                    and existing.name not in keep_files
+                    and not existing.name.endswith(".tmp")
+                ):
+                    existing.unlink(missing_ok=True)
+        return self.get_catalog(public_base_url)
+
+
+class MusicPackStore:
+    """Manage optional standalone official music packs under <data_dir>/music_packs."""
+
+    def __init__(self, music_dir: Path) -> None:
+        self.music_dir = Path(music_dir)
+        self.music_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    @property
+    def manifest_path(self) -> Path:
+        return self.music_dir / "manifest.json"
+
+    def _read_raw_packs(self) -> list[dict[str, Any]]:
+        if not self.manifest_path.is_file():
+            return []
+        try:
+            raw = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        packs = raw.get("packs") if isinstance(raw, dict) else None
+        return [item for item in packs if isinstance(item, dict)] if isinstance(packs, list) else []
+
+    def _write_raw_packs(self, packs: list[dict[str, Any]]) -> None:
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.music_dir,
+                prefix=".manifest.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                json.dump({"packs": packs}, tmp_file, ensure_ascii=False, indent=2)
+                tmp_file.write("\n")
+            tmp_path.replace(self.manifest_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    def get_catalog(self, public_base_url: str) -> list[dict[str, Any]]:
+        with self._lock:
+            packs = self._read_raw_packs()
+        resolved: list[dict[str, Any]] = []
+        for entry in packs:
+            item = dict(entry)
+            filename = str(item.get("filename", "") or "").strip()
+            download_url = str(item.get("download_url", "") or "").strip()
+            if filename and _is_safe_filename(filename):
+                if not download_url:
+                    download_url = f"{public_base_url}/downloads/music-packs/{filename}"
+                elif download_url.startswith("/"):
+                    download_url = f"{public_base_url}{download_url}"
+            item["download_url"] = download_url
+            resolved.append(item)
+        return resolved
+
+    def list_files(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        with self._lock:
+            for entry in sorted(self.music_dir.iterdir(), key=lambda p: p.name):
+                if not entry.is_file() or entry.name == "manifest.json" or entry.name.endswith(".tmp"):
+                    continue
+                info = entry.stat()
+                items.append(
+                    {
+                        "filename": entry.name,
+                        "size_bytes": info.st_size,
+                        "modified_at": datetime.fromtimestamp(info.st_mtime, _TZ_SHANGHAI).isoformat(
+                            timespec="seconds"
+                        ),
+                    }
+                )
+        return items
+
+    def resolve_download(self, filename: str) -> Path | None:
+        if not _is_safe_filename(filename) or filename == "manifest.json":
+            return None
+        candidate = (self.music_dir / filename).resolve()
+        try:
+            candidate.relative_to(self.music_dir.resolve())
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() else None
+
+    def save_upload_stream(
+        self, filename: str, rfile: Any, content_length: int, max_bytes: int
+    ) -> dict[str, Any]:
+        if not _is_safe_filename(filename) or filename == "manifest.json" or not filename.lower().endswith(".zip"):
+            raise ValueError("非法的音乐包文件名（仅支持 .zip）")
+        if content_length <= 0:
+            raise ValueError("上传文件不能为空")
+        if content_length > max_bytes:
+            raise OverflowError("上传文件超过大小限制")
+
+        hasher = hashlib.sha256()
+        written = 0
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=self.music_dir,
+                prefix=f".{filename}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                remaining = content_length
+                while remaining > 0:
+                    chunk = rfile.read(min(STREAM_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    tmp_file.write(chunk)
+                    hasher.update(chunk)
+                    written += len(chunk)
+                    remaining -= len(chunk)
+            if written != content_length:
+                raise ValueError("上传数据不完整，连接提前中断")
+            target = self.music_dir / filename
+            with self._lock:
+                tmp_path.replace(target)
+                tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        return {
+            "filename": filename,
+            "sha256": hasher.hexdigest(),
+            "size_bytes": written,
+        }
+
+    def upsert_pack(self, payload: dict[str, Any], public_base_url: str) -> list[dict[str, Any]]:
+        pack_id = str(payload.get("pack_id", "") or "").strip()
+        if not _SAFE_PET_ID_RE.match(pack_id):
+            raise ValueError("无效的 pack_id")
+        display_name = str(payload.get("display_name", pack_id) or pack_id).strip()[:100]
+        version = str(payload.get("version", "1.0.0") or "1.0.0").strip()[:40]
+        description = str(payload.get("description", "") or "").strip()[:500]
+        track_count = max(0, min(2000, int(payload.get("track_count", 0) or 0)))
+        filename = str(payload.get("filename", "") or "").strip()
+        if not _is_safe_filename(filename) or filename == "manifest.json" or not filename.lower().endswith(".zip"):
+            raise ValueError("音乐包文件名非法")
+        sha256_hex = str(payload.get("sha256", "") or "").strip().lower()
+        size_bytes = max(0, int(payload.get("size_bytes", 0) or 0))
+        file_path = self.resolve_download(filename)
+        if file_path is not None:
+            size_bytes = file_path.stat().st_size
+            if not sha256_hex:
+                hasher = hashlib.sha256()
+                with file_path.open("rb") as f:
+                    while chunk := f.read(STREAM_CHUNK_BYTES):
+                        hasher.update(chunk)
+                sha256_hex = hasher.hexdigest()
+
+        entry = {
+            "pack_id": pack_id,
+            "display_name": display_name,
+            "version": version,
+            "description": description,
+            "track_count": track_count,
+            "filename": filename,
+            "download_url": f"/downloads/music-packs/{filename}",
+            "sha256": sha256_hex,
+            "size_bytes": size_bytes,
+            "updated_at": str(payload.get("updated_at") or _now_iso()),
+        }
+        with self._lock:
+            packs = [p for p in self._read_raw_packs() if str(p.get("pack_id", "")) != pack_id]
+            packs.append(entry)
+            packs.sort(key=lambda item: str(item.get("pack_id", "")))
+            self._write_raw_packs(packs)
+            keep_files = {
+                str(p.get("filename", "")).strip()
+                for p in packs
+                if str(p.get("filename", "")).strip()
+            }
+            for existing in self.music_dir.iterdir():
+                if (
+                    existing.is_file()
+                    and existing.name != "manifest.json"
+                    and existing.name not in keep_files
+                    and not existing.name.endswith(".tmp")
+                ):
+                    try:
+                        existing.unlink()
+                    except OSError:
+                        _LOGGER.warning("Could not remove old music pack file: %s", existing)
+        return self.get_catalog(public_base_url)
+
+    def delete_pack(self, pack_id: str, public_base_url: str) -> list[dict[str, Any]]:
+        with self._lock:
+            packs = self._read_raw_packs()
+            kept = [p for p in packs if str(p.get("pack_id", "")) != pack_id]
+            self._write_raw_packs(kept)
+            keep_files = {str(p.get("filename", "")).strip() for p in kept}
+            for existing in self.music_dir.iterdir():
+                if (
+                    existing.is_file()
+                    and existing.name != "manifest.json"
+                    and existing.name not in keep_files
+                    and not existing.name.endswith(".tmp")
+                ):
+                    existing.unlink(missing_ok=True)
+        return self.get_catalog(public_base_url)
+
+
 class CompanionServerApp:
     """Application state shared across HTTP handler threads."""
 
@@ -1316,6 +1832,9 @@ class CompanionServerApp:
         )
         self.hd_packs = HdPackStore(self.config.data_dir / "hd_packs")
         self.pet_store = PetStore(self.config.data_dir / "pet_store", self.hd_packs)
+        self.addon_packs = AddonPackStore(self.config.data_dir / "addon_packs")
+        self.music_packs = MusicPackStore(self.config.data_dir / "music_packs")
+        self.wallpapers = WallpaperStore(self.config.data_dir / "wallpapers")
         self.sessions = SessionManager(self.config.session_secret)
         self.feedback_limiter = SlidingWindowLimiter(
             self.config.rate_limit_max, self.config.rate_limit_window_sec
@@ -1803,6 +2322,7 @@ class CompanionHTTPServer(ThreadingHTTPServer):
 
 
 class CompanionRequestHandler(BaseHTTPRequestHandler):
+    timeout = 30
     protocol_version = "HTTP/1.1"
     server: CompanionHTTPServer
 
@@ -1811,7 +2331,7 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
 
     def _client_ip(self) -> str:
         forwarded = self.headers.get("X-Forwarded-For", "").strip()
-        if forwarded:
+        if forwarded and self.client_address[0] in self.server.app.config.trusted_proxies:
             return forwarded.split(",")[0].strip()[:64]
         return str(self.client_address[0])[:64]
 
@@ -1819,10 +2339,27 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
         if self.server.app.config.public_base_url:
             return self.server.app.config.public_base_url
         proto = self.headers.get("X-Forwarded-Proto", "http").split(",")[0].strip() or "http"
+        if proto != "https" or self.client_address[0] not in self.server.app.config.trusted_proxies:
+            proto = "http"
         host = self.headers.get("Host", "").strip()
         if not host:
             host = f"127.0.0.1:{self.server.server_port}"
         return f"{proto}://{host}"
+
+    def _admin_origin_allowed(self) -> bool:
+        if not urlparse(self.path).path.startswith("/admin/"):
+            return True
+        origin = self.headers.get("Origin")
+        site = self.headers.get("Sec-Fetch-Site")
+        if ((origin is None or origin == self._public_base_url().rstrip("/"))
+                and site in {None, "none", "same-origin"}):
+            return True
+        self.close_connection = True
+        self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "Invalid request origin"})
+        return False
+
+    def _secure_cookie_attribute(self) -> str:
+        return "; Secure" if self._public_base_url().startswith("https://") else ""
 
     def _send_bytes(
         self,
@@ -1858,7 +2395,7 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
 
     def _read_json_body(self, max_bytes: int) -> dict[str, Any] | None:
         raw_len = self.headers.get("Content-Length", "0").strip()
-        if not raw_len.isdigit():
+        if not (raw_len.isascii() and raw_len.isdecimal() and len(raw_len) <= 20):
             self._send_json(HTTPStatus.LENGTH_REQUIRED, {"ok": False, "error": "缺少有效的 Content-Length"})
             return None
         length = int(raw_len)
@@ -1933,6 +2470,16 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"pets": pets}, {"Cache-Control": "no-cache"})
             return
 
+        if path == "/api/v1/addon-packs":
+            packs = self.server.app.addon_packs.get_catalog(self._public_base_url())
+            self._send_json(HTTPStatus.OK, {"packs": packs}, {"Cache-Control": "no-cache"})
+            return
+
+        if path == "/api/v1/music-packs":
+            packs = self.server.app.music_packs.get_catalog(self._public_base_url())
+            self._send_json(HTTPStatus.OK, {"packs": packs}, {"Cache-Control": "no-cache"})
+            return
+
         if path.startswith("/downloads/pet-store/previews/"):
             filename = unquote(path.removeprefix("/downloads/pet-store/previews/"))
             body = self.server.app.pet_store.read_preview(filename)
@@ -1955,16 +2502,37 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                     self._serve_file(handle, filename)
             return
 
+        if path.startswith("/downloads/wallpapers/"):
+            filename = unquote(path.removeprefix("/downloads/wallpapers/"))
+            self._serve_file_path(self.server.app.wallpapers.resolve_download(filename), "原画壁纸不存在")
+            return
+
         if path.startswith("/downloads/hd-packs/"):
             filename = unquote(path[len("/downloads/hd-packs/"):])
             self._serve_file_path(self.server.app.hd_packs.resolve_download(filename), "高清资源包不存在")
+            return
+
+        if path.startswith("/downloads/addon-packs/"):
+            filename = unquote(path.removeprefix("/downloads/addon-packs/"))
+            self._serve_file_path(self.server.app.addon_packs.resolve_download(filename), "扩展资源包不存在")
+            return
+
+        if path.startswith("/downloads/music-packs/"):
+            filename = unquote(path.removeprefix("/downloads/music-packs/"))
+            self._serve_file_path(self.server.app.music_packs.resolve_download(filename), "音乐资源包不存在")
             return
 
         if path.startswith("/downloads/objects/"):
             digest = unquote(path.removeprefix("/downloads/objects/"))
             releases = self.server.app.releases
             with releases._lock:
-                self._serve_file_path(releases.resolve_object(digest), "发布对象不存在")
+                path = releases.resolve_object(digest)
+                handle = path.open("rb") if path is not None else None
+            if handle is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "发布对象不存在"})
+            else:
+                with handle:
+                    self._serve_file(handle, digest)
             return
 
         if path.startswith("/downloads/"):
@@ -2029,9 +2597,27 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, **catalog}, {"Cache-Control": "no-store"})
             return
 
+        if path == "/admin/api/addon-packs":
+            if not self._require_admin():
+                return
+            packs = self.server.app.addon_packs.get_catalog(self._public_base_url())
+            files = self.server.app.addon_packs.list_files()
+            self._send_json(HTTPStatus.OK, {"ok": True, "packs": packs, "files": files})
+            return
+
+        if path == "/admin/api/music-packs":
+            if not self._require_admin():
+                return
+            packs = self.server.app.music_packs.get_catalog(self._public_base_url())
+            files = self.server.app.music_packs.list_files()
+            self._send_json(HTTPStatus.OK, {"ok": True, "packs": packs, "files": files})
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "接口不存在"})
 
     def do_POST(self) -> None:
+        if not self._admin_origin_allowed():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
 
@@ -2052,7 +2638,7 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {"ok": True},
                 {
-                    "Set-Cookie": f"{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=0"
+                    "Set-Cookie": f"{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=0{self._secure_cookie_attribute()}"
                 },
             )
             return
@@ -2085,6 +2671,34 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "packs": packs})
             return
 
+        if path == "/admin/api/addon-packs/upsert":
+            if not self._require_admin():
+                return
+            data = self._read_json_body(MAX_METADATA_BODY_BYTES)
+            if data is None:
+                return
+            try:
+                packs = self.server.app.addon_packs.upsert_pack(data, self._public_base_url())
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "packs": packs})
+            return
+
+        if path == "/admin/api/music-packs/upsert":
+            if not self._require_admin():
+                return
+            data = self._read_json_body(MAX_METADATA_BODY_BYTES)
+            if data is None:
+                return
+            try:
+                packs = self.server.app.music_packs.upsert_pack(data, self._public_base_url())
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "packs": packs})
+            return
+
         if path == "/admin/api/pet-store/upsert":
             if not self._require_admin():
                 return
@@ -2110,6 +2724,8 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "接口不存在"})
 
     def do_PATCH(self) -> None:
+        if not self._admin_origin_allowed():
+            return
         path = urlparse(self.path).path
         if path.startswith("/admin/api/feedback/"):
             self._handle_feedback_update(path[len("/admin/api/feedback/"):])
@@ -2117,12 +2733,32 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "接口不存在"})
 
     def do_DELETE(self) -> None:
+        if not self._admin_origin_allowed():
+            return
         path = urlparse(self.path).path
         if path.startswith("/admin/api/hd-packs/"):
             if not self._require_admin():
                 return
             pet_id = unquote(path[len("/admin/api/hd-packs/"):]).strip()
             packs = self.server.app.hd_packs.delete_pack(pet_id, self._public_base_url())
+            self._send_json(HTTPStatus.OK, {"ok": True, "packs": packs})
+            return
+        if path.startswith("/admin/api/addon-packs/"):
+            if not self._require_admin():
+                return
+            raw_key = unquote(path.removeprefix("/admin/api/addon-packs/")).strip("/")
+            pet_id, sep, addon_id = raw_key.partition("/")
+            if not sep or not pet_id or not addon_id or "/" in addon_id:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "路径格式应为 /admin/api/addon-packs/<pet_id>/<addon_id>"})
+                return
+            packs = self.server.app.addon_packs.delete_pack(pet_id, addon_id, self._public_base_url())
+            self._send_json(HTTPStatus.OK, {"ok": True, "packs": packs})
+            return
+        if path.startswith("/admin/api/music-packs/"):
+            if not self._require_admin():
+                return
+            pack_id = unquote(path.removeprefix("/admin/api/music-packs/")).strip("/")
+            packs = self.server.app.music_packs.delete_pack(pack_id, self._public_base_url())
             self._send_json(HTTPStatus.OK, {"ok": True, "packs": packs})
             return
         if path.startswith("/admin/api/pet-store/"):
@@ -2143,6 +2779,8 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "接口不存在"})
 
     def do_PUT(self) -> None:
+        if not self._admin_origin_allowed():
+            return
         path = urlparse(self.path).path
         for route, preview in (("preview", True), ("upload", False)):
             prefix = f"/admin/api/pet-store/{route}/"
@@ -2169,12 +2807,40 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(HTTPStatus.OK, {"ok": True, "sha256": digest, "size_bytes": length})
             return
+        if path.startswith("/admin/api/wallpapers/upload/"):
+            if not self._require_admin():
+                return
+            filename = unquote(path.removeprefix("/admin/api/wallpapers/upload/"))
+            raw_len = self.headers.get("Content-Length", "").strip()
+            if not (raw_len.isascii() and raw_len.isdecimal() and len(raw_len) <= 20):
+                self._send_json(HTTPStatus.LENGTH_REQUIRED, {"ok": False, "error": "缺少 Content-Length"})
+                return
+            content_length = int(raw_len)
+            try:
+                info = self.server.app.wallpapers.save_upload_stream(
+                    filename, self.rfile, content_length, MAX_WALLPAPER_UPLOAD_BYTES
+                )
+            except OverflowError as error:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(error)})
+                return
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    **info,
+                    "download_url": f"{self._public_base_url()}/downloads/wallpapers/{info['filename']}",
+                },
+            )
+            return
         if path.startswith("/admin/api/hd-packs/upload/"):
             if not self._require_admin():
                 return
             filename = unquote(path[len("/admin/api/hd-packs/upload/"):])
             raw_len = self.headers.get("Content-Length", "").strip()
-            if not raw_len.isdigit():
+            if not (raw_len.isascii() and raw_len.isdecimal() and len(raw_len) <= 20):
                 self._send_json(HTTPStatus.LENGTH_REQUIRED, {"ok": False, "error": "缺少 Content-Length"})
                 return
             content_length = int(raw_len)
@@ -2198,12 +2864,70 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 },
             )
             return
+        if path.startswith("/admin/api/addon-packs/upload/"):
+            if not self._require_admin():
+                return
+            filename = unquote(path.removeprefix("/admin/api/addon-packs/upload/"))
+            raw_len = self.headers.get("Content-Length", "").strip()
+            if not (raw_len.isascii() and raw_len.isdecimal() and len(raw_len) <= 20):
+                self._send_json(HTTPStatus.LENGTH_REQUIRED, {"ok": False, "error": "缺少 Content-Length"})
+                return
+            content_length = int(raw_len)
+            max_bytes = max(1024, self.server.app.config.max_upload_mb) * 1024 * 1024
+            try:
+                info = self.server.app.addon_packs.save_upload_stream(
+                    filename, self.rfile, content_length, max_bytes
+                )
+            except OverflowError as error:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(error)})
+                return
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    **info,
+                    "download_url": f"{self._public_base_url()}/downloads/addon-packs/{info['filename']}",
+                },
+            )
+            return
+        if path.startswith("/admin/api/music-packs/upload/"):
+            if not self._require_admin():
+                return
+            filename = unquote(path.removeprefix("/admin/api/music-packs/upload/"))
+            raw_len = self.headers.get("Content-Length", "").strip()
+            if not (raw_len.isascii() and raw_len.isdecimal() and len(raw_len) <= 20):
+                self._send_json(HTTPStatus.LENGTH_REQUIRED, {"ok": False, "error": "缺少 Content-Length"})
+                return
+            content_length = int(raw_len)
+            max_bytes = max(1024, self.server.app.config.max_upload_mb) * 1024 * 1024
+            try:
+                info = self.server.app.music_packs.save_upload_stream(
+                    filename, self.rfile, content_length, max_bytes
+                )
+            except OverflowError as error:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"ok": False, "error": str(error)})
+                return
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+                return
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    **info,
+                    "download_url": f"{self._public_base_url()}/downloads/music-packs/{info['filename']}",
+                },
+            )
+            return
         if path.startswith("/admin/api/release/upload/"):
             if not self._require_admin():
                 return
             filename = unquote(path[len("/admin/api/release/upload/"):])
             raw_len = self.headers.get("Content-Length", "").strip()
-            if not raw_len.isdigit():
+            if not (raw_len.isascii() and raw_len.isdecimal() and len(raw_len) <= 20):
                 self._send_json(HTTPStatus.LENGTH_REQUIRED, {"ok": False, "error": "缺少 Content-Length"})
                 return
             content_length = int(raw_len)
@@ -2429,7 +3153,7 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             {
                 "Set-Cookie": (
                     f"{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; "
-                    f"Path=/admin; Max-Age={SESSION_TTL_SECONDS}"
+                    f"Path=/admin; Max-Age={SESSION_TTL_SECONDS}{self._secure_cookie_attribute()}"
                 )
             },
         )
@@ -2437,7 +3161,7 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
     def _handle_feedback_update(self, raw_id: str) -> None:
         if not self._require_admin():
             return
-        if not raw_id.isdigit():
+        if not (raw_id.isascii() and raw_id.isdecimal() and len(raw_id) <= 20):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的反馈编号"})
             return
         data = self._read_json_body(16384)
@@ -2487,6 +3211,7 @@ def main(argv: list[str] | None = None) -> int:
             session_secret=cfg.session_secret,
             public_base_url=cfg.public_base_url,
             max_upload_mb=cfg.max_upload_mb,
+            trusted_proxies=cfg.trusted_proxies,
             initial_version=cfg.initial_version,
             rate_limit_max=cfg.rate_limit_max,
             rate_limit_window_sec=cfg.rate_limit_window_sec,

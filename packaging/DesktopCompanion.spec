@@ -76,6 +76,8 @@ def include_resource(path):
     relative = path.relative_to(resource_root.parent)
     if len(relative.parts) > 3 and relative.parts[1] == "pets" and relative.parts[2] not in bundled_pet_ids:
         return False
+    if len(relative.parts) >= 2 and relative.parts[1] == "music":
+        return False
     return not any(relative.match(pattern) for pattern in package_data_excludes)
 
 

@@ -256,9 +256,9 @@ def test_schema_closes_id_maps_and_documents_frame_map_runtime_validation():
 
     frame_map = definitions["layer"]["properties"]["frameMap"]
     assert frame_map["minItems"] == 1
-    assert frame_map["maxItems"] == 512
+    assert frame_map["maxItems"] == 600
     assert frame_map["items"]["minimum"] == 0
-    assert frame_map["items"]["maximum"] == 511
+    assert frame_map["items"]["maximum"] == 599
     assert "length == containing action.frameCount" in frame_map["$comment"]
     assert "available local layer frame" in frame_map["$comment"]
     assert "null skips drawing" in frame_map["$comment"]
@@ -533,10 +533,10 @@ def _add_mismatched_sequence_autoplay(pack: dict[str, object]) -> None:
         ),
         (
             lambda pack: pack["actions"]["spell"]["layers"][0].update(
-                frameMap=[0, 1, 2, 512]
+                frameMap=[0, 1, 2, 600]
             ),
             None,
-            "frameMap entries must be null or integers from 0 through 511",
+            "frameMap entries must be null or integers from 0 through 599",
         ),
         (_add_mismatched_sequence_autoplay, None, "autoplay bucket definitions must match"),
         (
@@ -753,7 +753,7 @@ def test_registry_allows_long_action_and_showcase_opt_out(tmp_path):
 
 
 @pytest.mark.parametrize(("key", "changes", "message"), [
-    ("hello", {"frameCount": 513}, "frameCount"),
+    ("hello", {"frameCount": 601}, "frameCount"),
     ("hello", {"includeInShowcase": 0}, "includeInShowcase"),
     ("walkRight", {"frameDurations": [80, 90]}, "frameDurations"),
     ("hello", {"autoplayGroup": "unsafe group"}, "autoplayGroup"),

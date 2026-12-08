@@ -280,7 +280,7 @@ def test_release_upload_publish_download_and_range(live_server):
     assert status == 404
 
 
-def test_release_delta_publication_and_single_version_gc(live_server):
+def test_release_delta_publication_and_single_version_gc(live_server, monkeypatch):
     base, config = live_server
     headers = {"Cookie": _login_cookie(base)}
     admin = f"{base}/admin/api/release"
@@ -334,6 +334,39 @@ def test_release_delta_publication_and_single_version_gc(live_server):
     status, _, body = _request(f"{update}/files")
     assert status == 200
     assert json.loads(body) == {"version": "3.1", "files": [executable, library], "total_bytes": len(first + unchanged)}
+    from desktop_companion_server.app import CompanionRequestHandler, ReleaseStore
+
+    observed = {}
+    current_files = ReleaseStore.current_files
+    def capture_store(store):
+        observed["store"] = store
+        return current_files(store)
+
+    def lock_is_free():
+        lock = observed["store"]._lock
+        acquired = []
+        def check():
+            if lock.acquire(timeout=1):
+                acquired.append(True)
+                lock.release()
+        thread = threading.Thread(target=check)
+        thread.start()
+        thread.join(2)
+        return bool(acquired)
+
+    write_member = zipfile.ZipFile.write
+    def checked_write(archive, *args, **kwargs):
+        observed["compression"] = lock_is_free()
+        return write_member(archive, *args, **kwargs)
+
+    serve_file = CompanionRequestHandler._serve_file
+    def checked_serve(handler, *args):
+        observed["network"] = lock_is_free()
+        return serve_file(handler, *args)
+
+    monkeypatch.setattr(ReleaseStore, "current_files", capture_store)
+    monkeypatch.setattr(zipfile.ZipFile, "write", checked_write)
+    monkeypatch.setattr(CompanionRequestHandler, "_serve_file", checked_serve)
     status, zip_headers, archive = post(f"{update}/delta", {"hashes": [old_sha, old_sha, unchanged_sha]}, {})
     assert status == 200
     assert zip_headers["Content-Type"] == "application/zip"
@@ -346,6 +379,8 @@ def test_release_delta_publication_and_single_version_gc(live_server):
     assert post(f"{update}/delta", {"hashes": ["invalid"]}, {})[0] == 400
     assert post(f"{update}/delta", {"hashes": [new_sha]}, {})[0] == 409
     assert _request(f"{base}/downloads/objects/{old_sha}", method="HEAD")[0] == 200
+
+    assert observed["compression"] and observed["network"]
 
     upload(new_sha, next_program)
     executable.update(sha256=new_sha, size=len(next_program))
@@ -385,3 +420,33 @@ def test_publish_release_cli_reuses_objects_and_prunes_previous_release(live_ser
     releases = config.data_dir / "releases"
     assert len(list(releases.glob("*.exe"))) == 1
     assert len(list((releases / "objects").iterdir())) == 2
+
+def test_admin_origin_proxy_and_cookie_policy(live_server):
+    base, _ = live_server
+    url = base + "/admin/login"
+    for headers in ({"Origin": "https://example.org"}, {"Sec-Fetch-Site": "cross-site"}):
+        assert _request(url, method="POST", headers=headers, json_body={})[0] == 403
+    for proto, secure in (("https", True), ("http", False)):
+        status, headers, _ = _request(url, method="POST", headers={"X-Forwarded-Proto": proto},
+                                     json_body={"password": "test-admin-secret-password"})
+        assert status == 200 and ("; Secure" in headers["Set-Cookie"]) == secure
+
+
+def test_untrusted_forwarding_and_bounded_limiter(monkeypatch):
+    from types import SimpleNamespace
+    from desktop_companion_server import app as server
+
+    handler = object.__new__(server.CompanionRequestHandler)
+    handler.server = SimpleNamespace(app=SimpleNamespace(config=ServerConfig()))
+    handler.client_address = ("192.0.2.10", 1234)
+    handler.headers = {"Host": "localhost", "X-Forwarded-Proto": "https", "X-Forwarded-For": "192.0.2.1"}
+    assert handler._public_base_url() == "http://localhost" and handler._client_ip() == "192.0.2.10"
+    assert handler.timeout == 30 and ServerConfig().max_upload_mb == 1536
+    assert not server.SessionManager("test").verify("².nonce." + "0" * 64)
+    clock = [1.0]
+    monkeypatch.setattr(server.time, "monotonic", lambda: clock[0])
+    limiter = server.SlidingWindowLimiter(1, 10)
+    for i in range(12):
+        assert limiter.allow(str(i))
+    clock[0] += 11
+    assert limiter.allow("fresh") and list(limiter._buckets) == ["fresh"]

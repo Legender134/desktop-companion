@@ -258,7 +258,7 @@ def test_nangongwan_long_showcase_bounds_body_alpha_and_keeps_snapshot(desktop):
     assert len(cache) <= cache.max_entries < len(frames)
     assert cache.byte_count <= cache.max_bytes <= 48 * 1024 * 1024
     assert frames[0].identity not in cache
-    assert first.alpha and first.hit_test() == first_hit
+    assert first.alpha == b"" and cache.byte_count == 0 and first.hit_test() == first_hit
 
 
 def test_menu_body_dimensions_follow_real_switch_and_window_rounding(desktop):

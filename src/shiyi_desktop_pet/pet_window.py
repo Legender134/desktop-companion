@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 import math
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSizeF, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSizeF, QTimer, Qt, Signal
 from PySide6.QtGui import (
     QBitmap,
     QGuiApplication,
@@ -49,6 +50,7 @@ class PetWindow(QWidget):
         self._catalog = catalog
         self._use_window_mask = bool(use_window_mask)
         self._current_frame: RenderedFrame | None = None
+        self._tick_geometry: QRect | None = None
         self._scaled_image = QImage()
         self._scaled_body_rect = QRectF()
         self._scale_percent = 100
@@ -133,7 +135,7 @@ class PetWindow(QWidget):
             scaled.setDevicePixelRatio(screen_dpr)
 
         byte_size = scaled.sizeInBytes()
-        if byte_size <= _SURFACE_CACHE_BYTES:
+        if frame.cacheable and byte_size <= _SURFACE_CACHE_BYTES:
             while self._surface_cache and (
                 len(self._surface_cache) >= _SURFACE_CACHE_LIMIT
                 or self._surface_cache_bytes + byte_size > _SURFACE_CACHE_BYTES
@@ -157,7 +159,7 @@ class PetWindow(QWidget):
 
         anchor_global = None
         if preserve_anchor and self._current_frame is not None:
-            anchor_global = self.mapToGlobal(self._scaled_anchor())
+            anchor_global = self._frame_geometry().topLeft() + self._scaled_anchor()
 
         self._current_frame = frame
         self._scale_percent = scale_percent
@@ -177,8 +179,6 @@ class PetWindow(QWidget):
             frame.body_rect.width() * logical_scale,
             frame.body_rect.height() * logical_scale,
         )
-        if self.width() != width or self.height() != height:
-            self.resize(width, height)
 
         if self._use_window_mask:
             if phys_width == width and phys_height == height:
@@ -194,13 +194,30 @@ class PetWindow(QWidget):
         elif not self.mask().isEmpty():
             self.clearMask()
 
-        if anchor_global is not None:
-            scaled_anchor = self._scaled_anchor()
-            target_x = anchor_global.x() - scaled_anchor.x()
-            target_y = anchor_global.y() - scaled_anchor.y()
-            if self.x() != target_x or self.y() != target_y:
-                self.move(target_x, target_y)
+        origin = anchor_global - self._scaled_anchor() if anchor_global is not None else self._frame_geometry().topLeft()
+        self._apply_geometry(QRect(origin.x(), origin.y(), width, height))
         self.update()
+
+    def _frame_geometry(self) -> QRect:
+        return self.geometry() if self._tick_geometry is None else self._tick_geometry
+
+    def _apply_geometry(self, rect: QRect) -> None:
+        if self._tick_geometry is not None:
+            self._tick_geometry = rect
+        elif self.geometry() != rect:
+            self.setGeometry(rect)
+
+    @contextmanager
+    def presentation_tick(self):
+        if self._tick_geometry is not None:
+            yield
+            return
+        self._tick_geometry = self.geometry()
+        try:
+            yield
+        finally:
+            rect, self._tick_geometry = self._tick_geometry, None
+            self._apply_geometry(rect)
 
     def pet_position(self) -> QPointF:
         """Return the body's global top-left position."""
@@ -209,7 +226,9 @@ class PetWindow(QWidget):
     def move_pet(self, position: QPointF) -> None:
         """Move the window so the body, rather than the union frame, reaches *position*."""
         target = QPointF(position) - self._scaled_body_rect.topLeft()
-        self.move(round(target.x()), round(target.y()))
+        rect = QRect(self._frame_geometry())
+        rect.moveTopLeft(QPoint(round(target.x()), round(target.y())))
+        self._apply_geometry(rect)
 
     def pet_size(self) -> QSizeF:
         """Return the scaled body size."""
@@ -217,7 +236,7 @@ class PetWindow(QWidget):
 
     def body_global_rect(self) -> QRectF:
         """Return the scaled body bounds in global coordinates."""
-        origin = self.mapToGlobal(QPoint(0, 0))
+        origin = self._frame_geometry().topLeft()
         return self._scaled_body_rect.translated(float(origin.x()), float(origin.y()))
 
     def body_hit_test(self, local_position: QPointF) -> bool:
@@ -239,6 +258,12 @@ class PetWindow(QWidget):
         """Replace the active catalog without recreating the window."""
         self._catalog = catalog
         self._clear_surface_cache()
+
+    def event(self, event: QEvent) -> bool:
+        result = super().event(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange and self._current_frame is not None:
+            self.set_frame(self._current_frame, self._scale_percent)
+        return result
 
     def paintEvent(self, event: QPaintEvent) -> None:
         del event

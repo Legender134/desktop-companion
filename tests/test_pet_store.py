@@ -273,6 +273,8 @@ def test_store_controller_catalog_previews_install_remove(qapp, qtbot, controlle
         assert (root / pet_id / "pet.json").is_file()
         assert json.loads((root / pet_id / ".pack-receipt.json").read_text(encoding="utf-8")) == {
             "sha256": variant.sha256, "size_bytes": variant.size_bytes,
+            "installed_size_bytes": sum(f.stat().st_size for f in (root / pet_id).rglob("*")
+                                        if f.is_file() and f.name != ".pack-receipt.json"),
         }
         assert controller.installed_sha256(pet_id, tier) == variant.sha256
         assert not controller.has_update(pet_id, tier)
@@ -362,6 +364,8 @@ def test_store_detects_and_replaces_published_revision(qtbot, controller, publis
     assert json.loads((target / "pet.json").read_text(encoding="utf-8")) == new_definition
     assert json.loads((target / ".pack-receipt.json").read_text(encoding="utf-8")) == {
         "sha256": _sha(payload), "size_bytes": len(payload),
+        "installed_size_bytes": sum(f.stat().st_size for f in target.rglob("*")
+                                    if f.is_file() and f.name != ".pack-receipt.json"),
     }
     assert controller.updatable_pet_ids() == ()
     assert operations == [("standard", False), ("standard", True)]
@@ -656,6 +660,7 @@ def test_cloud_update_button_reloads_active_pack(
     qtbot, gallery_app, published_pet, backend, tmp_path, monkeypatch, request, tier, page, enabled,
 ):
     app = gallery_app
+    app.start()
     store, hd = app.pet_store, app.hd_packs
     pet_id, admin, _, _, metadata = published_pet
     base_url, server = backend
@@ -717,6 +722,7 @@ def test_cloud_update_button_reloads_active_pack(
     before_thumb = cached.read_bytes()
     before_catalog = app.catalog
     action_path = before_catalog.manifest_path.parent / "hello.wav"
+    qtbot.waitUntil(lambda: action_path in app._audio_player._wav_effects)
     before_action_file = app._audio_player._wav_effects[action_path].file
     app.dispatch_menu(MenuCommand("speak", "line"))
     before_voice_file = voice_playback.file
@@ -756,6 +762,8 @@ def test_cloud_update_button_reloads_active_pack(
     assert not (target / "old-only").exists()
     assert json.loads((target / ".pack-receipt.json").read_text(encoding="utf-8")) == {
         "sha256": _sha(payload), "size_bytes": len(payload),
+        "installed_size_bytes": sum(f.stat().st_size for f in target.rglob("*")
+                                    if f.is_file() and f.name != ".pack-receipt.json"),
     }
     for filename in ("spritesheet.webp", "hello.wav", "voice_line.wav"):
         assert (target / filename).read_bytes() == (source / filename).read_bytes()
@@ -775,6 +783,7 @@ def test_cloud_update_button_reloads_active_pack(
     assert all(color.blue() > color.red() for color in rendered_colors())
     assert cached.read_bytes() != before_thumb
     assert before_action_file.closed
+    qtbot.waitUntil(lambda: action_path in app._audio_player._wav_effects)
     updated_action_file = app._audio_player._wav_effects[action_path].file
     assert updated_action_file.read() == (source / "hello.wav").read_bytes()
     assert before_voice_file.closed and not app.voice.busy
@@ -803,6 +812,8 @@ def test_gallery_cloud_standard_hd_toggle_and_uninstall(qtbot, gallery_app, publ
     assert not app.catalog.is_hd_pack
     _click(qtbot, hub, f"gallery_hd_mode_{pet_id}_hd")
     assert app.catalog.is_hd_pack
+    _click(qtbot, hub, f"galleryUninstallPet_{pet_id}")
+    assert app.pet_store.is_standard_installed(pet_id)
     _click(qtbot, hub, f"galleryUninstallPet_{pet_id}")
     assert app.catalog.pet_id == "shiyi"
     assert app.pet_registry.snapshot.by_id(pet_id) is None

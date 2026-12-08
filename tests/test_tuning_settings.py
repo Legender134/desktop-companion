@@ -32,7 +32,7 @@ def test_legacy_ini_retains_all_preferences_without_new_sections(tmp_path, versi
     store.save(expected)
     ini = sections(store.path)
     assert list(ini) == ["settings"]
-    assert ini["settings"]["schema_version"] == str(CURRENT_SCHEMA_VERSION) == "9"
+    assert ini["settings"]["schema_version"] == str(CURRENT_SCHEMA_VERSION) == "10"
     assert "pet_overrides" not in ini["settings"]
 
 

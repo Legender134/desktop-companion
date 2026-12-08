@@ -34,6 +34,7 @@ class CompanionUIManager(QObject):
             hints.colorSchemeChanged.connect(self._appearance_changed),
             hints.accessibility().contrastPreferenceChanged.connect(self._appearance_changed),
             app.qapp.paletteChanged.connect(self._appearance_changed),
+            app.music.stateChanged.connect(self.runtime_changed),
         ]
 
     def open_popover(self, point):
@@ -159,8 +160,17 @@ class CompanionUIManager(QObject):
         # Fine-grained override signals preserve editors, focus and scroll during a drag.
         settings = s.settings
         globals_only = replace(settings, pet_overrides={}) if settings.pet_overrides else settings
+        music = s.app.music
+        music_sig = (
+            music.has_music,
+            music.has_form_music,
+            music.current_track.id if music.current_track else None,
+            music.paused,
+            music.playing,
+            len(music.tracks),
+        )
         return (id(s.catalog), id(s.snapshot), globals_only, s.form, s.app.multiform.engaged,
-                s.app.multiform.exit_requested, self.app._hook_available, self.app._started)
+                s.app.multiform.exit_requested, self.app._hook_available, self.app._started, music_sig)
 
     def _remember(self):
         self._signature = self._revision()
@@ -214,10 +224,10 @@ class CompanionUIManager(QObject):
         self.in_command = True
         try:
             self._status("")
-            if command.kind == "pet":
-                if command.value == self.state.pet_id:
+            if command.kind in {"pet", "pack_tier_mode", "hd_pack_mode"}:
+                if command.kind == "pet" and command.value == self.state.pet_id:
                     return
-                self._status("正在切换灵伴…")
+                self._status("正在切换灵伴…" if command.kind == "pet" else "正在切换资源画质…")
                 if self.popover:
                     self.popover.repaint()
                 if self.hub:

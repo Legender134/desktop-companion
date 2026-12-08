@@ -96,9 +96,9 @@ def test_voice_owns_only_the_talking_frames_and_repeats_past_the_authored_end(tm
     app, player, _ = create_app(PetRegistry(tmp_path, None), voice_autoplay_enabled=False)
     now = [100]
     app._now_ms = lambda: now[0]
-    app.trigger_action("hello")
     owner = (app.behavior.mode, app.timeline.action, app.timeline.started_ms)
     app._audio_player.reset_mock()
+    # Standalone speech while standing idle cleanly owns the speaking animation.
     app.dispatch_menu(MenuCommand("speak", "greeting", "category"))
     assert app.voice.busy
     assert app._playback.speaking_action == "talkPlayful"
@@ -113,7 +113,7 @@ def test_voice_owns_only_the_talking_frames_and_repeats_past_the_authored_end(tm
     player.play.call_args.kwargs["on_finished"](7, True)
     assert not app.voice.busy and app._playback.speaking_action is None
     app._animation_tick()
-    assert app.window.current_frame.identity[1] == "hello"
+    assert app.window.current_frame.identity[1] == "rest"
     assert not app._audio_player.mock_calls
     reserved = {"talkGentle", "talkAlert", "talkPlayful"}
     for manual in (True, False):
@@ -127,23 +127,83 @@ def test_voice_owns_only_the_talking_frames_and_repeats_past_the_authored_end(tm
     assert reserved.isdisjoint(key for row in tuning.rows for key in row.ids)
 
 
-def test_talking_art_keeps_movement_and_action_completion_on_time(tmp_path, create_app, monkeypatch):
+def test_talking_art_does_not_hijack_active_action_or_movement_and_retires_cleanly(tmp_path, create_app, monkeypatch):
     voice_fixture(tmp_path)
-    app, _, _ = create_app(PetRegistry(tmp_path, None))
+    app, player, _ = create_app(PetRegistry(tmp_path, None), voice_autoplay_enabled=True)
     now = [100]
     app._now_ms = lambda: now[0]
     move = Mock(return_value=0)
     monkeypatch.setattr(app._motion, "advance_horizontal_move", move)
+
+    # 1. Action-bound interaction voice plays audio + subtitle WITHOUT hijacking the action visual.
+    app.trigger_action("hello")
+    assert app.voice.busy
+    assert app._playback.speaking_action is None
+    assert app.window.current_frame.identity[1] == "hello"
+
+    # 2. Speaking during movement keeps movement frames visible instead of sliding a standing pose.
+    app.voice.release_media(reset_context=True)
     app.trigger_action("walkRight")
     app.dispatch_menu(MenuCommand("speak"))
     now[0] += 32
     app._animation_tick()
-    assert move.call_count == 1 and app.window.current_frame.identity[1] == "talkPlayful"
-    assert app._playback.next_frame_delay_ms(app, now[0]) <= 16
+    assert move.call_count == 1 and app.window.current_frame.identity[1] == "walkRight"
+    assert app.voice.busy and app._playback.speaking_action is None
     now[0] += app.catalog.spec("walkRight").cycle_ms
     app._animation_tick()
     assert app.current_action == "rest" and app.voice.busy
+
+    # 3. Starting an explicit action while idle speaking visual is active retires speaking visual cleanly.
+    app.voice.release_media(reset_context=True)
+    app.dispatch_menu(MenuCommand("speak", "greeting", "category"))
+    assert app._playback.speaking_action == "talkPlayful"
+    app.trigger_action("hello")
+    assert app._playback.speaking_action is None
+    assert app.window.current_frame.identity[1] == "hello"
+    assert app.voice.busy
+
+
+def test_speech_envelope_pauses_mouth_during_real_silence_gaps(tmp_path, create_app):
+    import math
+    import struct
+
+    directory = voice_fixture(tmp_path)
+    # Build a 1.0s 8kHz PCM16 WAV: 0.0-0.3s voice tone, 0.3-0.7s silence pause, 0.7-1.0s voice tone.
+    buf = BytesIO()
+    with wave.open(buf, "wb") as stream:
+        stream.setparams((1, 2, 8_000, 0, "NONE", "not compressed"))
+        frames = bytearray()
+        for i in range(8_000):
+            t = i / 8_000.0
+            sample = int(16_000 * math.sin(2.0 * math.pi * 440.0 * t)) if (t < 0.30 or t >= 0.70) else 0
+            frames += struct.pack("<h", sample)
+        stream.writeframes(bytes(frames))
+    (directory / "voice_line.wav").write_bytes(buf.getvalue())
+
+    app, _, _ = create_app(PetRegistry(tmp_path, None), voice_autoplay_enabled=False)
+    now = [1_000]
+    app._now_ms = lambda: now[0]
+    app.dispatch_menu(MenuCommand("speak", "line"))
+    assert app._playback.speaking_action == "talkPlayful"
+
+    # Active segment (t=200ms): mouth is actively animating past frame 0.
+    now[0] = 1_200
+    mouth_active, active_ms = app.voice.speech_visual_state(app.voice.utterance_id, now[0])
+    assert mouth_active is True and active_ms >= 150
+    app._animation_tick()
     assert app.window.current_frame.identity[1] == "talkPlayful"
+
+    # Silent clause pause (t=500ms): mouth closes cleanly to resting frame 0.
+    now[0] = 1_500
+    mouth_active, paused_ms = app.voice.speech_visual_state(app.voice.utterance_id, now[0])
+    assert mouth_active is False
+    app._animation_tick()
+    assert app.window.current_frame.identity == app.catalog.rendered_frame("talkPlayful", 0).identity
+
+    # Resumed speech (t=850ms): mouth resumes smoothly without jumping through silence.
+    now[0] = 1_850
+    mouth_active, resumed_ms = app.voice.speech_visual_state(app.voice.utterance_id, now[0])
+    assert mouth_active is True and resumed_ms > paused_ms and resumed_ms < 600
 
 
 def test_random_request_with_only_speech_reserved_art_is_a_noop(tmp_path, create_app):
@@ -535,3 +595,99 @@ def test_local_source_pets_have_complete_voice_libraries(repo_root, pet_id, coun
         assert offered == {clip.id for clip in pet.voice_pack.clips}
     if pet_id == "nangongwan":
         assert all(action.audio_path is None for action in pet.actions)
+
+def test_bounded_mouth_animation_and_queued_preload(tmp_path, create_app, monkeypatch, qtbot):
+    directory = voice_fixture(tmp_path)
+    sidecar = directory / "voice.json"
+    raw = json.loads(sidecar.read_text(encoding="utf-8"))
+    raw["clips"][0].update(speechStartMs=100, speechEndMs=500)
+    sidecar.write_text(json.dumps(raw), encoding="utf-8")
+    app, _, _ = create_app(PetRegistry(tmp_path, None), voice_autoplay_enabled=False)
+    now = [1000]
+    app._now_ms = lambda: now[0]
+    threads = []
+    render = app._playback._render_speaking
+
+    def record(*args):
+        threads.append(get_ident())
+        render(*args)
+
+    monkeypatch.setattr(app._playback, "_render_speaking", record)
+    monkeypatch.setattr(app.catalog, "needs_async_preload", lambda *args: True)
+    app.dispatch_menu(MenuCommand("speak", "line"))
+    assert not app._playback.speaking_action
+    now[0] += 100
+    app.voice._speech_timer.timeout.emit()
+    qtbot.waitUntil(lambda: bool(threads))
+    assert set(threads) == {get_ident()} and app.window.current_frame.identity[1] == "talkPlayful"
+    assert app.animation_timer.isSingleShot()
+    rows = []
+    monkeypatch.setattr(app.catalog, "upcoming_rows_for_action",
+                        lambda action, *args: rows.append(action) or ())
+    now[0] += 200
+    app._animation_tick()
+    assert {app.catalog.idle_action, "talkPlayful"}.issubset(rows)
+    now[0] += 200
+    app.voice._speech_timer.timeout.emit()
+    assert not app._playback._voice_ready and app._playback.speaking_action is None and app.voice.busy
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_colab_voice_source_and_verified_archive(tmp_path, monkeypatch, explicit):
+    from tools import colab_vfi60_build as colab
+
+    monkeypatch.setattr(colab, "REPO_ROOT", tmp_path)
+    root = tmp_path / ("external" if explicit else "src/shiyi_desktop_pet/resources/pets")
+    source = voice_fixture(root, talking=False)
+    target = write_manifest(tmp_path / "built", dynamic_manifest("speaker"))
+    write_fixture_atlases(target, dynamic_manifest("speaker"))
+    colab._copy_voice_assets("speaker", target, source if explicit else None)
+    archive = tmp_path / "pack.zip"
+    colab._write_hd_archive(PetRegistry._load_definition(target, is_bundled=False), archive)
+    with ZipFile(archive) as zipped:
+        for name in ("voice.json", "voice_line.wav"):
+            assert zipped.read("speaker/" + name) == (source / name).read_bytes()
+
+
+def test_dedicated_audio_action_waits_for_active_voice_and_blocks_voice_overlap(tmp_path, create_app):
+    directory = voice_fixture(tmp_path, talking=False)
+    manifest = json.loads((directory / "pet.json").read_text(encoding="utf-8"))
+    (directory / "audio_hello.wav").write_bytes(wav_bytes())
+    manifest["actions"]["hello"]["audio"] = "audio_hello.wav"
+    (directory / "pet.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    app, player, _ = create_app(PetRegistry(tmp_path, None), voice_autoplay_enabled=True)
+    now = [1_000]
+    app._now_ms = lambda: now[0]
+    app._audio_player.reset_mock()
+
+    # 1. Start a voice line first; triggering an action with dedicated audio must WAIT until voice finishes.
+    app.dispatch_menu(MenuCommand("speak", "line"))
+    assert app.voice.busy
+    app.trigger_action("hello")
+    assert app.voice.busy
+    assert app.timeline.action == "rest"
+    app._audio_player.play.assert_not_called()
+
+    # 2. The moment the active voice line finishes, the deferred dedicated-audio action starts cleanly.
+    player.play.call_args.kwargs["on_finished"](7, True)
+    assert not app.voice.busy
+    assert app.timeline.action == "hello"
+    app._audio_player.play.assert_called_once()
+    # Interaction voice must NOT overlap the action's dedicated audio!
+    assert player.play.call_count == 1
+
+    # 3. While the dedicated-audio action is running, NO other voice can interrupt or overlap it.
+    app.dispatch_menu(MenuCommand("speak", "line"))
+    assert not app.voice.busy
+    assert player.play.call_count == 1
+    assert not app._speak(trigger="click", action="hello")
+    assert player.play.call_count == 1
+
+    # 4. Once the action completes back to idle, voice works normally again.
+    spec = app.catalog.spec("hello")
+    now[0] += spec.cycle_ms * (spec.loops or 1) + spec.hold_ms + 50
+    app._animation_tick()
+    assert app.timeline.action == "rest"
+    app.dispatch_menu(MenuCommand("speak", "line"))
+    assert app.voice.busy
+    assert player.play.call_count == 2

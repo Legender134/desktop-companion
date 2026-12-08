@@ -36,6 +36,10 @@ class CompanionHubWindow(QWidget):
         self.feedback_client = getattr(self.state.app, "feedback_client", None)
         self.hd_packs = getattr(self.state.app, "hd_packs", None)
         self.pet_store = getattr(self.state.app, "pet_store", None)
+        self.addon_packs = getattr(self.state.app, "addon_packs", None)
+        self.music_packs = getattr(self.state.app, "music_packs", None)
+        self.wallpapers = getattr(self.state.app, "wallpapers", None)
+        self.storage_migration = getattr(self.state.app, "storage_migration", None)
         self.tuning_target = self.state.pet_id
         self.theme = None
         self.setObjectName("hub")
@@ -50,6 +54,7 @@ class CompanionHubWindow(QWidget):
         self._action_pet = self.state.pet_id
         self.all_forms = False
         self.category = "interact"
+        self.music_category = "all"
         self.selected_action = None
         self.show_issues = False
         self.feedback_category = "bug"
@@ -93,6 +98,26 @@ class CompanionHubWindow(QWidget):
                 and getattr(self.state.app, "_auto_check_updates", False)
             ):
                 self.pet_store.refresh_catalog(silent=True)
+        if self.addon_packs is not None:
+            self.addon_packs.stateChanged.connect(self._packs_changed)
+            if (
+                not self.addon_packs.catalog_loaded
+                and not self.addon_packs.catalog_loading
+                and getattr(self.state.app, "_auto_check_updates", False)
+            ):
+                self.addon_packs.refresh_catalog(silent=True)
+        if self.music_packs is not None:
+            self.music_packs.stateChanged.connect(self._packs_changed)
+            if (
+                not self.music_packs.catalog_loaded
+                and not self.music_packs.catalog_loading
+                and getattr(self.state.app, "_auto_check_updates", False)
+            ):
+                self.music_packs.refresh_catalog(silent=True)
+        if self.wallpapers is not None:
+            self.wallpapers.stateChanged.connect(self._wallpapers_changed)
+        if self.storage_migration is not None:
+            self.storage_migration.stateChanged.connect(self._storage_changed)
 
     def refresh(self):
         if self._action_pet != self.state.pet_id:
@@ -226,10 +251,22 @@ class CompanionHubWindow(QWidget):
     def update_update_badge(self):
         has_update = bool(self.updater is not None and self.updater.has_update)
         release = self.updater.snapshot.release if has_update else None
+        pack_updates = set()
+        for controller in (self.hd_packs, self.pet_store):
+            if controller is not None:
+                pack_updates.update(controller.updatable_pet_ids())
+        modular_updates = 0
+        for controller in (self.addon_packs, self.music_packs):
+            if controller is not None:
+                modular_updates += len(controller.updatable_keys())
+        total_pack_updates = len(pack_updates) + modular_updates
+        has_update = has_update or bool(total_pack_updates)
         self.update_badge.setText("新" if has_update else "")
         self.update_badge.setVisible(has_update)
         self.nav["updates_feedback"].setAccessibleName(
-            f"更新与反馈 · 发现新版本 v{release.version}" if release is not None else "更新与反馈"
+            f"更新与反馈 · 发现新版本 v{release.version}" if release is not None else (
+                f"更新与反馈 · {total_pack_updates} 个资源包可更新" if total_pack_updates else "更新与反馈"
+            )
         )
 
     def _services_changed(self):
@@ -238,10 +275,40 @@ class CompanionHubWindow(QWidget):
             self.page.sync()
 
     def _packs_changed(self):
+        controller = self.sender()
+        progress_key = (
+            getattr(controller, "progress_pet_id", None)
+            or getattr(controller, "progress_key", None)
+            if controller is not None
+            else None
+        )
+        if controller is not None and progress_key is not None:
+            if isinstance(self.page, (GalleryPage, UpdatesFeedbackPage, ActionsPage)):
+                self.page.update_progress(controller, progress_key)
+            return
+        self.update_update_badge()
         if isinstance(self.page, UpdatesFeedbackPage):
             self.page.sync()
         elif isinstance(self.page, GalleryPage):
             self.show_page("gallery", keep_scroll=True)
+        elif isinstance(self.page, ActionsPage) and controller in (self.addon_packs, self.music_packs):
+            self.show_page("actions", keep_scroll=True)
+
+    def _wallpapers_changed(self):
+        if self.wallpapers is not None and self.wallpapers.message:
+            self.set_status(self.wallpapers.message)
+        if isinstance(self.page, (GalleryPage, ActionsPage)):
+            self.show_page(self.page_key, keep_scroll=True)
+
+    def _storage_changed(self):
+        if self.storage_migration is None:
+            return
+        state = self.storage_migration.state
+        if isinstance(self.page, DisplayPage):
+            if state.phase in {"copying", "switching", "cleaning"}:
+                self.page.sync_storage()
+            else:
+                self.show_page("display", keep_scroll=True)
 
     def _overrides_changed(self, pet_id):
         if pet_id == self.tuning_target:
@@ -271,6 +338,10 @@ class CompanionHubWindow(QWidget):
     def choose_category(self, category):
         self.category = category
         self.selected_action = None
+        self.show_page("actions", keep_scroll=True)
+
+    def choose_music_category(self, category):
+        self.music_category = category
         self.show_page("actions", keep_scroll=True)
 
     def choose_action_scope(self, scope):
@@ -316,6 +387,26 @@ class CompanionHubWindow(QWidget):
         if self.pet_store is not None:
             try:
                 self.pet_store.stateChanged.disconnect(self._packs_changed)
+            except (RuntimeError, TypeError):
+                pass
+        if self.addon_packs is not None:
+            try:
+                self.addon_packs.stateChanged.disconnect(self._packs_changed)
+            except (RuntimeError, TypeError):
+                pass
+        if self.music_packs is not None:
+            try:
+                self.music_packs.stateChanged.disconnect(self._packs_changed)
+            except (RuntimeError, TypeError):
+                pass
+        if self.wallpapers is not None:
+            try:
+                self.wallpapers.stateChanged.disconnect(self._wallpapers_changed)
+            except (RuntimeError, TypeError):
+                pass
+        if self.storage_migration is not None:
+            try:
+                self.storage_migration.stateChanged.disconnect(self._storage_changed)
             except (RuntimeError, TypeError):
                 pass
         self.dismissed.emit()

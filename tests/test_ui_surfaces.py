@@ -2,13 +2,14 @@ from dataclasses import replace
 import gc
 import json
 from pathlib import Path
+from threading import Event
 import weakref
 
 import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QSize, Qt, QTimer
 from PySide6.QtGui import QImageReader, QMouseEvent
-from PySide6.QtWidgets import QAbstractButton, QLabel, QWidget
+from PySide6.QtWidgets import QAbstractButton, QLabel, QProgressBar, QWidget
 
 from app_support import _controller
 from shiyi_desktop_pet import _animation_atlas, pet_store_service
@@ -23,6 +24,7 @@ from shiyi_desktop_pet.ui.gaze_compass import GazeCompassWidget
 from shiyi_desktop_pet.ui.slim_tray_menu import SlimTrayMenu
 from shiyi_desktop_pet.ui.theme import platform_hints
 from shiyi_desktop_pet.ui.widgets import SpiritPillButton
+from shiyi_desktop_pet.update_service import ReleaseManifest
 
 
 class PublishedRegistry:
@@ -310,22 +312,33 @@ def test_gallery_store_updates_clear_independently_and_updates_page_tracks_hd_pr
 
     def begin_update(pet_id, tier):
         calls.append((pet_id, tier))
+        store._cancels[pet_id] = Event()
         store.tasks[pet_id] = PetStoreTaskState(phase="downloading", tier=tier)
         store.stateChanged.emit()
 
     def finish_update(tier):
         _record_pack_receipt(dirs[tier], variants[tier])
         store.tasks.pop(pid)
+        store._cancels.pop(pid)
         store.stateChanged.emit()
 
     monkeypatch.setattr(store, "download_variant", begin_update)
     click(hub.page, "galleryStandardUpdate_ziling", qtbot)
     assert calls == [(pid, "standard")]
     assert hub.page.findChild(QAbstractButton, "galleryStandardUpdate_ziling") is None
+    gallery = hub.page
+    bar = gallery.findChild(QProgressBar, "galleryHdProgress")
+    store._on_task_progress(pid, 2**31, 2**32)
+    assert hub.page is gallery and gallery.findChild(QProgressBar, "galleryHdProgress") is bar
+    assert bar.value() == 50
     finish_update("standard")
     assert hub.page.findChild(QAbstractButton, "galleryStandardUpdate_ziling") is None
     assert button(hub.page, "galleryHdUpdate_ziling").isVisible()
 
+    # A cloud-only HD update remains available before the legacy catalog arrives.
+    click(hub, "nav_updates_feedback", qtbot)
+    assert button(hub.page, "updatesHdUpdate_ziling").isVisible()
+    click(hub, "nav_gallery", qtbot)
     hd._on_catalog_finished(
         True, (HdPackEntry(pid, "紫灵", sha256=variants["hd"].sha256, size_bytes=3072),), "", True,
     )
@@ -333,7 +346,22 @@ def test_gallery_store_updates_clear_independently_and_updates_page_tracks_hd_pr
     assert calls == [(pid, "standard"), (pid, "hd")]
     click(hub, "nav_updates_feedback", qtbot)
     assert hub.page.findChild(QAbstractButton, "updatesHdUpdate_ziling") is None
-    assert hub.page.findChild(QWidget, "hdPackProgress_ziling") is not None
+    updates = hub.page
+    bar = updates.findChild(QProgressBar, "hdPackProgress_ziling")
+    remove = button(updates, "standardPackRemove_ziling")
+    qtbot.mouseClick(remove, Qt.MouseButton.LeftButton)
+    assert remove.text() == "确认删除？"
+    store._on_task_progress(pid, 3 * 2**30, 2**32)
+    assert hub.page is updates and updates.findChild(QProgressBar, "hdPackProgress_ziling") is bar
+    assert bar.value() == 75
+    app.updater._set_snapshot(replace(
+        app.updater.snapshot, phase="downloading", release=ReleaseManifest("99.0.0"),
+        bytes_downloaded=512, bytes_total=1024,
+    ))
+    assert updates.download_progress.value() == 50
+    assert updates.findChild(QProgressBar, "hdPackProgress_ziling") is bar
+    assert button(updates, "standardPackRemove_ziling") is remove
+    assert remove.text() == "确认删除？"
     finish_update("hd")
     collect_qt(qapp)
     assert hub.page.findChild(QAbstractButton, "updatesHdUpdate_ziling") is None
@@ -534,6 +562,21 @@ def test_quick_center_and_scale_update_placement_while_actions_keep_it_stable(ma
     click(p.scroll.widget(), "scale_150", qtbot)
     assert p._body == c.window.body_global_rect().toAlignedRect()
     assert p.isVisible()
+
+
+def test_nested_presentation_tick_preserves_pending_geometry(make_app):
+    window = make_app().window
+    original = window.geometry()
+    first = window.pet_position() + QPointF(20, 10)
+    second = first + QPointF(40, 30)
+    with window.presentation_tick():
+        window.move_pet(first)
+        with window.presentation_tick():
+            assert window.pet_position() == first
+            window.move_pet(second)
+        assert window.pet_position() == second
+        assert window.geometry() == original
+    assert window.geometry() == original.translated(60, 40)
 
 
 def test_resident_drag_cancellation_refreshes_open_hub_and_restores_gaze(make_app, qtbot):

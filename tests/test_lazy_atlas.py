@@ -217,21 +217,21 @@ def test_scan_rejects_bad_secondary_atlas_headers_before_any_decode(tmp_path, mo
     assert not decoded
 
 
-def test_64_atlases_are_accepted_and_65_are_rejected(tmp_path, monkeypatch):
+def test_128_atlases_are_accepted_and_129_are_rejected(tmp_path, monkeypatch):
     decoded = _track_decodes(monkeypatch)
     accepted = tmp_path / "accepted"
     rejected = tmp_path / "rejected"
-    keys = ("character", *(f"extra{index}" for index in range(63)))
-    _small_pack(accepted, keys, suffixes=("One",))
-    _small_pack(rejected, (*keys, "tooMany"), suffixes=("One",))
+    keys = ("character", *(f"extra{index}" for index in range(127)))
+    _small_pack(accepted, keys, suffixes=())
+    _small_pack(rejected, (*keys, "tooMany"), suffixes=())
 
     accepted_snapshot = PetRegistry(accepted, None, validator=AnimationCatalog.load_definition).refresh()
     assert accepted_snapshot.issues == ()
-    assert len(accepted_snapshot.pets[0].atlases) == 64
+    assert len(accepted_snapshot.pets[0].atlases) == 128
     assert decoded == ["character"]
     rejected_snapshot = PetRegistry(rejected, None, validator=AnimationCatalog.load_definition).refresh()
     assert rejected_snapshot.pets == ()
-    assert "1 through 64" in rejected_snapshot.issues[0].message
+    assert "1 through 128" in rejected_snapshot.issues[0].message
     assert decoded == ["character"]
 
 
@@ -243,14 +243,14 @@ def _resize_lossless_header(path: Path, width: int, height: int) -> None:
     path.write_bytes(webp[:21] + header.to_bytes(4, "little") + webp[25:])
 
 
-def test_header_budget_accepts_4_billion_pixels_without_decoding_them(tmp_path, monkeypatch):
-    keys = ("character", *(f"extra{index}" for index in range(41)))
-    directory = _small_pack(tmp_path, keys)
+def test_header_budget_accepts_16_billion_pixels_without_decoding_them(tmp_path, monkeypatch):
+    keys = ("character", *(f"extra{index}" for index in range(126)))
+    directory = _small_pack(tmp_path, keys, suffixes=())
     for key in keys[1:-2]:
-        _resize_lossless_header(directory / f"{key}.webp", 10_000, 10_000)
-    _resize_lossless_header(directory / f"{keys[-2]}.webp", 10_000, 9_999)
+        _resize_lossless_header(directory / f"{key}.webp", 10_000, 12_800)
+    _resize_lossless_header(directory / f"{keys[-2]}.webp", 10_000, 12_799)
     last = directory / f"{keys[-1]}.webp"
-    # 32 icon pixels + 39 × 100M + 99,990,000 + 9,968 is exactly 4.0B.
+    # 32 icon pixels + 124 × 128M + 127,990,000 + 9,968 is exactly 16.0B.
     _resize_lossless_header(last, 8, 1_246)
     decoded = _track_decodes(monkeypatch)
     registry = PetRegistry(tmp_path, None, validator=AnimationCatalog.load_definition)
@@ -258,13 +258,13 @@ def test_header_budget_accepts_4_billion_pixels_without_decoding_them(tmp_path, 
     snapshot, catalog = registry.refresh_with_selected(("lazyPack",))
     assert snapshot.issues == ()
     total = sum(w * h for w, h in catalog._atlas_dimensions.values())
-    assert total == 4_000_000_000
+    assert total == 16_000_000_000
     assert decoded == ["character"]
 
     _resize_lossless_header(last, 8, 1_247)
     rejected = registry.refresh()
     assert rejected.pets == ()
-    assert "4,000,000,000 decoded pixels" in rejected.issues[0].message
+    assert "16,000,000,000 decoded pixels" in rejected.issues[0].message
     assert decoded == ["character"]
 
 
@@ -353,14 +353,14 @@ def test_indexed_renderer_composes_only_requested_frames_with_a_pixel_budget(tmp
     monkeypatch.setattr(catalog, "_compose_frame", record)
     final = catalog.rendered_frame("longClip", 511)
     catalog.rendered_frame("longClip", 10)
-    assert catalog.rendered_frame("longClip", 511) is final
+    assert catalog.rendered_frame("longClip", 511).identity == final.identity
     catalog.rendered_frame("longClip", 11)
     catalog.rendered_frame("longClip", 10)
-    assert composed == [511, 10, 11, 10]
+    assert composed == [511, 10, 511, 11, 10]
     assert not decoded
     assert not catalog._rendered_actions
     assert catalog._prefetched_chunk is None
-    assert catalog._rendered_frame_pixels == 2
+    assert catalog._rendered_frame_pixels == 0
     with pytest.raises(IndexError, match="outside action"):
         catalog.rendered_frame("longClip", 512)
 
@@ -466,3 +466,54 @@ def test_only_overlay_exclusive_action_can_use_invisible_body_cells(tmp_path):
     shared = AnimationCatalog.load_definition(PetRegistry._load_definition(directory, is_bundled=False))
     with pytest.raises(atlas_runtime.AtlasFrameError, match="body cell at row 0 column 7 is empty"):
         shared.rendered_frame("fxOne", 0)
+
+def test_full_sheets_and_strips_share_one_budget_and_single_flight(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    directory = _small_pack(tmp_path, ("character", "strip"))
+    definition = PetRegistry._load_definition(directory, is_bundled=False)
+    whole, strip = definition.atlases
+    strip = replace(strip, cell_height=4, row_strips=(strip.path,))
+    definition = replace(definition, atlases=(whole, strip))
+    cache = atlas_runtime._AtlasCache(definition, "character", inspected_atlases=(
+        {"character": (8, 4), "strip": (8, 4)}, {"character": set(), "strip": {(0, 0)}},
+    ))
+    monkeypatch.setattr(atlas_runtime, "_ATLAS_CACHE_PIXELS", 32)
+    cache.preload("character")
+    entered, resume = Event(), Event()
+    reads, scans = [], []
+    read_strip, scan = cache._read_strip, atlas_runtime._has_visible_pixel
+
+    def decode(key, row):
+        reads.append((key, row))
+        entered.set()
+        assert resume.wait(3)
+        return read_strip(key, row)
+
+    def count_scans(*args):
+        scans.append(1)
+        return scan(*args)
+
+    monkeypatch.setattr(cache, "_read_strip", decode)
+    monkeypatch.setattr(atlas_runtime, "_has_visible_pixel", count_scans)
+    with ThreadPoolExecutor(2) as workers:
+        preload = workers.submit(cache.preload_row, "strip", 0)
+        assert entered.wait(3) and cache.is_resident("character")
+        cell = workers.submit(cache.cell, "strip", 0, 0)
+        resume.set()
+        preload.result(3)
+        assert not cell.result(3).isNull()
+    assert reads == [("strip", 0)] and scans == [1]
+    assert cache._pixel_count == 32 and not cache.is_resident("character")
+    cache.preload("character")
+    scans.clear()
+    cache.preload_row("strip", 0)
+    assert scans == [] and cache._pixel_count == 32
+
+
+def test_layer_canvas_rejected_before_allocation(tmp_path, monkeypatch):
+    catalog = _long_clip(_small_pack(tmp_path, ("character", "fxOne")), "fxOne")
+    monkeypatch.setattr(_animation_layers, "_MAX_ATLAS_DIMENSION", 1)
+    with pytest.raises(atlas_runtime.AtlasFrameError, match="layer canvas"):
+        catalog.rendered_frame("longClip", 0)

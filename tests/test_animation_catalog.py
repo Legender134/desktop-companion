@@ -136,6 +136,7 @@ def _synthetic_catalog() -> AnimationCatalog:
     catalog._action_map = {"spell": action}
     catalog._rendered_actions = OrderedDict()
     catalog._rendered_frame_cache = OrderedDict()
+    catalog._last_streamed_frame = None
     catalog._rendered_frame_pixels = 0
     catalog.default_form = "human"
     catalog._form_map = {
