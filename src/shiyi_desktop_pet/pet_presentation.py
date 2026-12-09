@@ -159,11 +159,16 @@ class PetPresentation:
         self.displayed_frame: tuple[tuple[object, ...], int, int] | None = None
         self.hover_snapshot = _EMPTY_HOVER_SNAPSHOT
 
-    def show_frame(self, frame: RenderedFrame, scale_percent: int) -> None:
+    def show_frame(
+        self, frame: RenderedFrame, scale_percent: int, *, preview: bool = False,
+        prescaled: QImage | None = None, prescaled_mask: QImage | None = None,
+    ) -> None:
         dpr_key = round(max(1.0, float(self.window.devicePixelRatioF())) * 1000)
         identity = (frame.identity, scale_percent, dpr_key)
         if self.displayed_frame != identity:
-            self.window.set_frame(frame, scale_percent)
+            self.window.set_frame(
+                frame, scale_percent, preview=preview, prescaled=prescaled, prescaled_mask=prescaled_mask,
+            )
             self.displayed_frame = identity
 
     @staticmethod

@@ -675,6 +675,6 @@ def test_hd_progress_throttles_and_preserves_large_counters(qapp, tmp_path, monk
     monkeypatch.setattr(packs, "time", SimpleNamespace(monotonic=lambda: now[0]))
     samples = []
     hd._taskProgress.connect(lambda pet, done, size: samples.append((done, size)))
-    hd._run_download(HdPackEntry("cat", "Cat"), threading.Event())
+    hd._run_download(HdPackEntry("cat", "Cat"), tmp_path, threading.Event())
     assert samples == [(0, total), (100, total), (200, total), (total, total)]
     hd.shutdown()

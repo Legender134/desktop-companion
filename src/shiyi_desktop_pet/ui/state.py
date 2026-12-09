@@ -6,10 +6,13 @@ from PySide6.QtGui import QColor
 
 from ..menu_controller import MenuCommand
 from ..models import ActionId, ActionRole, PetDefinition
+from ..settings import MAX_SCALE_PERCENT, MIN_SCALE_PERCENT
 from .theme import make_theme
 
 
-SCALES = (75, 100, 125, 150)
+SCALE_MIN = MIN_SCALE_PERCENT
+SCALE_MAX = MAX_SCALE_PERCENT
+SCALES = (100, 150, 200, 300)
 SPEEDS = (("slow", "缓慢"), ("normal", "标准"), ("fast", "轻快"))
 INTENSITIES = (("quiet", "安静"), ("standard", "适中"), ("active", "活跃"))
 FORM_SWITCH_MODES = (("instant", "直接切换"), ("transition", "完整过渡"))
@@ -22,9 +25,9 @@ def toggle(target: str, checked: bool) -> MenuCommand:
 def capabilities(pet: PetDefinition) -> tuple[str, ...]:
     labels = []
     if pet.pack_tier == "uhd":
-        labels.append("超清 60fps")
+        labels.append("母带")
     elif pet.is_hd_pack:
-        labels.append("高清 24fps")
+        labels.append("原画")
     if getattr(pet, "installed_addons", ()):
         labels.append("横幅大招")
     for form in pet.forms:

@@ -2,11 +2,11 @@
 
 from math import ceil
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal, QTimer, QVariantAnimation
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, Signal, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton, QFrame, QHBoxLayout, QLabel, QLayout, QPushButton, QSizePolicy,
-    QScrollArea, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
+    QScrollArea, QSlider, QSpinBox, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
 )
 
 from .icons import glyph, icon
@@ -441,19 +441,30 @@ class ToggleSwitch(QAbstractButton):
 
 
 class SegmentedPill(QWidget):
-    def __init__(self, options, current, callback, *, key, hints=None, detail=None):
+    def __init__(self, options, current, callback, *, key, hints=None, detail=None, tooltips=None):
         super().__init__()
         layout = row(self, 3)
         self.buttons = []
+        self._values = []
         for value, text in options:
             button = SpiritPillButton(text, checked=current == value,
                                       name=f"{key}_{value}", hint=hints(value) if hints else text,
                                       detail=detail(value) if detail else "")
             button.clicked.connect(lambda checked=False, b=button, v=value: None if b.isChecked() else callback(v))
             button.setAccessibleName(text)
+            if tooltips is not None:
+                tip = tooltips(value) if callable(tooltips) else tooltips.get(value, "")
+                if tip:
+                    button.setToolTip(tip)
+                    button.setAccessibleDescription(tip)
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
             layout.addWidget(button, 1)
             self.buttons.append(button)
+            self._values.append(value)
+
+    def set_current(self, current):
+        for button, value in zip(self.buttons, self._values):
+            button.setChecked(value == current)
 
 
 class QuitButton(SpiritPillButton):
@@ -657,3 +668,254 @@ class FlowLayout(QLayout):
             x += size.width() + self.spacing()
             line = max(line, size.height())
         return y - rect.y() + line
+
+
+TIER_NAMES = {"standard": "轻享", "hd": "原画", "uhd": "母带"}
+TIER_SUMMARIES = {
+    "standard": "低帧率 · 轻量分辨率 · 省空间流畅随行",
+    "hd": "24 帧 · 动漫原片高精 · 日常主力画质",
+    "uhd": "60 帧 · 4K 母带超分 · 放大至 300% 依然清晰不糊",
+}
+
+
+def tier_tooltip(
+    tier: str,
+    entry=None,
+    *,
+    installed: bool = False,
+    active: bool = False,
+    has_update: bool = False,
+    local_bytes: int = 0,
+    action_hint: str = "",
+    size_formatter=None,
+) -> str:
+    """Format rich hover details for a compact Standard/HD/UHD tier button."""
+    name = TIER_NAMES.get(tier, tier)
+    header = [name]
+    if entry is not None:
+        fps = getattr(entry, "fps", 0)
+        if fps:
+            header.append(f"{fps} FPS")
+        resolution = str(getattr(entry, "resolution", "") or "").strip()
+        if resolution:
+            header.append(resolution)
+        version = str(getattr(entry, "version", "") or "").strip()
+        if version:
+            header.append(f"v{version}")
+    lines = [" · ".join(header)]
+
+    meta = []
+    if size_formatter is not None:
+        remote_size = int(getattr(entry, "size_bytes", 0) or 0) if entry is not None else 0
+        if remote_size and (not installed or has_update):
+            meta.append(f"下载大小：{size_formatter(remote_size)}")
+        elif local_bytes:
+            meta.append(f"本地占用：{size_formatter(local_bytes)}")
+        elif remote_size:
+            meta.append(f"资源体积：{size_formatter(remote_size)}")
+    if active:
+        meta.append("状态：当前使用中")
+    elif has_update:
+        meta.append("状态：有新版可更新")
+    elif installed:
+        meta.append("状态：已安装")
+    else:
+        meta.append("状态：云端按需下载")
+    if meta:
+        lines.append(" · ".join(meta))
+
+    summary = TIER_SUMMARIES.get(tier, "")
+    if summary:
+        lines.append(summary)
+    description = str(getattr(entry, "description", "") or "").strip() if entry is not None else ""
+    if description:
+        lines.append(description)
+    if action_hint:
+        lines.append(action_hint)
+    return "\n".join(lines)
+
+
+class ScaleControl(QWidget):
+    """Continuous 50%-300% pet scale control with slider, numeric spinbox, and quick presets."""
+
+    hinted = Signal(str, str)
+
+    def __init__(
+        self,
+        current: int,
+        scale_label,
+        on_commit,
+        *,
+        on_preview=None,
+        on_cancel=None,
+        presets=(100, 150, 200, 300),
+        minimum: int = 50,
+        maximum: int = 300,
+        compact: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._scale_label = scale_label
+        self._on_commit = on_commit
+        self._on_preview = on_preview
+        self._on_cancel = on_cancel
+        self._preview_active = False
+        self._cancelled_slider_drag = False
+        self._minimum = minimum
+        self._maximum = maximum
+        self._compact = compact
+        self._last_committed = min(maximum, max(minimum, int(current)))
+
+        outer = column(self, 0, 5 if compact else 8)
+
+        bar = row(gap=6 if compact else 10)
+        if compact:
+            bar.addWidget(label("大小", "caption"))
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setObjectName("scaleSlider")
+        self.slider.setAccessibleName("宠物大小滑块")
+        self.slider.setRange(minimum, maximum)
+        self.slider.setSingleStep(5)
+        self.slider.setPageStep(25)
+        self.slider.setValue(self._last_committed)
+        self.slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        bar.addWidget(self.slider, 1)
+
+        self.spinbox = QSpinBox()
+        self.spinbox.setObjectName("scaleSpinBox")
+        self.spinbox.setAccessibleName("宠物大小百分比")
+        self.spinbox.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.spinbox.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.spinbox.setRange(minimum, maximum)
+        self.spinbox.setSingleStep(5)
+        self.spinbox.setSuffix("%")
+        self.spinbox.setKeyboardTracking(False)
+        self.spinbox.setValue(self._last_committed)
+        self.spinbox.setFixedWidth(56 if compact else 64)
+        bar.addWidget(self.spinbox)
+
+        self.pixel_label = None
+        if not compact:
+            self.pixel_label = label("", "caption")
+            self.pixel_label.setObjectName("scalePixelLabel")
+            bar.addWidget(self.pixel_label)
+        outer.addLayout(bar)
+
+        self.presets = SegmentedPill(
+            [(p, f"{p}%") for p in presets],
+            self._last_committed,
+            self._commit,
+            key="scale",
+            hints=lambda p: f"缩放至 {p}%",
+            detail=lambda p: f"当前形态 {scale_label(p)} 像素。",
+            tooltips=lambda p: f"快捷缩放至 {p}%（当前形态 {scale_label(p)} 像素）",
+        )
+        for btn in self.presets.buttons:
+            btn.hinted.connect(self.hinted.emit)
+        outer.addWidget(self.presets)
+
+        self.slider.sliderMoved.connect(self._on_slider_moved)
+        self.slider.sliderReleased.connect(self._on_slider_released)
+        self.slider.valueChanged.connect(self._on_slider_value_changed)
+        self.spinbox.valueChanged.connect(self._on_spinbox_changed)
+        self.slider.installEventFilter(self)
+        self.spinbox.installEventFilter(self)
+        self._update_readout(self._last_committed)
+
+    def _tooltip_for(self, value: int) -> str:
+        return (
+            f"拖动滑块或输入 {self._minimum}%–{self._maximum}% 调整宠物大小"
+            f"（当前 {value}% · {self._scale_label(value)} 像素）\n"
+            "放大至 300% 推荐使用「母带」资源包以保持锐利不糊"
+        )
+
+    def _update_readout(self, value: int) -> None:
+        tip = self._tooltip_for(value)
+        self.slider.setToolTip(tip)
+        self.spinbox.setToolTip(tip)
+        self.presets.set_current(value)
+        if self.pixel_label is not None:
+            self.pixel_label.setText(f"{self._scale_label(value)} px")
+
+    def _on_slider_moved(self, value: int) -> None:
+        with QSignalBlocker(self.spinbox):
+            self.spinbox.setValue(value)
+        self._update_readout(value)
+        self.hinted.emit(f"缩放至 {value}%", f"当前形态 {self._scale_label(value)} 像素。")
+        if self._on_preview is not None:
+            self._preview_active = True
+            self._on_preview(value)
+
+    def _on_slider_released(self) -> None:
+        self._commit(self.slider.value())
+
+    def _on_slider_value_changed(self, value: int) -> None:
+        if self.slider.isSliderDown():
+            return
+        with QSignalBlocker(self.spinbox):
+            self.spinbox.setValue(value)
+        self._update_readout(value)
+        self._commit(value)
+
+    def _on_spinbox_changed(self, value: int) -> None:
+        with QSignalBlocker(self.slider):
+            self.slider.setValue(value)
+        self._update_readout(value)
+        self._commit(value)
+
+    def _commit(self, value: int) -> None:
+        clamped = min(self._maximum, max(self._minimum, int(value)))
+        was_previewing = self._preview_active
+        self._preview_active = False
+        with QSignalBlocker(self.slider):
+            self.slider.setValue(clamped)
+        with QSignalBlocker(self.spinbox):
+            self.spinbox.setValue(clamped)
+        self._update_readout(clamped)
+        if clamped == self._last_committed:
+            if was_previewing:
+                self._on_commit(clamped)
+            return
+        self._last_committed = clamped
+        self._on_commit(clamped)
+
+    def _cancel_preview(self) -> None:
+        if not self._preview_active:
+            return
+        self._preview_active = False
+        self._cancelled_slider_drag = self.slider.isSliderDown()
+        with QSignalBlocker(self.slider), QSignalBlocker(self.spinbox):
+            self.slider.setSliderDown(False)
+            self.slider.setValue(self._last_committed)
+            self.spinbox.setValue(self._last_committed)
+        self._update_readout(self._last_committed)
+        if self._on_cancel is not None:
+            self._on_cancel()
+
+    def hideEvent(self, event):
+        self._cancel_preview()
+        super().hideEvent(event)
+
+    def eventFilter(self, watched, event):
+        if watched is self.slider and self._cancelled_slider_drag:
+            if event.type() == QEvent.Type.MouseMove and event.buttons() & Qt.MouseButton.LeftButton:
+                return True
+            if event.type() in (QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonPress):
+                self._cancelled_slider_drag = False
+        if watched in (self.slider, self.spinbox) and self._preview_active:
+            if event.type() == QEvent.Type.FocusOut:
+                self._cancel_preview()
+            elif event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self._cancel_preview()
+                event.accept()
+                return True
+        if watched in (self.slider, self.spinbox) and event.type() in (
+            QEvent.Type.Enter,
+            QEvent.Type.FocusIn,
+        ):
+            value = self.spinbox.value()
+            self.hinted.emit(
+                f"调整大小（{value}%）",
+                f"当前形态 {self._scale_label(value)} 像素；支持 {self._minimum}%–{self._maximum}% 滑动或直接输入数字。",
+            )
+        return super().eventFilter(watched, event)

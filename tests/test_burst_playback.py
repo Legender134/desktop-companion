@@ -476,31 +476,78 @@ def test_gaze_timer_follows_both_input_settings(burst_app):
     assert app.gaze_timer.isActive()
 
 
-def test_pack_swap_waits_for_both_decoders_and_recovers_from_rollback(burst_app, monkeypatch):
-    from threading import Event
+@pytest.mark.parametrize("cancellable", [False, True])
+def test_pack_swap_waits_for_both_decoders_and_recovers_from_rollback(
+    burst_app, qtbot, monkeypatch, cancellable,
+):
+    from concurrent.futures import Future
+    from threading import Event, Thread
+
     from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader
-    from shiyi_desktop_pet.hd_pack_service import PackFileChange
 
     app, *_ = burst_app()
     app._playback._voice_preloader = AsyncAtlasPreloader(app.window)
-    for loader in (app._preloader, app._playback._voice_preloader):
-        started, release = Event(), Event()
-        def decode(started=started, release=release):
-            started.set()
-            assert release.wait(5)
-        def cancel(release=release, original=loader.cancel):
+    manifest_path = app.catalog.manifest_path
+    loaders = app._preloader, app._playback._voice_preloader
+    releases = (Event(), Event())
+    handles = []
+    changes = []
+    app._voice_files.releaseRequested.connect(changes.append)
+    result = Future()
+    cancel = Event() if cancellable else None
+
+    def swap():
+        try:
+            with app._voice_files.changing(manifest_path.parent, cancel) as change:
+                assert all(barrier.is_set() for barrier in change.release_barriers)
+                assert len(handles) == 2 and all(handle.closed for handle in handles)
+                raise RuntimeError("swap failed")
+        except BaseException as error:
+            result.set_exception(error)
+
+    worker = Thread(target=swap, daemon=True)
+    try:
+        for loader, release in zip(loaders, releases):
+            started = Event()
+
+            def decode(started=started, release=release):
+                with manifest_path.open("rb") as handle:
+                    handles.append(handle)
+                    started.set()
+                    release.wait(10)
+
+            loader.request_lookahead("pending", decode)
+            assert started.wait(5)
+
+        worker.start()
+        qtbot.waitUntil(lambda: bool(changes))
+        change, = changes
+        first_barrier, second_barrier = change.release_barriers
+        assert not first_barrier.is_set() and not second_barrier.is_set()
+        assert not app.animation_timer.isActive()
+        assert app._pack_media_blocked(app.catalog.manifest_path)
+        assert app.catalog._atlas_cache._pixel_count == 0
+
+        second_waiting = Event()
+        original_wait = second_barrier.wait
+
+        def wait_for_second(timeout=None):
+            second_waiting.set()
+            return original_wait(timeout)
+
+        monkeypatch.setattr(second_barrier, "wait", wait_for_second)
+        releases[0].set()
+        qtbot.waitUntil(lambda: second_waiting.is_set() or result.done())
+        assert second_waiting.is_set() and not result.done()
+        releases[1].set()
+        with pytest.raises(RuntimeError, match="swap failed"):
+            result.result(timeout=5)
+        assert change.rolled_back and change.finished.is_set()
+        qtbot.waitUntil(lambda: change not in app._pack_changes)
+    finally:
+        for release in releases:
             release.set()
-            return original()
-        monkeypatch.setattr(loader, "cancel", cancel)
-        loader.request_lookahead("pending", decode)
-        assert started.wait(5)
-    change = PackFileChange(app.catalog.manifest_path.parent.resolve())
-    app._release_pack_media(change)
-    for loader in (app._preloader, app._playback._voice_preloader):
-        assert not loader._thread.is_alive()
-    assert not app.animation_timer.isActive()
-    assert app.catalog._atlas_cache._pixel_count == 0
-    change.rolled_back = True
-    change.finished.set()
-    app._pack_change_finished(change)
+        if worker.ident is not None:
+            worker.join(timeout=5)
+
     assert app.animation_timer.isActive() and not app._pack_media_blocked(app.catalog.manifest_path)

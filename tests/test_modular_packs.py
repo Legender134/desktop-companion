@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import http.client
+import io
 import json
 from pathlib import Path
 import threading
@@ -16,7 +18,9 @@ import pytest
 from shiyi_desktop_pet.addon_pack import apply_addon_pack, apply_installed_addons
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.modular_pack_service import (
+    AddonPackController,
     AddonPackEntry,
+    MusicPackController,
     MusicPackEntry,
     download_and_install_addon_pack,
     download_and_install_music_pack,
@@ -232,6 +236,105 @@ def test_addon_pack_overlay_and_storage_measurement(tmp_path: Path):
     assert usage.addon_bytes > 0
     assert usage.music_bytes > 0
     assert usage.pack_count == 2
+
+
+@pytest.mark.parametrize("failure", ["header", "geometry", "sequence"])
+def test_invalid_addon_does_not_hide_healthy_addon_or_hd_pet(tmp_path: Path, failure: str):
+    bundled, hd_root, addon_root = (tmp_path / name for name in ("bundled", "hd", "addons"))
+    _make_base_pet(bundled / "demo")
+    _make_base_pet(hd_root / "demo")
+    for addon_id in ("broken-spells", "wide-spells"):
+        addon_zip, _, _ = _make_wide_addon_zip(tmp_path, addon_id=addon_id)
+        with zipfile.ZipFile(addon_zip) as archive:
+            archive.extractall(addon_root / "demo")
+    broken = addon_root / "demo" / "broken-spells"
+    if failure == "header":
+        (broken / "wide_r0.webp").write_bytes(b"this WebP is corrupt")
+    else:
+        path = broken / "addon.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if failure == "geometry":
+            manifest["actions"]["cosmicUltimate"]["layers"][0]["startColumn"] = 2
+        else:
+            manifest["sequences"]["grandFinale"]["steps"][0]["action"] = "missingAction"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    registry = PetRegistry(
+        bundled, None, addon_root=addon_root, hd_root=hd_root,
+        hd_enabled_supplier=lambda: frozenset({"demo"}),
+    )
+    snapshot = registry.refresh()
+    pet = snapshot.by_id("demo")
+    assert (pet.pack_tier, pet.installed_addons) == ("hd", ("wide-spells",))
+    assert snapshot.scan_complete
+    assert not snapshot.unavailable_pet_ids
+    assert [issue.pet_directory for issue in snapshot.issues] == [broken]
+
+
+def test_addon_scales_offsets_and_can_sequence_base_actions(tmp_path: Path):
+    bundled = tmp_path / "bundled"
+    _make_base_pet(bundled / "demo")
+    base = PetRegistry(bundled, None).refresh().by_id("demo")
+    _make_wide_addon_zip(tmp_path)
+    staged = tmp_path / "stage-wide-spells"
+    path = staged / "addon.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["pixelRatio"] = 4
+    manifest["actions"]["cosmicUltimate"]["layers"][0].update(offsetX=16, offsetY=-24)
+    steps = manifest["sequences"]["grandFinale"]["steps"]
+    steps.insert(0, {**steps[0], "action": "wave"})
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    merged = apply_addon_pack(base, staged)
+
+    layer = next(action for action in merged.actions if action.key == "cosmicUltimate").layers[0]
+    assert (layer.scale_percent, layer.offset_x, layer.offset_y) == (50, 8, -12)
+    assert [step.action_id for step in merged.sequences[0].steps] == ["wave", "cosmicUltimate"]
+
+
+def test_broken_atlas_is_rejected_before_replacing_installed_addon(tmp_path: Path, monkeypatch):
+    addon, digest, size = _make_wide_addon_zip(tmp_path)
+    entry = AddonPackEntry(
+        pet_id="demo", addon_id="wide-spells", display_name="Wide spells", category="wide-spells",
+        version="1", description="", filename=addon.name, download_url="https://example.test/addon.zip",
+        sha256=digest, size_bytes=size,
+    )
+    monkeypatch.setattr(
+        "shiyi_desktop_pet.modular_pack_service.urlopen", lambda *args, **kwargs: io.BytesIO(addon.read_bytes()),
+    )
+    addon_root = tmp_path / "installed"
+    target = download_and_install_addon_pack(entry, addon_root)
+    receipt = (target / ".pack-receipt.json").read_bytes()
+    good_image = (target / "wide_r0.webp").read_bytes()
+    with zipfile.ZipFile(addon, "w") as archive:
+        archive.write(target / "addon.json", "wide-spells/addon.json")
+        archive.writestr("wide-spells/wide_r0.webp", b"this WebP is corrupt")
+    bad_entry = replace(entry, sha256=hashlib.sha256(addon.read_bytes()).hexdigest(), size_bytes=addon.stat().st_size)
+
+    with pytest.raises(ValueError, match="could not be decoded as WebP"):
+        download_and_install_addon_pack(bad_entry, addon_root)
+
+    assert (target / ".pack-receipt.json").read_bytes() == receipt
+    assert (target / "wide_r0.webp").read_bytes() == good_image
+
+
+def test_storage_migration_blocks_new_addon_and_music_writes(tmp_path: Path):
+    addons = AddonPackController(addon_root=tmp_path / "addons")
+    music = MusicPackController(music_packs_root=tmp_path / "music")
+    addon = addons.addon_root / "demo" / "wide-spells"
+    music_pack = music.music_packs_root / "ost"
+    addon.mkdir(parents=True)
+    music_pack.mkdir(parents=True)
+    addons.storage_switch_in_progress = music.storage_switch_in_progress = lambda: True
+
+    addons.start_download("demo", "wide-spells")
+    music.start_download("ost")
+
+    assert addons.task_for("demo", "wide-spells").phase == "idle"
+    assert music.task_for("ost").phase == "idle"
+    assert not addons.remove_pack("demo", "wide-spells")
+    assert not music.remove_pack("ost")
+    assert addon.is_dir() and music_pack.is_dir()
 
 
 def test_music_pack_hot_reload_and_custom_import_without_pack(tmp_path: Path):

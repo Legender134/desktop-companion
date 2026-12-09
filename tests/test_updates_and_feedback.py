@@ -11,9 +11,9 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+from urllib.error import HTTPError
 import urllib.request
 import weakref
-import zipfile
 
 import pytest
 import shiboken6
@@ -21,6 +21,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QAbstractButton, QLabel, QLineEdit, QPlainTextEdit
 
 from app_support import _controller
+from shiyi_desktop_pet._release_signing import public_key_from_seed, sign_release_manifest
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.feedback_service import (
     FeedbackController,
@@ -48,7 +49,11 @@ _SERVER_PARENT = Path(__file__).resolve().parents[1] / "server"
 if str(_SERVER_PARENT) not in sys.path:
     sys.path.insert(0, str(_SERVER_PARENT))
 
-from desktop_companion_server.app import ServerConfig, create_server
+from desktop_companion_server.app import ReleaseStore, ServerConfig, create_server
+
+
+_TEST_RELEASE_SEED = bytes(range(32))
+_TEST_RELEASE_KEYS = {"test": public_key_from_seed(_TEST_RELEASE_SEED).hex()}
 
 
 class _PublishedRegistry:
@@ -130,6 +135,10 @@ def test_download_rejects_sha256_mismatch(local_backend, tmp_path: Path):
 
 def test_hub_updates_and_feedback_end_to_end(qapp, qtbot, local_backend, tmp_path: Path):
     base_url, server_app = local_backend
+    _publish_test_release(
+        server_app.releases, base_url, "3.0.0", "DesktopCompanion-Setup-3.0.0.exe",
+        b"MZ-installer-v3.0.0", {"DesktopCompanion.exe": b"app-v3.0.0"},
+    )
     snapshot = PetRegistry(resource_root() / "pets", None, validator=AnimationCatalog.load_definition).refresh()
 
     launched: list[Path] = []
@@ -138,6 +147,8 @@ def test_hub_updates_and_feedback_end_to_end(qapp, qtbot, local_backend, tmp_pat
         current_version="3.0.0",
         updates_dir=tmp_path / "updates",
         installer_launcher=launched.append,
+        public_keys=_TEST_RELEASE_KEYS,
+        require_signature=True,
     )
     log_file = tmp_path / "DesktopCompanion.log"
     log_file.write_text("2026-12-04 INFO test: C:\\Users\\DemoUser\\pet.json\n", encoding="utf-8")
@@ -172,18 +183,10 @@ def test_hub_updates_and_feedback_end_to_end(qapp, qtbot, local_backend, tmp_pat
 
         # 2. Publish 3.1.0 installer on local backend and check again
         installer_bytes = b"MZ-installer-v3.1.0-" + (b"x" * 2048)
-        installer_sha = hashlib.sha256(installer_bytes).hexdigest()
-        (server_app.releases.releases_dir / "DesktopCompanion-Setup-3.1.0.exe").write_bytes(
-            installer_bytes
-        )
-        server_app.releases.save_metadata(
-            {
-                "version": "3.1.0",
-                "filename": "DesktopCompanion-Setup-3.1.0.exe",
-                "notes": "- 自动更新测试版本\n- 修复已知问题",
-                "sha256": installer_sha,
-            },
-            base_url,
+        _publish_test_release(
+            server_app.releases, base_url, "3.1.0", "DesktopCompanion-Setup-3.1.0.exe",
+            installer_bytes, {"DesktopCompanion.exe": b"app-v3.1.0"},
+            notes="- 自动更新测试版本\n- 修复已知问题",
         )
 
         qtbot.mouseClick(check_btn, Qt.MouseButton.LeftButton)
@@ -256,6 +259,37 @@ def _inventory(entries: dict[str, bytes]) -> list[dict]:
     ]
 
 
+def _signed_test_release(
+    version: str, filename: str, installer: bytes, inventory: dict, *, notes: str = "", download_url: str = "",
+) -> dict:
+    inventory_bytes = json.dumps(inventory, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return sign_release_manifest({
+        "version": version,
+        "min_supported_version": "3.0.0",
+        "mandatory": False,
+        "filename": filename,
+        "size_bytes": len(installer),
+        "sha256": hashlib.sha256(installer).hexdigest(),
+        "files_manifest_sha256": hashlib.sha256(inventory_bytes).hexdigest(),
+        "notes": notes,
+        "download_url": download_url,
+    }, _TEST_RELEASE_SEED.hex(), key_id="test")
+
+
+def _publish_test_release(
+    releases: ReleaseStore, base_url: str, version: str, filename: str, installer: bytes,
+    contents: dict[str, bytes], *, notes: str = "",
+) -> dict:
+    files = _inventory(contents)
+    for entry in files:
+        data = contents[entry["path"]]
+        releases.save_object(entry["sha256"], io.BytesIO(data), len(data), 1024)
+    inventory = releases.save_files({"version": version, "files": files})
+    (releases.releases_dir / filename).write_bytes(installer)
+    manifest = _signed_test_release(version, filename, installer, inventory, notes=notes)
+    return releases.save_metadata(manifest, base_url)
+
+
 def _install(root: Path, entries: dict[str, bytes]) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     for path, payload in entries.items():
@@ -265,12 +299,23 @@ def _install(root: Path, entries: dict[str, bytes]) -> Path:
     return root
 
 
+def _record_managed(root: Path, paths) -> None:
+    (root / ".installed-manifest.json").write_text(
+        json.dumps({"files": list(paths)}, ensure_ascii=False), encoding="utf-8",
+    )
+
+
 def test_delta_plan_reuses_local_content_and_protects_uninstaller(tmp_path):
     install = _install(tmp_path / "install", {
         "DesktopCompanion.exe": b"exe", "_internal/new.pyc": b"bad",
         "_internal/renamed.dll": b"shared", "_internal/old/deep.dat": b"gone",
+        "_internal/user-note.txt": b"user file",
         "unins000.exe": b"uninstaller", "UNINS000.DAT": b"records", "unins000.msg": b"messages",
     })
+    _record_managed(install, (
+        "DesktopCompanion.exe", "_internal/new.pyc", "_internal/renamed.dll",
+        "_internal/old/deep.dat", "_internal/missing.dat",
+    ))
     files = _inventory({
         "DesktopCompanion.exe": b"exe", "_internal/new.pyc": b"new",
         "_internal/copied.pyc": b"new", "_internal/shared.dll": b"shared",
@@ -285,7 +330,18 @@ def test_delta_plan_reuses_local_content_and_protects_uninstaller(tmp_path):
     assert plan.full_bytes == sum(entry["size"] for entry in files)
 
 
-@pytest.mark.parametrize("path", ["../outside", "C:/outside", "/outside", "_internal\\app.pyc", "unins000.exe", "file:stream"])
+def test_legacy_install_without_managed_manifest_has_no_deletions(tmp_path):
+    install = _install(tmp_path / "install", {
+        "DesktopCompanion.exe": b"exe", "_internal/old.dll": b"old", "user.txt": b"user file",
+    })
+    plan = compute_delta_plan(install, _inventory({"DesktopCompanion.exe": b"updated"}))
+    assert plan.deleted_paths == ()
+
+
+@pytest.mark.parametrize("path", [
+    "../outside", "C:/outside", "/outside", "_internal\\app.pyc",
+    "unins000.exe", "file:stream", ".installed-manifest.json",
+])
 def test_delta_plan_rejects_unsafe_release_paths(tmp_path, path):
     install = _install(tmp_path / "install", {"DesktopCompanion.exe": b"exe"})
     with pytest.raises(ValueError):
@@ -311,42 +367,35 @@ def test_delta_plan_rejects_linked_install_file(tmp_path):
         compute_delta_plan(install, _inventory({"DesktopCompanion.exe": b"exe"}))
 
 
-@pytest.mark.parametrize("wrong_bytes", [False, True], ids=["unexpected-entry", "wrong-sha256"])
-def test_delta_download_rejects_bad_zip_and_cleans_stage(tmp_path, wrong_bytes):
+@pytest.mark.parametrize("wrong_bytes", [b"oversized", b"bad"], ids=["wrong-size", "wrong-sha256"])
+def test_delta_download_rejects_bad_cas_object_and_cleans_stage(tmp_path, wrong_bytes):
     install = _install(tmp_path / "install", {"DesktopCompanion.exe": b"old"})
     files = _inventory({"DesktopCompanion.exe": b"new"})
     stage = tmp_path / "updates" / "delta-invalid"
     plan = compute_delta_plan(install, files, target_version="3.3.0", staging_dir=stage)
-    release = ReleaseManifest(version="3.3.0", delta_url="http://localhost/delta")
-    raw = io.BytesIO()
-    with zipfile.ZipFile(raw, "w") as archive:
-        name = files[0]["sha256"] if wrong_bytes else "../outside"
-        archive.writestr(name, b"bad")
+    release = ReleaseManifest(version="3.3.0", cas_objects_url_template="http://localhost/api/v1/update/objects/{sha256}")
 
     def opener(request, *, timeout):
-        assert json.loads(request.data) == {"version": "3.3.0", "hashes": [files[0]["sha256"]]}
-        response = io.BytesIO(raw.getvalue())
-        response.headers = {"Content-Length": str(len(raw.getvalue()))}
-        return response
+        assert request.full_url.endswith("/api/v1/update/objects/" + files[0]["sha256"])
+        assert request.get_method() == "GET"
+        return io.BytesIO(wrong_bytes)
 
-    with pytest.raises(ValueError, match="SHA-256" if wrong_bytes else "不一致"):
+    with pytest.raises(ValueError, match="SHA-256|大小"):
         download_delta_update(release, plan, opener=opener)
     assert not list(stage.parent.iterdir())
     assert (install / "DesktopCompanion.exe").read_bytes() == b"old"
 
 
-def test_delta_cancel_removes_zip_and_stage(tmp_path):
+def test_delta_cancel_removes_cas_stage(tmp_path):
     install = _install(tmp_path / "install", {"DesktopCompanion.exe": b"old"})
     files = _inventory({"DesktopCompanion.exe": b"new"})
     stage = tmp_path / "updates" / "delta-cancelled"
     plan = compute_delta_plan(install, files, target_version="3.3.0", staging_dir=stage)
-    release = ReleaseManifest(version="3.3.0", delta_url="http://localhost/delta")
+    release = ReleaseManifest(version="3.3.0", cas_objects_url_template="http://localhost/api/v1/update/objects/{sha256}")
     cancel = threading.Event()
 
     def opener(request, *, timeout):
-        response = io.BytesIO(b"not reached after cancellation")
-        response.headers = {}
-        return response
+        return io.BytesIO(b"new")
 
     with pytest.raises(DownloadCancelledError):
         download_delta_update(
@@ -383,22 +432,27 @@ def test_cleanup_retries_installer_still_locked_on_startup(qtbot, tmp_path, excl
     qtbot.waitUntil(lambda: not setup.exists(), timeout=5000)
 
 
-@pytest.mark.parametrize("stale", [False, True], ids=["delta", "409-fallback"])
+@pytest.mark.parametrize("stale", [False, True], ids=["cas", "404-fallback"])
 def test_delta_update_hub_and_controller(qapp, qtbot, local_backend, tmp_path, monkeypatch, stale):
     base, server = local_backend
     old = {"DesktopCompanion.exe": b"exe", "_internal/old.pyc": b"old", "_internal/readme.dat": b"obsolete"}
     install = _install(tmp_path / "安装目录", old)
+    _record_managed(install, old)
     releases = server.releases
+
     full = b"MZ" + b"full installer" * 1024
-    (releases.releases_dir / "install.exe").write_bytes(full)
     remote = {"DesktopCompanion.exe": b"exe", "_internal/新.pyc": b"new"}
-    files = _inventory(remote)
-    for entry in files:
-        content = remote[entry["path"]]
-        releases.save_object(entry["sha256"], io.BytesIO(content), len(content), 1024)
-    releases.save_files({"version": "3.3.0", "files": files})
-    releases.save_metadata({"version": "3.3.0", "filename": "install.exe"}, base)
-    updater = UpdateController(server_url=base, current_version="3.2.0", install_dir=install, updates_dir=tmp_path / "updates")
+    published = _publish_test_release(releases, base, "3.3.0", "install.exe", full, remote)
+    assert published["delta_available"] is False and published["cas_objects_available"] is True
+    with pytest.raises(HTTPError) as retired:
+        urllib.request.urlopen(urllib.request.Request(base + "/api/v1/update/delta", method="POST"), timeout=5)
+    assert retired.value.code == 410
+    retired.value.close()
+
+    updater = UpdateController(
+        server_url=base, current_version="3.2.0", install_dir=install, updates_dir=tmp_path / "updates",
+        public_keys=_TEST_RELEASE_KEYS, require_signature=True,
+    )
     registry = PetRegistry(resource_root() / "pets", None, validator=AnimationCatalog.load_definition).refresh()
     controller, *_ = _controller(qapp, settings=AppSettings(pet_id="shiyi"), pet_registry=_PublishedRegistry(registry))
     controller.updater.shutdown()
@@ -415,9 +469,10 @@ def test_delta_update_hub_and_controller(qapp, qtbot, local_backend, tmp_path, m
         assert "增量更新" in page.findChild(QLabel, "updateDownloadDetails").text()
 
         if stale:
+            releases.save_metadata({"version": "3.4.0"}, base)
+            assert (releases.releases_dir / "install.exe").exists()
             full = b"MZ-new-installer"
-            (releases.releases_dir / "new-install.exe").write_bytes(full)
-            releases.save_metadata({"version": "3.4.0", "filename": "new-install.exe"}, base)
+            _publish_test_release(releases, base, "3.5.0", "new-install.exe", full, {"DesktopCompanion.exe": b"replacement"})
             assert not (releases.releases_dir / "install.exe").exists()
         qtbot.mouseClick(page.findChild(QAbstractButton, "downloadUpdateButton"), Qt.MouseButton.LeftButton)
         qtbot.waitUntil(lambda: updater.snapshot.phase == "ready", timeout=5000)
@@ -425,7 +480,7 @@ def test_delta_update_hub_and_controller(qapp, qtbot, local_backend, tmp_path, m
         path = updater.snapshot.downloaded_path
         if stale:
             assert updater.snapshot.update_mode == "full"
-            assert updater.snapshot.release.version == "3.4.0"
+            assert updater.snapshot.release.version == "3.5.0"
             assert path.read_bytes() == full
             assert button.text() == "立即安装更新"
             assert not list(updater.updates_dir.glob("delta-*"))
@@ -483,18 +538,24 @@ def test_real_powershell_full_installer_removes_itself(qtbot, tmp_path, windows_
     assert (updates / "started.marker").exists() is valid
 
 
-@pytest.mark.parametrize("outcome", ["success", "backup-failure", "rollback", "timeout"])
+@pytest.mark.parametrize("outcome", ["success", "unmanaged-deletion", "backup-failure", "rollback", "timeout"])
 def test_real_powershell_delta_apply_self_cleanup(qtbot, tmp_path, exclusive_read_lock, outcome):
     install = _install(tmp_path / "桌面灵伴 '安装'", {
         "DesktopCompanion.exe": b"old app", "_internal/旧/obsolete.dat": b"obsolete",
+        "_internal/user.txt": b"user data",
         "unins000.exe": b"uninstaller", "unins000.dat": b"uninstall log", "unins000.msg": b"uninstall messages",
     })
+    old_managed = ["DesktopCompanion.exe", "_internal/旧/obsolete.dat"]
+    _record_managed(install, old_managed)
     stage = tmp_path / "下载目录" / f"delta-{outcome}"
     updates = {"DesktopCompanion.exe": b"new app", "_internal/新增/resource.dat": b"new"}
     _install(stage / "payload", updates)
+    deleted_paths = ["_internal/旧/obsolete.dat"]
+    if outcome == "unmanaged-deletion":
+        deleted_paths.append("_internal/user.txt")
     (stage / "apply_plan.json").write_text(json.dumps({
         "version": "3.3.0", "install_dir": str(install), "exe_path": str(install / "DesktopCompanion.exe"),
-        "changed_files": _inventory(updates), "deleted_paths": ["_internal/旧/obsolete.dat"],
+        "changed_files": _inventory(updates), "deleted_paths": deleted_paths, "managed_paths": list(updates),
     }, ensure_ascii=False), encoding="utf-8")
     old = install / "_internal/旧/obsolete.dat"
     child = subprocess.Popen([sys._base_executable, "-c", "import time; time.sleep(60)"])
@@ -535,6 +596,9 @@ def test_real_powershell_delta_apply_self_cleanup(qtbot, tmp_path, exclusive_rea
     assert (install / "unins000.exe").read_bytes() == b"uninstaller"
     assert (install / "unins000.dat").read_bytes() == b"uninstall log"
     assert (install / "unins000.msg").read_bytes() == b"uninstall messages"
+    assert (install / "_internal/user.txt").read_bytes() == b"user data"
+    manifest = json.loads((install / ".installed-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["files"] == (list(updates) if outcome == "success" else old_managed)
 
 
 def test_real_powershell_relaunches_new_executable(qtbot, tmp_path, windows_probe_exe):
@@ -545,7 +609,7 @@ def test_real_powershell_relaunches_new_executable(qtbot, tmp_path, windows_prob
     exe = install / "DesktopCompanion.exe"
     (stage / "apply_plan.json").write_text(json.dumps({
         "version": "3.3.0", "install_dir": str(install), "exe_path": str(exe),
-        "changed_files": _inventory(updates), "deleted_paths": [],
+        "changed_files": _inventory(updates), "deleted_paths": [], "managed_paths": list(updates),
     }, ensure_ascii=False), encoding="utf-8")
     child = subprocess.Popen([sys._base_executable, "-c", "pass"])
     child.wait(timeout=5)
@@ -555,13 +619,16 @@ def test_real_powershell_relaunches_new_executable(qtbot, tmp_path, windows_prob
     assert exe.read_bytes() == windows_probe_exe
 
 def test_cached_installer_digest_is_checked_on_worker(qapp, qtbot, tmp_path, monkeypatch):
-    import threading
     from shiyi_desktop_pet import update_service as updates
+
     payload = b"cached test installer"
     candidate = tmp_path / "cached.exe"
     candidate.write_bytes(payload)
-    manifest = updates.ReleaseManifest(version="99.0.0", download_url="https://example.org/cached.exe",
-        filename=candidate.name, sha256=hashlib.sha256(payload).hexdigest(), size_bytes=len(payload))
+    version = "99.0.0"
+    inventory = {"version": version, "total_bytes": len(payload), "files": _inventory({"DesktopCompanion.exe": payload})}
+    manifest = ReleaseManifest.from_dict(_signed_test_release(
+        version, candidate.name, payload, inventory, download_url="https://example.org/cached.exe",
+    ))
     worker_threads = []
     original = updates._hash_file
 
@@ -570,7 +637,10 @@ def test_cached_installer_digest_is_checked_on_worker(qapp, qtbot, tmp_path, mon
         return original(path)
 
     monkeypatch.setattr(updates, "_hash_file", record)
-    controller = updates.UpdateController(updates_dir=tmp_path, manifest_fetcher=lambda _: manifest)
+    controller = UpdateController(
+        current_version="3.0.0", updates_dir=tmp_path, manifest_fetcher=lambda _: manifest,
+        public_keys=_TEST_RELEASE_KEYS, require_signature=True,
+    )
     try:
         assert controller.check_for_updates()
         qtbot.waitUntil(lambda: controller.snapshot.phase == "ready")

@@ -6,8 +6,14 @@ $buildApp = Join-Path $scriptRoot 'build_app.ps1'
 $installerScript = Join-Path $repoRoot 'packaging\installer.iss'
 $languageFile = Join-Path $repoRoot 'packaging\languages\ChineseSimplified.isl'
 $artifactsDir = Join-Path $repoRoot 'artifacts'
-$expectedInstaller = Join-Path $artifactsDir '桌面灵伴安装程序.exe'
 $expectedLanguageHash = '869E43E7C7B8D20C7E4397C8E98F7D1B7CF0528803ACDF019AD350143EC85469'
+
+$appVersion = [regex]::Match([System.IO.File]::ReadAllText($installerScript), '(?m)^AppVersion=(\d+(?:\.\d+){1,3})\r?$')
+if (-not $appVersion.Success) {
+    throw "Missing numeric AppVersion in $installerScript"
+}
+$installerBaseName = "DesktopCompanion-$($appVersion.Groups[1].Value)-setup"
+$expectedInstaller = Join-Path $artifactsDir "$installerBaseName.exe"
 
 function Get-InnoInstallRecords {
     $records = [System.Collections.Generic.List[object]]::new()
@@ -198,29 +204,54 @@ try {
     }
 
     if (-not (Test-Path -LiteralPath $artifactsDir -PathType Container)) {
-        [void](New-Item -ItemType Directory -Path $artifactsDir)
+        [void][System.IO.Directory]::CreateDirectory($artifactsDir)
     }
-    if (Test-Path -LiteralPath $expectedInstaller -PathType Leaf) {
-        Remove-Item -LiteralPath $expectedInstaller -Force
-    }
+    $stagingPath = Join-Path $artifactsDir ".staging-installer-$([guid]::NewGuid().ToString('N'))"
+    $stagingDir = (New-Item -ItemType Directory -Path $stagingPath).FullName
+    try {
+        & $iscc "/O$stagingDir" "/F$installerBaseName" $installerScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
+        }
 
-    & $iscc $installerScript
-    if ($LASTEXITCODE -ne 0) {
-        throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
-    }
+        $stagedInstaller = Join-Path $stagingDir "$installerBaseName.exe"
+        $installers = @(Get-ChildItem -LiteralPath $stagingDir -File -Filter '*.exe')
+        if ($installers.Count -ne 1 -or $installers[0].FullName -ne $stagedInstaller) {
+            throw "Expected one fresh installer at $stagedInstaller"
+        }
 
-    $installers = @(Get-ChildItem -LiteralPath $artifactsDir -File -Filter '桌面灵伴安装程序*.exe')
-    if ($installers.Count -ne 1) {
-        throw "Expected exactly one installer, found $($installers.Count) in $artifactsDir"
-    }
-    if ($installers[0].FullName -ne $expectedInstaller) {
-        throw "Unexpected installer output: $($installers[0].FullName)"
-    }
+        $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($stagedInstaller))
+        try {
+            $size = $reader.BaseStream.Length
+            if ($size -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) {
+                throw "Invalid DOS header in $stagedInstaller"
+            }
+            $reader.BaseStream.Position = 60
+            $peOffset = $reader.ReadInt32()
+            if ($peOffset -lt 64 -or $peOffset -gt ($size - 24)) {
+                throw "Invalid PE header offset in $stagedInstaller"
+            }
+            $reader.BaseStream.Position = $peOffset
+            if ($reader.ReadUInt32() -ne 0x4550) {
+                throw "Invalid PE signature in $stagedInstaller"
+            }
+        }
+        finally {
+            $reader.Dispose()
+        }
 
-    $hash = (Get-FileHash -LiteralPath $expectedInstaller -Algorithm SHA256).Hash
-    Write-Output "Installer: $expectedInstaller"
-    Write-Output "SHA256: $hash"
-    Write-Output "Size: $($installers[0].Length) bytes"
+        $hash = (Get-FileHash -LiteralPath $stagedInstaller -Algorithm SHA256).Hash
+        # Both paths are on the same volume, so the overwrite is a single rename.
+        [System.IO.File]::Move($stagedInstaller, $expectedInstaller, $true)
+        Write-Output "Installer: $expectedInstaller"
+        Write-Output "SHA256: $hash"
+        Write-Output "Size: $size bytes"
+    }
+    finally {
+        if ((Split-Path -Parent $stagingDir) -eq $artifactsDir) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction Continue
+        }
+    }
 }
 finally {
     Pop-Location

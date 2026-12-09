@@ -50,6 +50,13 @@ def test_ziling_shutdown_hides_before_teardown_without_decoding_atlases(qapp, mo
             assert not app.window.isVisible() and trays[0].hidden
             assert all(not timer.isActive() for timer in timers)
 
+        save_settings = store.save
+
+        def save_while_hidden(settings):
+            assert_hidden()
+            save_settings(settings)
+
+        monkeypatch.setattr(store, "save", save_while_hidden)
         quit_loop = Mock(side_effect=assert_hidden)
         close_popover = Mock(wraps=app.ui.close_popover)
         cancel = Mock(wraps=app._hard_cancel_runtime)

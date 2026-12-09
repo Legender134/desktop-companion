@@ -102,7 +102,7 @@ def test_camel_case_v4_pet_id_round_trips_trimmed_without_case_loss(tmp_path: Pa
 def test_invalid_values_are_normalized_and_future_schema_falls_back(tmp_path: Path):
     path = tmp_path / "settings.ini"
     path.write_text(
-        "[settings]\nschema_version=2\npet_id=../unsafe\nscale_percent=98\n"
+        "[settings]\nschema_version=2\npet_id=../unsafe\nscale_percent=301\n"
         "animation_speed=turbo\nwander_intensity=chaotic\n"
         "relative_x=2\nrelative_y=-1\n",
         encoding="utf-8",
@@ -113,6 +113,14 @@ def test_invalid_values_are_normalized_and_future_schema_falls_back(tmp_path: Pa
     assert settings.animation_speed == "normal"
     assert settings.wander_intensity == "standard"
     assert (settings.relative_x, settings.relative_y) == (1.0, 0.0)
+
+    path.write_text("[settings]\nscale_percent=49\n", encoding="utf-8")
+    assert SettingsStore(path).load().scale_percent == 100
+
+    for valid_scale in (50, 98, 175, 250, 300):
+        store = SettingsStore(path)
+        store.save(replace(AppSettings(), scale_percent=valid_scale))
+        assert store.load().scale_percent == valid_scale
 
     path.write_text(
         f"[settings]\nschema_version={CURRENT_SCHEMA_VERSION + 1}\nwander_enabled=true\n",

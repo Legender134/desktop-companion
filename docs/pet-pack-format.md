@@ -18,8 +18,8 @@ myPet\
 ```
 
 - `pet.json` 必须是 UTF-8，最大 1 MiB。
-- 允许 1–128 个静态 WebP 图集。编码文件合计最多 1 GiB。
-- 每个物理 WebP 文件（整张图集或单个行分片）的每边最多 16,383 像素，面积最多 128,000,000 像素。将各图集的 `width × height` 相加，全包最多 16,000,000,000 像素。
+- 允许 1–512 个静态 WebP 图集。编码文件合计最多 2560 MiB。
+- 每个物理 WebP 文件（整张图集或单个行分片）的每边最多 16,383 像素，面积最多 256,000,000 像素。将所有物理 WebP 文件的 `width × height` 相加，全包最多 48,000,000,000 像素。
 - 图集必须是 Qt 可解码、带 alpha 通道的 WebP。宽和高必须分别是该图集 `cellWidth`、`cellHeight` 的正整数倍。
 - 60 fps 动作可让 `frameDurations` 循环使用 `[17, 17, 16]` 毫秒，每三帧合计 50 毫秒。
 - 宠物目录、`pet.json` 和图集文件不能是符号链接；宠物目录也不能是目录联接。
@@ -52,7 +52,7 @@ myPet\
 | `gazeAnchorRatio` | 否 | 恰好包含 `x` 和 `y` 的对象，两项均为 0–1 的数值；默认 `{ "x": 0.5, "y": 0.5 }` |
 | `digitShortcuts` | 否 | 用字符串键 `1`–`9` 指定已声明的非注视动作，数字 `0` 始终触发随机互动 |
 | `iconFrame` | 否 | `atlas`、`row`、`column`；省略时使用第一项 atlas 的第 0 行第 0 列 |
-| `atlases` | 是 | 1–128 项 |
+| `atlases` | 是 | 1–512 项 |
 | `cooldownGroups` | 否 | 0–32 项 |
 | `actions` | 是 | 1–128 项 |
 | `forms` | 是 | 1–16 项 |
@@ -512,8 +512,8 @@ sequence 可声明 1–128 个显式 step，也可通过 `currentFormAction` 调
 | `manifest contains unknown fields: spritesheetPath` | 根对象包含旧字段或拼写有误 |
 | `atlases.effects atlas file is missing` | atlas 文件不存在 |
 | `pet.json is too large (maximum 1024 KiB)` | 清单文件大小超限 |
-| `encoded atlas files may total at most 1024 MiB` | 所有 WebP 编码大小超限 |
-| `atlases may contain at most 16,000,000,000 decoded pixels` | 解码像素总量超限 |
+| `encoded atlas files may total at most 2560 MiB` | 所有 WebP 编码大小超限 |
+| `atlases may contain at most 48,000,000,000 decoded pixels` | 解码像素总量超限 |
 | `actions.wideSpell must contain exactly one of frameMs or frameDurations` | 时长字段缺失或同时出现 |
 | `actions.wideSpell must contain exactly one hitTest layer` | 没有身体层或有多个身体层 |
 | `actions.wideSpell.layers[0].frameMap length must match frameCount` | 映射长度错误 |

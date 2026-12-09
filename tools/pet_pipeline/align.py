@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from math import ceil, cos, floor, isfinite, radians, sin
+import os
+from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -36,20 +40,54 @@ class StabilizationMetrics:
     edge_clipped_frames: int
 
 
+class DiskFrameSequence(Sequence[Image.Image]):
+    """Disk-backed RGBA frame sequence with O(1) RAM and zero-copy lazy mirroring."""
+
+    def __init__(self, paths: Sequence[Path], *, mirror: bool = False) -> None:
+        self._paths: tuple[Path, ...] = tuple(paths)
+        self._mirror = mirror
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    def _load(self, path: Path) -> Image.Image:
+        with Image.open(path) as im:
+            rgba = im.convert("RGBA")
+        return ImageOps.mirror(rgba) if self._mirror else rgba
+
+    def __getitem__(self, index: int | slice) -> Any:
+        if isinstance(index, slice):
+            return [self._load(p) for p in self._paths[index]]
+        return self._load(self._paths[index])
+
+    def __iter__(self) -> Iterator[Image.Image]:
+        for p in self._paths:
+            yield self._load(p)
+
+    def mirrored(self) -> DiskFrameSequence:
+        return DiskFrameSequence(self._paths, mirror=not self._mirror)
+
+
 @dataclass(frozen=True)
 class AlignedAction:
-    frames: tuple[Image.Image, ...]
-    highres_frames: tuple[Image.Image, ...]
+    frames: Sequence[Image.Image]
+    highres_frames: Sequence[Image.Image]
     metrics: StabilizationMetrics
     allow_vertical_motion: bool
     stabilize_body_motion: bool = False
 
     def mirrored(self) -> AlignedAction:
-        return replace(
-            self,
-            frames=tuple(ImageOps.mirror(frame) for frame in self.frames),
-            highres_frames=tuple(ImageOps.mirror(frame) for frame in self.highres_frames),
+        frames: Sequence[Image.Image] = (
+            self.frames.mirrored()
+            if isinstance(self.frames, DiskFrameSequence)
+            else tuple(ImageOps.mirror(frame) for frame in self.frames)
         )
+        highres: Sequence[Image.Image] = (
+            self.highres_frames.mirrored()
+            if isinstance(self.highres_frames, DiskFrameSequence)
+            else tuple(ImageOps.mirror(frame) for frame in self.highres_frames)
+        )
+        return replace(self, frames=frames, highres_frames=highres)
 
     def with_warm_rgb_gain(self, start: RgbGain | None, end: RgbGain | None = None) -> AlignedAction:
         """Grade aligned RGB before packing, preserving source mattes and alpha."""
@@ -57,14 +95,17 @@ class AlignedAction:
             return self
         end = start if end is None else end
         last_index = max(1, len(self.frames) - 1)
-        native = []
-        highres = []
-        for index, (frame, preview) in enumerate(zip(self.frames, self.highres_frames, strict=True)):
+        has_highres = len(self.highres_frames) == len(self.frames)
+        native: list[Image.Image] = []
+        highres: list[Image.Image] = []
+        for index, frame in enumerate(self.frames):
+            preview = self.highres_frames[index] if has_highres else None
             phase = index / last_index
             gain = tuple(a * (1.0 - phase) + b * phase for a, b in zip(start, end, strict=True))
             if gain == (1.0, 1.0, 1.0):
                 native.append(frame)
-                highres.append(preview)
+                if preview is not None:
+                    highres.append(preview)
                 continue
             # The fourth table keeps every alpha level intact, including soft edges.
             lut = [
@@ -73,8 +114,10 @@ class AlignedAction:
                 for value in range(256)
             ]
             lut.extend(range(256))
-            native.append(frame.point(lut))
-            highres.append(preview.point(lut))
+            graded = frame.point(lut)
+            native.append(graded)
+            if preview is not None:
+                highres.append(graded if preview is frame else preview.point(lut))
         return replace(self, frames=tuple(native), highres_frames=tuple(highres))
 
 
@@ -170,19 +213,72 @@ def _upper_body_offsets(
         min(width, right + margin), min(height, bottom + margin),
     )
     origin_x, origin_y = left - search[0], top - search[1]
-    positions: list[tuple[int, int] | None] = []
-    for frame in frames:
-        scores = cv2.matchTemplate(_gray_patch(frame, search), template, cv2.TM_CCOEFF_NORMED)
-        _, confidence, _, (x, y) = cv2.minMaxLoc(scores)
-        dx, dy = x - origin_x, y - origin_y
-        if not isfinite(confidence) or confidence < 0.75 or max(abs(dx), abs(dy)) >= margin:
-            positions.append(None)
-            continue
-        # The neighborhood of one peak may have several near-identical scores.
-        # Only a distinct peak outside that neighborhood makes the match ambiguous.
-        scores[max(0, y - 2):y + 3, max(0, x - 2):x + 3] = -1
-        positions.append((dx, dy) if confidence - float(scores.max()) >= 0.025 else None)
-    return positions
+    ds = max(1, min(width, height) // 320)
+    if ds > 1:
+        tpl_h, tpl_w = template.shape
+        ds_tw = max(5, tpl_w // ds)
+        ds_th = max(5, tpl_h // ds)
+        ds_tpl = cv2.resize(template, (ds_tw, ds_th), interpolation=cv2.INTER_AREA)
+        scale_x = ds_tw / tpl_w
+        scale_y = ds_th / tpl_h
+        ds_sw = max(ds_tw + 4, round((search[2] - search[0]) * scale_x))
+        ds_sh = max(ds_th + 4, round((search[3] - search[1]) * scale_y))
+        ds_margin = max(4, round(margin * min(scale_x, scale_y)))
+        ds_ox = round(origin_x * scale_x)
+        ds_oy = round(origin_y * scale_y)
+
+    def _match_one(frame: Image.Image) -> tuple[int, int] | None:
+        patch = _gray_patch(frame, search)
+        if ds == 1:
+            scores = cv2.matchTemplate(patch, template, cv2.TM_CCOEFF_NORMED)
+            _, confidence, _, (x, y) = cv2.minMaxLoc(scores)
+            dx, dy = x - origin_x, y - origin_y
+            if not isfinite(confidence) or confidence < 0.75 or max(abs(dx), abs(dy)) >= margin:
+                return None
+            # The neighborhood of one peak may have several near-identical scores.
+            # Only a distinct peak outside that neighborhood makes the match ambiguous.
+            scores[max(0, y - 2):y + 3, max(0, x - 2):x + 3] = -1
+            return (dx, dy) if confidence - float(scores.max()) >= 0.025 else None
+
+        ds_patch = cv2.resize(patch, (ds_sw, ds_sh), interpolation=cv2.INTER_AREA)
+        scores = cv2.matchTemplate(ds_patch, ds_tpl, cv2.TM_CCOEFF_NORMED)
+        _, confidence, _, (cx, cy) = cv2.minMaxLoc(scores)
+        cdx, cdy = cx - ds_ox, cy - ds_oy
+        if not isfinite(confidence) or confidence < 0.75 or max(abs(cdx), abs(cdy)) >= ds_margin:
+            return None
+        # Apply the same ~2 logical-px peak suppression neighborhood as 1x cells.
+        scores[max(0, cy - 2):cy + 3, max(0, cx - 2):cx + 3] = -1
+        if confidence - float(scores.max()) < 0.025:
+            return None
+        # Refine to exact native-cell pixels within a local +/- (ds + 2) window.
+        est_x = round(cx / scale_x)
+        est_y = round(cy / scale_y)
+        pad = ds + 2
+        rx0 = max(0, est_x - pad)
+        ry0 = max(0, est_y - pad)
+        rx1 = min(patch.shape[1], est_x + template.shape[1] + pad)
+        ry1 = min(patch.shape[0], est_y + template.shape[0] + pad)
+        sub_scores = cv2.matchTemplate(patch[ry0:ry1, rx0:rx1], template, cv2.TM_CCOEFF_NORMED)
+        _, fine_conf, _, (fx, fy) = cv2.minMaxLoc(sub_scores)
+        dx, dy = (rx0 + fx) - origin_x, (ry0 + fy) - origin_y
+        if not isfinite(fine_conf) or fine_conf < 0.75 or max(abs(dx), abs(dy)) >= margin:
+            return None
+        return (dx, dy)
+
+    if ds > 1 and len(frames) >= 16:
+        workers = min(8, max(1, os.cpu_count() or 1))
+        batch_limit = workers * 2
+        positions: list[tuple[int, int] | None] = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = []
+            for idx in range(len(frames)):
+                pending.append(pool.submit(lambda i=idx: _match_one(frames[i])))
+                if len(pending) >= batch_limit:
+                    positions.append(pending.pop(0).result())
+            for fut in pending:
+                positions.append(fut.result())
+        return positions
+    return [_match_one(frame) for frame in frames]
 
 
 def _axis_motion(positions: Iterable[float | None], *, loop: bool) -> AxisMotion | None:
@@ -200,13 +296,32 @@ def _axis_motion(positions: Iterable[float | None], *, loop: bool) -> AxisMotion
 
 
 def measure_body_motion(
-    frames: tuple[Image.Image, ...], *, loop: bool, effect_only: frozenset[int] = frozenset(),
+    frames: Sequence[Image.Image], *, loop: bool, effect_only: frozenset[int] = frozenset(),
 ) -> BodyMotion:
     """Measure native-cell motion from visible upper and lower foreground."""
-    landmarks = [
-        None if index in effect_only else _silhouette_landmarks(frame)
-        for index, frame in enumerate(frames)
-    ]
+    if isinstance(frames, DiskFrameSequence) and len(frames) >= 16:
+        workers = min(8, max(1, os.cpu_count() or 1))
+        batch_limit = workers * 2
+        landmarks: list[_SilhouetteLandmarks | None] = []
+
+        def _lm_one(index: int) -> _SilhouetteLandmarks | None:
+            if index in effect_only:
+                return None
+            return _silhouette_landmarks(frames[index])
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = []
+            for index in range(len(frames)):
+                pending.append(pool.submit(_lm_one, index))
+                if len(pending) >= batch_limit:
+                    landmarks.append(pending.pop(0).result())
+            for fut in pending:
+                landmarks.append(fut.result())
+    else:
+        landmarks = [
+            None if index in effect_only else _silhouette_landmarks(frame)
+            for index, frame in enumerate(frames)
+        ]
     reference = next((index for index, point in enumerate(landmarks) if point is not None), None)
     offsets = [None] * len(frames)
     if reference is not None:
@@ -272,7 +387,11 @@ def _stabilize_body_motion(rendered: list[Image.Image], previews: list[Image.Ima
             shifts.append(min(high, max(low, -delta)))
         dx, dy = shifts
         rendered[index] = _translate(frame, (dx, dy))
-        previews[index] = _translate(preview, (round(dx * preview_scale), round(dy * preview_scale)))
+        previews[index] = (
+            rendered[index]
+            if preview is frame
+            else _translate(preview, (round(dx * preview_scale), round(dy * preview_scale)))
+        )
 
 
 def _opaque_bbox(frame: Image.Image) -> tuple[int, int, int, int]:
@@ -393,7 +512,7 @@ def align_overlay_action(
         source_size = frame.size
         cell = render(frame, cell_size)
         native.append(cell)
-        previews.append(render(frame, highres_size))
+        previews.append(cell if highres_size == cell_size else render(frame, highres_size))
         clipped_count += reaches_edge(frame) or reaches_edge(cell)
 
     if not native:
@@ -579,18 +698,23 @@ class FrameAligner:
         ):
             raise ValueError("planted_foot_region requires a grounded fixed-camera action")
 
-        for index, frame in enumerate(frames):
+        def _align_one(index: int, frame: Image.Image):
             try:
+                c_box = None
                 if use_fixed:
                     source_bbox = _opaque_bbox(frame)
                     cell, clipped = self._render_fixed_camera(frame, self.cell_size, source_bbox)
-                    preview, _ = self._render_fixed_camera(frame, self.highres_size, source_bbox)
+                    preview = (
+                        cell
+                        if self.highres_size == self.cell_size
+                        else self._render_fixed_camera(frame, self.highres_size, source_bbox)[0]
+                    )
                     if index == 0 and planted_foot_region is not None:
                         src, dst = self._fixed_camera_layout(frame.size, self.cell_size)
                         sx = (dst[2] - dst[0]) / (src[2] - src[0])
                         sy = (dst[3] - dst[1]) / (src[3] - src[1])
                         x0, y0, x1, y1 = planted_foot_region
-                        contact_box = (
+                        c_box = (
                             round(dst[0] + (x0 * frame.width - src[0]) * sx),
                             round(dst[1] + (y0 * frame.height - src[1]) * sy),
                             round(dst[0] + (x1 * frame.width - src[0]) * sx),
@@ -607,15 +731,41 @@ class FrameAligner:
                     cell, clipped = self._render(
                         frame, self.cell_size, scale, target_y, allow_vertical_motion,
                     )
-                    preview, _ = self._render(
-                        frame, self.highres_size, scale, target_y, allow_vertical_motion,
+                    preview = (
+                        cell
+                        if self.highres_size == self.cell_size
+                        else self._render(
+                            frame, self.highres_size, scale, target_y, allow_vertical_motion,
+                        )[0]
                     )
-                measurements.append(measure_geometry(cell))
+                geom = measure_geometry(cell)
             except ValueError as exc:
                 raise ValueError(f"frame {index}: {exc}") from exc
-            rendered.append(cell)
-            previews.append(preview)
-            clipped_count += clipped
+            return cell, preview, geom, clipped, c_box
+
+        workers = min(8, max(1, os.cpu_count() or 1))
+        batch_limit = workers * 2
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = []
+            for index, frame in enumerate(frames):
+                # The producer can close a lazy image when iteration advances.
+                pending.append(pool.submit(_align_one, index, frame.copy()))
+                if len(pending) >= batch_limit:
+                    cell, preview, geom, clipped, c_box = pending.pop(0).result()
+                    if c_box is not None:
+                        contact_box = c_box
+                    rendered.append(cell)
+                    previews.append(preview)
+                    measurements.append(geom)
+                    clipped_count += clipped
+            for fut in pending:
+                cell, preview, geom, clipped, c_box = fut.result()
+                if c_box is not None:
+                    contact_box = c_box
+                rendered.append(cell)
+                previews.append(preview)
+                measurements.append(geom)
+                clipped_count += clipped
 
         if not measurements:
             raise ValueError("action has no frames")
@@ -706,34 +856,7 @@ class FrameAligner:
         clipped_count = 0
         src_w = src_h = out_w = out_h = left = top = p_out_w = p_out_h = p_left = p_top = 0
 
-        for index, frame in enumerate(frames):
-            if index == 0:
-                # Frame 0 carries the clean standing master pose (before spell eruption).
-                # Lock uniform scale strictly to canonical standing body height, and lock
-                # feet to the exact same offset above anchorY as idle so PetWindow has 0px jump.
-                f0_geom = measure_geometry(frame)
-                canonical_body_h = self.reference_geometry.height * self.canonical_scale
-                wide_scale = canonical_body_h / max(1, f0_geom.height)
-
-                # Anchor alignment: pet.json writes anchorX = cw // 2, anchorY = ch - bottom_margin_px - anchor_bottom_pad_px.
-                # Preserve exact delta between (anchorX, anchorY) and (self.anchor_x, self.anchor_y).
-                target_x = (wide_w // 2) - (normal_w // 2 - self.anchor_x)
-                target_y = (wide_h - self.config.bottom_margin_px - anchor_bottom_pad_px) - (
-                    (normal_h - self.config.bottom_margin_px) - self.anchor_y
-                )
-
-                src_w, src_h = frame.size
-                out_w = max(1, round(src_w * wide_scale))
-                out_h = max(1, round(src_h * wide_scale))
-                left = round(target_x - f0_geom.anchor_x * wide_scale)
-                top = round(target_y - f0_geom.footline_y * wide_scale)
-
-                p_out_w = max(1, round(src_w * wide_scale * preview_scale))
-                p_out_h = max(1, round(src_h * wide_scale * preview_scale))
-                p_left = round(left * preview_scale)
-                p_top = round(top * preview_scale)
-            elif frame.size != (src_w, src_h):
-                raise ValueError(f"frame {index}: wide action frames must share the same source dimensions")
+        def _render_wide_one(frame: Image.Image):
             scaled = _resize_rgba(frame, (out_w, out_h))
             bx0, by0, bx1, by1 = _opaque_bbox(scaled)
             clipped = (
@@ -751,11 +874,54 @@ class FrameAligner:
                 p_scaled = _resize_rgba(frame, (p_out_w, p_out_h))
                 preview = Image.new("RGBA", preview_size)
                 preview.paste(p_scaled, (p_left, p_top))
+            return cell, preview, measure_geometry(cell), int(clipped)
 
-            rendered.append(cell)
-            previews.append(preview)
-            measurements.append(measure_geometry(cell))
-            clipped_count += int(clipped)
+        workers = min(8, max(1, os.cpu_count() or 1))
+        batch_limit = workers * 2
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = []
+            for index, frame in enumerate(frames):
+                if index == 0:
+                    # Frame 0 carries the clean standing master pose (before spell eruption).
+                    # Lock uniform scale strictly to canonical standing body height, and lock
+                    # feet to the exact same offset above anchorY as idle so PetWindow has 0px jump.
+                    f0_geom = measure_geometry(frame)
+                    canonical_body_h = self.reference_geometry.height * self.canonical_scale
+                    wide_scale = canonical_body_h / max(1, f0_geom.height)
+
+                    # Anchor alignment: pet.json writes anchorX = cw // 2, anchorY = ch - bottom_margin_px - anchor_bottom_pad_px.
+                    # Preserve exact delta between (anchorX, anchorY) and (self.anchor_x, self.anchor_y).
+                    target_x = (wide_w // 2) - (normal_w // 2 - self.anchor_x)
+                    target_y = (wide_h - self.config.bottom_margin_px - anchor_bottom_pad_px) - (
+                        (normal_h - self.config.bottom_margin_px) - self.anchor_y
+                    )
+
+                    src_w, src_h = frame.size
+                    out_w = max(1, round(src_w * wide_scale))
+                    out_h = max(1, round(src_h * wide_scale))
+                    left = round(target_x - f0_geom.anchor_x * wide_scale)
+                    top = round(target_y - f0_geom.footline_y * wide_scale)
+
+                    p_out_w = max(1, round(src_w * wide_scale * preview_scale))
+                    p_out_h = max(1, round(src_h * wide_scale * preview_scale))
+                    p_left = round(left * preview_scale)
+                    p_top = round(top * preview_scale)
+                elif frame.size != (src_w, src_h):
+                    raise ValueError(f"frame {index}: wide action frames must share the same source dimensions")
+                # Detach pixels before the producer can close the source image.
+                pending.append(pool.submit(_render_wide_one, frame.copy()))
+                if len(pending) >= batch_limit:
+                    cell, preview, geom, clipped = pending.pop(0).result()
+                    rendered.append(cell)
+                    previews.append(preview)
+                    measurements.append(geom)
+                    clipped_count += clipped
+            for fut in pending:
+                cell, preview, geom, clipped = fut.result()
+                rendered.append(cell)
+                previews.append(preview)
+                measurements.append(geom)
+                clipped_count += clipped
 
         if not rendered:
             raise ValueError("wide action has no frames")

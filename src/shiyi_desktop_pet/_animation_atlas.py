@@ -24,11 +24,12 @@ from ._pet_pack_files import (
 from .models import ActionKey, ActionRole, PetActionLayerDefinition, PetAtlasDefinition, PetDefinition
 
 
-_ATLAS_CACHE_PIXELS = 96_000_000
+_ATLAS_CACHE_PIXELS = 192_000_000
 _ATLAS_CACHE_COUNT = 2
-_STRIP_CACHE_COUNT = 24
+_STRIP_CACHE_COUNT = 32
 _MIB = 1024 * 1024
 _QT_DECODE_LOCK = Lock()
+_QT_LIMIT_STATE: tuple[int | None, int] = (None, 0)
 
 _AtlasInspection = tuple[dict[str, tuple[int, int]], dict[str, set[tuple[int, int]]]]
 
@@ -157,14 +158,14 @@ def _overlay_only_action(definition: PetDefinition) -> ActionKey | None:
     return key
 
 
-def _inspect_atlases(
-    definition: PetDefinition, icon_atlas: str
-) -> _AtlasInspection:
-    if not 1 <= len(definition.atlases) <= _MAX_ATLASES:
+def _inspect_atlas_headers(
+    atlases: tuple[PetAtlasDefinition, ...],
+) -> dict[str, tuple[int, int]]:
+    if not 1 <= len(atlases) <= _MAX_ATLASES:
         raise ValueError(f"v4 atlases must contain 1 through {_MAX_ATLASES} named atlases")
     dimensions: dict[str, tuple[int, int]] = {}
     encoded_bytes = decoded_pixels = 0
-    for atlas in definition.atlases:
+    for atlas in atlases:
         if atlas.row_strips:
             if len(atlas.row_strips) > 128:
                 raise ValueError(f"atlas {atlas.key} exceeds 128 row strips")
@@ -197,6 +198,13 @@ def _inspect_atlases(
         if decoded_pixels > _MAX_DECODED_PIXELS:
             raise ValueError(f"atlases may contain at most {_MAX_DECODED_PIXELS:,} decoded pixels")
         dimensions[atlas.key] = width, height
+    return dimensions
+
+
+def _inspect_atlases(
+    definition: PetDefinition, icon_atlas: str
+) -> _AtlasInspection:
+    dimensions = _inspect_atlas_headers(definition.atlases)
 
     atlas_map = {atlas.key: atlas for atlas in definition.atlases}
     if icon_atlas not in atlas_map:
@@ -233,39 +241,51 @@ def _inspect_atlases(
 def _decode_webp_path_image(
     path: Path, atlas: PetAtlasDefinition, label: str, dimensions: tuple[int, int]
 ) -> QImage:
+    global _QT_LIMIT_STATE
     with _open_webp_path_reader(path, label) as (reader, _):
         if _atlas_dimensions(atlas, reader) != dimensions:
             raise ValueError(f"atlas {label} dimensions changed since loading the pack")
         width, height = dimensions
         required_mib = (width * height * 4 + _MIB - 1) // _MIB
-        # Qt's default is 256 MiB. Only raise it for this already checked WebP.
-        with _QT_DECODE_LOCK:
-            previous_limit = QImageReader.allocationLimit()
-            expand = 0 < previous_limit < required_mib
-            if expand:
-                QImageReader.setAllocationLimit(required_mib)
-            try:
-                image = reader.read()
-            finally:
+        # A concurrent oversized read may temporarily raise Qt's process-wide
+        # limit. Only use the fast path for that read's original limit.
+        while True:
+            limit_state = _QT_LIMIT_STATE
+            current_limit = QImageReader.allocationLimit()
+            if limit_state is _QT_LIMIT_STATE:
+                break
+        if limit_state[0] is not None:
+            current_limit = limit_state[0]
+        if current_limit == 0 or required_mib <= current_limit:
+            image = reader.read()
+        else:
+            # Qt's limit is process-wide. Serialize only the temporary expansion.
+            with _QT_DECODE_LOCK:
+                previous_limit = QImageReader.allocationLimit()
+                expand = 0 < previous_limit < required_mib
                 if expand:
-                    QImageReader.setAllocationLimit(previous_limit)
+                    _QT_LIMIT_STATE = (previous_limit, _QT_LIMIT_STATE[1] + 1)
+                try:
+                    if expand:
+                        QImageReader.setAllocationLimit(required_mib)
+                    image = reader.read()
+                finally:
+                    if expand:
+                        QImageReader.setAllocationLimit(previous_limit)
+                        _QT_LIMIT_STATE = (None, _QT_LIMIT_STATE[1] + 1)
     if image.isNull():
         raise ValueError(f"atlas {label} could not be decoded as WebP")
     if (image.width(), image.height()) != dimensions:
         raise ValueError(f"atlas {label} decoded dimensions do not match its header")
     if not image.hasAlphaChannel():
         raise ValueError(f"atlas {label} must have alpha")
-    return _to_rgba8888(image)
+    if image.format() != QImage.Format.Format_ARGB32_Premultiplied:
+        image.convertTo(QImage.Format.Format_ARGB32_Premultiplied)
+    return image
 
 
 def _decode_atlas_image(atlas: PetAtlasDefinition, dimensions: tuple[int, int]) -> QImage:
     return _decode_webp_path_image(atlas.path, atlas, atlas.key, dimensions)
-
-
-def _to_rgba8888(image: QImage) -> QImage:
-    if image.format() != QImage.Format.Format_RGBA8888:
-        image.convertTo(QImage.Format.Format_RGBA8888)
-    return image
 
 
 def _has_visible_pixel(

@@ -3,43 +3,46 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import Future, wait
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-import hashlib
 import hmac
 import json
 import logging
 import os
-import re
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 import shutil
 import stat
-import tempfile
 import threading
 import time
 from typing import Any, Callable
 import urllib.error
-import urllib.parse
 import urllib.request
-import zipfile
+from uuid import uuid4
 
 from PySide6.QtCore import QObject, Qt, Signal, Slot
 
+from ._animation_atlas import _inspect_atlases
+from ._pack_archive_io import (
+    checked_directory, cleanup_pack_staging, contained_path, open_http, path_info, previous_pack_path, read_bounded,
+    safe_extract_zip, stream_download, validate_http_url as _validate_http_url,
+)
 from ._pet_manifest import _load_manifest
 from ._pet_pack_files import _MANIFEST_NAME, _read_manifest, is_valid_pet_id
-from ._animation_atlas import _inspect_atlases
 from .product import PRODUCT_VERSION, resolve_server_url
 from .update_service import DownloadCancelledError, format_size
 
 
 _LOGGER = logging.getLogger(__name__)
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
-_MAX_EXTRACTED_BYTES = 2 * 1024**3
-_MAX_ZIP_ENTRIES = 2048
+_MAX_CATALOG_BYTES = 512 * 1024
+_MAX_EXTRACTED_BYTES = 4 * 1024**3
+_MAX_ZIP_ENTRIES = 8192
 _RECEIPT_NAME = ".pack-receipt.json"
 _MAX_RECEIPT_BYTES = 16 * 1024
 _PACK_INSTALL_LOCK = threading.RLock()
 _ACTIVE_PACK_DOWNLOADS: dict[Path, threading.Event] = {}
+_PENDING_PACK_INSTALLS: set[Path] = set()
 
 
 def _is_valid_sha256(value: object) -> bool:
@@ -57,14 +60,11 @@ def _read_receipt(pack_dir: Path | None) -> dict:
     try:
         # Close the receipt before the installer can rename its directory on Windows.
         with _PACK_INSTALL_LOCK:
+            checked_directory(pack_dir)
             pack_info = pack_dir.lstat()
-            if (not stat.S_ISDIR(pack_info.st_mode)
-                    or getattr(pack_info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                return {}
             receipt = pack_dir / _RECEIPT_NAME
-            info = receipt.lstat()
-            if (not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_RECEIPT_BYTES
-                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            info = path_info(receipt)
+            if info is None or not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_RECEIPT_BYTES:
                 return {}
             flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
             flags |= getattr(os, "O_NONBLOCK", 0)
@@ -94,28 +94,26 @@ def read_installed_pack_sha256(pack_dir: Path | None) -> str:
 
 def cleanup_previous_packs(root: Path) -> None:
     """Retire completed swaps only when a verified successor is still installed."""
-    if root.is_symlink() or root.is_junction() or not root.is_dir():
-        return
+    def can_retire(backup: Path, target: Path) -> bool:
+        if (target.parent.resolve() / target.name in _ACTIVE_PACK_DOWNLOADS
+                or not read_installed_pack_sha256(target)):
+            return False
+        try:
+            if not _has_pack_manifest(target) or not _has_pack_manifest(backup):
+                return False
+            manifest_path, successor = _read_manifest(target)
+            definition = _load_manifest(successor, manifest_path, is_bundled=False)
+            if definition.pet_id != target.name:
+                return False
+            _inspect_atlases(definition, definition.icon_atlas or definition.atlases[0].key)
+            _, manifest = _read_manifest(backup)
+            return manifest.get("id") == target.name
+        except (OSError, ValueError):
+            _LOGGER.warning("Could not retire previous pack %s", backup)
+            return False
+
     with _PACK_INSTALL_LOCK:
-        for backup in root.glob(".previous-*"):
-            match = re.fullmatch(r"\.previous-([A-Za-z0-9][A-Za-z0-9_-]{0,63})-[a-z0-9_]{8}", backup.name)
-            if not match or backup.is_symlink() or backup.is_junction() or not backup.is_dir():
-                continue
-            target = root / match[1]
-            if (target.resolve() in _ACTIVE_PACK_DOWNLOADS or not (target / _MANIFEST_NAME).is_file()
-                    or not read_installed_pack_sha256(target)):
-                continue
-            try:
-                manifest_path, successor = _read_manifest(target)
-                definition = _load_manifest(successor, manifest_path, is_bundled=False)
-                if definition.pet_id != target.name:
-                    continue
-                _inspect_atlases(definition, definition.icon_atlas or definition.atlases[0].key)
-                _, manifest = _read_manifest(backup)
-                if manifest.get("id") == match[1]:
-                    shutil.rmtree(backup)
-            except (OSError, ValueError):
-                _LOGGER.warning("Could not retire previous pack %s", backup)
+        cleanup_pack_staging(root, can_retire=can_retire, legacy_suffix=True)
 
 
 def pack_has_update(pack_dir: Path | None, remote_sha256: str) -> bool:
@@ -125,15 +123,96 @@ def pack_has_update(pack_dir: Path | None, remote_sha256: str) -> bool:
     return read_installed_pack_sha256(pack_dir) != remote_sha256.strip().lower()
 
 
+def _retire_pack_directory(directory: Path) -> None:
+    def remove() -> None:
+        try:
+            shutil.rmtree(checked_directory(directory))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            _LOGGER.exception("Could not retire pack directory %s", directory)
+
+    try:
+        threading.Thread(target=remove, name="DesktopCompanionPackCleanup", daemon=True).start()
+    except RuntimeError:
+        _LOGGER.exception("Could not schedule pack cleanup for %s", directory)
+
+
+@dataclass(slots=True)
+class PackInstallTransaction:
+    """A published pack awaiting verification, with its predecessor retained."""
+
+    directory: Path
+    _backup: Path | None
+    _receipt: dict[str, str | int]
+    _file_access: PackFileAccess | None
+    _change: PackFileChange | None
+    _state: str = field(default="pending", init=False)
+
+    @property
+    def committed(self) -> bool:
+        return self._state == "committed"
+
+    def commit(self) -> None:
+        with _PACK_INSTALL_LOCK:
+            if self._state != "pending":
+                return
+            target = checked_directory(self.directory)
+            temporary = target / f".pack-receipt-{uuid4().hex}.tmp"
+            try:
+                with temporary.open("x", encoding="utf-8") as receipt:
+                    json.dump(self._receipt, receipt)
+                temporary.replace(target / _RECEIPT_NAME)
+            finally:
+                temporary.unlink(missing_ok=True)
+            self._state = "committed"
+            _PENDING_PACK_INSTALLS.remove(self.directory)
+        if self._backup is not None:
+            _retire_pack_directory(self._backup)
+
+    def rollback(self) -> None:
+        with _PACK_INSTALL_LOCK:
+            if self._state != "pending":
+                return
+            target = checked_directory(self.directory)
+            rejected = contained_path(target.parent, f".rejected-{target.name}-{uuid4().hex}")
+            backup = checked_directory(self._backup) if self._backup is not None else None
+            target.replace(rejected)
+            try:
+                if backup is not None:
+                    backup.replace(target)
+            except OSError:
+                rejected.replace(target)
+                raise
+            self._state = "rolled_back"
+            _PENDING_PACK_INSTALLS.remove(self.directory)
+        _retire_pack_directory(rejected)
+        if self._change is not None:
+            self._change.rolled_back = True
+            if self._change.finished.is_set() and self._file_access is not None:
+                self._file_access.changeFinished.emit(self._change)
+
+
 @dataclass(slots=True, eq=False)
 class PackFileChange:
     directory: Path
     finished: threading.Event = field(default_factory=threading.Event)
     rolled_back: bool = False
+    release_barriers: tuple[threading.Event, ...] = ()
 
     @property
     def blocks_playback(self) -> bool:
         return not self.finished.is_set() or not self.rolled_back
+
+    def wait_for_release(self, cancel: threading.Event | None = None) -> None:
+        """Wait for detached decoders before moving their pack directory."""
+        for barrier in self.release_barriers:
+            if cancel is None:
+                barrier.wait()
+                continue
+            while not barrier.wait(0.05):
+                if cancel.is_set():
+                    raise DownloadCancelledError("已取消安装。")
 
 
 class PackFileAccess(QObject):
@@ -142,10 +221,45 @@ class PackFileAccess(QObject):
     releaseRequested = Signal(object)
     changeFinished = Signal(object)
     _handoff = Signal(object, object, object)
+    _verify = Signal(object, object)
 
     def __init__(self, parent: QObject) -> None:
         super().__init__(parent)
         self._handoff.connect(self._release_on_gui)
+        self._verify.connect(self._verify_on_gui)
+
+    @Slot(object, object)
+    def _verify_on_gui(self, verify: Callable[[], None], result: Future[None]) -> None:
+        if result.set_running_or_notify_cancel():
+            try:
+                verify()
+            except BaseException as error:
+                result.set_exception(error)
+            else:
+                result.set_result(None)
+
+    def verify_install(
+        self, transaction: PackInstallTransaction, verify: Callable[[], None], cancel: threading.Event,
+        on_committed: Callable[[], None],
+    ) -> None:
+        def verify_if_active() -> None:
+            if cancel.is_set():
+                raise DownloadCancelledError("已取消安装。")
+            verify()
+            if not transaction.committed:
+                raise RuntimeError("资源包验证未提交。")
+            on_committed()
+
+        result: Future[None] = Future()
+        try:
+            self._verify.emit(verify_if_active, result)
+            while not wait((result,), timeout=0.05).done:
+                if cancel.is_set() and result.cancel():
+                    raise DownloadCancelledError("已取消安装。")
+            result.result()
+        except BaseException:
+            transaction.rollback()
+            raise
 
     @staticmethod
     @contextmanager
@@ -165,7 +279,7 @@ class PackFileAccess(QObject):
             ready.set()
 
     @contextmanager
-    def changing(self, target: Path, cancel: threading.Event | None) -> Iterator[None]:
+    def changing(self, target: Path, cancel: threading.Event | None) -> Iterator[PackFileChange]:
         change = PackFileChange(target.parent.resolve() / target.name)
         ready = threading.Event()
         try:
@@ -175,7 +289,8 @@ class PackFileAccess(QObject):
             while not ready.wait(0.05):
                 if cancel is not None and cancel.is_set():
                     raise DownloadCancelledError("已取消安装。")
-            yield
+            change.wait_for_release(cancel)
+            yield change
         except BaseException:
             change.rolled_back = True
             raise
@@ -184,43 +299,55 @@ class PackFileAccess(QObject):
             self.changeFinished.emit(change)
 
 
-def _validate_http_url(url: str, *, pack_name: str = "高清资源包") -> str:
-    parsed = urllib.parse.urlparse((url or "").strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"无效的{pack_name}下载地址。")
-    return parsed.geturl()
-
-
 def _claim_pack_download(target: Path, cancel: threading.Event) -> bool:
     key = target.parent.resolve() / target.name
     with _PACK_INSTALL_LOCK:
-        if key in _ACTIVE_PACK_DOWNLOADS:
+        if key in _ACTIVE_PACK_DOWNLOADS or key in _PENDING_PACK_INSTALLS:
             return False
         _ACTIVE_PACK_DOWNLOADS[key] = cancel
         return True
 
 
-def _release_pack_download(target: Path) -> None:
+def _release_pack_download(target: Path, cancel: threading.Event) -> None:
     key = target.parent.resolve() / target.name
     with _PACK_INSTALL_LOCK:
-        _ACTIVE_PACK_DOWNLOADS.pop(key, None)
+        if _ACTIVE_PACK_DOWNLOADS.get(key) is cancel:
+            del _ACTIVE_PACK_DOWNLOADS[key]
+
+
+def _has_pack_manifest(target: Path) -> bool:
+    try:
+        checked_directory(target)
+        info = path_info(target / _MANIFEST_NAME)
+        return info is not None and stat.S_ISREG(info.st_mode)
+    except (OSError, ValueError):
+        return False
 
 
 def _remove_pet_pack(
     target: Path, *, require_manifest: bool = False, file_access: PackFileAccess | None = None,
 ) -> bool:
+    try:
+        target = contained_path(target.parent, target.name)
+    except (OSError, ValueError):
+        return False
     key = target.parent.resolve() / target.name
     access = file_access.changing(target, None) if file_access is not None else nullcontext()
     with access, _PACK_INSTALL_LOCK:
+        if key in _PENDING_PACK_INSTALLS:
+            raise OSError("资源包正在验证，请稍后重试。")
         active = _ACTIVE_PACK_DOWNLOADS.get(key)
         if active is not None:
             active.set()
-        if target.is_symlink() or target.is_junction() or not target.is_dir():
+        try:
+            target = contained_path(target.parent, target.name)
+            info = path_info(target)
+        except (OSError, ValueError):
             return False
-        if require_manifest:
-            manifest = target / _MANIFEST_NAME
-            if manifest.is_symlink() or not manifest.is_file():
-                return False
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            return False
+        if require_manifest and not _has_pack_manifest(target):
+            return False
         shutil.rmtree(target)
         return True
 
@@ -246,8 +373,12 @@ class HdPackEntry:
         if not is_valid_pet_id(pet_id):
             raise ValueError(f"无效的宠物 ID：{pet_id}")
         download_url = str(data.get("download_url", "") or "").strip()
+        if download_url.startswith("//"):
+            raise ValueError("无效的高清资源包下载地址。")
         if download_url.startswith("/") and server_url:
             download_url = f"{server_url.rstrip('/')}{download_url}"
+        if download_url:
+            download_url = _validate_http_url(download_url)
         try:
             fps = max(1, int(data.get("fps", 24) or 24))
         except (TypeError, ValueError):
@@ -283,6 +414,7 @@ class HdPackTaskState:
     bytes_total: int = 0
     message: str = ""
     is_update: bool = False
+    install_verified: bool = False
 
 
 def fetch_hd_pack_catalog(
@@ -301,10 +433,10 @@ def fetch_hd_pack_catalog(
         },
         method="GET",
     )
-    open_fn = opener or urllib.request.urlopen
+    open_fn = opener or open_http
     try:
         with open_fn(request, timeout=timeout) as response:
-            raw = response.read(512 * 1024)
+            raw = read_bounded(response, _MAX_CATALOG_BYTES, label="高清资源包列表", error_type=RuntimeError)
     except urllib.error.HTTPError as error:
         raise RuntimeError(f"高清资源包服务器响应异常（HTTP {error.code}）。") from error
     except urllib.error.URLError as error:
@@ -337,55 +469,16 @@ def _safe_extract_pet_zip(
     cancel_event: threading.Event | None = None,
 ) -> Path:
     """Extract a pet ZIP into a fresh staging directory and validate its manifest."""
-    pet_stage = staging_dir / pet_id
-    pet_stage.mkdir()
+    pet_stage = contained_path(staging_dir, pet_id)
 
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        entries = zf.infolist()
-        if len(entries) > _MAX_ZIP_ENTRIES or sum(entry.file_size for entry in entries) > _MAX_EXTRACTED_BYTES:
-            raise ValueError(f"{pack_name} exceeds archive limits")
-        extracted = 0
-        infos = []
-        for info in entries:
-            if cancel_event is not None and cancel_event.is_set():
-                raise DownloadCancelledError("已取消安装。")
-            if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                raise ValueError(f"{pack_name}不允许包含符号链接。")
-            name = info.filename.replace("\\", "/")
-            parts = PurePosixPath(name).parts
-            if not parts or name.startswith("/") or any(
-                ":" in part or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved()
-                for part in parts
-            ):
-                raise ValueError(f"{pack_name}包含非法路径：{info.filename}")
-            if any(part.casefold() == _RECEIPT_NAME for part in parts):
-                raise ValueError(f"{pack_name}不能包含安装收据：{info.filename}")
-            if not info.is_dir():
-                infos.append((info, name))
-        if not infos:
-            raise ValueError(f"{pack_name}压缩文件为空。")
+    def check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消安装。")
 
-        prefix = f"{pet_id}/"
-        if not all(name.startswith(prefix) for _, name in infos):
-            prefix = ""
-
-        resolved_root = pet_stage.resolve()
-        for info, name in infos:
-            rel = name[len(prefix):]
-            dest = (pet_stage / rel).resolve()
-            try:
-                dest.relative_to(resolved_root)
-            except ValueError as error:
-                raise ValueError(f"{pack_name}路径越界：{info.filename}") from error
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src, dest.open("xb") as dst:
-                for chunk in iter(lambda: src.read(_DOWNLOAD_CHUNK_BYTES), b""):
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise DownloadCancelledError("已取消安装。")
-                    extracted += len(chunk)
-                    if extracted > _MAX_EXTRACTED_BYTES:
-                        raise ValueError(f"{pack_name} exceeds extraction limit")
-                    dst.write(chunk)
+    safe_extract_zip(
+        zip_path, pet_stage, max_entries=_MAX_ZIP_ENTRIES, max_bytes=_MAX_EXTRACTED_BYTES,
+        root_name=pet_id, forbidden_names=(_RECEIPT_NAME,), check_cancelled=check_cancelled, label=pack_name,
+    )
 
     manifest_path, manifest = _read_manifest(pet_stage)
     definition = _load_manifest(manifest, manifest_path, is_bundled=is_bundled)
@@ -405,12 +498,13 @@ def download_and_install_hd_pack(
     timeout: float = 45.0,
     opener: Callable[..., Any] | None = None,
     file_access: PackFileAccess | None = None,
-) -> Path:
+    defer_commit: bool = False,
+) -> Path | PackInstallTransaction:
     return _download_and_install_pet_pack(
         entry.pet_id, entry.download_url, entry.sha256, entry.size_bytes, hd_root,
         is_bundled=True, pack_name="高清资源包",
         progress_cb=progress_cb, phase_cb=phase_cb, cancel_event=cancel_event,
-        timeout=timeout, opener=opener, file_access=file_access,
+        timeout=timeout, opener=opener, file_access=file_access, defer_commit=defer_commit,
     )
 
 
@@ -429,62 +523,47 @@ def _download_and_install_pet_pack(
     timeout: float,
     opener: Callable[..., Any] | None,
     file_access: PackFileAccess | None = None,
-) -> Path:
+    defer_commit: bool = False,
+) -> Path | PackInstallTransaction:
     if not is_valid_pet_id(pet_id):
         raise ValueError(f"无效的宠物 ID：{pet_id}")
     if not _is_valid_sha256(sha256):
         raise ValueError(f"{pack_name}缺少有效的 SHA-256 校验值。")
+    if size_bytes > _MAX_EXTRACTED_BYTES:
+        raise ValueError(f"{pack_name}超过下载大小上限。")
     url = _validate_http_url(download_url, pack_name=pack_name)
     request = urllib.request.Request(
         url,
         headers={"User-Agent": f"DesktopCompanion/{PRODUCT_VERSION}"},
         method="GET",
     )
-    open_fn = opener or urllib.request.urlopen
-    hasher = hashlib.sha256()
-    downloaded = 0
-    total = size_bytes
-    target_root = Path(target_root)
-    tmp_dir = target_root / ".tmp"
+    open_fn = opener or open_http
+
+    def check_cancelled() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise DownloadCancelledError("已取消下载。")
+
     with _PACK_INSTALL_LOCK:
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        if tmp_dir.is_symlink() or tmp_dir.is_junction():
-            raise ValueError(f"{pack_name}临时目录不能是链接。")
-        staging_dir = Path(tempfile.mkdtemp(prefix=f"{pet_id}-", dir=tmp_dir))
+        check_cancelled()
+        target_dir = contained_path(target_root, pet_id)
+        target_root = target_dir.parent
+        tmp_dir = checked_directory(target_root / ".tmp", create=True)
+        token = uuid4().hex[:10]
+        staging_dir = contained_path(tmp_dir, f"{pet_id}-{token}")
+        backup_dir = previous_pack_path(target_root, pet_id, token)
+        staging_dir.mkdir()
     part_path = staging_dir / "pack.zip.part"
-    target_dir = target_root / pet_id
-    backup_dir = target_root / f".previous-{staging_dir.name}"
 
     try:
-        if cancel_event is not None and cancel_event.is_set():
-            raise DownloadCancelledError("已取消下载。")
-        with open_fn(request, timeout=timeout) as response:
-            header_len = response.headers.get("Content-Length") if hasattr(response, "headers") else None
-            if total <= 0 and header_len and header_len.isascii() and header_len.isdecimal():
-                total = int(header_len)
-            with part_path.open("wb") as output:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise DownloadCancelledError("已取消下载。")
-                    chunk = response.read(_DOWNLOAD_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    downloaded += len(chunk)
-                    if downloaded > _MAX_EXTRACTED_BYTES:
-                        raise ValueError(f"{pack_name}超过下载大小上限，已自动清理。")
-                    if size_bytes > 0 and downloaded > size_bytes:
-                        raise ValueError(f"{pack_name}大小校验失败，已自动清理。")
-                    output.write(chunk)
-                    hasher.update(chunk)
-                    if progress_cb is not None:
-                        progress_cb(downloaded, total)
-        if cancel_event is not None and cancel_event.is_set():
-            raise DownloadCancelledError("已取消下载。")
+        check_cancelled()
+        with open_fn(request, timeout=timeout) as response, part_path.open("xb") as output:
+            downloaded, actual_zip_sha256 = stream_download(
+                response, output, max_bytes=_MAX_EXTRACTED_BYTES, expected_size=size_bytes,
+                progress_cb=progress_cb, check_cancelled=check_cancelled, disk_path=staging_dir,
+                chunk_size=_DOWNLOAD_CHUNK_BYTES, label=pack_name,
+            )
         if downloaded <= 0:
             raise RuntimeError(f"下载的{pack_name}为空。")
-        if size_bytes > 0 and downloaded != size_bytes:
-            raise ValueError(f"{pack_name}大小校验失败，已自动清理。")
-        actual_zip_sha256 = hasher.hexdigest().lower()
         if not hmac.compare_digest(actual_zip_sha256, sha256.lower()):
             raise ValueError(f"{pack_name} SHA-256 校验失败，已自动清理。")
 
@@ -497,37 +576,65 @@ def _download_and_install_pet_pack(
             cancel_event=cancel_event,
         )
         installed_size = sum(path.stat().st_size for path in pet_stage.rglob("*") if path.is_file())
-        with (pet_stage / _RECEIPT_NAME).open("x", encoding="utf-8") as receipt:
-            json.dump({"sha256": actual_zip_sha256, "size_bytes": downloaded, "installed_size_bytes": installed_size}, receipt)
+        receipt: dict[str, str | int] = {
+            "sha256": actual_zip_sha256, "size_bytes": downloaded, "installed_size_bytes": installed_size,
+        }
 
         access = (
             file_access.changing(target_dir, cancel_event)
             if file_access is not None and target_dir.is_dir() else nullcontext()
         )
-        with access, _PACK_INSTALL_LOCK:
-            if cancel_event is not None and cancel_event.is_set():
-                raise DownloadCancelledError("已取消下载。")
-            if target_dir.is_symlink() or target_dir.is_junction():
-                raise ValueError(f"{pack_name}安装目录不能是链接。")
-            if target_dir.exists():
-                if not target_dir.is_dir():
-                    raise ValueError(f"{pack_name}安装路径已被文件占用。")
-                target_dir.replace(backup_dir)
+        with access as change:
+            for attempt in range(5):
+                moving_previous = False
+                try:
+                    with _PACK_INSTALL_LOCK:
+                        check_cancelled()
+                        target_dir = contained_path(target_root, pet_id)
+                        if target_dir in _PENDING_PACK_INSTALLS:
+                            raise RuntimeError("资源包正在验证，请稍后重试。")
+                        checked_directory(pet_stage)
+                        previous = path_info(target_dir)
+                        if previous is not None:
+                            if not stat.S_ISDIR(previous.st_mode):
+                                raise ValueError(f"{pack_name}安装路径已被文件占用。")
+                            if path_info(backup_dir) is not None:
+                                raise ValueError(f"{pack_name}备份路径已被占用。")
+                            moving_previous = True
+                            target_dir.replace(backup_dir)
+                            moving_previous = False
+                        try:
+                            pet_stage.replace(target_dir)
+                        except BaseException:
+                            if previous is not None:
+                                checked_directory(backup_dir).replace(contained_path(target_root, pet_id))
+                            raise
+                        _PENDING_PACK_INSTALLS.add(target_dir)
+                        transaction = PackInstallTransaction(
+                            target_dir, backup_dir if previous is not None else None, receipt, file_access, change,
+                        )
+                except OSError as error:
+                    # An old preloader may briefly hold a Windows file handle while it reads.
+                    if not moving_previous or getattr(error, "winerror", None) not in {32, 33} or attempt == 4:
+                        raise
+                    time.sleep(0.05)
+                else:
+                    break
+            if defer_commit:
+                return transaction
             try:
-                pet_stage.replace(target_dir)
+                transaction.commit()
             except BaseException:
-                if backup_dir.exists():
-                    backup_dir.replace(target_dir)
+                transaction.rollback()
                 raise
-        # The previous pack survives outside .tmp if replacement and rollback both fail.
-        shutil.rmtree(backup_dir, ignore_errors=True)
         return target_dir
     finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
         with _PACK_INSTALL_LOCK:
             try:
-                tmp_dir.rmdir()
-            except OSError:
+                checked_directory(staging_dir)
+                shutil.rmtree(staging_dir)
+                checked_directory(tmp_dir).rmdir()
+            except (OSError, ValueError):
                 pass
 
 
@@ -541,7 +648,7 @@ class HdPackController(QObject):
     _catalogFinished = Signal(bool, object, str, bool)
     _taskProgress = Signal(str, object, object)
     _taskPhase = Signal(str, str)
-    _taskFinished = Signal(str, bool, str, bool)
+    _taskFinished = Signal(str, bool, str, bool, bool)
 
     def __init__(
         self,
@@ -549,7 +656,7 @@ class HdPackController(QObject):
         server_url: str | None = None,
         hd_root: Path | None = None,
         catalog_fetcher: Callable[[str], tuple[HdPackEntry, ...]] | None = None,
-        installer: Callable[..., Path] | None = None,
+        installer: Callable[..., Path | PackInstallTransaction] | None = None,
         logger: logging.Logger | None = None,
         parent: QObject | None = None,
     ) -> None:
@@ -560,6 +667,8 @@ class HdPackController(QObject):
         self._fetch_catalog = catalog_fetcher or fetch_hd_pack_catalog
         self._install_pack = installer or download_and_install_hd_pack
         self.file_access: PackFileAccess | None = None
+        self.install_verifier: Callable[[str, str, PackInstallTransaction], None] | None = None
+        self.storage_switch_in_progress: Callable[[], bool] = lambda: False
         self.entry_resolver: Callable[[HdPackEntry], HdPackEntry] | None = None
         self._logger = logger or _LOGGER
 
@@ -686,14 +795,15 @@ class HdPackController(QObject):
         self.stateChanged.emit()
 
     def download_pack(self, pet_id: str) -> bool:
-        if self._stopped or pet_id in self._cancels:
+        if self._stopped or self.storage_switch_in_progress() or pet_id in self._cancels:
             return False
         entry = self.entry_for(pet_id)
         if entry is None:
             return False
         is_update = self.is_installed(pet_id)
         cancel = threading.Event()
-        if not _claim_pack_download(self.hd_root / pet_id, cancel):
+        root = self.hd_root
+        if not _claim_pack_download(root / pet_id, cancel):
             return False
         operation = "正在更新" if is_update else "正在下载"
         self._cancels[pet_id] = cancel
@@ -707,14 +817,19 @@ class HdPackController(QObject):
         self.stateChanged.emit()
         worker = threading.Thread(
             target=self._run_download,
-            args=(entry, cancel),
+            args=(entry, root, cancel),
             name=f"DesktopCompanionHdDownload-{pet_id}",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except RuntimeError as error:
+            _release_pack_download(root / pet_id, cancel)
+            self._on_task_finished(pet_id, False, str(error), False, False)
+            return False
         return True
 
-    def _run_download(self, entry: HdPackEntry, cancel: threading.Event) -> None:
+    def _run_download(self, entry: HdPackEntry, root: Path, cancel: threading.Event) -> None:
         last_emitted = float("-inf")
 
         def on_progress(done: int, total: int) -> None:
@@ -730,26 +845,36 @@ class HdPackController(QObject):
             if not self._stopped:
                 self._taskPhase.emit(entry.pet_id, phase)
 
+        def on_committed() -> None:
+            _release_pack_download(root / entry.pet_id, cancel)
+            self._on_task_finished(entry.pet_id, True, "", False, True)
+
         ok, error, cancelled = False, "", False
         try:
-            self._install_pack(
+            file_access, verifier = self.file_access, self.install_verifier
+            options = {}
+            if self._install_pack is download_and_install_hd_pack:
+                options = {"file_access": file_access, "defer_commit": file_access is not None and verifier is not None}
+            result = self._install_pack(
                 entry,
-                self.hd_root,
+                root,
                 progress_cb=on_progress,
                 phase_cb=on_phase,
                 cancel_event=cancel,
-                **({"file_access": self.file_access}
-                   if self._install_pack is download_and_install_hd_pack else {}),
+                **options,
             )
+            if isinstance(result, PackInstallTransaction) and file_access is not None and verifier is not None:
+                file_access.verify_install(result, lambda: verifier(entry.pet_id, "hd", result), cancel, on_committed)
+                return
             ok = True
         except DownloadCancelledError:
             cancelled = True
         except Exception as exc:
             error = str(exc)
         finally:
-            _release_pack_download(self.hd_root / entry.pet_id)
+            _release_pack_download(root / entry.pet_id, cancel)
         if not self._stopped:
-            self._taskFinished.emit(entry.pet_id, ok, error, cancelled)
+            self._taskFinished.emit(entry.pet_id, ok, error, cancelled, False)
 
     def _on_task_progress(self, pet_id: str, done: int, total: int) -> None:
         if self._stopped:
@@ -781,14 +906,14 @@ class HdPackController(QObject):
             )
             self.stateChanged.emit()
 
-    def _on_task_finished(self, pet_id: str, ok: bool, error: str, cancelled: bool) -> None:
+    def _on_task_finished(self, pet_id: str, ok: bool, error: str, cancelled: bool, verified: bool) -> None:
         cancel = self._cancels.pop(pet_id, None)
         if self._stopped:
             return
         if (ok or (cancel is not None and cancel.is_set())) and not self.is_installed(pet_id):
             ok, cancelled = False, True
         if ok:
-            finished = HdPackTaskState(is_update=self.task_for(pet_id).is_update)
+            finished = HdPackTaskState(is_update=self.task_for(pet_id).is_update, install_verified=verified)
             self._tasks[pet_id] = finished
             self.stateChanged.emit()
             self.packInstalled.emit(pet_id)
@@ -811,10 +936,14 @@ class HdPackController(QObject):
             cancel.set()
 
     def remove_pack(self, pet_id: str) -> bool:
-        if not is_valid_pet_id(pet_id):
+        if self.storage_switch_in_progress() or not is_valid_pet_id(pet_id):
             return False
         self.cancel_download(pet_id)
-        _remove_pet_pack(self.hd_root / pet_id, file_access=self.file_access)
+        try:
+            _remove_pet_pack(self.hd_root / pet_id, file_access=self.file_access)
+        except OSError as error:
+            self._logger.warning("Could not remove HD pack for %s: %s", pet_id, error)
+            return False
         self._tasks.pop(pet_id, None)
         self.stateChanged.emit()
         self.packRemoved.emit(pet_id)

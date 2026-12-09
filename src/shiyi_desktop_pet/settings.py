@@ -19,13 +19,19 @@ from .tuning_catalog import TuningCatalog
 
 
 CURRENT_SCHEMA_VERSION = 10
-VALID_SCALES = frozenset({75, 100, 125, 150})
+MIN_SCALE_PERCENT = 50
+MAX_SCALE_PERCENT = 300
+VALID_SCALES = frozenset(range(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT + 1))
 VALID_SPEEDS = frozenset({"slow", "normal", "fast"})
 VALID_WANDER_INTENSITIES = frozenset({"quiet", "standard", "active"})
 VALID_GAZE_MODES = frozenset({"active", "always"})
 VALID_EFFECTS_QUALITIES = frozenset({"full", "simplified"})
 VALID_UI_THEMES = frozenset({"system", "dark", "light"})
 VALID_FORM_SWITCH_MODES = frozenset({"instant", "transition"})
+
+
+def clamp_scale_percent(value: int) -> int:
+    return min(MAX_SCALE_PERCENT, max(MIN_SCALE_PERCENT, value))
 
 
 class Logger(Protocol):
@@ -433,7 +439,9 @@ class SettingsStore:
             menu_details_enabled=bool(settings.menu_details_enabled),
             auto_update_check_enabled=bool(settings.auto_update_check_enabled),
             scale_percent=(
-                settings.scale_percent if settings.scale_percent in VALID_SCALES else AppSettings.scale_percent
+                settings.scale_percent
+                if type(settings.scale_percent) is int and settings.scale_percent in VALID_SCALES
+                else AppSettings.scale_percent
             ),
             animation_speed=(
                 settings.animation_speed.lower()

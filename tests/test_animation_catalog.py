@@ -1,4 +1,4 @@
-from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import replace
 from shutil import copyfile
 from pathlib import Path
@@ -50,14 +50,27 @@ def _supply_cells(catalog, **images):
     catalog._atlas_cache = FixtureAtlasCache()
 
 
-def test_rgba8888_normalization_converts_native_image_in_place():
+def test_atlas_decode_normalizes_native_image_to_premultiplied_argb_in_place(monkeypatch):
     image = QImage(1, 1, QImage.Format.Format_ARGB32)
     color = QColor(30, 60, 90, 128)
     image.fill(color)
+    atlas = PetAtlasDefinition("atlas", Path("atlas.webp"), 1, 1)
 
-    assert _animation_atlas._to_rgba8888(image) is image
-    assert image.format() is QImage.Format.Format_RGBA8888
-    assert image.pixelColor(0, 0) == color
+    class NativeReader:
+        def size(self):
+            return image.size()
+
+        def read(self):
+            return image
+
+    @contextmanager
+    def open_reader(path, label):
+        yield NativeReader(), 0
+
+    monkeypatch.setattr(_animation_atlas, "_open_webp_path_reader", open_reader)
+    assert _animation_atlas._decode_atlas_image(atlas, (1, 1)) is image
+    assert image.format() is QImage.Format.Format_ARGB32_Premultiplied
+    assert image.pixelColor(0, 0).getRgb() == color.getRgb()
 
 
 def test_atlas_header_and_decode_use_the_same_open_file(tmp_path, monkeypatch):
@@ -92,10 +105,11 @@ def test_atlas_header_and_decode_use_the_same_open_file(tmp_path, monkeypatch):
     assert stream.closed
 
 
-def _synthetic_catalog() -> AnimationCatalog:
-    body = QImage(192, 208, QImage.Format.Format_RGBA8888)
+@pytest.fixture
+def synthetic_catalog(monkeypatch) -> AnimationCatalog:
+    body = QImage(192, 208, QImage.Format.Format_ARGB32_Premultiplied)
     body.fill(QColor(255, 255, 255, 255))
-    effects = QImage(768, 416, QImage.Format.Format_RGBA8888)
+    effects = QImage(768, 416, QImage.Format.Format_ARGB32_Premultiplied)
     effects.fill(QColor(0, 0, 0, 0))
     effects.setPixelColor(383, 415, QColor(0, 0, 255, 255))
     effects.setPixelColor(384 + 5, 5, QColor(255, 0, 0, 255))
@@ -123,24 +137,12 @@ def _synthetic_catalog() -> AnimationCatalog:
             ),
         ),
     )
-    catalog = AnimationCatalog.__new__(AnimationCatalog)
-    catalog.pet_id = "synthetic-v4"
-    catalog._atlas_definitions = {
-        "character": PetAtlasDefinition(
-            "character", Path("character.webp"), 192, 208
-        ),
-        "effects": PetAtlasDefinition("effects", Path("effects.webp"), 384, 416),
-    }
-    catalog._atlas_dimensions = {}
-    _supply_cells(catalog, character=body, effects=effects)
-    catalog._action_map = {"spell": action}
-    catalog._rendered_actions = OrderedDict()
-    catalog._rendered_frame_cache = OrderedDict()
-    catalog._last_streamed_frame = None
-    catalog._rendered_frame_pixels = 0
-    catalog.default_form = "human"
-    catalog._form_map = {
-        "human": PetFormDefinition(
+    atlases = (
+        PetAtlasDefinition("character", Path("character.webp"), 192, 208),
+        PetAtlasDefinition("effects", Path("effects.webp"), 384, 416),
+    )
+    forms = (
+        PetFormDefinition(
             "human",
             "Human",
             "spell",
@@ -150,7 +152,7 @@ def _synthetic_catalog() -> AnimationCatalog:
             "spell",
             ("spell",),
         ),
-        "whiteFox": PetFormDefinition(
+        PetFormDefinition(
             "whiteFox",
             "White fox",
             "spell",
@@ -160,8 +162,29 @@ def _synthetic_catalog() -> AnimationCatalog:
             "spell",
             ("spell",),
         ),
-    }
-    return catalog
+    )
+    images = {"character": body, "effects": effects}
+    dimensions = {key: (image.width(), image.height()) for key, image in images.items()}
+    body_cells = {"character": {(0, 0)}, "effects": set()}
+
+    def decode_atlas(atlas, expected_dimensions):
+        assert expected_dimensions == dimensions[atlas.key]
+        return images[atlas.key]
+
+    monkeypatch.setattr(_animation_atlas, "_decode_atlas_image", decode_atlas)
+    definition = PetDefinition(
+        pet_id="synthetic-v4",
+        display_name="Synthetic pet",
+        description="",
+        manifest_path=Path("pet.json"),
+        is_bundled=False,
+        icon_frame=(0, 0),
+        actions=(action,),
+        atlases=atlases,
+        forms=forms,
+        default_form="human",
+    )
+    return AnimationCatalog.load_definition(definition, inspected_atlases=(dimensions, body_cells))
 
 
 def _minimal_definition(
@@ -222,8 +245,8 @@ def _mapped_two_frame_definition(
     )
 
 
-def test_catalog_composes_layers_around_one_anchor_and_keeps_body_hit_area():
-    catalog = _synthetic_catalog()
+def test_catalog_composes_layers_around_one_anchor_and_keeps_body_hit_area(synthetic_catalog):
+    catalog = synthetic_catalog
     full = catalog.rendered_frames("spell", "full")[0]
     simple = catalog.rendered_frames("spell", "simplified")[0]
 
@@ -236,8 +259,8 @@ def test_catalog_composes_layers_around_one_anchor_and_keeps_body_hit_area():
     assert simple.image.pixelColor(5, 5).alpha() == 0
 
 
-def test_rendering_resolves_frame_maps_caches_and_drops_only_optional_layers():
-    catalog = _synthetic_catalog()
+def test_rendering_resolves_frame_maps_caches_and_drops_only_optional_layers(synthetic_catalog):
+    catalog = synthetic_catalog
     action = catalog._action_map["spell"]
     layers = tuple(
         replace(
@@ -266,8 +289,8 @@ def test_rendering_resolves_frame_maps_caches_and_drops_only_optional_layers():
     assert simplified[0].body_image.pixelColor(0, 0).alpha() > 0
 
 
-def test_rendering_mirrors_layer_pixels_and_body_alpha_together():
-    catalog = _synthetic_catalog()
+def test_rendering_mirrors_layer_pixels_and_body_alpha_together(synthetic_catalog):
+    catalog = synthetic_catalog
     body = QImage(192, 208, QImage.Format.Format_RGBA8888)
     body.fill(QColor(0, 0, 0, 0))
     body.setPixelColor(0, 50, QColor(255, 255, 255, 255))
@@ -289,8 +312,8 @@ def test_rendering_mirrors_layer_pixels_and_body_alpha_together():
     assert frame.body_image.pixelColor(191, 50).alpha() == 255
 
 
-def test_rendering_mirrors_asymmetric_world_geometry_as_one_transform():
-    catalog = _synthetic_catalog()
+def test_rendering_mirrors_asymmetric_world_geometry_as_one_transform(synthetic_catalog):
+    catalog = synthetic_catalog
     body = QImage(4, 2, QImage.Format.Format_RGBA8888)
     body.fill(QColor(0, 0, 0, 0))
     body.setPixelColor(0, 0, QColor(255, 0, 0, 255))
@@ -417,8 +440,8 @@ def test_wrapped_frames_and_mirrored_pixels(tmp_path):
     assert catalog.look_degrees == ()
 
 
-def test_non_default_form_exposes_no_gaze_frames():
-    catalog = _synthetic_catalog()
+def test_non_default_form_exposes_no_gaze_frames(synthetic_catalog):
+    catalog = synthetic_catalog
 
     assert catalog.form_keys == ("human", "whiteFox")
     assert catalog.supports_gaze_for("human")
@@ -428,8 +451,8 @@ def test_non_default_form_exposes_no_gaze_frames():
         catalog.look_frame_for("whiteFox", 0.0)
 
 
-def test_base_body_size_uses_scaled_form_idle_without_rendering():
-    catalog = _synthetic_catalog()
+def test_base_body_size_uses_scaled_form_idle_without_rendering(synthetic_catalog):
+    catalog = synthetic_catalog
     idle = catalog.definition("spell")
     body = next(layer for layer in idle.layers if layer.hit_test)
     catalog._action_map["foxIdle"] = replace(

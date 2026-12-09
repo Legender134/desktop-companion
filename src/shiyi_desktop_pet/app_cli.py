@@ -184,10 +184,17 @@ def run_application(
         application.setWindowIcon(app_icon)
     guard = guard_factory()
     command = "quit" if args.quit_existing else "activate"
-    if not guard.acquire(command=command):
-        guard.close()
-        return 0
+    acquired = guard.acquire(command=command)
     if args.quit_existing:
+        try:
+            if acquired:
+                return 0
+            if not guard.last_delivery_succeeded:
+                return 2
+            return 0 if guard.wait_for_release(timeout_sec=8.0) else 3
+        finally:
+            guard.close()
+    if not acquired:
         guard.close()
         return 0
 

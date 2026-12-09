@@ -6,12 +6,15 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
+from ._pack_archive_io import contained_path, path_info
 from .resource_locator import resource_root
 
 if TYPE_CHECKING:
@@ -417,21 +420,34 @@ class UserMusicLibrary:
         return imported
 
     def remove_track(self, pet_id: str, form_id: str, track_id: str) -> bool:
-        entries = self._read_index(pet_id, form_id)
-        slot = self._slot_dir(pet_id, form_id)
-        kept: list[dict[str, str]] = []
-        removed_file: Path | None = None
-        for item in entries:
-            if item["id"] == track_id and removed_file is None:
-                removed_file = slot / item["file"]
-            else:
-                kept.append(item)
-        if removed_file is None:
-            return False
-        self._write_index(pet_id, form_id, kept)
         try:
-            if removed_file.is_file() and not removed_file.is_symlink():
+            contained_path(self.base_dir, pet_id, form_id, "library.json")
+            entries = self._read_index(pet_id, form_id)
+        except (OSError, ValueError):
+            return False
+        for idx, item in enumerate(entries):
+            if item["id"] == track_id:
+                filename = item["file"]
+                break
+        else:
+            return False
+        if not _SAFE_SEGMENT_RE.fullmatch(filename) or Path(filename).suffix.lower() not in SUPPORTED_MUSIC_EXTENSIONS:
+            return False
+        try:
+            removed_file = contained_path(self.base_dir, pet_id, form_id, filename)
+            original = path_info(removed_file)
+            if original is not None and not stat.S_ISREG(original.st_mode):
+                return False
+            contained_path(self.base_dir, pet_id, form_id, "library.json")
+        except (OSError, ValueError):
+            return False
+
+        self._write_index(pet_id, form_id, entries[:idx] + entries[idx + 1:])
+        try:
+            removed_file = contained_path(self.base_dir, pet_id, form_id, filename)
+            current = path_info(removed_file)
+            if original is not None and current is not None and os.path.samestat(original, current):
                 removed_file.unlink()
-        except OSError:
+        except (OSError, ValueError):
             pass
         return True

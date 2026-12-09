@@ -1,7 +1,7 @@
 [Setup]
 AppId={{024D8DE0-D8D7-46BD-B09D-CB89484282B4}
 AppName=桌面灵伴
-AppVersion=3.7.0
+AppVersion=3.8.0
 AppPublisher=桌面灵伴
 DefaultDirName={localappdata}\Programs\DesktopCompanion
 DefaultGroupName=桌面灵伴
@@ -22,7 +22,7 @@ CloseApplications=force
 RestartApplications=no
 UninstallDisplayIcon={app}\DesktopCompanion.exe
 SetupIconFile=..\src\shiyi_desktop_pet\resources\app.ico
-VersionInfoVersion=3.7.0.0
+VersionInfoVersion=3.8.0.0
 
 [Languages]
 Name: chinesesimplified; MessagesFile: "languages\ChineseSimplified.isl"
@@ -31,7 +31,8 @@ Name: chinesesimplified; MessagesFile: "languages\ChineseSimplified.isl"
 Name: startup; Description: 开机自动启动桌面灵伴; Flags: checkedonce
 
 [Files]
-Source: ..\dist\DesktopCompanion\*; DestDir: {app}; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: ..\dist\DesktopCompanion\*; DestDir: {app}; Excludes: ".installed-manifest.json"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: ..\dist\DesktopCompanion\.installed-manifest.json; DestDir: {app}; DestName: .installed-manifest.pending; Flags: ignoreversion deleteafterinstall; AfterInstall: CommitInstalledManifest
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\_internal"
@@ -50,6 +51,7 @@ Filename: {app}\DesktopCompanion.exe; Description: 立即运行桌面灵伴; Fla
 Filename: {app}\DesktopCompanion.exe; Parameters: --quit-existing; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: QuitExisting
 
 [UninstallDelete]
+Type: files; Name: {app}\.installed-manifest.json
 Type: filesandordirs; Name: {userappdata}\DesktopCompanion
 Type: filesandordirs; Name: {localappdata}\DesktopCompanion
 
@@ -60,12 +62,26 @@ var
 function GetFileAttributesW(FileName: String): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 
+function MoveFileExW(ExistingFile, NewFile: String; Flags: LongWord): Integer;
+  external 'MoveFileExW@kernel32.dll stdcall';
+
 function IsReparsePoint(const Path: String): Boolean;
 var
   Attributes: LongWord;
 begin
   Attributes := GetFileAttributesW(Path);
   Result := (Attributes <> $FFFFFFFF) and ((Attributes and $400) <> 0);
+end;
+
+procedure CommitInstalledManifest();
+begin
+  { MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH }
+  if MoveFileExW(
+    ExpandConstant('{app}\.installed-manifest.pending'),
+    ExpandConstant('{app}\.installed-manifest.json'),
+    $9
+  ) = 0 then
+    RaiseException('无法保存程序文件清单。');
 end;
 
 function PathsOverlap(const LeftPath, RightPath: String): Boolean;
@@ -113,7 +129,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExistingExe: String;
   InstallDir, CustomStorageDir, Ancestor, ParentDir: String;
-  ResultCode: Integer;
+  ResultCode, Attempt: Integer;
 begin
   Result := '';
   InstallDir := ExpandConstant('{app}');
@@ -154,6 +170,12 @@ begin
     Result := '程序文件目录含有符号链接或目录联接，无法安全覆盖。';
     Exit;
   end;
+  if IsReparsePoint(InstallDir + '\.installed-manifest.json') or
+    IsReparsePoint(InstallDir + '\.installed-manifest.pending') then
+  begin
+    Result := '程序文件清单不能是符号链接。';
+    Exit;
+  end;
   ExistingExe := ExpandConstant('{app}\DesktopCompanion.exe');
   if IsReparsePoint(ExistingExe) then
   begin
@@ -170,7 +192,19 @@ begin
       ewWaitUntilTerminated,
       ResultCode
     )) or (ResultCode <> 0) then
+    begin
       Result := '无法关闭已运行的桌面灵伴，请稍后重试。';
+      Exit;
+    end;
+    { Older executables can report success before releasing the mutex. }
+    for Attempt := 1 to 80 do
+    begin
+      if not CheckForMutexes('Local\DesktopCompanion.Singleton.v2') then
+        Exit;
+      Sleep(100);
+    end;
+    if CheckForMutexes('Local\DesktopCompanion.Singleton.v2') then
+      Result := '桌面灵伴尚未退出，请稍后重试。';
   end;
 end;
 

@@ -10,11 +10,11 @@ from ..menu_controller import MenuCommand
 from ..models import ActionRole
 from .icons import icon
 from .placement import place_popover_near_pet, work_area_for
-from .state import FORM_SWITCH_MODES, SCALES
+from .state import FORM_SWITCH_MODES, SCALE_MAX, SCALE_MIN, SCALES
 from .theme import reduced_motion, stylesheet
 from .widgets import (
-    ElidedLabel, FlowLayout, GlassPanel, PetChoiceButton, Portrait, SegmentedPill, SpiritPillButton,
-    WhisperBar, column, draw_action_note, label, row, rule,
+    ElidedLabel, FlowLayout, GlassPanel, PetChoiceButton, Portrait, ScaleControl, SegmentedPill,
+    SpiritPillButton, WhisperBar, column, draw_action_note, label, row, rule,
 )
 
 
@@ -533,9 +533,19 @@ class PetQuickPopover(GlassPanel):
         layout.addLayout(dock)
         if reason:
             layout.addWidget(label(f"闲逛 · {reason}", "caption"))
-        layout.addWidget(SegmentedPill([(n, f"{n}%") for n in SCALES], s.settings.scale_percent,
-                                      lambda n: self.manager.run(MenuCommand("scale", n)), key="scale",
-                                      hints=lambda n: f"缩放至 {n}%", detail=lambda n: f"当前形态 {s.scale_label(n)} 像素。"))
+        scale_control = ScaleControl(
+            s.settings.scale_percent,
+            s.scale_label,
+            lambda n: self.manager.run(MenuCommand("scale", n)),
+            on_preview=getattr(s.app, "preview_scale", None),
+            on_cancel=getattr(s.app, "clear_scale_preview", None),
+            presets=SCALES,
+            minimum=SCALE_MIN,
+            maximum=SCALE_MAX,
+            compact=True,
+        )
+        scale_control.hinted.connect(self._hint)
+        layout.addWidget(scale_control)
 
     def _pets(self, layout):
         s = self.state

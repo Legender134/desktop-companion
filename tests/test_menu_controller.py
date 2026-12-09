@@ -703,7 +703,7 @@ def test_command_model_has_complete_exact_payload_table():
         "menu_details_enabled",
     ]
     assert all(command.value is None for command in toggle_commands)
-    assert scale_commands == [MenuCommand("scale", value) for value in (75, 100, 125, 150)]
+    assert scale_commands == [MenuCommand("scale", value) for value in (75, 100, 125, 150, 200, 300)]
     assert pet_commands == [
         MenuCommand("pet", "shiyi"),
         MenuCommand("pet", "ziling"),

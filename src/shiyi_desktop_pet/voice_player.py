@@ -23,6 +23,7 @@ _PLAYBACK_GRACE_MS = 1500
 _MAX_TIMER_MS = 2**31 - 1
 
 Completion = Callable[[int, bool], None]
+Started = Callable[[int], None]
 BackendFactory = Callable[[QObject], tuple[QMediaPlayer, QAudioOutput] | None]
 
 
@@ -53,6 +54,7 @@ class _Playback:
     source: QUrl
     player: QMediaPlayer | QSoundEffect
     on_finished: Completion
+    on_started: Started | None
     playing: bool = False
 
 
@@ -62,6 +64,8 @@ class VoicePlayer(QObject):
     Use on the GUI thread. WAV voice lines share a dedicated sound effect.
     An injected player/output factory overrides backend selection for all files.
     """
+
+    reports_playback_start = True
 
     def __init__(
         self,
@@ -111,10 +115,12 @@ class VoicePlayer(QObject):
         volume: float,
         duration_ms: int,
         on_finished: Completion,
+        on_started: Started | None = None,
     ) -> int | None:
         """Replace playback and return its token once the backend accepts it.
 
         None means the caller should use its audio-unavailable fallback.
+        The start callback receives the token when the backend begins playback.
         The completion callback receives the token and whether audio ended.
         """
         if self.busy:
@@ -130,7 +136,7 @@ class VoicePlayer(QObject):
             source = (
                 _wav_source(path) if player is self._wav_effect else QUrl.fromLocalFile(str(path.absolute()))
             )
-            self._playback = _Playback(token, source, player, on_finished)
+            self._playback = _Playback(token, source, player, on_finished, on_started)
             self.set_volume(volume)
             if self._timer is None:
                 self._timer = QTimer(self)
@@ -217,7 +223,7 @@ class VoicePlayer(QObject):
             self._finish(token, success=False)
         elif status == QSoundEffect.Status.Ready:
             if playback.player.isPlaying():
-                playback.playing = True
+                self._mark_started(playback)
             elif playing_changed and playback.playing:
                 self._finish(token, success=True)
 
@@ -229,7 +235,17 @@ class VoicePlayer(QObject):
         if isinstance(player, QMediaPlayer) and player.playbackState() != state:
             return
         if state == QMediaPlayer.PlaybackState.PlayingState:
-            playback.playing = True
+            self._mark_started(playback)
+
+    def _mark_started(self, playback: _Playback) -> None:
+        if playback.playing:
+            return
+        playback.playing = True
+        if self._timer is not None:
+            # Give a cold load the full playback allowance after audio starts.
+            self._timer.start()
+        if playback.on_started is not None:
+            playback.on_started(playback.id)
 
     def _status_changed(self, token: int, status: QMediaPlayer.MediaStatus) -> None:
         playback = self._event_playback(token)
