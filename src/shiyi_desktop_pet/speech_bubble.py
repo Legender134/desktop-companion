@@ -56,6 +56,8 @@ class SpeechBubbleWindow(QWidget):
         self._layout_limit = 0
         self._preferred_width = 0
         self._tail_x = 0
+        self._screen_areas: list[QRect] | None = None
+        self._needs_repaint = False
         self._opacity = 1.0
         self._fade = QVariantAnimation(self)
         self._fade.setDuration(_FADE_MS)
@@ -66,7 +68,7 @@ class SpeechBubbleWindow(QWidget):
 
         app = QGuiApplication.instance()
         app.screenAdded.connect(self._connect_screen)
-        app.screenRemoved.connect(self.reanchor)
+        app.screenRemoved.connect(self._on_screens_changed)
         for screen in app.screens():
             self._connect_screen(screen)
         hints = platform_hints()
@@ -75,8 +77,13 @@ class SpeechBubbleWindow(QWidget):
         self._pet.installEventFilter(self)
 
     def _connect_screen(self, screen) -> None:
-        screen.availableGeometryChanged.connect(self.reanchor)
+        self._screen_areas = None
+        screen.availableGeometryChanged.connect(self._on_screens_changed)
         screen.logicalDotsPerInchChanged.connect(self._refresh_font)
+        self.reanchor()
+
+    def _on_screens_changed(self, *_args: object) -> None:
+        self._screen_areas = None
         self.reanchor()
 
     def set_theme(self, mode: str) -> None:
@@ -88,12 +95,14 @@ class SpeechBubbleWindow(QWidget):
         self._surface = QColor(theme.panel)
         self._border = QColor(theme.line)
         self._text_color = QColor(theme.text)
+        self._needs_repaint = True
         self.update()
 
     def show_text(self, text: str) -> None:
         self._fade.stop()
         self._opacity = 1.0
         self._text = text
+        self._needs_repaint = True
         self.setAccessibleName(text)
         self._document.setPlainText(text)
         self._refresh_font()
@@ -124,6 +133,7 @@ class SpeechBubbleWindow(QWidget):
         metrics = QFontMetricsF(font, self)
         self._preferred_width = ceil(max(map(metrics.horizontalAdvance, self._text.splitlines() or [""])))
         self._layout_limit = 0
+        self._needs_repaint = True
         self.reanchor()
 
     def eventFilter(self, watched, event) -> bool:
@@ -150,7 +160,19 @@ class SpeechBubbleWindow(QWidget):
         body = QRectF(self._pet.body_global_rect()).toAlignedRect()
         if body.isEmpty():
             return
-        areas = [screen.availableGeometry() for screen in QGuiApplication.screens()]
+        was_visible = self.isVisible()
+        if (
+            was_visible
+            and not self._needs_repaint
+            and self._layout_limit != 0
+            and self._screen_areas is not None
+            and body == self._body
+        ):
+            return
+        areas = self._screen_areas
+        if areas is None:
+            areas = [screen.availableGeometry() for screen in QGuiApplication.screens()]
+            self._screen_areas = areas
         if not any(not area.isEmpty() for area in areas):
             self.hide()
             return
@@ -159,7 +181,8 @@ class SpeechBubbleWindow(QWidget):
         margin = min(6, (work.width() - 1) // 2, (work.height() - 1) // 2)
         work.adjust(margin, margin, -margin, -margin)
         limit = min(_MAX_WIDTH, work.width())
-        if limit != self._layout_limit:
+        layout_changed = limit != self._layout_limit
+        if layout_changed:
             self._layout_limit = limit
             content_width = max(1, min(self._preferred_width + 1, limit - 2 * _PADDING_X))
             self._document.setTextWidth(content_width)
@@ -167,13 +190,20 @@ class SpeechBubbleWindow(QWidget):
         height = min(work.height(), ceil(self._document.size().height()) + 2 * _PADDING_Y + _TAIL_HEIGHT)
         x = max(work.left(), min(body.center().x() - width // 2, work.right() - width + 1))
         y = max(work.top(), min(body.top() - _GAP - height, work.bottom() - height + 1))
-        self._tail_x = body.center().x() - x
+        new_tail_x = body.center().x() - x
+        tail_changed = new_tail_x != self._tail_x
+        self._tail_x = new_tail_x
         target = QRect(x, y, width, height)
-        if self.geometry() != target:
+        prev_geometry = self.geometry()
+        geometry_changed = prev_geometry != target
+        size_changed = prev_geometry.size() != target.size()
+        if geometry_changed:
             self.setGeometry(target)
-        if not self.isVisible():
+        if not was_visible:
             self.show()
-        self.update()
+        if self._needs_repaint or layout_changed or tail_changed or size_changed or not was_visible:
+            self._needs_repaint = False
+            self.update()
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)

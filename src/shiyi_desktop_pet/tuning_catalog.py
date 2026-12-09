@@ -72,7 +72,7 @@ class TuningCatalog:
         self.action_defaults: dict[str, int] = {}
         self._forms = {f.key: f for f in pet.forms}
         self._form_action_defaults: dict[str, dict[str, int]] = {f.key: {} for f in pet.forms}
-        self._scripted_events = {event.key: event for event in (*pet.transformations, *pet.sequences)}
+        self._transformations = {event.key: event for event in pet.transformations}
         self._actions = {str(a.action_id): a for a in pet.actions}
         self._owners: dict[str, set[str]] = {key: set() for key in self._actions}
         self._pairs: dict[tuple[str, str], tuple[str, str]] = {}
@@ -113,12 +113,12 @@ class TuningCatalog:
             if row.role == "transition" and (not auto_form_switch_enabled or has_form_tuning):
                 return 0
             return row.fixed_mass
-        if row.command_kind != "action":
-            definition = self._scripted_events[row.ids[0]]
+        if row.command_kind == "transformation":
+            if not auto_form_switch_enabled:
+                return 0
+            definition = self._transformations[row.ids[0]]
             def form_allowed(key):
                 return not has_form_tuning or tuned_forms[key] > 0
-            if row.command_kind == "transformation" and not auto_form_switch_enabled:
-                return 0
             weight = scripted_weight_override(definition, row.form, overrides.action_weights, form_allowed)
             return definition.autoplay.weight if weight is None else weight
         defaults = self.defaults_for(row.form)
@@ -145,10 +145,11 @@ class TuningCatalog:
             self._own(f.key, f.idle_action, f.gaze_action, f.representative_action, *f.interaction_actions)
             self._pair(f.key, f.move_left_action, f.move_right_action)
             self._pair(f.key, f.burst_left_action, f.burst_right_action)
-            moves = [self._actions[str(k)] for k in (f.move_left_action, f.move_right_action) if k]
+            moves = [self._actions[str(k)] for k in (*f.move_actions_for(-1), *f.move_actions_for(1))]
             bursts = [self._actions[str(k)] for k in (f.burst_left_action, f.burst_right_action) if k]
             if not has_bound_bursts:
-                directions = {a.direction for a in moves if a.autoplay_weight > 0}
+                directions = {self._actions[k].direction for k in (f.move_left_action, f.move_right_action)
+                              if k and self._actions[k].autoplay_weight > 0}
                 bursts = [a for a in self.pet.actions
                           if a.role == ActionRole.BURST_MOVE and a.direction in directions]
             if len(bursts) == 2 and bursts[0].direction == -bursts[1].direction:
@@ -159,9 +160,22 @@ class TuningCatalog:
                 self._movement.add((f.key, key))
                 self._own(f.key, key, a.takeoff_action, a.land_action)
                 self._flight.update(str(clip) for clip in (a.takeoff_action, a.land_action) if clip)
-            if len(moves) == 2:
-                self._pair(f.key, moves[0].takeoff_action, moves[1].takeoff_action)
-                self._pair(f.key, moves[0].land_action, moves[1].land_action)
+            if f.move_left_action and f.move_right_action:
+                left, right = self._actions[f.move_left_action], self._actions[f.move_right_action]
+                self._pair(f.key, left.takeoff_action, right.takeoff_action)
+                self._pair(f.key, left.land_action, right.land_action)
+            extras = set(f.extra_move_left_actions + f.extra_move_right_actions)
+            for a in moves:
+                if a.action_id not in extras or a.mirror_of not in extras:
+                    continue
+                left, right = sorted((a, self._actions[a.mirror_of]), key=lambda item: item.direction)
+                for left_id, right_id in (
+                    (left.action_id, right.action_id),
+                    (left.takeoff_action, right.takeoff_action),
+                    (left.land_action, right.land_action),
+                ):
+                    if (f.key, left_id) not in self._pairs and (f.key, right_id) not in self._pairs:
+                        self._pair(f.key, left_id, right_id)
 
     def _index_directional_clips(self):
         # A pack can list its flight helpers even when its ordinary move has no weight or binding.
@@ -244,9 +258,10 @@ class TuningCatalog:
                 authored_wander = f.allow_wander
                 if authored_wander is None:
                     authored_wander = any(self._actions[str(bound)].autoplay_weight > 0 for bound in (
-                        f.move_left_action, f.move_right_action, f.burst_left_action, f.burst_right_action,
+                        *f.move_actions_for(-1), *f.move_actions_for(1), f.burst_left_action, f.burst_right_action,
                     ) if bound)
-                if not weight and authored_wander and action.role == ActionRole.MOVE:
+                if (not weight and authored_wander and action.role == ActionRole.MOVE
+                        and len(f.move_actions_for(action.direction)) <= 1):
                     weight = 1
                 if not weight and role == "interaction" and f.key in self._unweighted:
                     weight = 1
@@ -268,19 +283,18 @@ class TuningCatalog:
                 seen.update(ids)
                 rows.append(self._action_row(f, ids))
             yield from sorted(rows, key=lambda row: (bool(row.fixed_label), row.role != "interaction"))
-            for kind, events in (("transformation", self.pet.transformations), ("sequence", self.pet.sequences)):
-                for event in events:
-                    if event.autoplay is None:
-                        continue
-                    if kind == "transformation":
-                        if (self.pet.form_rotation_mode == "peerUniform" or event.from_form != f.key
-                                or event.autoplay.bucket == "form"):
-                            continue
-                    else:
-                        if self.pet.form_rotation_mode == "peerUniform" and not event.current_form_action:
-                            continue
-                        if not (f.key in event.form_steps if event.form_steps else f.key == self.pet.default_form):
-                            continue
+            for event in self.pet.transformations:
+                if (event.autoplay is None or self.pet.form_rotation_mode == "peerUniform"
+                        or event.from_form != f.key or event.autoplay.bucket == "form"):
+                    continue
+                self._set_default(f.key, event.key, event.autoplay.weight)
+                yield TuningRow((event.key,), event.label, f.key, "transformation",
+                                "script:" + event.autoplay.bucket, command_kind="transformation")
+            # Preserve saved sequence weights during settings normalization.
+            for event in self.pet.sequences:
+                if event.autoplay is None or (self.pet.form_rotation_mode == "peerUniform"
+                                              and not event.current_form_action):
+                    continue
+                applies_to_form = f.key in event.form_steps if event.form_steps else f.key == self.pet.default_form
+                if applies_to_form:
                     self._set_default(f.key, event.key, event.autoplay.weight)
-                    yield TuningRow((event.key,), event.label, f.key, kind,
-                                    "script:" + event.autoplay.bucket, command_kind=kind)

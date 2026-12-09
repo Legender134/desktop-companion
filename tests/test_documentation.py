@@ -16,7 +16,7 @@ _MARKDOWN_LINK = re.compile(r"\[[^]]+\]\(([^)]+)\)")
 def test_beginner_readme_names_the_installer_and_routes_each_audience(repo_root: Path):
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
 
-    assert "DesktopCompanion-3.8.0-setup.exe" in readme
+    assert "DesktopCompanion-3.8.1-setup.exe" in readme
     assert "普通用户" in readme
     assert "docs/新手使用指南.md" in readme
     assert "docs/添加新宠物指南.md" in readme
@@ -65,9 +65,9 @@ def test_pack_documentation_explains_renderability_and_zero_value_role_exception
         in format_guide
     )
     assert "`frameMap` 数组中的某一项为 `null`" in format_guide
-    assert "`0..599`" in format_guide
+    assert "`0..2399`" in format_guide
     assert (
-        "frameMap entries must be null or integers from 0 through 599"
+        "frameMap entries must be null or integers from 0 through 2399"
         in format_guide
     )
     assert "`frameMap: null` 的身体帧" not in format_guide
@@ -131,12 +131,16 @@ def test_pet_pack_schema_and_template_describe_dynamic_actions(repo_root: Path):
     assert "states" not in schema["properties"]
     assert "autoplayGroup" in action
     assert action["includeInShowcase"] == {"type": "boolean"}
-    assert action["frameCount"]["maximum"] == 600
-    assert action["frameDurations"]["maxItems"] == 600
-    assert action["travelStartFrame"]["maximum"] == 599
-    assert action["travelEndFrame"]["maximum"] == 599
+    assert action["frameCount"]["maximum"] == 2400
+    assert action["frameDurations"]["maxItems"] == 2400
+    assert action["travelStartFrame"]["maximum"] == 2399
+    assert action["travelEndFrame"]["maximum"] == 2399
+    transition = schema["properties"]["formTransitionEffect"]["properties"]
+    assert transition["swapFrame"]["maximum"] == 2399
+    assert schema["$defs"]["atlas"]["properties"]["rowStrips"]["maxItems"] == 256
     assert "includeInShowcase" in format_guide
-    assert "1–600" in format_guide
+    assert "1–2400" in format_guide
+    assert "1–256 个互不重复的 WebP" in format_guide
     assert "16、32 或 64" in format_guide
     assert "gazeAnchorRatio" in format_guide
     assert "avoidResidentRepeat" in format_guide

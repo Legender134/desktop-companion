@@ -3,7 +3,7 @@ import threading
 
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet import _animation_atlas, app as app_module
-from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader
+from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader, PreloadCancelled
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.resource_locator import resource_root
@@ -25,15 +25,17 @@ def test_detached_preload_reports_drain_without_publishing_stale_result(qtbot):
         release.wait(5)
 
     try:
-        preloader.request(decode, "stale")
+        stale = preloader.request(decode, "stale")
         assert started.wait(2)
         drained = preloader.detach()
         assert drained is not None and not drained.is_set()
-        with qtbot.waitSignal(preloader.preloadFinished, timeout=3000):
-            current = preloader.request(lambda: None, "current")
-            release.set()
+        current = preloader.request(lambda: None, "current")
+        release.set()
+        qtbot.waitUntil(lambda: (current, "current", None) in delivered)
         assert drained.is_set()
-        assert delivered == [(current, "current", None)]
+        assert len(delivered) == 2
+        assert any(gen == stale and item == "stale" and isinstance(error, PreloadCancelled)
+                   for gen, item, error in delivered)
     finally:
         release.set()
         preloader.shutdown()
@@ -52,10 +54,11 @@ def test_default_startup_warms_missing_previews_only_after_show(qapp, qtbot, mon
     decode = _animation_atlas._decode_atlas_image
 
     def record_decode(atlas, dimensions):
-        decoded.append(atlas.path.parent.name)
+        decoded.append((atlas.path.parent.name, threading.get_ident()))
         return decode(atlas, dimensions)
 
     monkeypatch.setattr(_animation_atlas, "_decode_atlas_image", record_decode)
+    gui_thread = threading.get_ident()
     for cold in (True, False):
         decoded.clear()
         app = app_module.DesktopPetApplication(
@@ -64,15 +67,17 @@ def test_default_startup_warms_missing_previews_only_after_show(qapp, qtbot, mon
         )
         try:
             previews = app._pet_snapshot.previews
-            assert decoded == ["second"]
+            assert decoded == [("second", gui_thread)]
             assert (previews.get("first") is None) == cold
             assert not app._preview_warmup.isActive()
             app._preview_warmup.setInterval(1)
             app.start(startup=True)
-            assert app.window.isVisible() and decoded == ["second"]
+            assert app.window.isVisible() and decoded == [("second", gui_thread)]
             qtbot.waitUntil(lambda: not app._preview_warmup.isActive())
             assert previews.get("first") is not None
-            assert decoded == (["second", "first"] if cold else ["second"])
+            assert [pet_id for pet_id, _ in decoded] == (["second", "first"] if cold else ["second"])
+            if cold:
+                assert decoded[-1][1] != gui_thread
         finally:
             app.shutdown()
 

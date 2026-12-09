@@ -94,6 +94,7 @@ class PetActionDefinition:
     takeoff_action: ActionKey | None = None
     land_action: ActionKey | None = None
     speaking_only: bool = False
+    pixel_ratio: float | None = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +113,15 @@ class PetFormDefinition:
     min_duration_ms: int | None = None
     max_duration_ms: int | None = None
     speaking_action: ActionKey | None = None
+    extra_move_right_actions: tuple[ActionKey, ...] = ()
+    extra_move_left_actions: tuple[ActionKey, ...] = ()
+
+    def move_actions_for(self, direction: int) -> tuple[ActionKey, ...]:
+        if direction == 1 and self.move_right_action is not None:
+            return (self.move_right_action, *self.extra_move_right_actions)
+        if direction == -1 and self.move_left_action is not None:
+            return (self.move_left_action, *self.extra_move_left_actions)
+        return ()
 
 
 @dataclass(frozen=True)
@@ -302,10 +312,18 @@ class RenderedFrame:
     identity: tuple[object, ...]
     pixel_ratio: float = 1.0
     cacheable: bool = True
+    native_size: tuple[int, int] | None = None
+    mirrored: bool = False
 
     def body_only(self) -> "RenderedFrame":
+        if self.native_size is not None:
+            body_rect = QRect(0, 0, self.body_rect.width(), self.body_rect.height())
+            native_size: tuple[int, int] | None = (self.body_rect.width(), self.body_rect.height())
+        else:
+            body_rect = self.body_image.rect()
+            native_size = None
         return RenderedFrame(
-            self.body_image, self.body_image, self.body_image.rect(),
+            self.body_image, self.body_image, body_rect,
             self.anchor - self.body_rect.topLeft(), ("form-cleanup", self.identity),
-            self.pixel_ratio, self.cacheable,
+            self.pixel_ratio, self.cacheable, native_size, self.mirrored,
         )

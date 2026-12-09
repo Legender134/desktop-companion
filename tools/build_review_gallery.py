@@ -39,6 +39,16 @@ NEW_OR_REBUILT: dict[str, set[str]] = {
         "shortSwordStance", "lanternKeepsake",
         "tiannanPourTeapot", "tiannanDoorwaySalute", "tiannanPetalCatch",
     },
+    "mazhimo": {
+        "idle", "speak", "strokeBeard", "feichangdeHao", "scholarSalute",
+        "sketchAlbum", "drinkGourd", "serveTea", "jadeSlipMessage",
+        "haoranBaguaSeal", "twoFingerInkSeal", "substituteEscape",
+        "takeoffRight", "moveRight", "landRight", "burstRight",
+        "summonBrush", "dismissBrush", "brushIdle", "brushSpeak",
+        "inkVortexScroll", "inkBirdsPainting", "inkTaijiVortex", "inkDragonGuiyuan",
+        "brushTakeoffRight", "brushMoveRight", "brushLandRight", "brushBurstRight",
+        "rideBrushTakeoffRight", "rideBrushMoveRight", "rideBrushLandRight",
+    },
 }
 
 VIDEO_MAP_SOURCES: dict[str, tuple[Path, Path]] = {
@@ -53,6 +63,10 @@ VIDEO_MAP_SOURCES: dict[str, tuple[Path, Path]] = {
     "ziling": (
         REPO_ROOT / "work/pet-runs/ziling/pet_spec_v5_1.yaml",
         REPO_ROOT / "work/pet-runs/ziling",
+    ),
+    "mazhimo": (
+        REPO_ROOT / "work/pet-runs/mazhimo/pet_spec.yaml",
+        REPO_ROOT / "work/pet-runs/mazhimo",
     ),
 }
 
@@ -128,6 +142,10 @@ def _collect_pet(pet_id: str, pack_dir: Path, gallery_dir: Path) -> dict[str, An
         for ak in (fcfg.get("interactionActions") or []):
             if ak not in action_to_form:
                 action_to_form[ak] = fkey
+        for list_field in ("extraMoveRightActions", "extraMoveLeftActions"):
+            for ak in (fcfg.get(list_field) or []):
+                if ak not in action_to_form:
+                    action_to_form[ak] = fkey
 
     # Assign takeoff/land/transform actions to sensible forms
     actions_raw = pet_json.get("actions") or {}
@@ -152,6 +170,11 @@ def _collect_pet(pet_id: str, pack_dir: Path, gallery_dir: Path) -> dict[str, An
             action_to_form[ak] = "tiannan"
         elif ak.startswith("glamour") or ak in ("enterGlamour", "exitGlamour"):
             action_to_form[ak] = "amethystDance"
+        elif (
+            ak.startswith(("brush", "rideBrush", "ink"))
+            or ak in ("summonBrush", "dismissBrush")
+        ) and "inkRealm" in (pet_json.get("forms") or {}):
+            action_to_form[ak] = "inkRealm"
         else:
             action_to_form[ak] = "default"
 
@@ -1558,14 +1581,19 @@ def build_gallery(pack_dirs: dict[str, Path], out_dir: Path) -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build standalone playable HTML review gallery")
     parser.add_argument("--out", type=Path, default=REPO_ROOT / "work/review-gallery")
-    parser.add_argument("--nangongwan3d", type=Path, required=True)
-    parser.add_argument("--songyu", type=Path, required=True)
-    parser.add_argument("--ziling", type=Path, required=True)
+    parser.add_argument("--nangongwan3d", type=Path, default=None)
+    parser.add_argument("--songyu", type=Path, default=None)
+    parser.add_argument("--ziling", type=Path, default=None)
+    parser.add_argument("--mazhimo", type=Path, default=None)
     args = parser.parse_args()
-    idx = build_gallery(
-        {"nangongwan3d": args.nangongwan3d, "songyu": args.songyu, "ziling": args.ziling},
-        args.out,
-    )
+    pack_dirs: dict[str, Path] = {}
+    for pid in ("mazhimo", "nangongwan3d", "songyu", "ziling"):
+        p = getattr(args, pid)
+        if p is not None:
+            pack_dirs[pid] = p
+    if not pack_dirs:
+        parser.error("Provide at least one pet pack directory (e.g. --mazhimo <dir>)")
+    idx = build_gallery(pack_dirs, args.out)
     print(f"Review gallery generated: {idx}")
     return 0
 

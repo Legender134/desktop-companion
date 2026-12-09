@@ -5,23 +5,24 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QAbstractButton, QLabel, QWidget
 
 from shiyi_desktop_pet.menu_controller import MenuCommand
+from shiyi_desktop_pet.ui.state import capabilities
 from test_ui_surfaces import button, click, library, make_app, quick
 
 
-def _verify_form_and_sequence_sections(root, controller):
+def _verify_form_section(root, controller):
     form_section = root.findChild(QWidget, "formsSection")
-    sequence_section = root.findChild(QWidget, "sequencesSection")
     assert [item.text() for item in form_section.findChildren(QLabel)] == ["形态"]
-    assert [item.text() for item in sequence_section.findChildren(QLabel)] == ["演出"]
     forms = [item for item in form_section.findChildren(QAbstractButton)
              if item.objectName() not in ("form_lock", "form_switch_mode")]
     assert [item.text() for item in forms] == [form.label for form in controller.catalog.forms]
     assert [item.text() for item in forms if item.isChecked()] == [controller.ui.state.form_label]
     assert all(item.isCheckable() for item in forms)
-    sequences = sequence_section.findChildren(QAbstractButton)
-    assert [item.text() for item in sequences] == [seq.label for seq in controller.ui.state.sequences]
-    assert all(not item.icon().isNull() and not item.isCheckable() for item in sequences)
-    assert "恢复常态" not in [item.text() for item in root.findChildren(QAbstractButton)]
+    assert not root.findChild(QWidget, "sequencesSection")
+    all_buttons = root.findChildren(QAbstractButton)
+    assert all(not item.objectName().startswith("sequence_") for item in all_buttons)
+    assert all(item.text() not in {"恢复常态", "结束演出"} for item in all_buttons)
+    tooltip = button(root, "showcase").toolTip()
+    assert all(term in tooltip for term in ("各形态", "互动", "支持时", "短程御风", "较长的遁光"))
 
 
 def test_popover_form_badge_and_single_action_fit(monkeypatch, make_app, qtbot, qapp):
@@ -40,7 +41,7 @@ def test_popover_form_badge_and_single_action_fit(monkeypatch, make_app, qtbot, 
     assert c.multiform.current_form == "guzheng"
     qapp.processEvents()
     content = popover.scroll.widget()
-    _verify_form_and_sequence_sections(content, c)
+    _verify_form_section(content, c)
     badge = content.findChild(QLabel, "formBadge")
     assert badge.text() == "大殿抚古筝态" and not badge.wordWrap()
     assert badge.contentsRect().width() >= badge.fontMetrics().horizontalAdvance(badge.text())
@@ -127,7 +128,7 @@ def test_hub_browses_all_forms_and_plays_actions_in_their_form(make_app, qtbot):
     c = make_app("songyu", auto_form_switch_enabled=False, form_switch_mode="instant")
     c.dispatch_menu(MenuCommand("form", "guzheng"))
     hub = c.ui.open_hub("actions")
-    _verify_form_and_sequence_sections(hub.page, c)
+    _verify_form_section(hub.page, c)
     assert button(hub.page, "action_scope_current").isChecked()
     assert hub.page.action_list.count() == 1
     click(hub.page, "action_scope_all", qtbot)
@@ -146,7 +147,7 @@ def test_hub_browses_all_forms_and_plays_actions_in_their_form(make_app, qtbot):
     assert hub.page.action_list.currentItem().data(Qt.ItemDataRole.UserRole) == "blowTea"
 
 
-def test_ziling_shows_five_groups_and_six_sequences_with_audio_controls(make_app, qtbot):
+def test_ziling_shows_five_groups_and_audio_controls_without_sequence_controls(make_app, qtbot):
     c = make_app("ziling", auto_form_switch_enabled=False, form_switch_mode="instant")
     groups = {
         "default": ("salute", "veilTouch", "pipaCast", "bellAndOrbs", "dualOrbs"),
@@ -155,28 +156,30 @@ def test_ziling_shows_five_groups_and_six_sequences_with_audio_controls(make_app
         "tiannan": ("serveTea", "tiannanSmile"),
         "amethystDance": ("silkRibbonDance", "ankletStep", "waistSway", "charmWink", "lotusTiptoe"),
     }
-    sequence_controls = (
+    sequences = tuple(seq for seq in c.catalog.sequences if seq.show_in_menu)
+    assert tuple(seq.key for seq in sequences) == (
         "flightSortie", "dunguangDash", "lanternReveal", "pavilionTea",
         "amethystDanceShow", "lotusCharmShow",
     )
     popover = quick(c)
     click(popover.scroll.widget(), "all_forms", qtbot)
     content = popover.scroll.widget()
-    _verify_form_and_sequence_sections(content, c)
+    _verify_form_section(content, c)
     for form, actions in groups.items():
         group = content.findChild(QWidget, f"interactions_{form}")
         assert group is not None
         assert [item.objectName() for item in group.findChildren(QAbstractButton)] == [
             f"act_{form}_{action}" for action in actions
         ]
-    for key in sequence_controls:
-        assert button(content, f"sequence_{key}").isEnabled()
+    labels = {seq.label for seq in sequences}
+    assert not labels.intersection(c.menu_controller.flattened_labels())
+    assert all("巡游" not in badge for badge in capabilities(c._pet_snapshot.by_id("ziling")))
     assert button(content, "sound").isEnabled()
     assert not content.findChild(QAbstractButton, "gaze")
 
     hub = c.ui.open_hub("actions")
     click(hub.page, "action_scope_all", qtbot)
-    _verify_form_and_sequence_sections(hub.page, c)
+    _verify_form_section(hub.page, c)
     directory = hub.page.action_list
     items = {directory.item(i).data(Qt.ItemDataRole.UserRole): directory.item(i)
              for i in range(directory.count())}

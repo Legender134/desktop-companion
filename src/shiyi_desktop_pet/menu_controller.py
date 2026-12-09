@@ -15,7 +15,6 @@ from PySide6.QtWidgets import QMenu, QToolTip, QWidget
 from .models import (
     ActionId,
     ActionKey,
-    PetSequenceDefinition,
     PetTransformationDefinition,
 )
 from .settings import AppSettings
@@ -23,6 +22,7 @@ from .settings import AppSettings
 
 _LOGGER = logging.getLogger(__name__)
 ErrorReporter = Callable[[str, str], None] | logging.Logger
+SHOWCASE_DESCRIPTION = "依次展示各形态的互动，并在支持时演示短程御风和较长的遁光。"
 
 
 @dataclass(frozen=True)
@@ -226,20 +226,6 @@ def _choice(
     )
 
 
-def _sequence_description(sequence: PetSequenceDefinition) -> str:
-    if sequence.current_form_action in ("burstRight", "burstLeft"):
-        return "使用当前形态的遁光，沿用手动遁光的方向和中断方式。"
-    if sequence.current_form_action:
-        return "使用当前形态的移动动作及其起飞、落地动画。"
-    steps = "；".join(
-        f"{step.action_id} ×{step.repeat_count}"
-        + (f"，停留 {step.hold_ms} 毫秒" if step.hold_ms else "")
-        for step in sequence.steps
-    )
-    return (f"播放“{sequence.label}”序列，共 {len(sequence.steps)} 个声明步骤：{steps}。"
-            "手动选择会按声明顺序、形态切换和安全停止边界执行。")
-
-
 def _menu_items(
     pet_choices: tuple[tuple[str, str], ...],
     action_items: tuple[tuple[str, ActionKey], ...],
@@ -248,7 +234,6 @@ def _menu_items(
     gaze_frame_count: int = 0,
     shortcut_labels: tuple[tuple[int, str], ...] = (),
     transformation_items: tuple[PetTransformationDefinition, ...] = (),
-    sequence_items: tuple[PetSequenceDefinition, ...] = (),
     effects_quality_available: bool = False,
     sound_available: bool = False,
     base_size: tuple[int, int] | None = None,
@@ -347,9 +332,6 @@ def _menu_items(
         for definition in transformation_items
         if definition.show_in_menu
     )
-    visible_sequences = tuple(
-        definition for definition in sequence_items if definition.show_in_menu
-    )
     transformation_menu = (
         (
             MenuItem(
@@ -372,11 +354,7 @@ def _menu_items(
                     MenuItem(
                         "恢复默认形态",
                         MenuCommand("restore_form"),
-                        description=(
-                            "若变身或序列正在播放，会在定义允许的安全停止边界结束；若当前"
-                            "已空闲但仍是非默认形态，会先播放该形态声明的退出动作，再恢复"
-                            "默认形态。"
-                        ),
+                        description="结束当前形态，并按宠物包声明的方式恢复默认形态。",
                     ),
                 ),
                 description=(
@@ -388,20 +366,11 @@ def _menu_items(
         if transformation_items
         else ()
     )
-    sequence_menu_items = tuple(
-        MenuItem(
-            definition.label,
-            MenuCommand("sequence", definition.key),
-            description=_sequence_description(definition),
-        )
-        for definition in visible_sequences
-    )
     return (
         MenuItem(
             "动作",
             children=(
                 *transformation_menu,
-                *sequence_menu_items,
                 *(
                     MenuItem(
                         label,
@@ -427,16 +396,7 @@ def _menu_items(
                 MenuItem(
                     "动作展示",
                     MenuCommand("showcase"),
-                    description=(
-                        "按 pet.json 的定义顺序，连续播放菜单可见或允许自主触发的"
-                        " role=interaction 动作，包括 showInMenu=false 但权重大于 0 的隐藏自主"
-                        "动作；既不显示菜单、权重也为 0 的休眠/彩蛋动作不会播放。待机、普通"
-                        "移动、遁光和注视帧同样不在展示范围内。常驻状态入口和标为 "
-                        "includeInShowcase=false 的动作会跳过，包括可单独从菜单播放的动作。"
-                        "每项严格使用自己的 frameDurations、repeatCount 和 holdMs，当前动画速度"
-                        "仍会按慢速×1.25、正常×1、快速×0.75换算时长。单击、双击、拖动或"
-                        "选择其他动作可立即中断。"
-                    ),
+                    description=SHOWCASE_DESCRIPTION,
                 ),
                 *look_item,
             ),
@@ -769,9 +729,6 @@ class MenuController:
         transformation_items_supplier: Callable[
             [], tuple[PetTransformationDefinition, ...]
         ] | None = None,
-        sequence_items_supplier: Callable[
-            [], tuple[PetSequenceDefinition, ...]
-        ] | None = None,
         effects_quality_available_supplier: Callable[[], bool] | None = None,
         sound_available_supplier: Callable[[], bool] | None = None,
         base_size_supplier: Callable[[], tuple[int, int]] | None = None,
@@ -790,7 +747,6 @@ class MenuController:
         self._transformation_items_supplier = (
             transformation_items_supplier or (lambda: ())
         )
-        self._sequence_items_supplier = sequence_items_supplier or (lambda: ())
         self._effects_quality_available_supplier = (
             effects_quality_available_supplier or (lambda: False)
         )
@@ -816,7 +772,6 @@ class MenuController:
             self._gaze_frame_count(),
             self._shortcut_labels(),
             self._transformation_items(),
-            self._sequence_items(),
             self._effects_quality_available(),
             self._audio_available(self._sound_available_supplier, "sound"),
             self._base_size(),
@@ -1006,16 +961,6 @@ class MenuController:
             return items
         except Exception as error:
             self._report_supplier_error("transformation items supplier", error)
-            return ()
-
-    def _sequence_items(self) -> tuple[PetSequenceDefinition, ...]:
-        try:
-            items = tuple(self._sequence_items_supplier())
-            if any(not isinstance(item, PetSequenceDefinition) for item in items):
-                raise TypeError("sequence items supplier returned invalid values")
-            return items
-        except Exception as error:
-            self._report_supplier_error("sequence items supplier", error)
             return ()
 
     def _effects_quality_available(self) -> bool:

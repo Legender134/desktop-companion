@@ -169,14 +169,13 @@ def _click(qtbot, hub, name: str) -> None:
     qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
 
 
-def test_60fps_480_frame_manifest_validates_and_loads_in_registry_and_catalog(
-    qapp, repo_root: Path, tmp_path: Path
+@pytest.mark.parametrize(("frame_count", "strip_count"), [(480, 30), (1200, 150)])
+def test_60fps_long_manifest_validates_and_loads_in_registry_and_catalog(
+    qapp, repo_root: Path, tmp_path: Path, frame_count: int, strip_count: int
 ):
-    """60 FPS manifest (frameMs=16, frameCount=480) passes schema, registry, and catalog."""
     pack = tmp_path / "fastPet"
     pack.mkdir()
-    # 16 columns x 30 rows of 8x8 cells via 30 rowStrips -> 480 frames
-    strip_names = [f"sheet_r{row:02d}.webp" for row in range(30)]
+    strip_names = [f"sheet_r{row:03d}.webp" for row in range(strip_count)]
     for idx, name in enumerate(strip_names):
         img = QImage(16 * 8, 8, QImage.Format.Format_RGBA8888)
         img.fill(QColor(30 + (idx * 7) % 200, 140, 220, 255))
@@ -187,7 +186,7 @@ def test_60fps_480_frame_manifest_validates_and_loads_in_registry_and_catalog(
         "spriteVersionNumber": 4,
         "id": "fastPet",
         "displayName": "极速灵伴",
-        "description": "60 FPS 480-frame manifest test",
+        "description": f"60 FPS {frame_count}-frame manifest test",
         "pixelRatio": 2.0,
         "iconFrame": {"atlas": "main", "row": 0, "column": 0},
         "defaultForm": "default",
@@ -203,7 +202,7 @@ def test_60fps_480_frame_manifest_validates_and_loads_in_registry_and_catalog(
             "idle": {
                 "label": "极速待机",
                 "role": "idle",
-                "frameCount": 480,
+                "frameCount": frame_count,
                 "frameMs": 16,
                 "loop": True,
                 "layers": [
@@ -283,6 +282,14 @@ def test_60fps_480_frame_manifest_validates_and_loads_in_registry_and_catalog(
             }
         },
     }
+    first_frame_ms = 16
+    if frame_count == 1200:
+        idle = manifest["actions"]["idle"]
+        del idle["frameMs"]
+        idle["frameDurations"] = [17, 17, 16] * 400
+        idle["layers"][0]["frameMap"] = list(range(1, 2400, 2))
+        first_frame_ms = 17
+
     schema = json.loads((repo_root / "schemas" / "pet-pack.schema.json").read_text(encoding="utf-8"))
     Draft202012Validator(schema).validate(manifest)
 
@@ -293,12 +300,18 @@ def test_60fps_480_frame_manifest_validates_and_loads_in_registry_and_catalog(
     assert definition is not None
     catalog = AnimationCatalog.load_definition(definition)
     spec = catalog.spec("idle")
-    assert spec.frame_count == 480
-    assert spec.frame_ms == 16
-    assert spec.ms_until_next_frame(0) == 16
-    assert spec.ms_until_next_frame(15) == 1
-    last_frame = catalog.rendered_frame("idle", 479)
+    assert spec.frame_count == frame_count
+    assert spec.frame_ms == first_frame_ms
+    assert spec.ms_until_next_frame(0) == first_frame_ms
+    assert spec.ms_until_next_frame(first_frame_ms - 1) == 1
+    if frame_count == 1200:
+        assert spec.cycle_ms == 20_000
+        assert spec.frame_index_at(19_999) == 1199
+        assert spec.ms_until_next_frame(19_999) == 1
+    last_frame = catalog.rendered_frame("idle", frame_count - 1)
     assert last_frame.image.width() == 8 and last_frame.image.height() == 8
+    last_strip = QImage(str(pack / strip_names[-1]))
+    assert last_frame.image.pixelColor(7, 4) == last_strip.pixelColor(127, 4)
 
 
 def test_uhd_pack_pets_setting_round_trip(tmp_path: Path):
@@ -873,3 +886,385 @@ def test_colab_realesrgan_rejects_same_size_unpinned_weights_before_load(tmp_pat
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(load=lambda *a, **kw: pytest.fail("unverified torch.load")))
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         colab._load_realesrgan_x2plus(weights)
+
+
+def test_uhd_strip_lookahead_ignores_played_frames_and_supports_cap_to_native_and_canonical_mirror(
+    qapp, qtbot, tmp_path: Path
+):
+    from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader, surface_sizes, window_mask_image
+    from shiyi_desktop_pet.models import (
+        ActionRole, AnimationSpec, PetActionDefinition, PetActionLayerDefinition,
+        PetAtlasDefinition, PetDefinition, PetFormDefinition,
+    )
+
+    strips = []
+    for r in range(3):
+        p = tmp_path / f"s{r}.webp"
+        img = QImage(32, 8, QImage.Format.Format_RGBA8888)
+        img.fill(QColor(0, 0, 0, 0))
+        # Asymmetric left-only ink so mirror mask flip is observable.
+        for c in range(4):
+            img.setPixelColor(c * 8 + 1, 4, QColor(40 + r * 40, 120, 220, 255))
+        assert img.save(str(p), "WEBP", 100)
+        strips.append(p)
+
+    atlas = PetAtlasDefinition("main", strips[0], 8, 8, tuple(strips))
+    spec = AnimationSpec(row=0, frame_count=12, frame_ms=16, loops=None)
+    layer = PetActionLayerDefinition("main", 0, 0, 4, 8, hit_test=True)
+    idle = PetActionDefinition("idle", "idle", "Idle", 10, spec, ActionRole.IDLE, layers=(layer,))
+    move_r = PetActionDefinition("moveRight", "moveRight", "R", 10, spec, ActionRole.MOVE, direction=1, layers=(layer,))
+    move_l = PetActionDefinition(
+        "moveLeft", "moveLeft", "L", 10, spec, ActionRole.MOVE, direction=-1, mirror_of="moveRight", layers=(layer,)
+    )
+    form = PetFormDefinition("default", "Default", "idle", "moveRight", "moveLeft", None, "idle", ())
+    defn = PetDefinition(
+        "uhdOpt", "UHDOpt", "", tmp_path / "pet.json", False, (0, 0),
+        (idle, move_r, move_l), (atlas,), (form,), "default", pixel_ratio=2.0,
+    )
+    catalog = AnimationCatalog.load_definition(defn)
+    catalog._atlas_cache.clear()
+
+    # 1) Unplayed-only check: frame 0 & 1 already played (evicted), frames 2 & 3 cached -> row 0 NOT re-queued!
+    cached_ids = {
+        catalog.strip_surface_key("idle", 2, "full"),
+        catalog.strip_surface_key("idle", 3, "full"),
+    }
+    plans = catalog.upcoming_strip_batch_plans(
+        "idle", 2, 100, 1.0, "full",
+        loop=False,
+        is_cached=lambda ident: ident in cached_ids,
+        available_stream_bytes=4096,
+        use_canonical_key=True,
+    )
+    assert all(row != 0 for _, row, _ in plans)
+    assert plans[0][:2] == ("main", 1)
+
+    # 2) cap_to_native caps physical size to native cell dims (8x8) even at 300%@2.0x (24x24).
+    native = catalog.rendered_frame("idle", 0)
+    assert surface_sizes(native, 300, 2.0, cap_to_native=False) == (12, 12, 24, 24)
+    assert surface_sizes(native, 300, 2.0, cap_to_native=True) == (12, 12, 8, 8)
+
+    # 3) Canonical mirror sharing + request_opening_strip_batch pins 0 strips in _AtlasCache.
+    catalog._atlas_cache.clear()
+    preloader = AsyncAtlasPreloader(prepare_window_mask=True, strip_workers=2)
+    opened = []
+    preloader.preloadFinished.connect(lambda g, p, e: opened.append((g, p, e)))
+    try:
+        key_r0 = catalog.strip_surface_key("moveRight", 0, "full")
+        key_l0 = catalog.strip_surface_key("moveLeft", 0, "full")
+        assert key_r0 == key_l0
+        preloader.request_opening_strip_batch(
+            ("open", 0),
+            lambda ic, on_frm: catalog.decode_strip_batch(
+                "moveRight", "main", 0, 200, 1.0, "full",
+                is_current=ic, start_col=0, on_frame=on_frm, use_canonical_mirror=True,
+            ),
+            "moveRight-open",
+            200,
+            1.0,
+            frame_identities=catalog.row_frame_identities("moveRight", "main", 0, "full", canonical=True),
+        )
+        qtbot.waitUntil(lambda: len(opened) == 1)
+        assert opened[0][1] == "moveRight-open" and opened[0][2] is None
+        qtbot.waitUntil(lambda: preloader.is_frame_cached(catalog.strip_surface_key("moveRight", 3, "full"), 200, 1.0))
+        # Zero strips pinned in _AtlasCache!
+        assert not catalog._atlas_cache._images
+        # moveLeft reuses moveRight's cached unmirrored surface and flips its mask.
+        _, surface, _ = preloader.ready_frame(key_l0, 200, 1.0)
+        mirrored_frame = catalog.make_strip_rendered_frame("moveLeft", 0, "full", surface)
+        assert mirrored_frame.mirrored is True
+        mask_r = window_mask_image(catalog.make_strip_rendered_frame("moveRight", 0, "full", surface), surface, 200, 1.0)
+        mask_l = window_mask_image(mirrored_frame, surface, 200, 1.0)
+        assert mask_l == mask_r.flipped(Qt.Orientation.Horizontal)
+
+        # Decoding moveLeft FIRST with prepare_window_mask=True must cache an UNMIRRORED canonical mask,
+        # so moveRight gets the unmirrored mask and moveLeft flips it once (never double-flipped).
+        preloader.surface_cache.clear()
+        preloader.request_strip_batch(
+            ("left-first", 0),
+            lambda ic, on_frm: catalog.decode_strip_batch(
+                "moveLeft", "main", 0, 200, 1.0, "full",
+                is_current=ic, start_col=0, on_frame=on_frm, use_canonical_mirror=True,
+            ),
+            200,
+            1.0,
+            frame_identities=catalog.row_frame_identities("moveLeft", "main", 0, "full", canonical=True),
+            stream_publish=True,
+        )
+        qtbot.waitUntil(lambda: preloader.is_frame_cached(key_l0, 200, 1.0))
+        cached_frame, cached_surf, cached_mask = preloader.ready_frame(key_l0, 200, 1.0)
+        assert cached_frame.mirrored is False
+        assert cached_mask is not None and cached_mask == mask_r
+        left_mask = cached_mask.flipped(Qt.Orientation.Horizontal)
+        assert left_mask == mask_l and left_mask != mask_r
+    finally:
+        preloader.shutdown()
+
+
+def test_idle_warmup_and_all_52_mirrored_burst_frames_use_distinct_physical_cells(qapp, tmp_path):
+    from dataclasses import replace
+
+    from shiyi_desktop_pet.async_preloader import SurfaceCache
+    from shiyi_desktop_pet.models import (
+        ActionRole, AnimationSpec, PetActionDefinition, PetActionLayerDefinition,
+        PetAtlasDefinition, PetDefinition, PetFormDefinition,
+    )
+
+    strips = []
+    for row in range(8):
+        path = tmp_path / f"row{row}.webp"
+        image = QImage(64, 8, QImage.Format.Format_RGBA8888)
+        image.fill(Qt.GlobalColor.transparent)
+        for col in range(8):
+            color = QColor(32 + row * 25, 24 + col * 28, 180, 255)
+            for x in (1, 2, 3):
+                for y in range(2, 6):
+                    image.setPixelColor(col * 8 + x, y, color)
+        assert image.save(str(path), "WEBP", 100)
+        strips.append(path)
+
+    atlas = PetAtlasDefinition("main", strips[0], 8, 8, tuple(strips))
+    idle = PetActionDefinition(
+        "idle", "idle", "Idle", 0, AnimationSpec(0, 8, 18, None), ActionRole.IDLE,
+        layers=(PetActionLayerDefinition("main", 0, 0, 4, 8, hit_test=True),),
+    )
+    burst_right = PetActionDefinition(
+        "burstRight", "burstRight", "Burst right", 0, AnimationSpec(1, 52, 18, 1),
+        ActionRole.BURST_MOVE, direction=1,
+        layers=(PetActionLayerDefinition("main", 1, 2, 3, 8, hit_test=True),),
+    )
+    burst_left = replace(
+        burst_right, key="burstLeft", action_id="burstLeft", label="Burst left",
+        direction=-1, mirror_of="burstRight",
+    )
+    move = replace(
+        burst_right, key="moveRight", action_id="moveRight", label="Move right",
+        role=ActionRole.MOVE, pixel_ratio=1.0,
+    )
+    lead_in = replace(
+        idle, key="leadIn", action_id="leadIn", label="Lead in", role=ActionRole.INTERACTION,
+        spec=AnimationSpec(1, 2, 18, 1),
+        layers=(PetActionLayerDefinition("main", 1, 0, 4, 8, hit_test=True),),
+    )
+    form = PetFormDefinition(
+        "default", "Default", "idle", "moveRight", None, None, "idle", ("leadIn",),
+        burst_right_action="burstRight", burst_left_action="burstLeft",
+    )
+    catalog = AnimationCatalog.load_definition(PetDefinition(
+        "physical", "Physical", "", tmp_path / "pet.json", False, (0, 0),
+        (idle, burst_right, burst_left, move, lead_in), (atlas,), (form,), "default", pixel_ratio=2.0,
+    ))
+    cache = SurfaceCache(max_bytes=25 * 1024)
+    tag = ("default", "full")
+
+    def warm_row(action, row, *, resident):
+        results = catalog.decode_strip_batch(action, "main", row, 200, 1.0, use_canonical_mirror=True)
+        assert tuple(key for key, _, _ in results) == catalog.row_frame_identities(
+            action, "main", row, canonical=True
+        )
+        for key, frame, surface in results:
+            assert cache.put(
+                key, 200, 1.0, surface, frame=frame, resident=resident,
+                priority=catalog.resident_priority(action), tag=tag,
+            )
+        return {key for key, _, _ in results}
+
+    for action in ("idle", "burstLeft", "burstRight"):
+        assert catalog.prefers_resident_surfaces(action, 200, 1.0, budget_bytes=cache.resident_budget_bytes)
+    assert catalog.resident_priority("idle") == 2
+    assert catalog.resident_priority("burstLeft") == 1
+    assert not catalog.prefers_resident_surfaces(
+        "moveRight", 200, 1.0, budget_bytes=cache.resident_budget_bytes
+    )
+
+    idle_keys = warm_row("idle", 0, resident=True)
+    lead_keys = warm_row("leadIn", 1, resident=False)
+    plans = catalog.upcoming_strip_batch_plans(
+        "burstLeft", 0, 200, 1.0, use_canonical_key=True,
+        is_cached=lambda key: cache.contains_ready(key, 200, 1.0),
+    )
+    assert plans[0] == ("main", 1, 2)
+    burst_keys = set().union(*(warm_row("burstLeft", row, resident=True) for row in range(1, 8)))
+    assert len(idle_keys | lead_keys | burst_keys) == 62
+
+    warm_row("moveRight", 1, resident=False)
+    warm_row("moveRight", 2, resident=False)
+    assert cache.resident_bytes == 60 * 8 * 8 * 4
+    assert all(cache.contains_ready(key, 200, 1.0) for key in idle_keys)
+    for index in range(52):
+        row, col = divmod(2 + index, 8)
+        key = catalog.strip_surface_key("burstLeft", index)
+        assert key == ("physical", "cell", "main", row + 1, col, 2000)
+        assert key == catalog.strip_surface_key("burstRight", index)
+        surface = cache.get(key, 200, 1.0)
+        assert surface is not None
+        compact = catalog.make_strip_rendered_frame("burstLeft", index, "full", surface)
+        rehydrated = catalog.rehydrate_strip_frame(compact)
+        assert rehydrated is not None and rehydrated.mirrored
+        assert rehydrated.image == surface == catalog.rendered_frame("burstRight", index).image
+        assert surface.flipped(Qt.Orientation.Horizontal) == catalog.rendered_frame("burstLeft", index).image
+
+
+def test_display_scale_form_transition_strip_batch_straddling_swap_frame(qapp, tmp_path: Path):
+    from shiyi_desktop_pet.models import (
+        ActionRole, AnimationSpec, PetActionDefinition, PetActionLayerDefinition,
+        PetAtlasDefinition, PetDefinition, PetFormDefinition, PetFormTransitionEffect,
+    )
+
+    p_idle_a = tmp_path / "idle_a.webp"
+    p_idle_b = tmp_path / "idle_b.webp"
+    p_fx = tmp_path / "fx.webp"
+    for path, color in (
+        (p_idle_a, QColor(200, 20, 20, 255)),
+        (p_idle_b, QColor(20, 20, 200, 255)),
+        (p_fx, QColor(20, 200, 20, 128)),
+    ):
+        img = QImage(32, 8, QImage.Format.Format_RGBA8888)
+        img.fill(color)
+        img.setPixelColor(0, 0, QColor(0, 0, 0, 0))
+        assert img.save(str(path), "WEBP", 100)
+
+    atlases = (
+        PetAtlasDefinition("a", p_idle_a, 8, 8, (p_idle_a,)),
+        PetAtlasDefinition("b", p_idle_b, 8, 8, (p_idle_b,)),
+        PetAtlasDefinition("fx", p_fx, 8, 8, (p_fx,)),
+    )
+    spec = AnimationSpec(row=0, frame_count=4, frame_ms=16, loops=1)
+    actions = (
+        PetActionDefinition("idleA", "idleA", "A", 10, spec, ActionRole.IDLE,
+                            layers=(PetActionLayerDefinition("a", 0, 0, 4, 8, hit_test=True),)),
+        PetActionDefinition("idleB", "idleB", "B", 10, spec, ActionRole.IDLE,
+                            layers=(PetActionLayerDefinition("b", 0, 0, 4, 8, hit_test=True),)),
+        PetActionDefinition("shift", "shift", "Shift", 0, spec, ActionRole.INTERACTION,
+                            layers=(PetActionLayerDefinition("fx", 0, 0, 4, 8, hit_test=True),)),
+    )
+    forms = (
+        PetFormDefinition("formA", "A", "idleA", None, None, None, "idleA", ()),
+        PetFormDefinition("formB", "B", "idleB", None, None, None, "idleB", ()),
+    )
+    defn = PetDefinition(
+        "transPet", "Trans", "", tmp_path / "pet.json", False, (0, 0),
+        actions, atlases, forms, "formA",
+        form_transition_effect=PetFormTransitionEffect("shift", swap_frame=2),
+        pixel_ratio=2.0,
+    )
+    catalog = AnimationCatalog.load_definition(defn)
+    catalog._atlas_cache.clear()
+    assert catalog.can_batch_transition("full")
+
+    published = []
+    catalog.decode_transition_strip_batch(
+        "formA", "formB", "fx", 0, 100, 1.0, "full",
+        on_frame=lambda ident, frame, surf: (published.append((ident, frame, surf)), True)[1],
+    )
+    assert len(published) == 4
+    # Zero strips pinned in _AtlasCache!
+    assert not catalog._atlas_cache._images
+    # Before swap_frame (0, 1) -> red idleA under green fx; at/after swap_frame (2, 3) -> blue idleB under green fx.
+    c_before = published[0][2].pixelColor(2, 2)
+    c_after = published[2][2].pixelColor(2, 2)
+    assert c_before.red() > c_before.blue()
+    assert c_after.blue() > c_after.red()
+
+
+def test_uhd_hard_row_horizon_prevents_wrap_eviction_and_preview_uses_overlay(qapp, tmp_path: Path):
+    from app_support import _controller
+    from shiyi_desktop_pet.menu_controller import MenuCommand
+    from shiyi_desktop_pet.models import (
+        ActionRole, AnimationSpec, PetActionDefinition, PetActionLayerDefinition,
+        PetAtlasDefinition, PetDefinition, PetFormDefinition, PetFormTransitionEffect,
+    )
+    from shiyi_desktop_pet.settings import AppSettings
+
+    strips = []
+    for r in range(8):
+        p = tmp_path / f"h{r}.webp"
+        img = QImage(32, 8, QImage.Format.Format_RGBA8888)
+        img.fill(QColor(20 + r * 20, 100, 180, 255))
+        img.setPixelColor(0, 0, QColor(0, 0, 0, 0))
+        assert img.save(str(p), "WEBP", 100)
+        strips.append(p)
+
+    atlas = PetAtlasDefinition("main", strips[0], 8, 8, tuple(strips))
+    idle_spec = AnimationSpec(row=0, frame_count=32, frame_ms=16, loops=None)
+    fx_spec = AnimationSpec(row=0, frame_count=4, frame_ms=16, loops=1)
+    idle = PetActionDefinition(
+        "idle", "idle", "Idle", 10, idle_spec, ActionRole.IDLE,
+        layers=(PetActionLayerDefinition("main", 0, 0, 4, 8, hit_test=True),),
+    )
+    shift = PetActionDefinition(
+        "shift", "shift", "Shift", 0, fx_spec, ActionRole.INTERACTION,
+        layers=(PetActionLayerDefinition("main", 0, 0, 4, 8, hit_test=True),),
+    )
+    form_a = PetFormDefinition("formA", "A", "idle", None, None, None, "idle", ())
+    form_b = PetFormDefinition("formB", "B", "idle", None, None, None, "idle", ())
+    defn = PetDefinition(
+        "horizonPet", "Horizon", "", tmp_path / "pet.json", False, (0, 0),
+        (idle, shift), (atlas,), (form_a, form_b), "formA",
+        form_transition_effect=PetFormTransitionEffect("shift", swap_frame=2),
+        pixel_ratio=2.0,
+    )
+    catalog = AnimationCatalog.load_definition(defn)
+    strip_bytes = catalog.strip_surface_bytes("idle", 100, 1.0, "full")
+
+    # Budget fits 3 strips -> horizon_strips = max(1, min(6, 3 - 1)) = 2 total rows (cached + uncached).
+    cached_rows_0_1 = {
+        catalog.strip_surface_key("idle", f, "full") for f in range(8)
+    }
+    horizon: list[tuple[str, int]] = []
+    plans = catalog.upcoming_strip_batch_plans(
+        "idle", 0, 100, 1.0, "full",
+        loop=True,
+        is_cached=lambda ident: ident in cached_rows_0_1,
+        available_stream_bytes=strip_bytes * 3,
+        use_canonical_key=True,
+        horizon_out=horizon,
+    )
+    # Rows 0 and 1 already fill the 2-row horizon -> must NOT scan into rows 2..7!
+    assert horizon == [("main", 0), ("main", 1)]
+    assert plans == ()
+
+    # Advance playhead to row 2 -> horizon covers rows 2 and 3 only.
+    horizon.clear()
+    plans = catalog.upcoming_strip_batch_plans(
+        "idle", 8, 100, 1.0, "full",
+        loop=True,
+        is_cached=lambda ident: ident in cached_rows_0_1,
+        available_stream_bytes=strip_bytes * 3,
+        use_canonical_key=True,
+        horizon_out=horizon,
+    )
+    assert horizon == [("main", 2), ("main", 3)]
+    assert [(aid, row) for aid, row, _ in plans] == [("main", 2), ("main", 3)]
+
+    # The opening can use its second row when the stream budget fits exactly two rows.
+    plans = catalog.upcoming_strip_batch_plans(
+        "idle", 0, 100, 1.0, available_stream_bytes=strip_bytes * 2, use_canonical_key=True,
+    )
+    assert plans == (("main", 0, 0), ("main", 1, 0))
+
+    # Budget fits >=5 strips -> horizon_strips = min(6, fit) (5 strips instead of 4 for wide 300%),
+    # and in-flight strips inside the horizon must NOT starve the frontier row via double-counting.
+    horizon.clear()
+    plans = catalog.upcoming_strip_batch_plans(
+        "idle", 8, 100, 1.0, "full",
+        loop=True,
+        is_cached=lambda ident: ident in cached_rows_0_1,
+        available_stream_bytes=strip_bytes * 5,
+        inflight_bytes=strip_bytes * 4,
+        use_canonical_key=True,
+        horizon_out=horizon,
+    )
+    assert len(horizon) == 5 and len(plans) == 5
+
+    # Previewing formTransitionEffect action routes through overlay=(current_form, current_form).
+    app, *_ = _controller(
+        qapp,
+        catalog_factory=lambda *_: catalog,
+        settings=AppSettings(sound_enabled=False),
+    )
+    try:
+        app.dispatch_menu(MenuCommand("preview_action", "shift"))
+        assert app._active_strip_action == ("shift", ("formA", "formA"))
+    finally:
+        app.shutdown()

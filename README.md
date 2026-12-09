@@ -1,9 +1,9 @@
-# 桌面灵伴（DesktopCompanion）v3.8.0
+# 桌面灵伴（DesktopCompanion）v3.8.1
 
-> 面向 **Windows 10 / 11 x64** 的轻量高帧透明桌面宠物。安装包仅 **`24.74 MiB`**（内置默认灵伴 **十一** 与完整运行库），其余角色均提供 **轻享 / 原画 24 FPS / 母带 60 FPS** 三档按需画质，以及 **独立 42 首正片原声音乐包** 与 **南宫婉 4K 宽幅大招扩展包**，全部模块化托管于杭州云端，在软件内「**灵伴馆**」与「**更新与反馈**」按需高速下载或随时卸载；支持 **Ed25519 离线验签 + 直拉不可变 CAS 增量更新** 与 **零垃圾自动清理**。
+> 面向 **Windows 10 / 11 x64** 的轻量高帧透明桌面宠物。安装包仅 **`24.81 MiB`**（内置默认灵伴 **十一** 与完整运行库），其余角色均提供 **轻享 / 原画 24 FPS / 母带 60 FPS** 三档按需画质，以及 **独立 42 首正片原声音乐包** 与 **南宫婉 4K 宽幅大招扩展包**，全部模块化托管于杭州云端，在软件内「**灵伴馆**」与「**更新与反馈**」按需高速下载或随时卸载；支持 **Ed25519 离线验签 + 直拉不可变 CAS 增量更新** 与 **零垃圾自动清理**。
 
 <p align="center">
-  <img src="docs/images/hub-gallery-store.png" alt="桌面灵伴 v3.8.0 灵伴馆与云端灵伴商店" width="880" />
+  <img src="docs/images/hub-gallery-store.png" alt="桌面灵伴 v3.8.1 灵伴馆与云端灵伴商店" width="880" />
 </p>
 
 ---
@@ -21,20 +21,20 @@
 
 ## 快速下载与开始使用
 
-**杭州高速直链、Gitee 与 GitHub 三个平台均仅保留最新版本（`v3.8.0`）**，普通用户任选一个渠道下载 `DesktopCompanion-3.8.0-setup.exe`（`24.74 MiB`）即可：
+**杭州高速直链、Gitee 与 GitHub 三个平台均仅保留最新版本（`v3.8.1`）**，普通用户任选一个渠道下载 `DesktopCompanion-3.8.1-setup.exe`（`24.81 MiB`）即可：
 
 | 渠道 | 下载入口 | 说明 |
 |---|---|---|
-| **杭州国内高速直链（推荐）** | [DesktopCompanion-3.8.0-setup.exe](http://47.98.123.93:47635/downloads/DesktopCompanion-3.8.0-setup.exe) | 国内直连满速、支持断点续传 |
-| **Gitee Release（国内镜像）** | [Gitee v3.8.0 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.8.0) | 直传 25MB 安装包与 `SHA256SUMS.txt` |
-| **GitHub Release** | [GitHub v3.8.0 发布页](https://github.com/Legender134/desktop-companion/releases/tag/v3.8.0) | 国际线路下载与 `SHA256SUMS.txt` |
+| **杭州国内高速直链（推荐）** | [DesktopCompanion-3.8.1-setup.exe](http://47.98.123.93:47635/downloads/DesktopCompanion-3.8.1-setup.exe) | 国内直连满速、支持断点续传 |
+| **Gitee Release（国内镜像）** | [Gitee v3.8.1 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.8.1) | 直传 25MB 安装包与 `SHA256SUMS.txt` |
+| **GitHub Release** | [GitHub v3.8.1 发布页](https://github.com/Legender134/desktop-companion/releases/tag/v3.8.1) | 国际线路下载与 `SHA256SUMS.txt` |
 
 > **提示**：不要下载代码托管页自动生成的 `Source code`（源代码）压缩包，那不是安装程序。
 > **老用户升级**：v3.7.0 及更早版本更新至 v3.8.0 会自动一键下载完整安装包（`24.74 MiB`）完成迁移；从 **v3.8.0 起**，后续版本均采用 **Ed25519 离线验签 + 4 线程直拉不可变 CAS 对象增量更新**，仅下载变化文件并精准清理受管程序文件，原有设置与 `%APPDATA%\DesktopCompanion\` 下的所有资源包完好保留。
 
 ### 三步上手
 
-1. 下载并双击 `DesktopCompanion-3.8.0-setup.exe` 完成安装（无需管理员权限，无需安装 Python/Qt）。
+1. 下载并双击 `DesktopCompanion-3.8.1-setup.exe` 完成安装（无需管理员权限，无需安装 Python/Qt）。
 2. 双击桌面「**桌面灵伴**」快捷方式启动，默认由 **十一** 陪伴。
 3. 右键桌宠打开**玻璃拟态快捷浮窗**，或进入**灵伴主控台 → 灵伴馆**，点击云端角色卡片一键下载 **标准轻享版** 或 **24fps 高清极速版**。
 
@@ -52,8 +52,8 @@
   <img src="docs/images/hub-cloud-ziling.png" alt="灵伴馆云端角色详情与一键下载" width="880" />
 </p>
 
-### 2. 玻璃拟态快捷浮窗 × 多形态演出与罗盘控制
-- **玻璃拟态右键浮窗（`PetQuickPopover`）**：贴身展示形态切换（自动/锁定、完整过渡/直接切换）、编排巡游演出、互动动作网格（每个动作右侧带独立 `♫` 单独静音开关）、双向位移与 `遁光音 ♫`、底部「灵犀低语」悬停说明及两步防误触退出按钮。
+### 2. 玻璃拟态快捷浮窗 × 多形态展示与罗盘控制
+- **玻璃拟态右键浮窗（`PetQuickPopover`）**：贴身展示形态切换（自动/锁定、完整过渡/直接切换）、逐形态动作展示、互动动作网格（每个动作右侧带独立 `♫` 单独静音开关）、双向位移与 `遁光音 ♫`、底部「灵犀低语」悬停说明及两步防误触退出按钮。
 - **六页灵伴主控台（`CompanionHubWindow`）**：支持「跟随系统 / 松烟深 / 月白浅」三套主题，涵盖「灵伴馆」「动作与罗盘」「行为与声音」「显示与系统」「完全设置」「更新与反馈」。
 
 <table>

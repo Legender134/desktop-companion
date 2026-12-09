@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QStyleOptionViewItem, QWidget,
 )
 
-from ..menu_controller import MenuCommand
+from ..menu_controller import SHOWCASE_DESCRIPTION, MenuCommand
 from ..models import ActionRole
 from ..product import PRODUCT_NAME, PRODUCT_VERSION
 from ..resource_locator import resource_path
@@ -659,7 +659,10 @@ class ActionsPage(HubPage):
         super().__init__(hub, "动作与罗盘")
         s = self.state
         self.head.addWidget(self.button("随机动作", s.random_command, name="random", symbol="random"))
-        self.head.addWidget(self.button("动作展示", MenuCommand("showcase"), name="showcase", symbol="showcase"))
+        showcase = self.button("动作展示", MenuCommand("showcase"), name="showcase", symbol="showcase")
+        showcase.setToolTip(SHOWCASE_DESCRIPTION)
+        showcase.setAccessibleDescription(SHOWCASE_DESCRIPTION)
+        self.head.addWidget(showcase)
         wallpaper_asset = wallpaper_for_pet(s.pet_id)
         if wallpaper_asset is not None:
             tip = f"直连服务器下载 {wallpaper_asset.title}（{wallpaper_asset.resolution} 无损 PNG 原图，不压缩画质）"
@@ -668,10 +671,8 @@ class ActionsPage(HubPage):
                 name=f"actionsWallpaper_{s.pet_id}",
                 tooltip=tip,
             ))
-        if not s.has_multiple_forms and s.app.multiform.engaged:
-            self.head.addWidget(self.button("结束演出", MenuCommand("restore_form"), name="restore", symbol="restore"))
-        if s.has_multiple_forms or s.sequences:
-            self._form_and_sequence_controls()
+        if s.has_multiple_forms:
+            self._form_controls()
         if s.has_music:
             self._form_music_controls()
         elif getattr(hub, "music_packs", None) is not None and hub.music_packs.all_known_entries():
@@ -756,34 +757,20 @@ class ActionsPage(HubPage):
                 control.addStretch()
         self.body.addStretch()
 
-    def _form_and_sequence_controls(self):
+    def _form_controls(self):
         s = self.state
-        block = surface()
-        clips = column(block, 10, 6)
-        if s.has_multiple_forms:
-            section = QWidget()
-            section.setObjectName("formsSection")
-            line = row(section)
-            line.addWidget(label("形态", "caption"), 0, Qt.AlignmentFlag.AlignTop)
-            flow = FlowLayout()
-            for form in s.forms:
-                flow.addWidget(self.button(form.label, MenuCommand("form", form.key),
-                                           name=s.form_control_name(form.key), checked=form.key == s.form,
-                                           elide=True))
-            line.addLayout(flow, 1)
-            clips.addWidget(section)
-        if s.sequences:
-            section = QWidget()
-            section.setObjectName("sequencesSection")
-            line = row(section)
-            line.addWidget(label("演出", "caption"), 0, Qt.AlignmentFlag.AlignTop)
-            flow = FlowLayout()
-            for sequence in s.sequences:
-                flow.addWidget(self.button(sequence.label, MenuCommand("sequence", sequence.key),
-                                           name=f"sequence_{sequence.key}", symbol="actions", elide=True))
-            line.addLayout(flow, 1)
-            clips.addWidget(section)
-        self.body.addWidget(block)
+        section = surface()
+        section.setObjectName("formsSection")
+        line = row(section)
+        line.setContentsMargins(10, 10, 10, 10)
+        line.addWidget(label("形态", "caption"), 0, Qt.AlignmentFlag.AlignTop)
+        flow = FlowLayout()
+        for form in s.forms:
+            flow.addWidget(self.button(form.label, MenuCommand("form", form.key),
+                                       name=s.form_control_name(form.key), checked=form.key == s.form,
+                                       elide=True))
+        line.addLayout(flow, 1)
+        self.body.addWidget(section)
 
     def _form_music_controls(self):
         s = self.state
@@ -1100,9 +1087,8 @@ class BehaviorPage(HubPage):
         paused = cfg.wander_enabled or (cfg.gaze_enabled and s.gaze_here and cfg.gaze_mode == "always")
         self.setting(m, "自主小动作", "闲逛或始终注视期间暂停。" if paused else "安静时偶尔做一个小动作。",
                      "autonomous_actions_enabled")
-        if s.has_multiple_forms or s.catalog.has_transformations or s.catalog.has_sequences:
-            self.setting(m, "自动切换形态", "按灵伴的演出间隔换形或巡游。", "auto_form_switch_enabled")
         if s.has_multiple_forms or s.catalog.has_transformations:
+            self.setting(m, "自动切换形态", "按灵伴设定的驻留时间和规则切换形态。", "auto_form_switch_enabled")
             m.addWidget(label("切换形态方式", "caption"))
             self.segments(m, "form_switch_mode", FORM_SWITCH_MODES, cfg.form_switch_mode)
         if s.catalog.has_audio:

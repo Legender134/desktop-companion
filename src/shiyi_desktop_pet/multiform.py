@@ -426,10 +426,10 @@ class MultiformController:
     def request_sequence(
         self, key: str, *, manual: bool, now_ms: int, switch_mode: str | None = None
     ) -> RuntimeCommand | None:
-        sequence = self._sequence_map[key]
-        if self.peer_rotation and not manual and sequence.autoplay is None:
+        if not manual:
             return None
-        if manual and switch_mode == "instant":
+        sequence = self._sequence_map[key]
+        if switch_mode == "instant":
             previous_form = self._current_form
             if self.peer_rotation or sequence.current_form_action:
                 target = previous_form if sequence.current_form_action else self._default_form
@@ -438,17 +438,14 @@ class MultiformController:
                 self._reset(default_form=True)
             command = self._start_sequence(sequence, manual=True)
             return self._apply_form_change(command, previous_form)
-        if manual and switch_mode == "transition":
+        if switch_mode == "transition":
             return self._request_transition(
                 _PendingRequest(_RequestKind.SEQUENCE, key, True), now_ms
             )
         if self.busy:
-            if manual:
-                self._pending = _PendingRequest(_RequestKind.SEQUENCE, key, manual)
+            self._pending = _PendingRequest(_RequestKind.SEQUENCE, key, True)
             return None
-        if not manual and self._current_form != self._default_form and not sequence.current_form_action:
-            return None
-        return self._start_sequence(sequence, manual=manual)
+        return self._start_sequence(sequence, manual=True)
 
     def action_finished(
         self, now_ms: int, resident_duration_ms: Callable[[ActionKey], int] | None = None
@@ -472,7 +469,7 @@ class MultiformController:
             self._stop_requested = True
         return None
 
-    def request_restore(self, now_ms: int = 0) -> RuntimeCommand | None:
+    def request_restore(self, now_ms: int = 0, *, manual: bool = True) -> RuntimeCommand | None:
         """Safely stop active work or exit an idle non-default form."""
         self._pending = None
         self._restore_requested = True
@@ -485,7 +482,7 @@ class MultiformController:
 
         if self.direct_form_switches:
             return self._request_transition(
-                _PendingRequest(_RequestKind.FORM, self._default_form, True, self._hold_form),
+                _PendingRequest(_RequestKind.FORM, self._default_form, manual, self._hold_form),
                 now_ms,
             )
         transformation = self._transformation_by_form[self._current_form]
@@ -512,6 +509,22 @@ class MultiformController:
                 form=self._current_form,
             ),
         )
+
+    def cancel_preserving_form(self, now_ms: int) -> None:
+        self._select_form(self._current_form, now_ms, hold_form=self._hold_form, action=None)
+
+    def showcase_transition(self, target: str, now_ms: int) -> RuntimeCommand:
+        """Play one authored hop toward target without entering resident autoplay."""
+        action, _, overlay = self._transition_clip(target)
+        if action is None and self._current_form != self._default_form and target != self._default_form:
+            exit_action, _, exit_overlay = self._transition_clip(self._default_form)
+            if exit_action is not None:
+                target, action, overlay = self._default_form, exit_action, exit_overlay
+        if action is None:
+            return self._select_form(target, now_ms, hold_form=self._hold_form, action=None)
+        self._operation = _Operation.FORM_SWITCH
+        self._form_switch = _FormSwitch(target, None, overlay)
+        return RuntimeCommand(RuntimeCommandKind.PLAY, action=action)
 
     def _select_form(
         self, form: str, now_ms: int, *, hold_form: bool, action: ActionKey | None

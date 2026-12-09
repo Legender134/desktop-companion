@@ -206,19 +206,22 @@ def test_screen_recovery_cancels_stale_negative_monitor_wander(qapp):
     controller.shutdown()
 
 
-def test_each_menu_operation_interrupts_active_wander_before_dispatch(qapp):
+def test_position_commands_interrupt_wander_and_gaze_setting_preserves_it(qapp):
     settings = replace(AppSettings(), wander_enabled=True)
     controller, _, _, _, _ = _controller(qapp, settings=settings)
     controller.start(startup=True)
     controller.animation_timer.stop()
     controller.gaze_timer.stop()
 
-    def assert_interrupts(command):
+    def start_wandering():
         controller.wander_timer.stop()
         controller._wander_target = Point(-1_100, -50)
         controller._wander_direction = -1
         controller._wander_area = Rect(-1_280, -100, 1_280, 984)
         controller.timeline.start(ActionId.RUN_LEFT, controller._now_ms())
+
+    def assert_interrupts(command):
+        start_wandering()
         controller.dispatch_menu(command)
         assert controller.wander_target is None
         assert controller._wander_direction == 0
@@ -229,9 +232,14 @@ def test_each_menu_operation_interrupts_active_wander_before_dispatch(qapp):
 
     assert_interrupts(MenuCommand("center"))
     assert_interrupts(MenuCommand("scale", 125))
-    assert_interrupts(MenuCommand("toggle", False, "gaze_enabled"))
     assert controller.settings.wander_enabled is True
     assert controller.wander_timer.isActive()
+    start_wandering()
+    controller.dispatch_menu(MenuCommand("toggle", False, "gaze_enabled"))
+    assert controller.settings.gaze_enabled is False
+    assert controller.wander_target == Point(-1_100, -50)
+    assert controller._wander_direction == -1
+    assert controller.timeline.action == ActionId.RUN_LEFT
     controller.shutdown()
 
 

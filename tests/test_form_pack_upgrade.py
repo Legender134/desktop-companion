@@ -1,6 +1,7 @@
 """Exercise form capabilities through a real multi-atlas pack and the public UI paths."""
 
 from copy import deepcopy
+from dataclasses import replace
 import json
 import wave
 
@@ -317,6 +318,23 @@ def test_transition_compositor_aligns_source_over_and_keeps_idle_hit_mask(peer_p
     assert catalog.transition_frame("blue", "green", 1).identity != catalog.transition_frame("green", "blue", 1).identity
     assert "swirl" not in catalog.showcase_actions()
     assert "swirl" not in dict(catalog.action_menu_items()).values()
+
+
+def test_transition_compositor_uses_effect_pixel_ratio_with_a_mixed_density_idle(peer_pack):
+    manifest, path = peer_pack
+    definition = _load_manifest(manifest, path, is_bundled=False)
+    ratios = {"blueIdle": 1.0, "swirl": 2.0}
+    actions = tuple(replace(action, pixel_ratio=ratios.get(action.key)) for action in definition.actions)
+    catalog = AnimationCatalog.load_definition(replace(definition, pixel_ratio=3.0, actions=actions))
+    assert catalog.base_body_size("blue") == (8, 8)
+
+    frame = catalog.transition_frame("blue", "green", 0)
+    assert frame.pixel_ratio == 2.0
+    assert (frame.image.width(), frame.image.height()) == (18, 16)
+    assert frame.anchor == QPoint(8, 10)
+    assert frame.body_rect.topLeft() - frame.anchor == QPoint(-6, -10)
+    assert frame.body_rect.size() == frame.body_image.size()
+    assert frame.body_image.pixelColor(6, 6).getRgb() == (0, 0, 255, 255)
 
 
 def test_burst_only_form_can_wait_for_a_viable_wander(qapp, peer_pack, monkeypatch):

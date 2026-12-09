@@ -497,7 +497,7 @@ def test_animation_spec_ms_until_next_frame_exact_24fps_pacing():
 
 def test_async_atlas_preloader_runs_off_thread_and_cancels_stale(qapp, qtbot):
     import threading
-    from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader
+    from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader, PreloadCancelled
 
     preloader = AsyncAtlasPreloader()
     completed: list[tuple[int, object, object]] = []
@@ -510,8 +510,11 @@ def test_async_atlas_preloader_runs_off_thread_and_cancels_stale(qapp, qtbot):
         gen1 = preloader.request(lambda: (gate.wait(2.0), worker_threads.append(threading.get_ident())), "stale")
         gen2 = preloader.request(lambda: worker_threads.append(threading.get_ident()), "fresh")
         gate.set()
-        qtbot.waitUntil(lambda: len(completed) == 1, timeout=3000)
-        assert completed == [(gen2, "fresh", None)]
+        qtbot.waitUntil(lambda: any(gen == gen2 for gen, _, _ in completed), timeout=3000)
+        stale_events = [item for item in completed if item[0] == gen1]
+        fresh_events = [item for item in completed if item[0] == gen2]
+        assert fresh_events == [(gen2, "fresh", None)]
+        assert all(isinstance(err, PreloadCancelled) for _, _, err in stale_events)
         assert gen2 > gen1
         assert all(tid != main_tid for tid in worker_threads)
     finally:

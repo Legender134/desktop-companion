@@ -37,8 +37,6 @@ def capabilities(pet: PetDefinition) -> tuple[str, ...]:
             break
     if len(pet.forms) > 1:
         labels.append(f"{len(pet.forms)} 种形态")
-    if pet.sequences:
-        labels.append(f"{len(pet.sequences)} 段巡游")
     if any(a.audio_path for a in pet.actions):
         labels.append("动作音效")
     if pet.has_voice:
@@ -151,10 +149,6 @@ class UIState:
     @property
     def transformations(self):
         return tuple(t for t in self.catalog.transformations if t.show_in_menu)
-
-    @property
-    def sequences(self):
-        return tuple(s for s in self.catalog.sequences if s.show_in_menu)
 
     @property
     def interactions(self):

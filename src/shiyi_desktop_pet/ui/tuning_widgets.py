@@ -230,7 +230,6 @@ _ROLE_LABELS = {
     "transition": "换形",
     "gaze": "注视",
     "manual": "手动",
-    "sequence": "演出",
     "transformation": "换形",
 }
 

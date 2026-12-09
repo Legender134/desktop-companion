@@ -13,6 +13,7 @@ from .wander import WanderPlanner
 
 if TYPE_CHECKING:
     from .app import DesktopPetApplication
+    from .models import AnimationSpec
 
 
 _MOVEMENT_SPEED = {"slow": 75.0, "normal": 120.0, "fast": 180.0}
@@ -249,6 +250,7 @@ class WanderMotion:
         self.start: Point | None = None
         self.manual_burst_start: Point | None = None
         self.manual_burst_target: Point | None = None
+        self._active_screen_area: Rect | None = None
 
     def reset(self) -> None:
         self.target = None
@@ -258,6 +260,26 @@ class WanderMotion:
         self.phase = None
         self.position = None
         self.start = None
+        self._active_screen_area = None
+
+    def invalidate_screen_cache(self) -> None:
+        self._active_screen_area = None
+
+    def _cached_screen_area(
+        self, app: DesktopPetApplication, position: Point | None = None
+    ) -> Rect:
+        area = self._active_screen_area
+        if area is not None:
+            if position is None:
+                return area
+            if (
+                area.x <= position.x <= area.x + area.width
+                and area.y <= position.y <= area.y + area.height
+            ):
+                return area
+        area = app._current_screen_area()
+        self._active_screen_area = area
+        return area
 
     @staticmethod
     def weight(app: DesktopPetApplication, definition: PetActionDefinition) -> int:
@@ -391,14 +413,27 @@ class WanderMotion:
         if burst is None:
             return None
 
+        eligible_normals: list[tuple[ActionKey, int]] = []
+        normal_fallbacks: list[tuple[ActionKey, int]] = []
         for normal in self.movement_actions(app, direction, include_burst=False):
             normal_weight = self.weight(app, normal)
             if normal_weight <= 0:
                 continue
-            total_weight = normal_weight + self.weight(app, burst)
-            if app._rng.randint(1, total_weight) <= normal_weight:
-                return normal.action_id, target, direction
-            break
+            normal_fallbacks.append((normal.action_id, normal_weight))
+            last_played = last_played_ms.get(normal.action_id)
+            if last_played is not None and now_ms - last_played < normal.cooldown_ms:
+                continue
+            eligible_normals.append((normal.action_id, normal_weight))
+        normals = eligible_normals or (normal_fallbacks[:1] if normal_fallbacks else [])
+        if normals:
+            normal_total = sum(w for _, w in normals)
+            total_weight = normal_total + self.weight(app, burst)
+            pick = app._rng.randint(1, total_weight)
+            if pick <= normal_total:
+                for action_id, w in normals:
+                    pick -= w
+                    if pick <= 0:
+                        return action_id, target, direction
 
         target_x = current.x + burst.direction * burst_distance
         endpoint = _burst_target(
@@ -451,12 +486,37 @@ class WanderMotion:
         self.position = self.start = current
         return True
 
+    def plan_showcase(self, app: DesktopPetApplication, *, burst: bool) -> bool:
+        area = app._current_screen_area()
+        pet = app._pet_size()
+        current = clamp_position(app._pet_position(), pet, area)
+        left = current.x - area.x
+        right = max(0.0, area.x + area.width - pet.width - current.x)
+        sides = ((1, right), (-1, left)) if right >= left else ((-1, left), (1, right))
+        distance = area.width * 0.60 if burst else min(360, max(200, area.width * 0.225))
+        role = ActionRole.BURST_MOVE if burst else ActionRole.MOVE
+        for direction, room in sides:
+            if room <= 0:
+                continue
+            action = next((
+                definition.action_id
+                for definition in self.movement_actions(app, direction, include_burst=burst)
+                if definition.role is role
+            ), None)
+            if action is not None:
+                self.action, self.direction, self.area = action, direction, area
+                self.target = Point(current.x + direction * min(distance, room), current.y)
+                self.position = self.start = current
+                return True
+        return False
+
     def advance_horizontal_move(
         self, app: DesktopPetApplication, direction: int, delta_seconds: float, remainder_x: float
     ) -> float:
         current = app._pet_position()
         x = current.x + remainder_x + direction * movement_speed(app) * delta_seconds
-        desired = clamp_position(Point(x, current.y), app._pet_size(), app._current_screen_area())
+        area = self._cached_screen_area(app, current)
+        desired = clamp_position(Point(x, current.y), app._pet_size(), area)
         app._move_window(desired)
         # QWidget positions are integral. Carry forward the fraction lost to rounding.
         return desired.x - app._pet_position().x
@@ -504,6 +564,7 @@ class WanderMotion:
 
     def prepare_manual_burst(self, app: DesktopPetApplication, definition: PetActionDefinition) -> None:
         area = app._current_screen_area()
+        self._active_screen_area = area
         pet = app._pet_size()
         start = clamp_position(
             app._pet_position(), pet, area
@@ -531,10 +592,13 @@ class WanderMotion:
 
     def finish_manual_burst(self, app: DesktopPetApplication, *, snap: bool) -> None:
         target = self.manual_burst_target
+        cached_area = self._active_screen_area
         self.manual_burst_start = None
         self.manual_burst_target = None
+        self._active_screen_area = None
         if snap and target is not None:
-            app._move_window(clamp_position(target, app._pet_size(), app._current_screen_area()))
+            area = cached_area if cached_area is not None else app._current_screen_area()
+            app._move_window(clamp_position(target, app._pet_size(), area))
 
     def advance_manual_burst(
         self, app: DesktopPetApplication, elapsed_ms: int, definition: PetActionDefinition
@@ -545,7 +609,8 @@ class WanderMotion:
             return
         progress = self.burst_progress(app, elapsed_ms, definition)
         position = interpolate_position(start, target, progress)
-        app._move_window(clamp_position(position, app._pet_size(), app._current_screen_area()))
+        area = self._cached_screen_area(app)
+        app._move_window(clamp_position(position, app._pet_size(), area))
 
     def travel_position(
         self,
@@ -572,12 +637,15 @@ class WanderMotion:
         self, app: DesktopPetApplication, elapsed_ms: int, definition: PetActionDefinition
     ) -> float:
         spec = app.catalog.spec(definition.action_id)
-        start_frame = definition.travel_start_frame or 0
-        end_frame = definition.travel_end_frame if definition.travel_end_frame is not None else spec.frame_count - 1
-        start_ms = spec.frame_start_ms(start_frame)
-        # The pack contract holds the endpoint from the start of travelEndFrame.
-        end_ms = spec.frame_start_ms(end_frame)
+        start_ms, end_ms = self.burst_travel_times(spec, definition)
         if end_ms <= start_ms:
             return 1.0
         linear = min(1.0, max(0.0, (elapsed_ms - start_ms) / (end_ms - start_ms)))
         return linear * linear * (3.0 - 2.0 * linear)
+
+    @staticmethod
+    def burst_travel_times(spec: AnimationSpec, definition: PetActionDefinition) -> tuple[int, int]:
+        start_frame = definition.travel_start_frame or 0
+        end_frame = definition.travel_end_frame if definition.travel_end_frame is not None else spec.frame_count - 1
+        # The pack contract holds the endpoint from the start of travelEndFrame.
+        return spec.frame_start_ms(start_frame), spec.frame_start_ms(end_frame)

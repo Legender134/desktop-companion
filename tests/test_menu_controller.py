@@ -8,8 +8,6 @@ from shiyi_desktop_pet.menu_controller import MenuCommand, MenuController
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.models import (
     ActionId,
-    PetSequenceDefinition,
-    PetSequenceStep,
     PetStateActionChoice,
     PetTransformationDefinition,
 )
@@ -248,9 +246,8 @@ def test_details_mode_marks_every_item_and_explains_only_question_area(
     assert "50%" in compact_tooltip("遁光向右")
     assert "45" in compact_tooltip("遁光向右")
     assert "1=静立凝神" in compact_tooltip("悬停数字快捷键")
-    assert "菜单可见或允许自主触发" in compact_tooltip("动作展示")
-    assert "includeInShowcase=false" in compact_tooltip("动作展示")
-    assert "休眠/彩蛋动作不会播放" in compact_tooltip("动作展示")
+    showcase_tip = compact_tooltip("动作展示")
+    assert all(term in showcase_tip for term in ("各形态", "互动", "支持时", "短程御风", "较长的遁光"))
     assert _rendered_action(menu, "显示详情").isChecked()
 
     menu.ensurePolished()
@@ -392,7 +389,7 @@ def test_action_names_are_rebuilt_from_the_current_pet(qtbot):
     assert _action(menu, "拱手稽首") is not None
 
 
-def test_dynamic_forms_and_sequences_use_definition_order_visibility_and_kind(qtbot):
+def test_dynamic_forms_use_definition_order_and_visibility(qtbot):
     transformations = [
         PetTransformationDefinition(
             "shared",
@@ -431,32 +428,17 @@ def test_dynamic_forms_and_sequences_use_definition_order_visibility_and_kind(qt
             True,
         ),
     ]
-    sequences = [
-        PetSequenceDefinition(
-            "shared",
-            "月华术式",
-            True,
-            (PetSequenceStep("moonSpell", 2, 300, None, True),),
-        ),
-        PetSequenceDefinition(
-            "hiddenSequence",
-            "隐藏序列",
-            False,
-            (PetSequenceStep("hidden", 1, 0, None, True),),
-        ),
-    ]
     effects_available = [True]
     controller = MenuController(
         AppSettings,
         lambda: False,
         lambda command: None,
         transformation_items_supplier=lambda: tuple(transformations),
-        sequence_items_supplier=lambda: tuple(sequences),
         effects_quality_available_supplier=lambda: effects_available[0],
     )
 
     action_menu = next(item for item in controller.items if item.label == "动作")
-    assert [item.label for item in action_menu.children[:2]] == ["变身", "月华术式"]
+    assert [item.label for item in action_menu.children] == ["变身", "随机动作", "动作展示"]
     transform_menu = action_menu.children[0]
     assert [item.label for item in transform_menu.children] == [
         "白狐形态",
@@ -468,15 +450,11 @@ def test_dynamic_forms_and_sequences_use_definition_order_visibility_and_kind(qt
         MenuCommand("transformation", "rabbit"),
         MenuCommand("restore_form"),
     ]
-    assert action_menu.children[1].command == MenuCommand("sequence", "shared")
     assert "隐藏变身" not in controller.flattened_labels()
-    assert "隐藏序列" not in controller.flattened_labels()
     assert "whiteFox" in transform_menu.children[0].description
-    assert "moonSpell" in action_menu.children[1].description
     assert "银月" not in transform_menu.children[0].description
 
     transformations.clear()
-    sequences.clear()
     effects_available[0] = False
     menu = controller.create_menu()
     menu.aboutToShow.emit()
@@ -527,7 +505,6 @@ def test_effects_quality_capability_is_independent_of_dynamic_definition_counts(
         lambda: False,
         lambda command: None,
         transformation_items_supplier=lambda: (),
-        sequence_items_supplier=lambda: (),
         effects_quality_available_supplier=lambda: available[0],
     )
     menu = controller.create_menu()

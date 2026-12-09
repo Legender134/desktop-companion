@@ -1,4 +1,4 @@
-"""Bucketed autonomous scheduling for scripted pet events."""
+"""Bucketed autonomous scheduling for pet transformations."""
 
 from __future__ import annotations
 
@@ -15,38 +15,33 @@ from .models import (
 )
 
 
-AutoplayCandidateKind = Literal["transformation", "sequence"]
 AutoplayDefinition = PetTransformationDefinition | PetSequenceDefinition
 
 
 @dataclass(frozen=True)
 class AutoplayCandidate:
-    """A stable runtime-facing wrapper for either kind of scripted autoplay event."""
+    """An eligible transformation's autoplay configuration."""
 
-    kind: AutoplayCandidateKind
+    kind: Literal["transformation"]
     key: str
-    definition: AutoplayDefinition
+    definition: PetTransformationDefinition
     autoplay: PetAutoplayDefinition
-    form: str | None = None
+    form: str
 
 
 class AutoplayBucketScheduler:
-    """Schedule one weighted event per bucket deadline."""
+    """Schedule one weighted transformation per bucket deadline."""
 
     DEFER_DELAY_MS = 1_000
 
     def __init__(
         self,
         transformations: tuple[PetTransformationDefinition, ...],
-        sequences: tuple[PetSequenceDefinition, ...],
         cooldown_groups: tuple[PetCooldownGroupDefinition, ...],
         *,
-        default_form: str,
         rng: random.Random,
-        forms: tuple[str, ...] = (),
-        effective_weight: Callable[[AutoplayDefinition, str], int | None] | None = None,
+        effective_weight: Callable[[PetTransformationDefinition, str], int | None] | None = None,
     ) -> None:
-        self.default_form = default_form
         self._rng = rng
         self._cooldown_durations = {
             definition.key: definition.cooldown_ms
@@ -57,27 +52,21 @@ class AutoplayBucketScheduler:
         }
 
         candidates: list[AutoplayCandidate] = []
-        for definition in (*transformations, *sequences):
+        for definition in transformations:
             autoplay = definition.autoplay
             if autoplay is None:
                 continue
-            if isinstance(definition, PetTransformationDefinition):
-                kind = "transformation"
-                candidate_forms = (definition.from_form,)
-            else:
-                kind = "sequence"
-                candidate_forms = (forms or (default_form,)) if definition.current_form_action else (default_form,)
-            for form in candidate_forms:
-                weight = effective_weight(definition, form) if effective_weight is not None else None
-                if weight == 0:
-                    continue
-                candidates.append(AutoplayCandidate(
-                    kind,
-                    definition.key,
-                    definition,
-                    autoplay if weight is None else replace(autoplay, weight=weight),
-                    form,
-                ))
+            form = definition.from_form
+            weight = effective_weight(definition, form) if effective_weight is not None else None
+            if weight == 0:
+                continue
+            candidates.append(AutoplayCandidate(
+                "transformation",
+                definition.key,
+                definition,
+                autoplay if weight is None else replace(autoplay, weight=weight),
+                form,
+            ))
         self.candidates = tuple(candidates)
 
         self._buckets: dict[str, tuple[AutoplayCandidate, ...]] = {}

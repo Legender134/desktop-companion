@@ -56,7 +56,7 @@ myPet\
 | `cooldownGroups` | 否 | 0–32 项 |
 | `actions` | 是 | 1–128 项 |
 | `forms` | 是 | 1–16 项 |
-| `formTransitionEffect` | 否 | `{"action":"formShiftOverlay","swapFrame":7}`，帧号从 0 起 |
+| `formTransitionEffect` | 否 | `{"action":"formShiftOverlay","swapFrame":7}`，`swapFrame` 的范围为 0–2399 |
 | `formRotation` | 否 | `{"mode":"peerUniform"}` 开启等概率轮换，省略时使用 `hubDefault` |
 | `transformations` | 否 | 0–32 项 |
 | `sequences` | 否 | 0–16 项 |
@@ -82,7 +82,7 @@ JSON 字段名固定使用表中所示的 camelCase，且区分大小写。例�
 | `path` | 当前目录中唯一的裸 `.webp` 文件名 |
 | `cellWidth` | 1–2,147,483,647 的整数 |
 | `cellHeight` | 1–2,147,483,647 的整数 |
-| `rowStrips`（可选） | 按行排列的 1–128 个互不重复的 WebP 裸文件名。每个分片宽度相同，高度等于 `cellHeight`。生成器将 `path` 指向首行。 |
+| `rowStrips`（可选） | 按行排列的 1–256 个互不重复的 WebP 裸文件名。每个分片宽度相同，高度等于 `cellHeight`。生成器将 `path` 指向首行。 |
 
 分片以独立文件解码，逻辑行号贯穿整个列表。例如每格 592 × 764、每行 16 格、共 24 行的动作包含 384 帧，每次解码一张 9472 × 764 的 WebP。全部分片的编码字节和解码像素均计入全包预算。
 
@@ -105,7 +105,7 @@ JSON 字段名固定使用表中所示的 camelCase，且区分大小写。例�
 | `label` | 是 | 1–80 个可打印字符 |
 | `role` | 是 | `idle`、`move`、`interaction`、`burstMove` 或 `gaze` |
 | `direction` | 移动类是 | `left` 或 `right`；只能用于 `move`、`burstMove` |
-| `frameCount` | 是 | 1–600 |
+| `frameCount` | 是 | 1–2400 |
 | `frameMs` | 二选一 | 16–2000 毫秒，所有帧相同 |
 | `frameDurations` | 二选一 | 长度必须等于 `frameCount`，每项 16–2000 毫秒 |
 | `loop` | 否 | `idle` 默认 `true`，其余默认 `false` |
@@ -134,7 +134,9 @@ JSON 字段名固定使用表中所示的 camelCase，且区分大小写。例�
 
 role 限制按有效值判断：非 `interaction` action 可以显式写 `autoplayGroup: ""`，效果与省略相同；只有非空组名才要求 role 为 `interaction`。同理，非 `burstMove` action 可以显式写 `minDistance: 0`，只有非零距离才要求 role 为 `burstMove`。换句话说，显式 `autoplayGroup: ""` 和显式 `minDistance: 0` 都是运行时接受的中性值。
 
-`includeInShowcase` 和 `showInMenu` 分别控制动作展示和右键菜单。`autoplayWeight`、`cooldownMs` 和 `autoplayGroup` 控制普通自主动作。持续行为和序列通过各自的 `autoplay` 对象参加 bucket 调度。
+`includeInShowcase` 和 `showInMenu` 分别控制动作展示和右键菜单。`autoplayWeight`、`cooldownMs` 和 `autoplayGroup` 控制普通自主动作。变身通过自己的 `autoplay` 对象参加 bucket 调度。
+
+动作展示从 `defaultForm` 开始，按声明顺序展示其余形态。每个形态依次播放可展示的互动和驻留互动，再演示该形态支持的短程移动与较长的遁光，最后回到默认形态。转场、起落和说话片段有各自的用途，隐藏且零权重的普通互动也不会加入展示。
 
 漫游时，`takeoffAction` 和 `landAction` 分别指定进入移动前和离开移动后播放的片段。对漫游权重大于零的移动动作，加载器会为省略的字段查找同方向的有限互动动作。例如 `moveRight` 对应 `takeoffRight` 和 `landRight`，`bellMoveLeft` 对应 `bellTakeoffLeft` 和 `bellLandLeft`。显式引用优先，找不到约定片段时直接开始或结束移动。
 
@@ -145,8 +147,8 @@ role 限制按有效值判断：非 `interaction` action 可以显式写 `autopl
 | 字段 | 范围或默认值 |
 |---|---|
 | `minDistance` | 0–10000，默认 0 |
-| `travelStartFrame` | 默认约为前三分之一处 |
-| `travelEndFrame` | 默认约为后三分之一处 |
+| `travelStartFrame` | 0–2399，默认约为前三分之一处 |
+| `travelEndFrame` | 1–2399，默认约为后三分之一处 |
 | `travelDistanceRatio` | 可选，0.05–1 |
 | `maxVerticalRatio` | 可选，0–1 |
 
@@ -184,7 +186,7 @@ role 限制按有效值判断：非 `interaction` action 可以显式写 `autopl
 
 `frameMap` 字段整体显式写为 `null` 与省略该字段完全相同：第 N 个 action 帧读取该 layer 的第 N 个本地帧。从 `row`、`startColumn` 开始按从左到右读取，超过本行列数后继续下一行。
 
-`frameMap` 为数组时，数组长度必须恰好等于 action 的 `frameCount`。整数是本地图层帧索引，必须在 `0..599` 内；可以映射到 action 帧数之外的本地格，也可以重复以复用一格。只有 `frameMap` 数组中的某一项为 `null` 时，对应的 action 帧才不绘制此 layer。被引用格最终还必须位于对应 atlas 内，否则图像目录加载阶段失败。
+`frameMap` 为数组时，数组长度必须恰好等于 action 的 `frameCount`。整数是本地图层帧索引，必须在 `0..2399` 内；可以映射到 action 帧数之外的本地格，也可以重复以复用一格。只有 `frameMap` 数组中的某一项为 `null` 时，对应的 action 帧才不绘制此 layer。被引用格最终还必须位于对应 atlas 内，否则图像目录加载阶段失败。
 
 `mirrorOf` 动作必须完整声明自己的 `frameCount`、时长和 `layers`，可以在两侧图层中引用同一组图格。源 action 必须存在、不能自身也是镜像，并且两者 role 相同、方向相反。运行时先正常合成镜像 action 自己的全部层，再把整张合成图、身体图和身体几何一起水平翻转。
 
@@ -262,6 +264,7 @@ action <id> frame has no rendered layers
 | `idleAction` | 已存在、role 为 `idle`；静止非默认形态也可使用通往该形态的转换中明确列为驻留候选的有限 `interaction` |
 | `moveRightAction` | 已存在、role 为 `move`、方向为 `right`；必须与 `moveLeftAction` 配对 |
 | `moveLeftAction` | 已存在、role 为 `move`、方向为 `left`；必须与 `moveRightAction` 配对 |
+| `extraMoveRightActions`、`extraMoveLeftActions` | 分别可选，字符串数组（去重、不可与主 `moveRightAction`/`moveLeftAction` 重复），引用同方向、role 为 `move` 的额外飞行/移动变体。闲逛选向时按各动作 `autoplayWeight` 与 `cooldownMs` 与主移动动作联合加权抽样，各自独立沿用自身的 `takeoffAction`/`landAction`。 |
 | `burstRightAction`、`burstLeftAction` | 分别可选，引用方向相符的 `burstMove`。全包只要有一处显式绑定，各形态就只使用自己声明的方向。全包均省略时沿用原有全局遁光规则。 |
 | `minDurationMs`、`maxDurationMs` | 可选，两项共同声明为 0–1,200,000 的整数，最小值不能大于最大值。默认形态也可声明。 |
 | `allowWander` | 可选布尔值；设为 `true` 时必须有左右移动。省略时，有一个主移动动作的自主权重大于 0 即允许闲逛 |
@@ -359,9 +362,11 @@ transformation 为两种形态提供专属进入和退出动作。在原有的�
 
 ## Sequence、repeat、hold、formAfter 与 safeStop
 
+`pet.json` 和 `addon.json` 仍接受可选的 `sequences` 字段。以下字段供旧包校验使用，桌面菜单、调节界面和自主调度均已移除序列入口。
+
 sequence 可声明 1–128 个显式 step，也可通过 `currentFormAction` 调用当前形态的移动能力。两种写法互斥。
 
-| `currentFormAction` | 桌面行为 |
+| `currentFormAction` | 旧版行为 |
 |---|---|
 | `burstRight`、`burstLeft` | 各形态须绑定对应方向的遁光。手动点选直接调用该形态的遁光按钮，共用方向判定、音效、取消位置和结束行为。 |
 | `moveRight`、`moveLeft` | 使用当前形态绑定的移动动作，并播放该动作声明的起飞和落地。空间不足时按现有巡游规则镜像整段。可选的序列级 `repeatCount` 仅重复巡航，默认 1，上限 20。遁光固定为 1。 |
@@ -422,7 +427,7 @@ sequence 可声明 1–128 个显式 step，也可通过 `currentFormAction` 调
 
 ## Bucket 自主调度和共享冷却
 
-只有 transformation 或 sequence 的可选 `autoplay` 会成为长事件候选：
+只有 transformation 的可选 `autoplay` 会成为长事件候选：
 
 ```json
 "autoplay": {
@@ -455,7 +460,7 @@ sequence 可声明 1–128 个显式 step，也可通过 `currentFormAction` 调
 1. 一个 bucket 只有一个 deadline，不是每个候选一个。reset 时从该 bucket 的闭区间 `[minDelayMs, maxDelayMs]` 抽一次延迟。
 2. 同 bucket 所有候选的最短/最长延迟和 `cooldownGroups` 顺序必须完全相同；`weight` 可以不同。
 3. 到期时只在该 bucket 当前可用候选中按 `weight` 加权选择一个。不同 bucket 的权重不互相比较；多个 bucket 同时到期时先处理 deadline 更早的 bucket。
-4. 只有默认 form、未闲逛、未处于“始终注视”、没有活动的多形态过程且自主动作开启时才可自动选择。暂停不会消费 deadline。
+4. 候选以各自的 `fromForm` 为起始形态，自动选择受漫游、注视、形态切换和当前播放状态限制。暂停不会消费 deadline。
 5. 候选真正 started 时才更新它列出的共享 cooldown，deadline 使用 `max(旧值, startedTime + cooldownMs)`，较早记录不能缩短已有冷却。
 6. 手动 started 同样写共享 cooldown，但不消费、不重抽 bucket deadline；自动 started 才从开始时刻为该 bucket 抽取下一 deadline。
 7. deadline 已到但因共享 cooldown或当时状态没有可用候选时，应用会 `defer`：把所有已经到期的 bucket 移到 `now + 1000ms`，避免热轮询。这不是抽取一个新的完整延迟窗口。
@@ -517,7 +522,7 @@ sequence 可声明 1–128 个显式 step，也可通过 `currentFormAction` 调
 | `actions.wideSpell must contain exactly one of frameMs or frameDurations` | 时长字段缺失或同时出现 |
 | `actions.wideSpell must contain exactly one hitTest layer` | 没有身体层或有多个身体层 |
 | `actions.wideSpell.layers[0].frameMap length must match frameCount` | 映射长度错误 |
-| `actions.wideSpell.layers[0].frameMap entries must be null or integers from 0 through 599` | 映射值不是 `null` 或超出本地索引范围 |
+| `actions.wideSpell.layers[0].frameMap entries must be null or integers from 0 through 2399` | 映射值不是 `null` 或超出本地索引范围 |
 | `action layer references an unavailable effects atlas cell` | 取帧越过 atlas 格网 |
 | `action wideSpell frame has no rendered layers` | 当前质量下该帧所有 layer 都被 `frameMap` 数组项 `null` 或 optional 规则跳过 |
 | `forms.smallAnimal references an unknown action` | form action 引用不存在 |

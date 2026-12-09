@@ -1,0 +1,437 @@
+"""Tests for Windows DirectComposition + D3D11 GPU transparent presentation backend."""
+
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import sys
+from types import SimpleNamespace
+
+import pytest
+from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QPaintEvent, QPainter
+from PySide6.QtWidgets import QApplication, QWidget
+
+from shiyi_desktop_pet import pet_window as pet_window_module
+from shiyi_desktop_pet._dcomp_presenter import DCompPresenter
+from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.models import RenderedFrame
+from shiyi_desktop_pet.pet_window import PetWindow
+
+
+def _is_windows_gui() -> bool:
+    return sys.platform == "win32" and QGuiApplication.platformName() == "windows"
+
+
+def _asymmetric_frame(
+    width: int = 200,
+    height: int = 200,
+    *,
+    mirrored: bool = False,
+    pixel_ratio: float = 1.0,
+    native_size: tuple[int, int] | None = None,
+) -> RenderedFrame:
+    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(image)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+    painter.fillRect(20, 40, 60, 120, QColor(240, 30, 30, 255))
+    painter.end()
+    return RenderedFrame(
+        image=image,
+        body_image=image,
+        body_rect=QRect(0, 0, native_size[0] if native_size else width, native_size[1] if native_size else height),
+        anchor=QPoint((native_size[0] if native_size else width) // 2, native_size[1] if native_size else height),
+        identity=("dcomp-test", width, height, mirrored),
+        pixel_ratio=pixel_ratio,
+        native_size=native_size,
+        mirrored=mirrored,
+    )
+
+
+def test_dcomp_stays_inactive_for_hidden_masked_and_offscreen_windows(qtbot):
+    catalog = AnimationCatalog.load_default()
+
+    # Masked window (default unit-test mode) never activates DComp even when shown.
+    masked = PetWindow(catalog, use_window_mask=True, enable_dcomp=True)
+    qtbot.addWidget(masked)
+    masked.set_frame(_asymmetric_frame(), 100, preserve_anchor=False)
+    masked.show()
+    QApplication.processEvents()
+    assert not masked.hardware_accelerated
+    masked.close()
+
+    # Hidden unmasked window never activates DComp before show().
+    hidden = PetWindow(catalog, use_window_mask=False, enable_dcomp=True)
+    qtbot.addWidget(hidden)
+    hidden.set_frame(_asymmetric_frame(), 100, preserve_anchor=False)
+    assert not hidden.hardware_accelerated
+    hidden.close()
+
+    # WA_DontShowOnScreen suppresses DComp activation.
+    no_screen = PetWindow(catalog, use_window_mask=False, enable_dcomp=True)
+    qtbot.addWidget(no_screen)
+    no_screen.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    no_screen.set_frame(_asymmetric_frame(), 100, preserve_anchor=False)
+    no_screen.show()
+    QApplication.processEvents()
+    assert not no_screen.hardware_accelerated
+    no_screen.close()
+
+
+def test_unmasked_window_uses_qt_painter_by_default(qtbot):
+    disabled = PetWindow(AnimationCatalog.load_default(), use_window_mask=False)
+    qtbot.addWidget(disabled)
+    disabled.set_frame(_asymmetric_frame(), 100, preserve_anchor=False)
+    disabled.show()
+    QApplication.processEvents()
+    assert not disabled._enable_dcomp
+    assert not disabled.hardware_accelerated
+    assert not disabled.testAttribute(Qt.WidgetAttribute.WA_PaintOnScreen)
+    disabled.close()
+
+
+def test_dcomp_init_failure_falls_back_silently_to_cpu_painter(qtbot, monkeypatch):
+    catalog = AnimationCatalog.load_default()
+    calls = []
+
+    def boom(hwnd):
+        calls.append(hwnd)
+        raise OSError("simulated driver unavailable")
+
+    monkeypatch.setattr(pet_window_module, "DCompPresenter", boom)
+    window = PetWindow(catalog, use_window_mask=False, enable_dcomp=True)
+    qtbot.addWidget(window)
+    window.set_frame(_asymmetric_frame(), 100, preserve_anchor=False)
+    window.show()
+    QApplication.processEvents()
+    assert not window.hardware_accelerated
+    assert not window.testAttribute(Qt.WidgetAttribute.WA_PaintOnScreen)
+    if _is_windows_gui():
+        assert len(calls) == 1
+        # Subsequent frames do not retry permanently failed init.
+        window.set_frame(_asymmetric_frame(mirrored=True), 100, preserve_anchor=False)
+        assert len(calls) == 1
+    window.close()
+
+
+def test_dcomp_present_failure_falls_back_to_cpu_painter(qtbot, monkeypatch):
+    catalog = AnimationCatalog.load_default()
+    closed = []
+
+    class FailingPresenter:
+        def __init__(self, hwnd):
+            self.active = True
+
+        def sync_geometry(self, *, visible=True, force_zorder=False):
+            return 200, 200
+
+        def set_click_through(self, flag):
+            pass
+
+        def repair_zorder(self):
+            pass
+
+        def hide(self):
+            pass
+
+        def present(self, image, *, mirrored=False, target_size=None):
+            return False
+
+        def close(self):
+            self.active = False
+            closed.append(True)
+
+    monkeypatch.setattr(pet_window_module, "DCompPresenter", FailingPresenter)
+    window = PetWindow(catalog, use_window_mask=False, enable_dcomp=True)
+    qtbot.addWidget(window)
+    window.set_frame(_asymmetric_frame(), 100, preserve_anchor=False)
+    window.show()
+    QApplication.processEvents()
+    if _is_windows_gui():
+        assert not window.hardware_accelerated
+        assert closed == [True]
+        assert not window.testAttribute(Qt.WidgetAttribute.WA_PaintOnScreen)
+    window.close()
+
+
+def test_dcomp_geometry_retries_failed_win32_call_without_polling_zorder(monkeypatch):
+    from shiyi_desktop_pet import _dcomp_presenter as mod
+
+    moves = []
+    zorder_checks = []
+    current_rect = (22, 33, 190, 220)
+    previous_rect = (11, 33, 190, 220)
+
+    def set_window_pos(*args):
+        moves.append(args)
+        return len(moves) > 1
+
+    def get_window(hwnd, relation):
+        zorder_checks.append((hwnd, relation))
+        return 3
+
+    presenter = object.__new__(DCompPresenter)
+    presenter._api = SimpleNamespace(
+        user32=SimpleNamespace(SetWindowPos=set_window_pos, GetWindow=get_window)
+    )
+    presenter._closed = False
+    presenter._visible = True
+    presenter._pet_hwnd = 1
+    presenter._visual_hwnd = 2
+    presenter._last_rect = previous_rect
+    monkeypatch.setattr(presenter, "_pet_physical_rect", lambda: current_rect)
+
+    assert mod._DCOMP_BORDER_SOFT == 0
+    assert presenter.sync_geometry() == (190, 220)
+    assert presenter._last_rect == previous_rect
+    assert presenter.sync_geometry() == (190, 220)
+    assert presenter._last_rect == current_rect
+    assert presenter.sync_geometry() == (190, 220)
+    assert len(moves) == 2
+    assert zorder_checks == []
+
+    presenter.repair_zorder()
+    assert zorder_checks == [(1, mod._GW_HWNDNEXT)]
+    assert len(moves) == 3 and not moves[-1][-1] & mod._SWP_NOZORDER
+
+
+def test_dcomp_live_lifecycle_mirror_resize_and_clickthrough(qtbot):
+    if not _is_windows_gui():
+        pytest.skip("Windows GUI DirectComposition test")
+    catalog = AnimationCatalog.load_default()
+
+    # Background window directly behind PetWindow to verify real Win32 WindowFromPoint click-through.
+    bg = QWidget()
+    bg.setWindowFlags(
+        Qt.WindowType.FramelessWindowHint
+        | Qt.WindowType.Tool
+        | Qt.WindowType.WindowStaysOnTopHint
+    )
+    bg.setGeometry(180, 180, 360, 360)
+    bg.show()
+    QApplication.processEvents()
+    bg_hwnd = int(bg.winId())
+
+    window = PetWindow(catalog, use_window_mask=False, enable_dcomp=True)
+    qtbot.addWidget(window)
+    frame = _asymmetric_frame(200, 200, mirrored=False)
+    window.move(220, 220)
+    window.set_frame(frame, 100, preserve_anchor=False)
+    window.show()
+    window.raise_()
+    QApplication.processEvents()
+
+    try:
+        assert window.hardware_accelerated
+        assert window._dcomp is not None
+        assert window._dcomp.visual_hwnd != 0
+
+        # Verify visual_hwnd geometry matches pet_hwnd physical rect.
+        user32 = ctypes.WinDLL("user32")
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+
+        pet_rect = wintypes.RECT()
+        vis_rect = wintypes.RECT()
+        assert user32.GetWindowRect(int(window.winId()), ctypes.byref(pet_rect))
+        assert user32.GetWindowRect(window._dcomp.visual_hwnd, ctypes.byref(vis_rect))
+        assert (pet_rect.left, pet_rect.top, pet_rect.right, pet_rect.bottom) == (
+            vis_rect.left, vis_rect.top, vis_rect.right, vis_rect.bottom
+        )
+
+        # Verify click-through toggles cross-window WindowFromPoint cleanly.
+        center = wintypes.POINT((pet_rect.left + pet_rect.right) // 2, (pet_rect.top + pet_rect.bottom) // 2)
+        window._dcomp.set_click_through(True)
+        assert user32.WindowFromPoint(center) == bg_hwnd
+        window._dcomp.set_click_through(False)
+        assert user32.WindowFromPoint(center) == int(window.winId())
+
+        # Present mirrored and resized frames via presentation_tick.
+        mirrored = _asymmetric_frame(200, 200, mirrored=True)
+        with window.presentation_tick():
+            window.set_frame(mirrored, 150, preserve_anchor=True)
+        QApplication.processEvents()
+        assert window.hardware_accelerated
+        assert window._dcomp._last_matrix is not None
+        assert window._dcomp._last_matrix[0] < 0  # Negative horizontal scale = GPU mirror
+
+        # Move window and confirm visual_hwnd follows.
+        window.move(260, 240)
+        QApplication.processEvents()
+        assert user32.GetWindowRect(int(window.winId()), ctypes.byref(pet_rect))
+        assert user32.GetWindowRect(window._dcomp.visual_hwnd, ctypes.byref(vis_rect))
+        assert (pet_rect.left, pet_rect.top) == (vis_rect.left, vis_rect.top)
+
+        # Release buffers tears down DComp cleanly and restores pet_hwnd.
+        window.release_render_buffers()
+        assert not window.hardware_accelerated
+        assert not window.testAttribute(Qt.WidgetAttribute.WA_PaintOnScreen)
+    finally:
+        window.close()
+        bg.close()
+
+
+def test_dcomp_skips_cpu_upscaling_when_hardware_accelerated(qtbot):
+    if not _is_windows_gui():
+        pytest.skip("Windows GUI DirectComposition test")
+    catalog = AnimationCatalog.load_default()
+    window = PetWindow(catalog, use_window_mask=False, enable_dcomp=True)
+    qtbot.addWidget(window)
+    # 100x100 native image at 300% scale -> logical 300x300, physical >= 300x300 (> 100x100 native).
+    frame = _asymmetric_frame(100, 100, pixel_ratio=1.0)
+    window.move(100, 100)
+    window.set_frame(frame, 100, preserve_anchor=False)
+    window.show()
+    QApplication.processEvents()
+    try:
+        assert window.hardware_accelerated
+        window.set_frame(frame, 300, preserve_anchor=False)
+        # Stored surface stays capped at native 100x100 while GPU scales to physical window size.
+        assert (window._scaled_image.width(), window._scaled_image.height()) == (100, 100)
+        assert (window.width(), window.height()) == (300, 300)
+    finally:
+        window.close()
+
+
+def test_dcomp_device_removed_recovers_on_next_attempt(qtbot, monkeypatch):
+    if not _is_windows_gui():
+        pytest.skip("Windows GUI DirectComposition test")
+    from shiyi_desktop_pet import _dcomp_presenter as mod
+
+    window = PetWindow(AnimationCatalog.load_default(), use_window_mask=False, enable_dcomp=True)
+    qtbot.addWidget(window)
+    window.set_frame(_asymmetric_frame(64, 64), 100, preserve_anchor=False)
+    window.show()
+    QApplication.processEvents()
+    try:
+        assert window.hardware_accelerated
+        presenter = window._dcomp
+        assert presenter is not None
+
+        orig_com_call = mod._com_call
+        injected = [False]
+
+        def flaky_com_call(ptr, index, restype, argtypes, *args):
+            # Inject DXGI_ERROR_DEVICE_REMOVED once on IDXGISwapChain::Present (index 8).
+            if not injected[0] and ptr is presenter._swapchain and index == 8:
+                injected[0] = True
+                return -0x7785FFFB  # 0x887A0005 as signed 32-bit HRESULT
+            return orig_com_call(ptr, index, restype, argtypes, *args)
+
+        monkeypatch.setattr(mod, "_com_call", flaky_com_call)
+        img = QImage(64, 64, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(QColor(10, 20, 30, 255))
+        assert presenter.present(img)
+        assert injected[0]
+        assert presenter.active
+    finally:
+        window.close()
+
+
+def test_dcomp_presentation_tick_suppresses_duplicate_move_sync(qtbot, monkeypatch):
+    if not _is_windows_gui():
+        pytest.skip("Windows GUI DirectComposition test")
+    catalog = AnimationCatalog.load_default()
+    sync_calls = []
+    present_calls = []
+
+    class CountingPresenter:
+        def __init__(self, hwnd):
+            self.active = True
+            self.visual_hwnd = hwnd
+
+        def sync_geometry(self, *, visible=True, force_zorder=False):
+            sync_calls.append((visible, force_zorder))
+            return 200, 200
+
+        def set_click_through(self, flag):
+            pass
+
+        def repair_zorder(self):
+            pass
+
+        def hide(self):
+            pass
+
+        def present(self, image, *, mirrored=False, target_size=None):
+            present_calls.append(mirrored)
+            return True
+
+        def close(self):
+            self.active = False
+
+    monkeypatch.setattr(pet_window_module, "DCompPresenter", CountingPresenter)
+    window = PetWindow(catalog, use_window_mask=False, enable_dcomp=True)
+    qtbot.addWidget(window)
+    frame1 = _asymmetric_frame(200, 200, mirrored=False)
+    frame2 = _asymmetric_frame(200, 200, mirrored=True)
+    window.move(100, 100)
+    window.set_frame(frame1, 100, preserve_anchor=False)
+    window.show()
+    QApplication.processEvents()
+
+    sync_calls.clear()
+    present_calls.clear()
+    with window.presentation_tick():
+        window.set_frame(frame2, 125, preserve_anchor=False)
+        window.move_pet(window.pet_position() + QPoint(8, 0))
+    QApplication.processEvents()
+    window.paintEvent(QPaintEvent(window.rect()))
+
+    # Geometry is presented once after the tick, including when Windows sends a paint event.
+    assert sync_calls == []
+    assert present_calls == [True]
+    window.close()
+
+
+def test_dcomp_zorder_follows_raise_and_recovers_from_drift(qtbot):
+    if not _is_windows_gui():
+        pytest.skip("Windows GUI DirectComposition test")
+    catalog = AnimationCatalog.load_default()
+    other = QWidget()
+    other.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+    other.setGeometry(180, 180, 300, 300)
+    other.show()
+
+    window = PetWindow(catalog, use_window_mask=False, enable_dcomp=True)
+    qtbot.addWidget(window)
+    window.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+    window.move(200, 200)
+    frame = _asymmetric_frame(160, 160)
+    window.set_frame(frame, 100, preserve_anchor=False)
+    window.show()
+    QApplication.processEvents()
+
+    user32 = ctypes.WinDLL("user32")
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    GW_HWNDNEXT = 2
+
+    try:
+        assert window.hardware_accelerated
+        assert window._dcomp is not None
+        pet_hwnd = int(window.winId())
+        vis_hwnd = window._dcomp.visual_hwnd
+
+        # Cover the pet with another window, then raise_() the pet -> visual_hwnd must follow immediately!
+        other.raise_()
+        QApplication.processEvents()
+        window.raise_()
+        QApplication.processEvents()
+        assert user32.GetWindow(pet_hwnd, GW_HWNDNEXT) == vis_hwnd
+
+        # Simulate external OS z-order drift. The coarse hover timer repairs it.
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        user32.SetWindowPos(int(other.winId()), pet_hwnd, 0, 0, 0, 0, 0x0013)  # NOMOVE|NOSIZE|NOACTIVATE
+        assert user32.GetWindow(pet_hwnd, GW_HWNDNEXT) == int(other.winId())
+        window.set_frame(_asymmetric_frame(160, 160, mirrored=True), 100, preserve_anchor=False)
+        qtbot.waitUntil(lambda: user32.GetWindow(pet_hwnd, GW_HWNDNEXT) == vis_hwnd)
+    finally:
+        window.close()
+        other.close()

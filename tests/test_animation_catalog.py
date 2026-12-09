@@ -505,7 +505,8 @@ def test_catalog_exposes_pet_specific_menu_names_and_safe_autoplay_pool():
         "silkRibbonDance": 26, "ankletStep": 24, "waistSway": 22, "charmWink": 24,
         "lotusTiptoe": 24,
     }
-    assert ziling.showcase_actions() == tuple(autoplay)
+    assert ziling.showcase_actions() == ("salute", "veilTouch", "pipaCast", "bellAndOrbs", "dualOrbs")
+    assert {action for form in ziling.forms for action in ziling.showcase_actions(form.key)} == autoplay.keys()
     for transformation in ziling.transformations:
         assert transformation.enter_action not in menu.values()
         assert transformation.exit_action not in menu.values()

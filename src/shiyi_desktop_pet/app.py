@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import islice
 import logging
 import os
 from pathlib import Path
 from random import Random
 import subprocess
 import sys
+from threading import Event
 from collections.abc import Callable, Collection, Iterator
 
 from PySide6.QtCore import (
@@ -29,7 +32,7 @@ from ._animation_atlas import AtlasFrameError
 from ._pet_pack_files import _MANIFEST_NAME, is_valid_pet_id
 from .animation_catalog import AnimationCatalog
 from .animation_player import AnimationTimeline
-from .async_preloader import AsyncAtlasPreloader
+from .async_preloader import AsyncAtlasPreloader, PreloadCancelled, window_mask_image
 from .app_cli import (
     _default_data_root,
     _default_preview_cache_dir,
@@ -116,6 +119,7 @@ from .tray_controller import TrayController
 from .tuning_controller import AppSettingsController
 from .tuning_catalog import form_weight_defaults, scripted_weight_override
 from .ui.coordinator import CompanionUIManager
+from .ui.previews import PetPreviewStore, _PendingPreview
 from .ui.slim_tray_menu import SlimTrayMenu
 from .update_service import ReleaseManifest, UpdateController, cleanup_update_artifacts
 from .voice_controller import VoiceController
@@ -136,6 +140,18 @@ class _PreparedPet:
     idle_action: ActionKey
     idle_frame: RenderedFrame
     icon: QImage
+
+
+@dataclass(frozen=True, slots=True)
+class PlaybackTransaction:
+    token: int
+    catalog: AnimationCatalog
+    owner: PlaybackOwner
+    action: ActionKey
+    overlay: tuple[str, str] | None
+    start: Callable[[], None]
+    opening_identity: object | None
+    target: tuple[int, int, bool, str]
 
 
 class DesktopPetApplication:
@@ -271,9 +287,16 @@ class DesktopPetApplication:
         self.wander_planner = self._motion.planner
         self.gaze_smoother = self._playback.gaze_smoother
         if window_factory is PetWindow and sys.platform == "win32":
-            self.window = PetWindow(self.catalog, use_window_mask=False)
+            self.window = PetWindow(
+                self.catalog, use_window_mask=False, enable_dcomp=os.getenv("DESKTOP_COMPANION_DCOMP") == "1",
+            )
         else:
             self.window = window_factory(self.catalog)
+        try:
+            self.window.media_blocked_supplier = lambda: self._pack_media_blocked(self.catalog.manifest_path)
+            self.window.atlas_error_handler = self._pause_failed_playback
+        except AttributeError:
+            pass
         self._settings_save_timer = QTimer(self.window)
         self._settings_save_timer.setSingleShot(True)
         self._settings_save_timer.setInterval(300)
@@ -282,10 +305,15 @@ class DesktopPetApplication:
             parent=self.window, surface_cache=self.window._surface_cache,
             prepare_window_mask=self.window.uses_window_mask,
         )
-        self._pending_playback: PlaybackOwner | None = None
-        self._pending_action: ActionKey | None = None
-        self._stream_request: tuple[object, int, int] | None = None
+        self._playback_token = 0
+        self._pending_transaction: PlaybackTransaction | None = None
+        self._opening_surface = None
+        self._stream_request: tuple[object, int, int, bool] | None = None
+        self._active_strip_action: tuple[ActionKey, tuple[str, str] | None] | None = None
+        self._strip_coverage: tuple[object, ...] | None = None
+        self._last_resident_form: str | None = None
         self._preloader.preloadFinished.connect(self._on_preload_finished, Qt.ConnectionType.QueuedConnection)
+        self._preloader.frameReady.connect(self._on_stream_frame_ready, Qt.ConnectionType.QueuedConnection)
         self._preloader.frameFailed.connect(self._on_stream_frame_failed, Qt.ConnectionType.QueuedConnection)
         self._audio_player = audio_player or ActionAudioPlayer(
             self.window,
@@ -293,9 +321,7 @@ class DesktopPetApplication:
             logger=self.logger,
         )
         self._sounding_action: ActionKey | None = None
-        self._deferred_audio_action: Callable[[], None] | None = None
-        self._wander_waiting_for_voice: bool = False
-        self._autonomous_waiting_for_voice: bool = False
+        self._audio_player.set_finished_callback(self._on_action_audio_finished)
         music_root = (
             self.settings_store.path.parent / "music"
             if isinstance(self.settings_store, SettingsStore)
@@ -353,7 +379,6 @@ class DesktopPetApplication:
             gaze_frame_count_supplier=lambda: len(self.catalog.look_degrees_for(self._current_form())),
             shortcut_labels_supplier=lambda: self.catalog.digit_shortcut_labels(),
             transformation_items_supplier=lambda: self.catalog.transformations,
-            sequence_items_supplier=lambda: self.catalog.sequences,
             effects_quality_available_supplier=lambda: self.catalog.has_optional_effects,
             sound_available_supplier=lambda: self.catalog.has_audio,
             voice_available_supplier=lambda: self.catalog.has_voice,
@@ -475,12 +500,14 @@ class DesktopPetApplication:
         self.autonomous_timer.setSingleShot(True)
         self.autonomous_timer.timeout.connect(self._autonomous_timeout)
         self._audio_warmup = QTimer(self.window)
-        self._audio_warmup.setInterval(16)
+        self._audio_warmup.setSingleShot(True)
         self._audio_warmup.timeout.connect(self._preload_catalog_audio)
         self._pending_audio: Iterator[Path] = iter(())
         self._preview_warmup = QTimer(self.window)
         self._preview_warmup.setInterval(250)
         self._preview_warmup.timeout.connect(self._warm_next_preview)
+        self._preview_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pet-preview")
+        self._preview_job: tuple[PetPreviewStore, _PendingPreview, Future[QImage | None]] | None = None
         self._update_check_timer = QTimer(self.window)
         self._update_check_timer.setSingleShot(True)
         self._update_check_timer.setInterval(4000)
@@ -489,6 +516,7 @@ class DesktopPetApplication:
         self.window.action_requested.connect(
             lambda action: self.trigger_action(action, from_single_click=self.window.dispatching_single_click)
         )
+        self.window.body_pressed.connect(self._on_body_pressed)
         self.window.menu_requested.connect(self.ui.open_popover)
         self.window.drag_started.connect(self.ui.close_popover)
         self.window.drag_started.connect(self._begin_drag)
@@ -803,11 +831,8 @@ class DesktopPetApplication:
                     and change.autoplay is not None and change.autoplay.bucket == "form"
                 )
             ),
-            catalog.sequences,
             catalog.cooldown_groups,
-            default_form=catalog.default_form,
             rng=self._rng,
-            forms=tuple(form.key for form in catalog.forms),
             effective_weight=lambda definition, form: scripted_weight_override(
                 definition, form, overrides.action_weights, multiform.automatic_form_allowed
             ),
@@ -824,8 +849,7 @@ class DesktopPetApplication:
             return
         overrides = self._settings.overrides_for(pet_id)
         if self._sounding_action in overrides.muted_actions:
-            self._sounding_action = None
-            self._audio_player.stop()
+            self._stop_action_audio()
         self._apply_runtime_tuning(self.catalog, self.multiform, overrides=overrides)
         updated = self._build_autoplay(self.catalog, self.multiform, overrides=overrides)
         if updated.candidates != self.form_autoplay.candidates:
@@ -851,6 +875,12 @@ class DesktopPetApplication:
         )
         music_ctrl = getattr(self, "music_packs", None)
         affects_active_pet = active_pet_dir == change.directory or is_current_pet_addon
+        if self._preview_job is not None:
+            _, pending, future = self._preview_job
+            if any(path.is_relative_to(change.directory) for path in (pending.source.manifest, pending.source.atlas)):
+                preview_drained = Event()
+                future.add_done_callback(lambda _: preview_drained.set())
+                change.release_barriers += (preview_drained,)
         is_music_pack = (music_ctrl is not None
                          and change.directory.parent.resolve() == music_ctrl.music_packs_root.resolve())
         release_music = getattr(getattr(self, "music", None), "release_pack_media", None)
@@ -859,29 +889,33 @@ class DesktopPetApplication:
         if affects_active_pet:
             self.animation_timer.stop()
             self._animation_deadline = None
-            self._pending_playback = None
-            self._pending_action = None
-            change.release_barriers = tuple(
-                done for preloader in (self._preloader, self._playback._voice_preloader)
-                if preloader is not None and (done := preloader.detach()) is not None
-            )
+            pending = self._pending_transaction
+            self._pending_transaction = None
+            self._playback_token += 1
+            drained = self._preloader.detach()
+            if drained is not None:
+                change.release_barriers += (drained,)
+            if pending is not None:
+                self._playback.abort_pending_playback(self, pending.owner, settle=False)
             self.window._clear_surface_cache()
             self.catalog.clear_frame_cache()
             self._audio_warmup.stop()
             self._pending_audio = iter(())
             self._audio_player.clear_cache()
+            self._on_action_audio_finished()
             self.voice.release_media()
 
     def _pack_change_finished(self, change: PackFileChange) -> None:
         if change.rolled_back and change in self._pack_changes:
             self._pack_changes.discard(change)
+            self._motion.finish_manual_burst(self, snap=False)
             self._sync_animation_timer_pacing()
 
     def _pack_media_blocked(self, path: Path) -> bool:
         if not self._pack_changes:
             return False
         directory = path.parent.resolve()
-        return any(change.directory == directory and change.blocks_playback for change in self._pack_changes)
+        return any(change.blocks_playback and directory.is_relative_to(change.directory) for change in self._pack_changes)
 
     def _action_has_dedicated_audio(self, action: ActionKey | None) -> bool:
         if action is None or action not in self.catalog.action_ids or not self._settings.sound_enabled:
@@ -897,42 +931,28 @@ class DesktopPetApplication:
     def _dedicated_audio_action_active(self) -> bool:
         if self._sounding_action is not None:
             return True
-        if self._deferred_audio_action is not None:
-            return True
         return (
             self._pending_playback is not None
             and self._action_has_dedicated_audio(self._pending_action)
         )
 
-    def _clear_deferred_audio_action(self) -> None:
-        self._deferred_audio_action = None
-        self._wander_waiting_for_voice = False
-        self._autonomous_waiting_for_voice = False
+    def _on_action_audio_finished(self) -> None:
+        self._sounding_action = None
+        self._sync_music_ducking()
+
+    def _stop_action_audio(self) -> None:
+        self._audio_player.stop()
+        self._on_action_audio_finished()
+
+    def _interrupt_voice(self) -> None:
+        if self.voice.busy:
+            self.voice.release_media()
 
     def _sync_music_ducking(self) -> None:
         self.music.set_ducked(self.voice.busy or self._sounding_action is not None)
 
     def _on_voice_busy_changed(self, busy: bool) -> None:
         self._sync_music_ducking()
-        if busy or self._shut_down or self._paused_idle_frame is not None:
-            return
-        if self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}:
-            return
-        deferred, self._deferred_audio_action = self._deferred_audio_action, None
-        if deferred is not None:
-            self._autonomous_waiting_for_voice = False
-            with self._recover_atlas_errors():
-                deferred()
-            return
-        if self._wander_waiting_for_voice:
-            self._wander_waiting_for_voice = False
-            with self._recover_atlas_errors():
-                self._playback.begin_wander(self)
-            return
-        if self._autonomous_waiting_for_voice:
-            self._autonomous_waiting_for_voice = False
-            if self._started:
-                self._playback.schedule_autonomous(self)
 
     def _speak(
         self, *, clip_id: str | None = None, category: str | None = None,
@@ -945,7 +965,7 @@ class DesktopPetApplication:
             or self._paused_idle_frame is not None
         ):
             return False
-        if self._dedicated_audio_action_active():
+        if autoplay and self._dedicated_audio_action_active():
             return False
         if self._pack_media_blocked(pack.manifest_path):
             return False
@@ -1071,7 +1091,7 @@ class DesktopPetApplication:
             self._voice_form = form
             if click_voice_token is not None and self.voice.continue_in_form(click_voice_token, form):
                 return
-            self.voice.release_media()
+            self._interrupt_voice()
             if autoplay and self._started and not self.window.dispatching_single_click:
                 self._speak(trigger="form_change", autoplay=True)
 
@@ -1089,9 +1109,12 @@ class DesktopPetApplication:
         self, key: str, manual: bool = True, *, switch_mode: str | None = None
     ) -> bool:
         if self._paused_idle_frame is not None or (
-            not manual and not self._settings.auto_form_switch_enabled
+            not manual and (not self._settings.auto_form_switch_enabled or self.voice.busy)
         ):
             return False
+        if manual:
+            self._interrupt_voice()
+            self._cancel_showcase()
         if manual and switch_mode is None and self.multiform.direct_form_switches:
             switch_mode = self._settings.form_switch_mode
         current = self.multiform.current_transformation
@@ -1103,20 +1126,8 @@ class DesktopPetApplication:
             manual and current is not None and current.key == key
             and current.ramp_duration_ms is not None
         ):
-            if self.voice.busy and switch_mode != "instant" and self._action_has_dedicated_audio(current.exit_action):
-                self._deferred_audio_action = lambda: self.trigger_transformation(
-                    key, manual=manual, switch_mode=switch_mode
-                )
-                return False
             self._restore_form()
             return True
-        if self.voice.busy and switch_mode != "instant":
-            target_change = next((c for c in self.catalog.transformations if c.key == key), None)
-            if target_change is not None and self._action_has_dedicated_audio(target_change.enter_action):
-                self._deferred_audio_action = lambda: self.trigger_transformation(
-                    key, manual=manual, switch_mode=switch_mode
-                )
-                return False
         command = self.multiform.request_transformation(
             key,
             manual=manual,
@@ -1128,7 +1139,6 @@ class DesktopPetApplication:
             return self._play_form_request(command, instant=switch_mode == "instant")
         if command is None:
             return False
-        self._cancel_showcase()
         with self._recover_atlas_errors():
             self._execute_runtime_command(command)
             self._defer_autonomous()
@@ -1138,13 +1148,11 @@ class DesktopPetApplication:
     def trigger_sequence(
         self, key: str, manual: bool = True, *, switch_mode: str | None = None
     ) -> bool:
-        if self._paused_idle_frame is not None or (
-            not manual and not self._settings.auto_form_switch_enabled
-        ):
+        if self._paused_idle_frame is not None or not manual:
             return False
+        self._interrupt_voice()
+        self._cancel_showcase()
         sequence = self.multiform.sequence(key)
-        if not manual and self._autoplay_weight(sequence) == 0:
-            return False
         if manual and sequence.current_form_action in ("burstRight", "burstLeft"):
             # This menu item is an alias for the current form's manual burst, including interruption.
             action = sequence.steps_for(self._current_form())[0].action_id
@@ -1155,14 +1163,6 @@ class DesktopPetApplication:
         # A sequence can replace queued choreography at its already pending boundary.
         if manual and switch_mode is None and not self.multiform.has_queued_choreography:
             switch_mode = self._settings.form_switch_mode
-        if self.voice.busy and switch_mode != "instant":
-            steps = sequence.steps_for(self._current_form())
-            first_step = steps[0].action_id if steps else None
-            if self._action_has_dedicated_audio(first_step):
-                self._deferred_audio_action = lambda: self.trigger_sequence(
-                    key, manual=manual, switch_mode=switch_mode
-                )
-                return False
         command = self.multiform.request_sequence(
             key, manual=manual, now_ms=self._now_ms(), switch_mode=switch_mode
         )
@@ -1170,7 +1170,6 @@ class DesktopPetApplication:
             return self._play_form_request(command, instant=switch_mode == "instant")
         if command is None:
             return False
-        self._cancel_showcase()
         with self._recover_atlas_errors():
             self._execute_runtime_command(command)
             self._defer_autonomous()
@@ -1180,6 +1179,8 @@ class DesktopPetApplication:
     def _request_form(self, form: str, action: ActionKey | None = None) -> None:
         if self._paused_idle_frame is not None:
             return
+        self._interrupt_voice()
+        cancelled = self._cancel_showcase()
         instant = self._settings.form_switch_mode == "instant" or (
             action is not None
             and form == self._current_form()
@@ -1194,12 +1195,13 @@ class DesktopPetApplication:
             switch_mode="instant" if instant else "transition",
         )
         self._play_form_request(command, instant=instant)
+        if cancelled and command is None:
+            self._playback.resume_base(self)
 
     def _play_form_request(self, command: RuntimeCommand | None, *, instant: bool) -> bool:
         if command is None:
             self.ui.runtime_changed()
             return False
-        self._cancel_showcase()
         self._playback.fixed_look_degrees = None
         self._playback.live_gaze_active = False
         self._playback.last_cursor_position = QCursor.pos()
@@ -1209,7 +1211,7 @@ class DesktopPetApplication:
         self._defer_autonomous()
         if instant:
             self._finish_scripted_playback()
-            self._audio_player.stop()
+            self._stop_action_audio()
             if command.form == self.catalog.default_form and command.action is None:
                 self.form_autoplay.reset(self._now_ms())
         with self._recover_atlas_errors():
@@ -1314,12 +1316,16 @@ class DesktopPetApplication:
             self.window.show()
             self.window.raise_()
         self._refresh_hover_snapshot()
-        self._show_action_frame(self.timeline.action, 0, overlay=self.multiform.transition_overlay, synchronous=True)
+        opening = self.timeline.action
+        if opening == self.catalog.idle_action_for(self._current_form()):
+            self._warm_idle_opening(opening)
+        self._show_action_frame(opening, 0, overlay=self.multiform.transition_overlay, synchronous=True)
         self._sync_form_music()
-        self._on_timeline_action_started(self.timeline.action)
+        self.window.flush_opening_pose()
+        self.timeline.start(opening, self._now_ms())
         if self.catalog.has_audio and self._settings.sound_enabled:
             self._pending_audio = iter(dict.fromkeys(self._catalog_audio_paths(self.catalog)))
-            self._audio_warmup.start()
+            self._audio_warmup.start(1500)
         if self._pet_snapshot.previews.has_pending:
             self._preview_warmup.start()
         self._sync_animation_timer_pacing()
@@ -1334,12 +1340,36 @@ class DesktopPetApplication:
             self.logger.exception("Keyboard hook startup failed")
             self._disable_hook_for_session(error)
 
+    def _warm_idle_opening(self, idle: ActionKey) -> None:
+        catalog = self.catalog
+        quality = self._effects_quality()
+        key = catalog.strip_surface_key(idle, 0, quality)
+        if key is None:
+            return
+        _, _, atlas, row, col, _ = key
+        scale = self._settings.scale_percent
+        dpr = max(1.0, self.window.devicePixelRatioF())
+        cap = self._cap_to_native()
+        resident = catalog.prefers_resident_surfaces(
+            idle, scale, dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=cap,
+        )
+        for identity, frame, surface in catalog.decode_strip_batch(
+            idle, atlas, row, scale, dpr, quality, start_col=col, cap_to_native=cap, use_canonical_mirror=True,
+        ):
+            mask = window_mask_image(frame, surface, scale, dpr) if self.window.uses_window_mask else None
+            self._preloader.surface_cache.put(
+                identity, scale, dpr, surface, frame=frame, mask=mask, resident=resident,
+                priority=catalog.resident_priority(idle), tag=(self._current_form(), quality, idle), cap_to_native=cap,
+            )
+
     def _hide_for_shutdown(self, close_ui: Callable[[], None]) -> None:
         self.clear_scale_preview()
         self._shut_down = True
+        self._cancel_showcase()
         self._settings_save_timer.stop()
-        self._clear_deferred_audio_action()
         self.behavior.begin_shutdown()
+        if self._pending_transaction is not None:
+            self._cancel_playback_preload(resume_pacing=False)
         self.voice.release_media()
         self.music.release_media()
         try:
@@ -1360,7 +1390,7 @@ class DesktopPetApplication:
             self.tray.hide()
         except Exception:
             self.logger.exception("Could not hide tray icon")
-        self._audio_player.stop()
+        self._stop_action_audio()
         self._presentation.release_render_buffers()
 
     def shutdown(self) -> None:
@@ -1374,7 +1404,7 @@ class DesktopPetApplication:
         self._flush_settings()
         self._hard_cancel_runtime(show_cleanup=False)
         self._preloader.shutdown()
-        self._playback.shutdown_speaking()
+        self._preview_worker.shutdown(wait=False, cancel_futures=True)
         self.updater.shutdown()
         self.feedback_client.shutdown()
         self.hd_packs.shutdown()
@@ -1417,6 +1447,7 @@ class DesktopPetApplication:
     ) -> None:
         if self._paused_idle_frame is None:
             with self._recover_atlas_errors():
+                cancelled = manual and self._cancel_showcase()
                 resolved = (
                     self._playback.choose_random_action(self, manual=manual)
                     if action is ActionId.RANDOM else self.catalog.resolve_action(action)
@@ -1426,6 +1457,8 @@ class DesktopPetApplication:
                     transition = self._trigger_action(
                         resolved, manual=manual, target_form=target_form, interaction_voice=not from_single_click,
                     )
+                elif cancelled:
+                    self._playback.resume_base(self)
                 if from_single_click and self.catalog.has_voice:
                     token = None
                     idle_action = self.catalog.idle_action_for(self._current_form())
@@ -1454,24 +1487,8 @@ class DesktopPetApplication:
         transformation = self.catalog.transformation_for_enter_action(resolved)
         if transformation is not None and target_form not in (None, transformation.from_form):
             transformation = None
-        if self.voice.busy:
-            first_audio_action: ActionKey | None = None
-            if transformation is not None:
-                switch_mode = self._manual_transformation_switch_mode() if manual else None
-                if switch_mode != "instant":
-                    if manual and transformation == self.multiform.current_transformation:
-                        first_audio_action = transformation.exit_action
-                    else:
-                        first_audio_action = transformation.enter_action
-            else:
-                first_audio_action = resolved
-            if self._action_has_dedicated_audio(first_audio_action):
-                self._deferred_audio_action = lambda: self._trigger_action(
-                    resolved, manual=manual, target_form=target_form, interaction_voice=interaction_voice
-                )
-                return None
-        elif manual:
-            self._clear_deferred_audio_action()
+        if not manual and self.voice.busy:
+            return None
         if (
             manual
             and transformation is not None
@@ -1506,7 +1523,6 @@ class DesktopPetApplication:
                 return
         if self.multiform.busy:
             self._hard_cancel_runtime()
-        self._cancel_showcase()
         self._playback.play_action(self, resolved, defer_autonomous=True, interaction_voice=interaction_voice)
 
     @property
@@ -1581,7 +1597,7 @@ class DesktopPetApplication:
         )
 
     def _action_menu_details(self) -> dict[ActionKey, str]:
-        details = self.catalog.action_menu_details()
+        details = self.catalog.action_menu_details(self._current_form())
         transformation = self.multiform.current_transformation
         if transformation is not None and transformation.enter_action in details:
             label = transformation.label
@@ -1599,11 +1615,14 @@ class DesktopPetApplication:
     def _restore_form(self) -> None:
         if self._paused_idle_frame is not None:
             return
-        self._cancel_showcase()
+        self._interrupt_voice()
+        cancelled = self._cancel_showcase()
         command = self.multiform.request_restore(self._now_ms())
         if command is not None:
             with self._recover_atlas_errors():
                 self._execute_runtime_command(command)
+        elif cancelled:
+            self._playback.resume_base(self)
         self._defer_autonomous()
 
     def _choose_wander_action(self, direction: int, distance: float) -> ActionKey | None:
@@ -1621,12 +1640,19 @@ class DesktopPetApplication:
         )
 
     def start_showcase(self) -> None:
-        if self._paused_idle_frame is None:
+        if (not self._shut_down and self._paused_idle_frame is None
+                and self.behavior.mode is not BehaviorMode.DRAGGING
+                and not self._pack_media_blocked(self.catalog.manifest_path)):
             with self._recover_atlas_errors():
                 self._playback.start_showcase(self)
 
-    def _cancel_showcase(self) -> None:
-        self._playback.cancel_showcase()
+    def _cancel_showcase(self) -> bool:
+        return self._playback.cancel_showcase(self)
+
+    def _on_body_pressed(self) -> None:
+        with self._recover_atlas_errors():
+            if self._cancel_showcase():
+                self._playback.resume_base(self)
 
     def begin_wander(self) -> None:
         if self._paused_idle_frame is None:
@@ -1636,6 +1662,7 @@ class DesktopPetApplication:
     def dispatch_menu(self, command: MenuCommand) -> None:
         if self._shut_down:
             return
+        self.window.cancel_pending_click()
         if command.kind == "quit":
             self.request_quit()
             return
@@ -1691,7 +1718,8 @@ class DesktopPetApplication:
             finally:
                 self.ui.refresh(force=command.target == "startup_enabled" or command.kind.startswith("store_"))
             return
-        if command.kind != "effects_quality":
+        if command.kind in {"action", "preview_action", "sequence", "transformation", "restore_form",
+                            "look", "free_look", "center"} and not self._showcase_active:
             self._interrupt_wander(reschedule=False)
         try:
             self._dispatch_menu_command(command)
@@ -1705,9 +1733,10 @@ class DesktopPetApplication:
         if kind == "preview_action":
             if self._paused_idle_frame is None:
                 action = self.catalog.resolve_action(command.value)
+                self._interrupt_voice()
+                self._cancel_showcase()
                 if self.multiform.busy:
                     self._hard_cancel_runtime()
-                self._cancel_showcase()
                 self._playback.play_action(self, action, defer_autonomous=True, preview=True)
             return
         if kind == "action":
@@ -1741,6 +1770,7 @@ class DesktopPetApplication:
             if self._paused_idle_frame is None and (
                 self.catalog.supports_gaze or self.catalog.supports_gaze_for(self._current_form())
             ):
+                self._interrupt_voice()
                 self._playback.request_fixed_look(self, float(command.value))
             return
         if kind == "showcase":
@@ -1776,7 +1806,9 @@ class DesktopPetApplication:
             anchor, self._preview_scale_anchor = self._preview_scale_anchor, None
             clamped = clamp_scale_percent(int(command.value))
             self._settings = replace(self._settings, scale_percent=clamped)
-            self._rescale_current_frame()
+            dpr = max(1.0, float(self.window.devicePixelRatioF()))
+            self._preloader.retarget(clamped, dpr, cap_to_native=self._cap_to_native())
+            self._rescale_current_frame(async_rehydrate=self._started)
             if anchor is not None:
                 self.window.move_anchor(anchor)
                 self._refresh_hover_snapshot()
@@ -1834,6 +1866,9 @@ class DesktopPetApplication:
             if value == self._settings.effects_quality:
                 return
             self._settings = replace(self._settings, effects_quality=value)
+            self._preloader.demote_resident_except(
+                tag_predicate=lambda tag: isinstance(tag, tuple) and len(tag) >= 2 and tag[1] == value
+            )
             self._alpha_cache.clear()
             self._presentation.displayed_frame = None
             self._render_current_frame()
@@ -1893,7 +1928,12 @@ class DesktopPetApplication:
                 self._migrated_missing_pet_id = None
                 self.ui.refresh(force=True)
             return
-        prepared = self._prepare_pet(definition)
+        catalog = (
+            self.pet_registry.load_inspected_catalog(self._pet_snapshot, definition)
+            if isinstance(self.pet_registry, PetRegistry)
+            else None
+        )
+        prepared = self._prepare_pet(definition, catalog=catalog)
         self._commit_pet(prepared, replace(self._settings, pet_id=pet_id))
         self._migrated_missing_pet_id = None
         self._pet_snapshot.previews.capture(pet_id, prepared.icon)
@@ -1910,10 +1950,10 @@ class DesktopPetApplication:
             presentation = self._stage_pet_window(prepared, settings, snapshot=snapshot)
         except BaseException:
             self._rng.setstate(rng_state)
+            self._motion.finish_manual_burst(self, snap=False)
             raise
 
         self.animation_timer.stop()
-        self._clear_deferred_audio_action()
         self.voice.release_media(reset_context=True)
         pack_music_dir = (
             self.catalog.music_pack.manifest_path.parent
@@ -1921,13 +1961,13 @@ class DesktopPetApplication:
             else None
         )
         self.music.release_pack_media(pack_music_dir)
+        self._cancel_showcase()
         self._cancel_playback_preload(resume_pacing=False)
         self._hard_cancel_runtime(show_cleanup=False)
         self.wander_timer.stop()
         self.autonomous_timer.stop()
         self._motion.reset()
-        self._motion.manual_burst_start = None
-        self._motion.manual_burst_target = None
+        self._motion.finish_manual_burst(self, snap=False)
         was_paused = self._paused_idle_frame is not None
         if self.catalog is not prepared.catalog:
             self.catalog.clear_frame_cache()
@@ -1941,7 +1981,6 @@ class DesktopPetApplication:
         self._playback.live_gaze_active = False
         self.gaze_smoother.reset()
         self.behavior.request_gaze(None)
-        self._cancel_showcase()
         if self.behavior.current_action is not None:
             self.behavior.manual_finished()
         self._playback.last_random_action = None
@@ -1950,9 +1989,10 @@ class DesktopPetApplication:
         self._audio_warmup.stop()
         self._pending_audio = iter(())
         self._audio_player.clear_cache()
+        self._on_action_audio_finished()
         if self._started and self._settings.sound_enabled:
             self._pending_audio = iter(dict.fromkeys(self._catalog_audio_paths(prepared.catalog)))
-            self._audio_warmup.start()
+            self._audio_warmup.start(1500)
         self._pack_changes.difference_update(completed_changes)
         self._playback.start(prepared.idle_action, self._now_ms())
         self._sync_form_music()
@@ -1981,10 +2021,14 @@ class DesktopPetApplication:
             finally:
                 self.window.move(old_position)
 
+        def restore_window() -> None:
+            self.window.set_catalog(old_catalog)
+            restore_frame()
+
         try:
             undo.append(lambda: self.window.set_catalog(old_catalog))
             self.window.set_catalog(prepared.catalog)
-            undo.append(restore_frame)
+            undo[-1] = restore_window
             presentation.show_frame(prepared.idle_frame, settings.scale_percent)
             try:
                 area = self._current_screen_area()
@@ -2354,6 +2398,7 @@ class DesktopPetApplication:
             area = self._screens.area_at(QCursor.pos())
         except RuntimeError:
             return
+        self._motion.finish_manual_burst(self, snap=False)
         self._move_window(center_position(area, self._pet_size()))
         self.ui.reanchor_popover()
         self._save_window_position()
@@ -2390,6 +2435,10 @@ class DesktopPetApplication:
             return
         self._settings = updated
         if target == "wander_enabled":
+            if not enabled:
+                if self._cancel_showcase():
+                    self._playback.resume_base(self)
+                self._interrupt_wander(reschedule=False)
             self.behavior.set_wander_enabled(enabled)
             self._motion.reset()
             if enabled:
@@ -2412,7 +2461,7 @@ class DesktopPetApplication:
             self._audio_player.set_enabled(enabled)
             self.music.configure(sound_enabled=enabled)
             if not enabled:
-                self._sounding_action = None
+                self._on_action_audio_finished()
         elif target == "hover_digits_enabled":
             effective = enabled and self._hook_available
             self._session_hover_digits_enabled = effective
@@ -2440,6 +2489,7 @@ class DesktopPetApplication:
             raise ValueError(f"unsupported digit: {digit}")
         action = self.catalog.hotkey_action(digit)
         if action is not None:
+            self.window.cancel_pending_click()
             self.trigger_action(action)
 
     def _hook_failed(self, message: str) -> None:
@@ -2490,7 +2540,6 @@ class DesktopPetApplication:
 
     def _pause_failed_playback(self, error: AtlasFrameError) -> None:
         self.animation_timer.stop()
-        self._clear_deferred_audio_action()
         self._cancel_playback_preload(resume_pacing=False)
         self.voice.release_media()
         now_ms = self._now_ms()
@@ -2523,7 +2572,7 @@ class DesktopPetApplication:
                 )
         self._paused_idle_frame = frame
         self._playback.start(self.catalog.idle_action_for(self._current_form()), now_ms)
-        self._audio_player.stop()
+        self._stop_action_audio()
         self._presentation.displayed_frame = None
         self._show_frame(frame)
         self.tray.show_message(
@@ -2532,16 +2581,16 @@ class DesktopPetApplication:
             "已暂停播放，修复后可重新扫描宠物。",
         )
 
-    def _animation_tick(self) -> None:
+    def _animation_tick(self, *, surface_arrived: bool = False) -> None:
         if (not self._shut_down and self._paused_idle_frame is None
                 and not self._pack_media_blocked(self.catalog.manifest_path)):
             now = self._now_ms()
             deadline = self._animation_deadline
-            if deadline is not None and 0 < deadline - now <= 2:
+            if not surface_arrived and deadline is not None and 0 < deadline - now <= 3:
                 now = deadline
             with self._recover_atlas_errors(), self.window.presentation_tick():
                 self._playback.tick(self, now)
-                self._sync_animation_timer_pacing(now)
+            self._sync_animation_timer_pacing(now)
 
     def _sync_gaze_timer(self) -> None:
         if self._started and (self._settings.gaze_enabled or self.settings.hover_digits_enabled):
@@ -2552,68 +2601,194 @@ class DesktopPetApplication:
 
     def _sync_animation_timer_pacing(self, presented_at: int | None = None) -> None:
         if (not self._started or self._shut_down or self._paused_idle_frame is not None
+                or self.window.presentation_active
                 or self._pack_media_blocked(self.catalog.manifest_path)
                 or (self._pending_playback is not None and self._playback._visible_speech is None)):
             return
         now = self._now_ms()
-        reference = now if presented_at is None else presented_at
+        if presented_at is None:
+            reference = now
+        else:
+            deadline = self._animation_deadline
+            if deadline is not None and 0 < presented_at - deadline <= 4:
+                reference = deadline
+            else:
+                reference = presented_at
+            reference = max(reference, self.timeline.started_ms)
         delay = self._playback.next_frame_delay_ms(self, reference)
         self._animation_deadline = reference + delay
         minimum_delay = 4 if self._playback._visible_speech is not None else 1
         self.animation_timer.start(max(minimum_delay, self._animation_deadline - now))
 
-    def _cancel_playback_preload(self, *, resume_pacing: bool = True) -> None:
-        self._pending_playback = None
-        self._pending_action = None
+    def _cap_to_native(self) -> bool:
+        return bool(getattr(self.window, "hardware_accelerated", False))
+
+    def _resident_budget_bytes(self) -> int:
+        return self._preloader.surface_cache.resident_budget_bytes
+
+    def _sync_resident_form(self, form_key: str) -> None:
+        if self._last_resident_form is not None and self._last_resident_form != form_key:
+            self._preloader.demote_resident_except(
+                tag_predicate=lambda tag: isinstance(tag, tuple) and len(tag) >= 1 and tag[0] == form_key
+            )
+        self._last_resident_form = form_key
+
+    @property
+    def _pending_playback(self) -> PlaybackOwner | None:
+        pending = self._pending_transaction
+        return pending.owner if pending is not None else None
+
+    @property
+    def _pending_action(self) -> ActionKey | None:
+        pending = self._pending_transaction
+        return pending.action if pending is not None else None
+
+    def _cancel_playback_preload(self, *, resume_pacing: bool = True, superseded: bool = False) -> None:
+        pending, self._pending_transaction = self._pending_transaction, None
+        self._playback_token += 1
         self._stream_request = None
+        self._active_strip_action = None
+        self._strip_coverage = None
         self._preloader.cancel()
+        if pending is not None and not superseded:
+            self._playback.abort_pending_playback(self, pending.owner, settle=False)
         if resume_pacing:
             self._sync_animation_timer_pacing()
+
+    def _strip_action_context(
+        self, visual_action: ActionKey, overlay: tuple[str, str] | None,
+    ) -> tuple[ActionKey, tuple[str, str] | None]:
+        effect = self.catalog.form_transition_effect
+        if effect is not None and overlay is not None:
+            visual_action = effect.action
+        elif effect is not None and visual_action == effect.action and self._playback._preview_clip:
+            overlay = (self._current_form(), self._current_form())
+        definition = self.catalog.definition(visual_action)
+        return definition.mirror_of or visual_action, overlay
+
+    def _set_strip_context(self, visual_action: ActionKey, overlay: tuple[str, str] | None) -> None:
+        context = self._strip_action_context(visual_action, overlay)
+        if context != self._active_strip_action:
+            if self._active_strip_action is not None:
+                self._preloader.cancel_strip_work()
+            self._active_strip_action = context
+            self._strip_coverage = None
+
+    def _ready_surface(
+        self, identity: object, scale: int, dpr: float, cap: bool, *, resident: bool = False,
+        action: ActionKey | None = None,
+    ) -> tuple[RenderedFrame, QImage, QImage | None] | None:
+        target = (identity, scale, round(dpr * 1000), cap)
+        if self._opening_surface is not None and self._opening_surface[0] == target:
+            return self._opening_surface[1]
+        return self._preloader.ready_frame(
+            identity, scale, dpr, cap_to_native=cap, resident=resident,
+            priority=self.catalog.resident_priority(action) if resident else 0,
+            tag=(self._current_form(), self._effects_quality(), action) if resident else None,
+        )
+
+    def _present_opening(self, transaction: PlaybackTransaction, ready) -> None:
+        # Hold the exact pixels across the callback, even if lookahead evicts their cache entry.
+        previous = self._opening_surface
+        if ready is not None:
+            key = (transaction.opening_identity, *transaction.target[:3])
+            self._opening_surface = key, ready
+        try:
+            with self.window.presentation_tick():
+                self._playback.last_tick_ms = self._now_ms()
+                transaction.start()
+        finally:
+            self._opening_surface = previous
+        self._sync_animation_timer_pacing()
 
     def _start_when_ready(
         self, action: ActionKey, owner: PlaybackOwner, start: Callable[[], None],
         *, overlay: tuple[str, str] | None = None,
     ) -> None:
-        """Reserve playback while the performed clip's starting row is decoding."""
-        if self._shut_down or self._paused_idle_frame is not None or self._pack_media_blocked(self.catalog.manifest_path):
-            return
-        if self._pending_playback is not None:
-            self._cancel_playback_preload(resume_pacing=False)
-        quality = self._effects_quality()
+        """Reserve one playback owner until its exact opening pose is available."""
         catalog = self.catalog
-        if overlay is not None:
-            visual_action = catalog.form_transition_effect.action
-            decode = partial(catalog.preload_transition_atlases, *overlay, quality)
-            needs_decode = catalog.needs_async_transition_preload(*overlay, quality)
-        else:
-            visual_action = action
+        if self._shut_down or self._paused_idle_frame is not None or self._pack_media_blocked(catalog.manifest_path):
+            self._playback.abort_pending_playback(self, owner, settle=False)
+            return
+        previous = self._pending_transaction
+        self._playback_token += 1
+        self._pending_transaction = None
+        if self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}:
+            self._playback.abort_pending_playback(self, owner, settle=False)
+            return
+        quality = self._effects_quality()
+        form = self._current_form()
+        self._sync_resident_form(form)
+        if overlay is None and self._playback._preview_clip and catalog.form_transition_effect is not None:
+            if action == catalog.form_transition_effect.action:
+                overlay = (form, form)
+        if overlay is None:
+            visual = action
             decode = partial(catalog.preload_action_atlases, action, quality)
             needs_decode = catalog.needs_async_preload(action, quality)
+        else:
+            visual = catalog.form_transition_effect.action
+            decode = partial(catalog.preload_transition_atlases, *overlay, quality)
+            needs_decode = catalog.needs_async_transition_preload(*overlay, quality)
+        self._set_strip_context(visual, overlay)
         scale = self._settings.scale_percent
         dpr = max(1.0, float(self.window.devicePixelRatioF()))
-        prescale = None
-        resident = False
-        if self._started and self._preview_scale_percent is None and catalog.streams_action(visual_action):
-            self._preloader.retarget(scale, dpr)
-            key = catalog.frame_request_key(visual_action, 0, quality, overlay=overlay)
-            if self._preloader.ready_frame(key, scale, dpr) is not None:
-                needs_decode = False
-            else:
-                render = partial(catalog.preload_frame, visual_action, 0, quality, overlay=overlay)
-                prescale = (key, render, scale, dpr)
-                resident = overlay is None and catalog.prefers_resident_surfaces(visual_action, scale, dpr)
-        if not needs_decode and prescale is None:
-            start()
+        cap = self._cap_to_native()
+        streaming = self._started and self._preview_scale_percent is None and catalog.streams_action(visual)
+        resident = streaming and overlay is None and catalog.prefers_resident_surfaces(
+            visual, scale, dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=cap,
+        )
+        cell = catalog.strip_surface_key(visual, 0, quality) if streaming else None
+        opening_identity = None
+        ready = None
+        if streaming:
+            self._preloader.retarget(scale, dpr, cap_to_native=cap)
+            opening_identity = (cell if cell is not None and overlay is None else
+                                catalog.frame_request_key(visual, 0, quality, overlay=overlay))
+            ready = self._ready_surface(opening_identity, scale, dpr, cap, resident=resident, action=visual)
+        transaction = PlaybackTransaction(
+            self._playback_token, catalog, owner, action, overlay, start, opening_identity,
+            (scale, round(dpr * 1000), cap, quality),
+        )
+        if ready is not None or (not streaming and not needs_decode):
+            if previous is not None:
+                self._preloader.cancel_opening()
+            self._present_opening(transaction, ready)
             return
-        self._pending_playback = owner
-        self._pending_action = action
-        self._audio_player.stop()
-        self._sounding_action = None
-        self._sync_music_ducking()
-        if prescale is None:
-            self._preloader.request(decode, (catalog, start))
+        self._pending_transaction = transaction
+        self.animation_timer.stop()
+        self._animation_deadline = None
+        self._stop_action_audio()
+        if not streaming:
+            self._preloader.request(decode, transaction)
+            return
+        if cell is not None and (overlay is None or catalog.can_batch_transition(quality)):
+            _, _, atlas, row, col, _ = cell
+            self._request_strip_row(visual, atlas, row, col, scale, dpr, quality, resident=resident,
+                                    overlay=overlay, opening=transaction)
+            if overlay is None:
+                self._queue_strip_batches(visual, 0, scale, dpr, quality, resident=resident)
+            else:
+                self._queue_transition_batches(*overlay, 0, scale, dpr, quality)
         else:
-            self._preloader.request(decode, (catalog, start), prescale=prescale, resident=resident)
+            render = partial(catalog.preload_frame, visual, 0, quality, overlay=overlay,
+                             scale_percent=scale, screen_dpr=dpr, cap_to_native=cap)
+            self._preloader.request(
+                decode, transaction, prescale=(opening_identity, render, scale, dpr),
+                resident=resident, priority=catalog.resident_priority(visual) if resident else 0,
+                tag=(form, quality, visual), cap_to_native=cap,
+            )
+            self._queue_action_rows(visual, 0, quality)
+
+    def _watch_stream_frame(self, key: object, scale: int, dpr: float, cap: bool) -> None:
+        self._stream_request = (key, scale, round(dpr * 1000), cap)
+        self._preloader.watch_frame(key, scale, dpr, cap_to_native=cap)
+
+    def _on_stream_frame_ready(self, generation: int, key: object) -> None:
+        if (key == self._stream_request and generation == self._preloader.generation
+                and self._pending_transaction is None and not self.window.presentation_active):
+            # A late row can still paint its current pose before the following source deadline.
+            self._animation_tick(surface_arrived=True)
 
     def _on_stream_frame_failed(self, generation: int, key: object, error: object) -> None:
         if (not self._shut_down and generation == self._preloader.generation
@@ -2623,30 +2798,37 @@ class DesktopPetApplication:
     def _on_preload_finished(
         self, generation: int, payload: object, error: object
     ) -> None:
-        if (
-            self._shut_down
-            or self._paused_idle_frame is not None
-            or self._pending_playback is None
-            or generation != self._preloader.generation
-        ):
+        pending = self._pending_transaction
+        if (pending is None or payload is not pending or pending.token != self._playback_token
+                or pending.catalog is not self.catalog or self._shut_down or self._paused_idle_frame is not None):
             return
-        if not isinstance(payload, tuple) or len(payload) != 2:
-            return
-        catalog, start = payload
-        if catalog is not self.catalog:
-            return
-        self._pending_playback = None
-        self._pending_action = None
-        if isinstance(error, AtlasFrameError):
-            self._pause_failed_playback(error)
-            return
-        if error is not None:
-            self.logger.warning("Async atlas preload failed, retrying on playback: %s", error)
+        self._pending_transaction = None
         if self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}:
+            self._playback.abort_pending_playback(self, pending.owner, settle=False)
             return
         with self._recover_atlas_errors():
-            start()
-            self._animation_tick()
+            if isinstance(error, AtlasFrameError):
+                raise error
+            scale = self._settings.scale_percent
+            dpr = max(1.0, float(self.window.devicePixelRatioF()))
+            cap = self._cap_to_native()
+            current_target = (scale, round(dpr * 1000), cap, self._effects_quality())
+            if (pending.opening_identity is not None and pending.target != current_target
+                    and self._preview_scale_percent is None
+                    and (error is None or isinstance(error, PreloadCancelled))):
+                self._start_when_ready(pending.action, pending.owner, pending.start, overlay=pending.overlay)
+                return
+            ready = None
+            if error is None and generation == self._preloader.generation:
+                if pending.opening_identity is not None and self._preview_scale_percent is None:
+                    ready = self._ready_surface(pending.opening_identity, scale, dpr, cap)
+                if pending.opening_identity is None or ready is not None:
+                    self._present_opening(pending, ready)
+                    return
+            if error is not None and not isinstance(error, PreloadCancelled):
+                self.logger.warning("Could not prepare opening frame for %s: %s", pending.action, error)
+            self._playback.abort_pending_playback(self, pending.owner)
+            self._sync_animation_timer_pacing()
 
     def _advance_manual(self, now_ms: int) -> None:
         self._playback.advance_manual(self, now_ms)
@@ -2719,18 +2901,35 @@ class DesktopPetApplication:
             return
         self._preview_scale_percent = None
         anchor, self._preview_scale_anchor = self._preview_scale_anchor, None
-        self._rescale_current_frame()
+        dpr = max(1.0, float(self.window.devicePixelRatioF()))
+        self._preloader.retarget(self._settings.scale_percent, dpr, cap_to_native=self._cap_to_native())
+        self._rescale_current_frame(async_rehydrate=self._started)
         if anchor is not None:
             self.window.move_anchor(anchor)
             self._refresh_hover_snapshot()
             self.ui.reanchor_popover()
 
-    def _rescale_current_frame(self) -> None:
+    def _rescale_current_frame(self, *, async_rehydrate: bool = False) -> None:
         frame = self.window.current_frame
-        if frame is None:
+        if frame is None or self._pack_media_blocked(self.catalog.manifest_path):
             return
-        self._presentation.displayed_frame = None
-        self._show_frame(frame)
+        with self._recover_atlas_errors():
+            self._presentation.displayed_frame = None
+            if (
+                async_rehydrate
+                and self._preview_scale_percent is None
+                and frame.native_size is not None
+                and (frame.image.width(), frame.image.height()) != frame.native_size
+                and len(frame.identity) >= 4
+                and frame.identity[0] == self.catalog.pet_id
+            ):
+                # Resize immediately from the displayed surface (0 ms disk I/O), then
+                # let the active streaming worker refresh the crisp surface asynchronously.
+                self._presentation.show_frame(frame, self._effective_scale_percent(), preview=True)
+                self._refresh_hover_snapshot()
+                self._render_current_frame()
+                return
+            self._show_frame(frame)
 
     def _show_frame(
         self, frame: RenderedFrame, *, prescaled: QImage | None = None, prescaled_mask: QImage | None = None,
@@ -2748,8 +2947,8 @@ class DesktopPetApplication:
     def _show_action_frame(
         self, action: ActionKey, index: int, *, overlay: tuple[str, str] | None = None,
         loop: bool | None = None, synchronous: bool = False,
-    ) -> None:
-        """Advance the requested visual independently of the logical animation step."""
+    ) -> bool:
+        """Return whether the requested pose is on screen, including a held source frame."""
         catalog = self.catalog
         quality = self._effects_quality()
         visual_action = catalog.form_transition_effect.action if overlay is not None else action
@@ -2758,35 +2957,116 @@ class DesktopPetApplication:
             if self._preview_scale_percent is None:
                 scale = self._settings.scale_percent
                 dpr = max(1.0, float(self.window.devicePixelRatioF()))
-                self._preloader.retarget(scale, dpr)
-                key = catalog.frame_request_key(visual_action, index, quality, overlay=overlay)
-                ready = self._preloader.ready_frame(key, scale, dpr)
-                target = (key, scale, round(dpr * 1000))
-                displayed = self._presentation.displayed_frame == target
-                resident = overlay is None and catalog.prefers_resident_surfaces(visual_action, scale, dpr)
-                for offset, upcoming in enumerate(catalog.upcoming_frame_indices(visual_action, index, loop=loop)):
-                    next_key = catalog.frame_request_key(visual_action, upcoming, quality, overlay=overlay)
-                    self._preloader.request_frame(
-                        next_key, partial(catalog.preload_frame, visual_action, upcoming, quality, overlay=overlay),
-                        scale, dpr, urgent=offset == 0, resident=resident,
+                cap = self._cap_to_native()
+                current_form = self._current_form()
+                self._sync_resident_form(current_form)
+                self._preloader.retarget(scale, dpr, cap_to_native=cap)
+                self._set_strip_context(visual_action, overlay)
+                dpr_key = round(dpr * 1000)
+                cell = catalog.strip_surface_key(visual_action, index, quality)
+                simple_strip = overlay is None and cell is not None
+                batch_transition = overlay is not None and cell is not None and catalog.can_batch_transition(quality)
+                resident = (
+                    overlay is None
+                    and catalog.prefers_resident_surfaces(
+                        visual_action, scale, dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=cap
                     )
-                if ready is not None:
-                    frame, scaled, mask = ready
-                    self._show_frame(frame, prescaled=scaled, prescaled_mask=mask)
-                    return
-                if displayed:
-                    return
-                if not synchronous:
-                    self._stream_request = target
-                    self._preloader.request_frame(
-                        key, partial(catalog.preload_frame, visual_action, index, quality, overlay=overlay),
-                        scale, dpr, urgent=True, resident=resident,
+                )
+                if simple_strip or batch_transition:
+                    display_key = catalog.frame_request_key(visual_action, index, quality, overlay=overlay)
+                    key = cell if simple_strip else display_key
+                    displayed = self._presentation.displayed_frame == (display_key, scale, dpr_key)
+                    ready = self._ready_surface(key, scale, dpr, cap, resident=resident, action=visual_action)
+                    coverage = (self._active_strip_action, quality, cell[2:4], scale, dpr_key, cap, loop, resident)
+                    if coverage != self._strip_coverage or ready is None:
+                        self._strip_coverage = coverage
+                        if simple_strip:
+                            self._queue_strip_batches(visual_action, index, scale, dpr, quality, loop=loop,
+                                                      resident=resident)
+                        else:
+                            self._queue_transition_batches(*overlay, index, scale, dpr, quality)
+                    if displayed:
+                        return True
+                    if ready is not None:
+                        frame, scaled, mask = ready
+                        if simple_strip:
+                            frame = catalog.make_strip_rendered_frame(visual_action, index, quality, scaled)
+                            if mask is not None and frame.mirrored:
+                                mask = mask.flipped(Qt.Orientation.Horizontal)
+                        self._show_frame(frame, prescaled=scaled, prescaled_mask=mask)
+                        return True
+                    if not synchronous:
+                        self._watch_stream_frame(key, scale, dpr, cap)
+                        return False
+                else:
+                    key = catalog.frame_request_key(visual_action, index, quality, overlay=overlay)
+                    ready = self._ready_surface(key, scale, dpr, cap, resident=resident, action=visual_action)
+                    target = (key, scale, dpr_key)
+                    displayed = self._presentation.displayed_frame == target
+                    priority = catalog.resident_priority(visual_action) if resident else 0
+                    tag = (current_form, quality, visual_action)
+                    upcoming_indices = catalog.upcoming_frame_indices(
+                        visual_action, index, loop=loop, lookahead_frames=16,
                     )
+                    window_keys = [key]
+                    upcoming_keys: list[tuple[int, tuple[object, ...]]] = []
+                    for upcoming in upcoming_indices:
+                        next_key = catalog.frame_request_key(visual_action, upcoming, quality, overlay=overlay)
+                        window_keys.append(next_key)
+                        upcoming_keys.append((upcoming, next_key))
+                    self._preloader.prune_frames(window_keys, scale, dpr, cap_to_native=cap)
+                    need_strips = ready is None
+                    for offset, (upcoming, next_key) in enumerate(upcoming_keys):
+                        if self._preloader.is_frame_cached(next_key, scale, dpr, cap_to_native=cap):
+                            continue
+                        need_strips = True
+                        self._preloader.request_frame(
+                            next_key,
+                            partial(
+                                catalog.preload_frame,
+                                visual_action, upcoming, quality, overlay=overlay,
+                                scale_percent=scale, screen_dpr=dpr, cap_to_native=cap,
+                            ),
+                            scale, dpr,
+                            urgent=(ready is not None and offset == 0),
+                            resident=resident,
+                            priority=priority,
+                            tag=tag,
+                            cap_to_native=cap,
+                        )
+                    if ready is not None:
+                        if need_strips:
+                            self._queue_action_rows(visual_action, index, quality, loop=loop)
+                        frame, scaled, mask = ready
+                        self._show_frame(frame, prescaled=scaled, prescaled_mask=mask)
+                        return True
+                    if displayed:
+                        if need_strips:
+                            self._queue_action_rows(visual_action, index, quality, loop=loop)
+                        return True
+                    if not synchronous:
+                        self._watch_stream_frame(key, scale, dpr, cap)
+                        self._preloader.request_frame(
+                            key,
+                            partial(
+                                catalog.preload_frame,
+                                visual_action, index, quality, overlay=overlay,
+                                scale_percent=scale, screen_dpr=dpr, cap_to_native=cap,
+                            ),
+                            scale, dpr,
+                            urgent=True,
+                            resident=resident,
+                            priority=priority,
+                            tag=tag,
+                            cap_to_native=cap,
+                        )
+                        self._queue_action_rows(visual_action, index, quality, loop=loop)
             if not synchronous:
-                return
+                return False
         frame = (catalog.transition_frame(*overlay, index, quality) if overlay is not None
                  else catalog.rendered_frame(action, index, quality))
         self._show_frame(frame)
+        return True
 
     def _schedule_row_lookahead(self, frame: RenderedFrame) -> None:
         if self._shut_down or self._paused_idle_frame is not None:
@@ -2804,13 +3084,124 @@ class DesktopPetApplication:
             frame_index = ident[3]
         if not isinstance(frame_index, int) or not isinstance(quality, str):
             return
-        if self._started and self.catalog.streams_action(action):
+        if self.catalog.streams_action(action):
             return
         self._queue_action_rows(action, frame_index, quality)
 
-    def _queue_action_rows(self, action: ActionKey, frame_index: int, quality: str) -> None:
+    def _strip_job_key(self, action, overlay, atlas, row, scale, dpr, quality, cap):
+        context = self._strip_action_context(action, overlay)
+        return id(self.catalog), context, quality, atlas, row, scale, round(dpr * 1000), cap
+
+    def _request_strip_row(
+        self, action: ActionKey, atlas: str, row: int, col: int, scale: int, dpr: float, quality: str,
+        *, resident: bool, overlay: tuple[str, str] | None = None, opening: PlaybackTransaction | None = None,
+        pinned: bool = False, urgent: bool = False,
+    ) -> None:
         catalog = self.catalog
-        for aid, row in catalog.upcoming_rows_for_action(action, frame_index, quality):
+        cap = self._cap_to_native()
+        key = self._strip_job_key(action, overlay, atlas, row, scale, dpr, quality, cap)
+        if overlay is None:
+            decoder = partial(catalog.decode_strip_batch, action, use_canonical_mirror=True)
+        else:
+            decoder = partial(catalog.decode_transition_strip_batch, *overlay)
+
+        def decode(is_current, on_frame, on_decoded):
+            return decoder(atlas, row, scale, dpr, quality, start_col=col, cap_to_native=cap,
+                           is_current=is_current, on_frame=on_frame, on_decoded=on_decoded)
+
+        options = dict(
+            resident=resident, priority=catalog.resident_priority(action) if resident else 0,
+            tag=(self._current_form(), quality, action), decode_bytes=catalog.strip_decode_bytes(atlas),
+            surface_bytes=catalog.strip_surface_bytes(action, scale, dpr, quality, cap_to_native=cap),
+            frame_identities=catalog.row_frame_identities(action, atlas, row, quality, canonical=True, overlay=overlay),
+            cap_to_native=cap, stagger_decode=True,
+        )
+        if opening is None:
+            self._preloader.request_strip_batch(key, decode, scale, dpr, stream_publish=True, pinned=pinned,
+                                                urgent=urgent, **options)
+        else:
+            self._preloader.request_opening_strip_batch(
+                key, decode, opening, scale, dpr, opening_identity=opening.opening_identity, **options,
+            )
+
+    def _queue_strip_batches(
+        self, action: ActionKey, frame_index: int, scale: int, dpr: float, quality: str,
+        *, loop: bool | None = None, resident: bool = False,
+    ) -> None:
+        self._queue_strip_horizon(action, frame_index, scale, dpr, quality, loop=loop, resident=resident)
+
+    def _queue_transition_batches(
+        self, from_form: str, to_form: str, frame_index: int, scale: int, dpr: float, quality: str,
+    ) -> None:
+        effect = self.catalog.form_transition_effect
+        if effect is not None:
+            self._queue_strip_horizon(effect.action, frame_index, scale, dpr, quality, overlay=(from_form, to_form))
+
+    def _queue_strip_horizon(
+        self, action: ActionKey, frame_index: int, scale: int, dpr: float, quality: str,
+        *, overlay: tuple[str, str] | None = None, loop: bool | None = None, resident: bool = False,
+    ) -> None:
+        catalog = self.catalog
+        cap = self._cap_to_native()
+        cache = self._preloader.surface_cache
+        horizon: list[tuple[str, int]] = []
+        args = dict(
+            is_cached=lambda identity: self._preloader.is_frame_cached(identity, scale, dpr, cap_to_native=cap),
+            available_stream_bytes=cache.max_bytes if resident else max(1, cache.available_stream_bytes()),
+            cap_to_native=cap, horizon_out=horizon,
+        )
+        if overlay is None:
+            plans = catalog.upcoming_strip_batch_plans(
+                action, frame_index, scale, dpr, quality, loop=loop, use_canonical_key=True, **args,
+            )
+        else:
+            plans = catalog.upcoming_transition_batch_plans(*overlay, frame_index, scale, dpr, quality, **args)
+        if horizon:
+            self._preloader.prune_strip_batches(
+                self._strip_job_key(action, overlay, atlas, row, scale, dpr, quality, cap) for atlas, row in horizon
+            )
+        cell = catalog.strip_surface_key(action, frame_index, quality)
+        for atlas, row, col in plans:
+            self._request_strip_row(
+                action, atlas, row, col, scale, dpr, quality, resident=resident, overlay=overlay,
+                urgent=cell is not None and cell[2:5] == (atlas, row, col),
+            )
+
+    def _prefetch_action_opening(self, action: ActionKey | None) -> None:
+        """Protect the first two physical travel rows across the takeoff handoff."""
+        catalog = self.catalog
+        if (action is None or not self._started or self._shut_down or self._paused_idle_frame is not None
+                or self._preview_scale_percent is not None or self._pack_media_blocked(catalog.manifest_path)
+                or action not in catalog.action_ids):
+            return
+        quality = self._effects_quality()
+        if not catalog.streams_action(action) or catalog._simple_strip_layer(action, quality) is None:
+            self._queue_action_rows(action, 0, quality)
+            return
+        scale = self._settings.scale_percent
+        dpr = max(1.0, float(self.window.devicePixelRatioF()))
+        cap = self._cap_to_native()
+        resident = catalog.prefers_resident_surfaces(
+            action, scale, dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=cap,
+        )
+        rows = catalog._row_frame_map(action, quality)
+        for (atlas, row), entries in islice(rows.items(), 2):
+            identities = catalog.row_frame_identities(action, atlas, row, quality, canonical=True)
+            if all(self._preloader.is_frame_cached(key, scale, dpr, cap_to_native=cap) for key in identities):
+                continue
+            self._request_strip_row(action, atlas, row, entries[0][2], scale, dpr, quality,
+                                    resident=resident, pinned=True)
+
+    def _queue_action_rows(
+        self, action: ActionKey, frame_index: int, quality: str, *, loop: bool | None = None
+    ) -> None:
+        catalog = self.catalog
+        rows = (
+            catalog.upcoming_rows_for_action(action, frame_index, quality)
+            if loop is None
+            else catalog.upcoming_rows_for_action(action, frame_index, quality, loop=loop)
+        )
+        for aid, row in rows:
             self._preloader.request_lookahead((id(catalog), aid, row), partial(catalog.preload_row, aid, row))
 
     def _nearest_rendered_look_frame(self, degrees: float) -> RenderedFrame:
@@ -2856,26 +3247,25 @@ class DesktopPetApplication:
         return self._playback.interrupt_wander(self, reschedule=reschedule)
 
     def _begin_drag(self) -> None:
+        self.window.cancel_pending_click()
         self.clear_scale_preview()
-        self._clear_deferred_audio_action()
         was_speaking = self._playback.speaking_action is not None
         self.voice.release_media()
         if was_speaking:
             with self._recover_atlas_errors():
                 self._render_current_frame()
         self._cancel_playback_preload(resume_pacing=False)
-        self._audio_player.stop()
+        self._stop_action_audio()
+        self._cancel_showcase()
         self._interrupt_wander(reschedule=False)
         self.autonomous_timer.stop()
-        self._cancel_showcase()
         self._hard_cancel_runtime()
         if self.behavior.current_action is not None:
             self.behavior.manual_finished()
             self._playback.start(
                 self.catalog.idle_action_for(self._current_form()), self._now_ms()
             )
-        self._motion.manual_burst_start = None
-        self._motion.manual_burst_target = None
+        self._motion.finish_manual_burst(self, snap=False)
         self.behavior.begin_drag()
         self._sync_animation_timer_pacing()
 
@@ -2932,7 +3322,6 @@ class DesktopPetApplication:
     def _screen_removed(self, screen: object) -> None:
         del screen
         self.ui.close_popover()
-        self._interrupt_wander(reschedule=False)
         QTimer.singleShot(0, self._recover_window_visibility)
 
     def _connect_screen(self, screen: object) -> None:
@@ -2940,6 +3329,8 @@ class DesktopPetApplication:
 
     def _recover_window_visibility(self, *args: object) -> None:
         del args
+        self._motion.finish_manual_burst(self, snap=False)
+        cancelled = self._cancel_showcase()
         self._interrupt_wander(reschedule=False)
         try:
             area = self._current_screen_area()
@@ -2952,7 +3343,10 @@ class DesktopPetApplication:
         )
         self._move_window(position)
         self.ui.reanchor_popover()
-        self._schedule_wander()
+        if cancelled:
+            self._playback.resume_base(self)
+        else:
+            self._schedule_wander()
 
     def _move_window(self, position: Point) -> None:
         previous = self.window.pet_position()
@@ -2974,15 +3368,33 @@ class DesktopPetApplication:
             self._audio_warmup.stop()
         else:
             self._audio_player.preload(path)
+            self._audio_warmup.start(100)
 
     def _warm_next_preview(self) -> None:
         if self._shut_down:
             return
         previews = self._pet_snapshot.previews
-        previews.warm_next()
-        if not previews.has_pending:
+        if self._preview_job is not None:
+            store, pending, result = self._preview_job
+            if not result.done():
+                return
+            self._preview_job = None
+            if store is previews and not self._preview_blocked(pending):
+                try:
+                    image = result.result()
+                except Exception:
+                    self.logger.exception("Could not warm preview for %s", pending.source.pet_id)
+                    image = None
+                store.finish_pending(pending, image)
+                self.ui.refresh(force=True)
+        pending = previews.next_pending()
+        if pending is None:
             self._preview_warmup.stop()
-        self.ui.refresh(force=True)
+        elif not self._preview_blocked(pending):
+            self._preview_job = previews, pending, self._preview_worker.submit(pending.load_icon)
+
+    def _preview_blocked(self, pending: _PendingPreview) -> bool:
+        return self._pack_media_blocked(pending.source.manifest) or self._pack_media_blocked(pending.source.atlas)
 
     @staticmethod
     def _catalog_audio_paths(catalog: AnimationCatalog) -> Iterator[Path]:
@@ -2994,30 +3406,23 @@ class DesktopPetApplication:
     def _on_timeline_action_started(self, action: ActionKey) -> None:
         if hasattr(self, "ui"):
             self.ui.runtime_changed()
-        if not self._started or self._shut_down or self._paused_idle_frame is not None:
+        if (not self._started or self._shut_down or self._paused_idle_frame is not None
+                or self._pack_media_blocked(self.catalog.manifest_path)):
             return
-        overrides = self._settings.overrides_for(self.catalog.pet_id)
-        definition = self.catalog.definition(action) if action in self.catalog.action_ids else None
+        if self._pending_playback is None and action in self.catalog.action_ids:
+            self._set_strip_context(action, self.multiform.transition_overlay)
         try:
-            if (
-                definition is not None
-                and definition.audio_path is not None
-                and self._settings.sound_enabled
-                and action not in overrides.muted_actions
-                and not self._pack_media_blocked(definition.audio_path)
-            ):
-                self._sounding_action = action
-                self._sync_music_ducking()
-                self._audio_player.play(
-                    definition.audio_path,
-                    volume=definition.audio_volume,
-                    loop=definition.audio_loop,
+            if self._action_has_dedicated_audio(action):
+                definition = self.catalog.definition(action)
+                sounded = self._audio_player.play(
+                    definition.audio_path, volume=definition.audio_volume, loop=definition.audio_loop,
                 )
-            else:
-                self._sounding_action = None
+                self._sounding_action = action if sounded is not False else None
                 self._sync_music_ducking()
-                self._audio_player.stop()
+            else:
+                self._stop_action_audio()
         except Exception:
+            self._on_action_audio_finished()
             self.logger.exception("Could not update audio for action %s", action)
 
     def _effective_action_weight(self, action: ActionKey, default_weight: int) -> int:

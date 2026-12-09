@@ -138,12 +138,13 @@ def test_bundled_sequence_burst_eases_then_snaps_to_target(run_pet, songyu, at_e
 
 
 @pytest.mark.parametrize("interrupt", ("hard_cancel", "drag"))
-def test_cancel_snaps_burst_once_and_discards_its_motion(run_pet, songyu, interrupt):
+def test_cancel_keeps_burst_at_its_displayed_position_and_discards_its_motion(run_pet, songyu, interrupt):
     app, clock = run_pet(songyu, at_edge=True)
     app.trigger_sequence("dunguangDash")
     clock.tick(120)
     target = app._manual_burst_target
-    assert target is not None and app._pet_position().x > target.x
+    position = app._pet_position()
+    assert target is not None and position.x > target.x
     move = Mock(wraps=app._move_window)
     app._move_window = move
     if interrupt == "drag":
@@ -151,10 +152,11 @@ def test_cancel_snaps_burst_once_and_discards_its_motion(run_pet, songyu, interr
         assert app.behavior.mode is BehaviorMode.DRAGGING
     else:
         assert app._hard_cancel_runtime()
-    move.assert_called_once_with(target)
+    move.assert_not_called()
     assert app._manual_burst_target is None and app._manual_burst_start is None
     clock.tick(1000)
-    assert move.call_count == 1
+    move.assert_not_called()
+    assert app._pet_position() == position
 
 
 def _sequence(key, *steps):

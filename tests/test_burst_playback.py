@@ -2,14 +2,17 @@
 
 import json
 import wave
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtCore import QEvent, QObject, QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QImage
+from PySide6.QtMultimedia import QSoundEffect
 
 from app_support import _controller
 from pack_support import dynamic_manifest
+from shiyi_desktop_pet import audio_player
 from shiyi_desktop_pet.behavior import BehaviorMode
 from shiyi_desktop_pet.geometry import Point, Rect
 from shiyi_desktop_pet.menu_controller import MenuCommand
@@ -168,7 +171,7 @@ def test_cold_burst_starts_actual_hd_direction_when_its_row_is_ready(
     assert events[:2] == [("frame", 0), ("audio", f"{performed}.wav")]
     assert app.timeline.started_ms == app._last_action_played_ms[performed] == 700
     assert app.window.current_frame.identity[1:4:2] == (performed, 0)
-    assert app.animation_timer.interval() == 16
+    assert app.animation_timer.interval() == app.catalog.spec(performed).frame_start_ms(1)
     assert app._pet_position() == start
     target = app.wander_target if entry == "wander" else app._manual_burst_target
     assert target is not None
@@ -183,7 +186,7 @@ def test_warm_manual_burst_draws_first_frame_and_retimes_idle_timer(burst_app):
     app.trigger_action("dashRight")
     assert not pending
     assert app.window.current_frame.identity[1:4:2] == ("dashRight", 0)
-    assert app.animation_timer.interval() == 16
+    assert app.animation_timer.interval() == app.catalog.spec("dashRight").frame_start_ms(1)
     assert app.timeline.started_ms == 200
     audio.assert_called_once()
 
@@ -231,21 +234,17 @@ def test_finish_drag_restarts_animation_after_cancelling_preload(burst_app):
     assert app.animation_timer.isActive()
 
 
-def test_finish_drag_restarts_animation_after_preload_finishes_during_drag(burst_app):
+def test_finish_drag_restarts_animation_after_opening_request_is_rejected_during_drag(burst_app):
     app, clock, _, pending = burst_app(location="left")
     start = Mock()
     app._begin_drag()
     app._start_when_ready("dashRight", PlaybackOwner.MANUAL, start)
-    assert len(pending) == 1
-    assert app._pending_playback is PlaybackOwner.MANUAL
-    assert app._preloader.generation == pending[0][0]
+    assert not pending
+    assert app._pending_playback is None
 
     app.animation_timer.stop()
-    clock.tick(500)
-    assert not app.animation_timer.isActive()
-    _complete(app, pending[0])
+    clock.now = 500
     assert app.behavior.mode is BehaviorMode.DRAGGING
-    assert app._pending_playback is None
     start.assert_not_called()
 
     app._finish_drag(app.window.pet_position().toPoint())
@@ -387,6 +386,249 @@ def test_pending_scripted_burst_is_not_advanced_by_completed_clip(burst_app):
     assert not app.multiform.playing_sequence
 
 
+def test_instant_sequence_replacement_keeps_new_sequence_after_old_preload_is_cancelled(burst_app):
+    app, clock, audio, pending = burst_app(location="left")
+    assert app.trigger_sequence("dunguangDash")
+    assert app._pending_playback is PlaybackOwner.SCRIPTED
+    old = pending.pop()
+
+    assert app.trigger_sequence("combo", switch_mode="instant")
+    assert app.multiform.playing_sequence
+    assert app.behavior.current_action == "manualShowcase"
+    _complete(app, old, decode=False)
+    audio.assert_not_called()
+
+    clock.finish_action()
+    assert app._pending_playback is PlaybackOwner.SCRIPTED
+    _complete(app, pending.pop())
+    assert app.multiform.playing_sequence
+    assert app.behavior.current_action == "dashRight"
+    audio.assert_called_once()
+
+    clock.finish_action()
+    assert not app.multiform.playing_sequence
+    assert app.timeline.action == "rest"
+
+
+def test_scripted_burst_cancels_without_snapping_on_drag(burst_app):
+    app, clock, _, pending = burst_app(location="left")
+    app.trigger_sequence("dunguangDash")
+    _complete(app, pending[0])
+    start = app._pet_position()
+    target = app._manual_burst_target
+    clock.tick(240)
+    midflight = app._pet_position()
+    assert start.x < midflight.x < target.x
+
+    app._begin_drag()
+
+    assert app._pet_position() == midflight
+    assert app._manual_burst_start is None and app._manual_burst_target is None
+    assert app.behavior.current_action is None
+    assert app.behavior.mode is BehaviorMode.DRAGGING
+
+
+@pytest.mark.parametrize("owner", ("manual", "sequence", "wander"))
+def test_burst_miss_holds_displacement_until_pose_is_available(burst_app, monkeypatch, owner):
+    app, clock, _, pending = burst_app(location="left", wander=owner == "wander")
+    if owner == "wander":
+        monkeypatch.setattr(app._rng, "randint", lambda lower, upper: upper)
+        app.begin_wander()
+    elif owner == "sequence":
+        app.trigger_sequence("dunguangDash")
+    else:
+        app.trigger_action("dashRight")
+    _complete(app, pending[0])
+    action = app.timeline.action
+    start = app._pet_position()
+    miss = True
+    show = app._show_action_frame
+
+    def show_pose(visual, index, **kwargs):
+        if miss and visual == action and index == 4:
+            return False
+        return show(visual, index, **kwargs)
+
+    monkeypatch.setattr(app, "_show_action_frame", show_pose)
+    now = app.timeline.started_ms + app.catalog.spec(action).frame_start_ms(4)
+    clock.tick(now)
+    assert app._pet_position() == start
+    assert app.window.current_frame.identity[3] == 0
+
+    miss = False
+    clock.tick(now + 1)
+    assert app._pet_position().x > start.x
+    assert app.window.current_frame.identity[3] == 4
+
+
+def test_fixed_look_releases_pending_non_burst_manual_action(burst_app):
+    app, clock, _, pending = burst_app()
+    app.trigger_action("hello")
+    assert app.behavior.current_action == "hello"
+    assert app._pending_playback is PlaybackOwner.MANUAL
+    app.dispatch_menu(MenuCommand("look", 0.0))
+    _complete(app, pending[0], decode=False)
+    clock.tick(500)
+    assert app.behavior.mode is BehaviorMode.GAZE
+    assert app.behavior.current_action is None
+    assert app.timeline.action == "rest"
+    assert app.window.current_frame.identity[1] == "gaze"
+
+
+def test_leaving_drag_after_action_request_cannot_strand_manual_mode(burst_app):
+    app, _, _, pending = burst_app(location="left")
+    app._begin_drag()
+    app.trigger_action("dashRight")
+    for request in pending:
+        _complete(app, request)
+    app._finish_drag(app.window.pet_position().toPoint())
+    assert app._pending_playback is None
+    assert app.behavior.current_action is None and app.behavior.mode is BehaviorMode.IDLE
+    assert app.timeline.action == "rest"
+    assert app._manual_burst_start is None and app._manual_burst_target is None
+
+
+def test_settings_keep_wander_and_menu_hotkey_drag_and_wander_cancel_click(burst_app, monkeypatch):
+    app, _, _, _ = burst_app(location="left", wander=True)
+    monkeypatch.setattr(app._rng, "randint", lambda lower, upper: upper)
+    click_timer = app.window._single_click_timer
+    click_timer.start(1000)
+    app.begin_wander()
+    assert not click_timer.isActive()
+    target = app.wander_target
+    assert target is not None
+    click_timer.start(1000)
+    app.dispatch_menu(MenuCommand("toggle", False, "sound_enabled"))
+    assert not click_timer.isActive()
+    assert app.wander_target == target
+    click_timer.start(1000)
+    monkeypatch.setattr(app.catalog, "hotkey_action", lambda digit: "manualShowcase")
+    app._digit_pressed(1)
+    assert not click_timer.isActive()
+    click_timer.start(1000)
+    app._begin_drag()
+    assert not click_timer.isActive()
+
+
+def test_disabling_wander_during_showcase_cancels_playback(burst_app):
+    app, _, _, _ = burst_app(location="left", wander=True)
+    app.start_showcase()
+    assert app._showcase_active
+    app.dispatch_menu(MenuCommand("toggle", False, "wander_enabled"))
+    assert not app._showcase_active
+    assert app.wander_target is None and app._pending_playback is None
+    assert app.timeline.action == "rest" and app.animation_timer.isActive()
+
+
+@pytest.mark.parametrize(
+    "action, autonomous, voice_busy, expected",
+    (
+        ("walkRight", True, False, True),
+        ("walkRight", False, False, False),
+        ("walkRight", True, True, False),
+        ("dashRight", True, False, False),
+    ),
+)
+def test_finish_wander_settles_idle_before_eligible_followup(
+    burst_app, monkeypatch, action, autonomous, voice_busy, expected,
+):
+    app, clock, _, _ = burst_app(location="center", wander=True)
+    app._settings = replace(app._settings, autonomous_actions_enabled=autonomous)
+    monkeypatch.setattr(type(app.voice), "busy", property(lambda self: voice_busy))
+    monkeypatch.setattr(app._rng, "random", lambda: 0.1)
+    app._motion.target = app._pet_position()
+    app._motion.action = action
+    app._playback.start(action, clock.now)
+    app._show_action_frame(action, 0, synchronous=True)
+    triggered = []
+    monkeypatch.setattr(
+        app, "trigger_action",
+        lambda _, *, manual: triggered.append((app.window.current_frame.identity[1:4:2], manual)),
+    )
+    app._playback.finish_wander(app, clock.now, app.wander_target)
+
+    assert app.window.current_frame.identity[1:4:2] == ("rest", 0)
+    assert app.wander_target is None
+    assert triggered == ([(("rest", 0), False)] if expected else [])
+
+
+def test_action_sound_clears_ducking_on_completion_stop_and_failed_start(burst_app, monkeypatch):
+    class Effect(QObject):
+        Loop = QSoundEffect.Loop
+        Status = QSoundEffect.Status
+        playingChanged = Signal()
+        statusChanged = Signal()
+        fail = False
+
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.playing = False
+            self.current_status = self.Status.Ready
+
+        def setSource(self, url):
+            pass
+
+        def setVolume(self, volume):
+            pass
+
+        def setLoopCount(self, count):
+            pass
+
+        def play(self):
+            if not self.fail and self.current_status == self.Status.Ready:
+                self.playing = True
+                self.playingChanged.emit()
+
+        def stop(self):
+            if self.playing:
+                self.playing = False
+                self.playingChanged.emit()
+
+        def status(self):
+            return self.current_status
+
+        def isPlaying(self):
+            return self.playing
+
+    app, _, _, _ = burst_app(location="left")
+    monkeypatch.setattr(audio_player, "QSoundEffect", Effect)
+    player = app._audio_player
+    monkeypatch.setattr(player, "play", audio_player.ActionAudioPlayer.play.__get__(player))
+    monkeypatch.setattr(player, "_backend_available", True)
+    duck = Mock()
+    monkeypatch.setattr(app.music, "set_ducked", duck)
+
+    app._on_timeline_action_started("dashRight")
+    assert app._sounding_action == "dashRight"
+    duck.assert_called_with(True)
+    effect = player._active_wav
+    effect.stop()
+    assert app._sounding_action is None
+    duck.assert_called_with(False)
+
+    effect.current_status = effect.Status.Loading
+    app._on_timeline_action_started("dashRight")
+    effect.current_status = effect.Status.Ready
+    effect.statusChanged.emit()
+    assert app._sounding_action == "dashRight"
+    effect.play()
+    effect.stop()
+    assert app._sounding_action is None
+
+    app._on_timeline_action_started("dashRight")
+    app._on_timeline_action_started("dashLeft")
+    effect.playingChanged.emit()
+    assert app._sounding_action == "dashLeft"
+    app._begin_drag()
+    assert app._sounding_action is None and player._active_wav is None
+    duck.assert_called_with(False)
+
+    effect.fail = True
+    app._on_timeline_action_started("dashRight")
+    assert app._sounding_action is None and player._active_wav is None
+    duck.assert_called_with(False)
+
+
 def test_autonomous_burst_holds_last_frame_and_arrives(burst_app, monkeypatch):
     app, clock, _, pending = burst_app(wander=True)
     monkeypatch.setattr(app._rng, "randint", lambda lower, upper: upper)
@@ -401,7 +643,7 @@ def test_autonomous_burst_holds_last_frame_and_arrives(burst_app, monkeypatch):
     shown = Mock(wraps=app._show_frame)
     monkeypatch.setattr(app, "_show_frame", shown)
 
-    for elapsed in (spec.cycle_ms, spec.cycle_ms + spec.hold_ms - 1):
+    for elapsed in (spec.cycle_ms, spec.cycle_ms + spec.hold_ms - 4):
         clock.tick(start + elapsed)
         assert app.window.current_frame.identity[1:4:2] == ("dashLeft", final_frame)
         assert app.wander_target == target
@@ -415,6 +657,7 @@ def test_autonomous_burst_holds_last_frame_and_arrives(burst_app, monkeypatch):
     assert burst_frames == [final_frame] * 3
     assert app.wander_target is None
     assert app._pet_position() == Point(round(target.x), round(target.y))
+    assert app.window.current_frame.identity[1:4:2] == ("rest", 0)
 
 
 def test_single_shot_deadline_snaps_early_and_static_gaze_sleeps(burst_app, monkeypatch):
@@ -477,18 +720,14 @@ def test_gaze_timer_follows_both_input_settings(burst_app):
 
 
 @pytest.mark.parametrize("cancellable", [False, True])
-def test_pack_swap_waits_for_both_decoders_and_recovers_from_rollback(
-    burst_app, qtbot, monkeypatch, cancellable,
+def test_pack_swap_waits_for_all_shared_workers_and_recovers_from_rollback(
+    burst_app, qtbot, cancellable,
 ):
     from concurrent.futures import Future
     from threading import Event, Thread
 
-    from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader
-
     app, *_ = burst_app()
-    app._playback._voice_preloader = AsyncAtlasPreloader(app.window)
     manifest_path = app.catalog.manifest_path
-    loaders = app._preloader, app._playback._voice_preloader
     releases = (Event(), Event())
     handles = []
     changes = []
@@ -507,7 +746,7 @@ def test_pack_swap_waits_for_both_decoders_and_recovers_from_rollback(
 
     worker = Thread(target=swap, daemon=True)
     try:
-        for loader, release in zip(loaders, releases):
+        for index, release in enumerate(releases):
             started = Event()
 
             def decode(started=started, release=release):
@@ -516,29 +755,21 @@ def test_pack_swap_waits_for_both_decoders_and_recovers_from_rollback(
                     started.set()
                     release.wait(10)
 
-            loader.request_lookahead("pending", decode)
+            app._preloader.request_lookahead(("pending", index), decode)
             assert started.wait(5)
 
         worker.start()
         qtbot.waitUntil(lambda: bool(changes))
         change, = changes
-        first_barrier, second_barrier = change.release_barriers
-        assert not first_barrier.is_set() and not second_barrier.is_set()
+        barrier, = change.release_barriers
+        assert not barrier.is_set()
         assert not app.animation_timer.isActive()
         assert app._pack_media_blocked(app.catalog.manifest_path)
         assert app.catalog._atlas_cache._pixel_count == 0
 
-        second_waiting = Event()
-        original_wait = second_barrier.wait
-
-        def wait_for_second(timeout=None):
-            second_waiting.set()
-            return original_wait(timeout)
-
-        monkeypatch.setattr(second_barrier, "wait", wait_for_second)
         releases[0].set()
-        qtbot.waitUntil(lambda: second_waiting.is_set() or result.done())
-        assert second_waiting.is_set() and not result.done()
+        qtbot.waitUntil(lambda: handles[0].closed)
+        assert not barrier.is_set() and not result.done()
         releases[1].set()
         with pytest.raises(RuntimeError, match="swap failed"):
             result.result(timeout=5)

@@ -22,11 +22,11 @@ Battle-tested browser automation procedure using `chrome-devtools` MCP.
 
 > **User Policy — Credits Are Abundant, Always Prioritize Maximum Quality**: Never skimp on Google Flow credits. Always pick the highest-quality video generation tier available for frame-locked mode, generate multiple takes on tricky choreography to cherry-pick the best one, re-roll immediately on any visual defect, and **ALWAYS** download `4K 已高清重塑` for every final clip.
 
-1. Switch prompt mode to **Frames to Video** (`首尾帧` / `帧到视频`), aspect ratio **9:16 (Portrait)**, and select the highest-quality model/quality setting available.
+1. Switch prompt mode to **Frames to Video** (`首尾帧` / `帧到视频`), aspect ratio **9:16 (Portrait)** for standard pet actions (or **16:9 Landscape** ONLY for 1-on-1 user-aligned wide-canvas `addon-packs` actions), and select the highest-quality model/quality setting available.
 2. Set outputs to **2–4** per run for complex/hero actions (flight, 遁光, multi-prop interactions, form transitions) so Primary Brain can visually cherry-pick the sharpest, cleanest take (1–2 outputs is fine for simple `idle` breathing loops).
-3. Assign the uploaded `<pet_id>-master-9x16.png` (or `Pose A → Pose B` / `Pose F → Pose F` pair) to **BOTH** Start Frame (`首帧`) and End Frame (`尾帧`).
+3. Assign the uploaded `<pet_id>-master-9x16.png` (or `Pose A → Pose B` / `Pose F → Pose F` / approved 16:9 wide keyframe pair) to **BOTH** Start Frame (`首帧`) and End Frame (`尾帧`).
 4. Paste the prompt from `prompt-templates.md` and click Generate (`开始生成`).
-5. Use `schedule` (one-shot timer, ~75–95s) rather than polling loops to wait for video generation. If a take has ANY face drift, hand glitch, prop morphing, or weak wind cloth motion, **re-roll immediately** without hesitating over credits.
+5. Use `schedule` (one-shot timer, ~75–95s) rather than polling loops to wait for video generation. **BEFORE spending 50 credits on `4K 已高清重塑`**, inspect the base take's **1:1 face crops** + hand/prop stability + motion cleanliness — if ANY face drift, blur, hand glitch, prop morphing, or weak wind cloth motion appears, **re-roll immediately** without hesitating over credits.
 
 ## 3. Mandatory `4K 已高清重塑` Sequential Download (No 1080p Compromise)
 
@@ -41,5 +41,5 @@ ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate,sampl
 ```
 
 Confirm:
-- Video stream: `2160×3840` (mandatory 4K production upscale), `24/1` fps, `~7.92s`
+- Video stream: `2160×3840` (9:16 portrait) or `3840×2160` (16:9 wide addon-pack), mandatory 4K production upscale, `24/1` fps, `~7.92s`
 - Audio stream (if `audio: true` is desired): `aac`, `48000 Hz`, `2` channels

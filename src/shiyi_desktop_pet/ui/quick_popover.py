@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QGridLayout, QScrollArea, QScroller, QSizePolicy, QWidget,
 )
 
-from ..menu_controller import MenuCommand
+from ..menu_controller import SHOWCASE_DESCRIPTION, MenuCommand
 from ..models import ActionRole
 from .icons import icon
 from .placement import place_popover_near_pet, work_area_for
@@ -163,7 +163,6 @@ class PetQuickPopover(GlassPanel):
             self._primary_actions(layout)
         self._forms(layout)
         self._form_music(layout)
-        self._sequences(layout)
         self._actions(layout)
         self._controls(layout)
         self._pets(layout)
@@ -263,11 +262,8 @@ class PetQuickPopover(GlassPanel):
             b.setFixedSize(62 if b.objectName() == "hub" else 23, 27)
             b.setAccessibleName(b.hint)
             top.addWidget(b)
-        if s.app.multiform.exit_requested:
+        if s.has_multiple_forms and s.app.multiform.exit_requested:
             layout.addWidget(label("正在退出当前形态…", "caption"))
-        elif not s.has_multiple_forms and s.app.multiform.engaged:
-            layout.addWidget(self._button("结束演出", MenuCommand("restore_form"), name="restore",
-                                          symbol="restore", role="quiet"), 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(rule())
 
     def _forms(self, layout):
@@ -284,7 +280,7 @@ class PetQuickPopover(GlassPanel):
         bar.addWidget(self._toggle("自动" if auto else "锁定", "auto_form_switch_enabled",
                                    symbol="unlock" if auto else "lock", name="form_lock",
                                    hint="锁定当前形态" if auto else "允许自动切换形态",
-                                   detail="锁定后可继续手动切换形态、播放演出。"))
+                                   detail="锁定后仍可手动切换形态。"))
         mode = s.settings.form_switch_mode
         next_mode = "instant" if mode == "transition" else "transition"
         labels = dict(FORM_SWITCH_MODES)
@@ -350,33 +346,16 @@ class PetQuickPopover(GlassPanel):
         content.addLayout(flow)
         layout.addWidget(section)
 
-    def _sequences(self, layout):
-        sequences = self.state.sequences
-        if not sequences:
-            return
-        section = QWidget()
-        section.setObjectName("sequencesSection")
-        content = column(section, gap=4)
-        content.addWidget(label("演出", "caption"))
-        flow = FlowLayout()
-        for sequence in sequences:
-            button = self._button(sequence.label, MenuCommand("sequence", sequence.key),
-                                  name=f"sequence_{sequence.key}", symbol="actions", elide=True,
-                                  hint=f"播放「{sequence.label}」",
-                                  detail=f"按顺序播放 {len(sequence.steps_for(self.state.form))} 段动作。")
-            button.setAccessibleName(sequence.label)
-            flow.addWidget(button)
-        content.addLayout(flow)
-        layout.addWidget(section)
-
     def _primary_actions(self, layout):
         s = self.state
         primary = row(gap=4)
         primary.addWidget(self._button("随机动作", s.random_command, name="random", role="primary",
                                        symbol="random", hint="让灵伴自己挑一个动作",
                                        detail="按当前形态的动作权重抽取，并遵守冷却时间。"), 1)
-        primary.addWidget(self._button("动作展示", MenuCommand("showcase"), name="showcase",
-                                       symbol="showcase", hint="依次欣赏可展示的动作"), 1)
+        showcase = self._button("动作展示", MenuCommand("showcase"), name="showcase",
+                                symbol="showcase", hint="依次播放各形态的动作")
+        showcase.setToolTip(SHOWCASE_DESCRIPTION)
+        primary.addWidget(showcase, 1)
         layout.addLayout(primary)
         if s.has_voice:
             speak = self._button("说句话", MenuCommand("speak"), name="speak")

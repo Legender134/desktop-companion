@@ -1,15 +1,17 @@
-from threading import get_ident
+from dataclasses import replace
+from threading import Event, get_ident
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QColor, QFocusEvent
+from PySide6.QtGui import QColor, QFocusEvent, QImage
 from PySide6.QtWidgets import QApplication
 
-from shiyi_desktop_pet.async_preloader import scale_surface, window_mask_image
+from shiyi_desktop_pet.async_preloader import PreloadCancelled, scale_surface, window_mask_image
 from shiyi_desktop_pet.geometry import Point, Rect
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.models import ActionId
 from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.playback_coordinator import PlaybackOwner
 from shiyi_desktop_pet.settings import AppSettings
 from shiyi_desktop_pet.ui.widgets import ScaleControl
 
@@ -252,7 +254,7 @@ def test_application_coalesces_position_and_settings_writes_and_flushes_on_shutd
         controller.shutdown()
 
 
-def test_cold_burst_visual_does_not_delay_travel_boundaries(qapp, tmp_path, monkeypatch):
+def test_cold_burst_holds_displacement_until_the_required_pose_is_ready(qapp, tmp_path, monkeypatch):
     manifest = dynamic_manifest()
     pack = write_manifest(tmp_path, manifest)
     assert dynamic_atlas().save(str(pack / "spritesheet.webp"), "WEBP")
@@ -271,18 +273,21 @@ def test_cold_burst_visual_does_not_delay_travel_boundaries(qapp, tmp_path, monk
         assert target is not None and target != origin
 
         monkeypatch.setattr(controller.catalog, "streams_action", lambda action: True)
-        monkeypatch.setattr(controller._preloader, "ready_frame", lambda *args: None)
+        monkeypatch.setattr(controller._preloader, "ready_frame", lambda *args, **kwargs: None)
         requested = []
         monkeypatch.setattr(controller._preloader, "request_frame", lambda key, *args, **kw: requested.append(key))
         start = controller.timeline.started_ms
         controller._advance_manual(start + 270)
         assert controller._pet_position() == origin
         controller._advance_manual(start + 405)
-        assert origin.x < controller._pet_position().x < target.x
+        assert controller._pet_position() == origin
         controller._advance_manual(start + 540)
-        assert controller._pet_position() == target
+        assert controller._pet_position() == origin
         assert controller.window.current_frame is frame
         assert requested[-1][3] == 6
+        monkeypatch.setattr(controller.catalog, "streams_action", lambda action: False)
+        controller._advance_manual(start + 540)
+        assert controller._pet_position() == target
     finally:
         controller.shutdown()
 
@@ -327,6 +332,195 @@ def test_streamed_clip_opens_with_a_surface_scaled_by_the_worker(qapp, qtbot, tm
         controller.shutdown()
 
 
+@pytest.fixture
+def strip_app(qapp, tmp_path):
+    manifest = dynamic_manifest("opening")
+    manifest["pixelRatio"] = 2
+    strips = [f"row{row}.webp" for row in range(6)]
+    manifest["atlases"]["character"] = dict(path=strips[0], rowStrips=strips, cellWidth=8, cellHeight=8)
+    for name, action in manifest["actions"].items():
+        action.pop("frameDurations", None)
+        action["frameMs"] = 18
+        if name == "rest":
+            action["frameCount"] = 8
+        elif name.startswith("walk"):
+            action["frameCount"] = 16
+        if name == "hello":
+            action["layers"][0]["row"] = 3
+        for layer in action["layers"]:
+            layer.update(anchorX=4, anchorY=8)
+    directory = write_manifest(tmp_path, manifest)
+    for row, strip in enumerate(strips):
+        image = QImage(64, 8, QImage.Format.Format_RGBA8888)
+        image.fill(QColor(100, 30 * row, 90))
+        image.setPixelColor(1, 0, Qt.GlobalColor.transparent)
+        assert image.save(str(directory / strip), "WEBP", 100)
+    app, *_ = _controller(qapp, pet_registry=PetRegistry(tmp_path, None),
+                          settings=AppSettings(pet_id="opening", sound_enabled=False, gaze_enabled=False))
+    try:
+        yield app
+    finally:
+        app.shutdown()
+
+
+def test_start_warms_eight_idle_cells_from_decoded_row_and_starts_clock_after_paint(strip_app, monkeypatch):
+    app = strip_app
+    clock = [1500]
+    monkeypatch.setattr(app, "_now_ms", lambda: clock[0])
+    original = app.window.flush_opening_pose
+
+    def paint():
+        original()
+        clock[0] += 350
+
+    monkeypatch.setattr(app.window, "flush_opening_pose", paint)
+    monkeypatch.setattr(app.catalog._atlas_cache, "_read_strip",
+                        lambda *args: pytest.fail("startup decoded the idle row twice"))
+    app.start()
+    assert app.timeline.action == "rest" and app.timeline.started_ms == 1850
+    assert app._animation_deadline == 1868
+    for i in range(8):
+        key = app.catalog.strip_surface_key("rest", i)
+        assert app._preloader.is_frame_cached(key, app.settings.scale_percent, app.window.devicePixelRatioF())
+
+
+@pytest.mark.parametrize("reported", [None, PreloadCancelled("retargeted")])
+def test_stream_opening_requires_exact_pixels_before_start(strip_app, monkeypatch, reported):
+    app = strip_app
+    app.start()
+    app.animation_timer.stop()
+    requests = []
+    monkeypatch.setattr(app._preloader, "request_opening_strip_batch",
+                        lambda key, decode, payload, *args, **kwargs: requests.append(payload))
+    monkeypatch.setattr(app, "_queue_strip_batches", lambda *args, **kwargs: None)
+    original = app.catalog.rendered_frame
+
+    def guarded(action, *args):
+        assert action != "hello", "cold opening reached the synchronous GUI renderer"
+        return original(action, *args)
+
+    monkeypatch.setattr(app.catalog, "rendered_frame", guarded)
+    app.trigger_action("hello")
+    assert app._pending_playback is PlaybackOwner.MANUAL
+    app._on_preload_finished(app._preloader.generation, requests[0], reported)
+    assert app._pending_playback is None and app.behavior.current_action is None
+    assert app.timeline.action == "rest" and app.window.current_frame.identity[1] == "rest"
+
+
+def test_stream_opening_reissues_at_changed_scale_and_ignores_old_completion(strip_app, monkeypatch, qtbot):
+    app = strip_app
+    app.start()
+    opening = app._preloader.request_opening_strip_batch
+    requests = []
+
+    def record(key, decode, payload, *args, **kwargs):
+        requests.append(payload)
+        if len(requests) > 1:
+            return opening(key, decode, payload, *args, **kwargs)
+
+    monkeypatch.setattr(app._preloader, "request_opening_strip_batch", record)
+    monkeypatch.setattr(app, "_queue_strip_batches", lambda *args, **kwargs: None)
+    app.trigger_action("hello")
+    prior, = requests
+    app._settings = replace(app.settings, scale_percent=150)
+    app._preloader.retarget(150, app.window.devicePixelRatioF())
+    app._on_preload_finished(app._preloader.generation, prior, PreloadCancelled("scale changed"))
+    assert len(requests) == 2 and requests[-1].token > prior.token
+    app._on_preload_finished(app._preloader.generation, prior, None)
+    assert app._pending_transaction is requests[-1]
+    qtbot.waitUntil(lambda: app._pending_transaction is None)
+    assert app.timeline.action == "hello" and app.window.scale_percent == 150
+
+
+def test_mirrored_travel_joins_both_prefetched_rows_and_only_queues_at_row_boundaries(
+    strip_app, qtbot, monkeypatch,
+):
+    app = strip_app
+    clock = [1000]
+    monkeypatch.setattr(app, "_now_ms", lambda: clock[0])
+    app.start()
+    app.animation_timer.stop()
+    started = {row: Event() for row in (1, 2)}
+    release = Event()
+    rows = []
+    cache = app.catalog._atlas_cache
+    decode = cache.decode_strip_transient
+    present = app.window._present_current_frame
+
+    def slow_decode(atlas, row):
+        if row in started:
+            rows.append(row)
+            started[row].set()
+            assert release.wait(5)
+        return decode(atlas, row)
+
+    def slow_first_present():
+        if app.window.current_frame.identity[1] == "walkLeft":
+            clock[0] += 200
+        present()
+
+    monkeypatch.setattr(cache, "decode_strip_transient", slow_decode)
+    monkeypatch.setattr(app.window, "_present_current_frame", slow_first_present)
+    try:
+        app._prefetch_action_opening("walkRight")
+        assert all(event.wait(2) for event in started.values())
+        app.trigger_action("walkLeft")
+        assert app._pending_playback is PlaybackOwner.MANUAL
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: app._pending_playback is None)
+    app.animation_timer.stop()
+    assert app.timeline.started_ms == 1200
+    assert app._animation_deadline == 1218
+    assert app._active_strip_action == ("walkRight", None)
+    assert sorted(rows) == [1, 2]
+    monkeypatch.setattr(app.window, "_present_current_frame", present)
+    queued = []
+    monkeypatch.setattr(app, "_queue_strip_batches", lambda act, index, *args, **kwargs: queued.append(index))
+    for index in range(16):
+        assert app._show_action_frame("walkLeft", index)
+    assert queued == [8]
+
+
+def test_late_strip_paints_current_pose_before_the_next_source_deadline(strip_app, qtbot, monkeypatch):
+    app = strip_app
+    clock = [1000]
+    monkeypatch.setattr(app, "_now_ms", lambda: clock[0])
+    started, release = Event(), Event()
+    cache = app.catalog._atlas_cache
+    read = cache.decode_strip_transient
+    shown = []
+    show = app._show_frame
+
+    def read_with_delay(atlas, row):
+        if row == 2:
+            started.set()
+            assert release.wait(5)
+        return read(atlas, row)
+
+    def observe(frame, **kwargs):
+        show(frame, **kwargs)
+        shown.append((frame.identity[1], frame.identity[3], clock[0]))
+
+    monkeypatch.setattr(cache, "decode_strip_transient", read_with_delay)
+    monkeypatch.setattr(app, "_show_frame", observe)
+    try:
+        app.start()
+        app.trigger_action("walkRight")
+        qtbot.waitUntil(lambda: app.timeline.action == "walkRight")
+        assert started.wait(2)
+        clock[0] += 8 * 18
+        app._animation_tick()
+        assert app._stream_request is not None and app._animation_deadline == clock[0] + 18
+        app.animation_timer.stop()
+        # Arrival is two milliseconds before pose 9. Only timer wakes snap forward.
+        clock[0] += 16
+        release.set()
+        qtbot.waitUntil(lambda: ("walkRight", 8, clock[0]) in shown)
+    finally:
+        release.set()
+
+
 def test_cold_transition_requests_destination_at_logical_swap_frame(qapp, tmp_path, monkeypatch):
     manifest = dynamic_manifest()
     alternate = {**manifest["forms"]["default"], "label": "Alternate", "idleAction": "alternateIdle"}
@@ -352,7 +546,7 @@ def test_cold_transition_requests_destination_at_logical_swap_frame(qapp, tmp_pa
 
         monkeypatch.setattr(controller.catalog, "streams_action", lambda action: action == "manualShowcase")
         ready = {}
-        monkeypatch.setattr(controller._preloader, "ready_frame", lambda key, *args: ready.get(key))
+        monkeypatch.setattr(controller._preloader, "ready_frame", lambda key, *args, **kwargs: ready.get(key))
         pending = {}
         monkeypatch.setattr(controller._preloader, "request_frame", lambda key, render, *args, **kw: pending.update({key: render}))
         controller._advance_manual(start + 140)
@@ -395,7 +589,7 @@ def test_remaining_menu_commands_hook_digit_and_activation(qapp):
     controller.dispatch_menu(MenuCommand("center"))
     controller.dispatch_menu(MenuCommand("about"))
     assert about == [
-        ("关于桌面灵伴", "桌面灵伴 3.8.0\n可用宠物：4（南宫婉Q版、十一、宋玉、紫灵）")
+        ("关于桌面灵伴", "桌面灵伴 3.8.1\n可用宠物：4（南宫婉Q版、十一、宋玉、紫灵）")
     ]
 
     hooks[0].digit_pressed.emit(4)

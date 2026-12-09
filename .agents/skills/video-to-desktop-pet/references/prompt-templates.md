@@ -158,3 +158,24 @@ High-end 3D Chinese xianxia donghua CG ultra-fast spiritual light-dash (遁光) 
 ```
 
 *(Sample into `14 frames` with fast ramp `frameDurations` totaling `~0.55s–0.65s`, `role: burstMove`, `travelStartFrame: 2`, `travelEndFrame: 9`, `travelDistanceRatio: 0.5`, `minDistance: 280`, `maxVerticalRatio: 0.1`, `audio: true`, and un-premultiply studio gray backdrop contamination on luminous comet frames so both dark and light desktops stay 100% halo-free.)*
+
+---
+
+## 7. Wide-Canvas / 16:9 Addon-Pack Hero Spells (Mandatory 1-on-1 Alignment & Face-Sharpness Rules)
+
+> **CRITICAL HARD-WON LESSON (Do NOT Repeat Previous Wide-Spell Failures)**:
+> Never batch-generate wide-canvas (`16:9` / `addon-packs`) actions autonomously! Previous wide actions failed because: (a) the choreography diverged from what the user actually envisioned for the canon scene, (b) the character was placed too far back/small in the 16:9 frame so her face turned blurry and off-model, and (c) multi-action takes were packed without per-action 1:1 face-crop rejection.
+
+### Mandatory Pre-Generation Checklist (One Action at a Time)
+1. **1-on-1 Scene Spec Lock**: Before generating a single keyframe or video, confirm with the user for **that specific action**:
+   - Exact canon scene / episode reference & camera angle,
+   - Logical canvas aspect ratio & character placement (left/center/right, standing vs levitating),
+   - **Minimum character height budget** (keep character large enough in the 16:9 frame that face & hair ornaments retain crisp, unmistakable donghua likeness — never shrink the character into a tiny blurry silhouette just to fit giant background scenery!),
+   - Exact VFX geometry, color palette, timing arc, and seamless return to idle.
+2. **Keyframe & Base-Take 1:1 Face-Crop Gate (Before 4K Upscale)**:
+   - Crop the character's face at **1:1 native pixel scale** from both the GPT-Image 16:9 keyframe AND at least 4 timestamps (`0.5s`, `2.5s`, `5.0s`, `7.5s`) of the base Flow take, and compare side-by-side against `refs_4k/ref_front_face.png` and approved Pose A.
+   - **HARD FAIL & REDO immediately** on ANY face softness, identity drift, melted ornaments, extra fingers, camera zoom/pan drift, or unaligned VFX — never rationalize blur as "wide shot distance".
+3. **Strict Matte Studio Background & Clean VFX Boundary**:
+   - Keep the exact flat unlit matte neutral gray (`#9EA1A8`) background with ZERO painted scenery, ZERO sky/clouds, ZERO ground horizon, and ZERO clipping of spell halos/weapons at the 16:9 frame edges so `BiRefNet_HR-matting` + optical FX rescue stays spotless on both `#FFFFFF` and `#11151F` desktops.
+4. **User Per-Action Approval Before Packing/Publishing**:
+   - Show the user the finished wide clip / matted preview for each action individually; only package or publish `addon-packs` after explicit user sign-off.

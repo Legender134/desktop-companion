@@ -23,7 +23,7 @@ from ._pet_pack_files import (
     _is_int_between,
     _is_number_between,
 )
-from .models import PetActionDefinition, PetDefinition, PetFormDefinition, PetStateActionChoice
+from .models import PetDefinition, PetFormDefinition, PetStateActionChoice
 from .voice_pack import VoicePackDefinition
 
 _LOGGER = logging.getLogger(__name__)
@@ -102,28 +102,6 @@ def discover_pet_addon_dirs(addon_root: Path | None, pet_id: str) -> tuple[Path,
     return tuple(valid)
 
 
-def _rescale_addon_actions(
-    actions: tuple[PetActionDefinition, ...],
-    ratio: float,
-) -> tuple[PetActionDefinition, ...]:
-    """Keep logical size consistent if addon pixelRatio differs from base pet pixelRatio."""
-    if ratio == 1.0:
-        return actions
-    adjusted: list[PetActionDefinition] = []
-    for act in actions:
-        layers = tuple(
-            replace(
-                layer,
-                scale_percent=max(10, round(layer.scale_percent * ratio)),
-                offset_x=round(layer.offset_x * ratio),
-                offset_y=round(layer.offset_y * ratio),
-            )
-            for layer in act.layers
-        )
-        adjusted.append(replace(act, layers=layers))
-    return tuple(adjusted)
-
-
 def _merge_voice_bindings(
     voice_pack: VoicePackDefinition | None,
     bindings: object,
@@ -183,7 +161,10 @@ def apply_addon_pack(base_def: PetDefinition, addon_dir: Path) -> PetDefinition:
         raise ValueError(f"merged atlases exceed limit of {_MAX_ATLASES}")
 
     addon_actions = _parse_actions(raw.get("actions"), addon_dir)
-    addon_actions = _rescale_addon_actions(addon_actions, base_def.pixel_ratio / float(addon_pixel_ratio))
+    if addon_pixel_ratio != base_def.pixel_ratio:
+        addon_actions = tuple(
+            replace(action, pixel_ratio=float(addon_pixel_ratio)) for action in addon_actions
+        )
     base_action_keys = {a.key for a in base_def.actions}
     dup_actions = base_action_keys & {a.key for a in addon_actions}
     if dup_actions:

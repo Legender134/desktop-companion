@@ -8,7 +8,6 @@ from shiyi_desktop_pet.autoplay import AutoplayBucketScheduler, AutoplayCandidat
 from shiyi_desktop_pet.models import (
     PetAutoplayDefinition,
     PetCooldownGroupDefinition,
-    PetSequenceDefinition,
     PetTransformationDefinition,
 )
 
@@ -45,67 +44,32 @@ def _transformation(
     )
 
 
-def _sequence(
-    key: str,
-    autoplay: PetAutoplayDefinition,
-) -> PetSequenceDefinition:
-    return PetSequenceDefinition(key, key, True, (), autoplay)
-
-
-def _silvermoon_candidates(
-    *,
-    common_window: tuple[int, int] = (180_000, 360_000),
-    rare_window: tuple[int, int] = (480_000, 900_000),
-    spell_window: tuple[int, int] = (720_000, 1_200_000),
-) -> tuple[
-    tuple[PetTransformationDefinition, ...],
-    tuple[PetSequenceDefinition, ...],
-]:
-    common = lambda weight: _autoplay(  # noqa: E731 - compact fixture factory
-        "commonTransform", weight, *common_window, "globalTransform"
-    )
-    rare = lambda weight, *groups: _autoplay(  # noqa: E731
-        "rareEvent", weight, *rare_window, *groups
-    )
-    spell = _autoplay(
-        "majorSpell",
-        4,
-        *spell_window,
-        "majorMagic",
-        "magicReserve",
-    )
-    return (
-        (
-            _transformation("fox", common(8)),
-            _transformation("rabbit", common(3)),
-            _transformation("wolf", rare(2, "globalTransform")),
-        ),
-        (
-            _sequence("corpse", rare(6, "globalTransform")),
-            _sequence("han", rare(3, "globalTransform")),
-            _sequence("moonSpell", spell),
-        ),
-    )
-
-
-def _silvermoon_like_scheduler(
+def _scheduler(
     rng: random.Random,
     *,
     common_window: tuple[int, int] = (180_000, 360_000),
     rare_window: tuple[int, int] = (480_000, 900_000),
-    spell_window: tuple[int, int] = (720_000, 1_200_000),
+    major_window: tuple[int, int] = (720_000, 1_200_000),
     transform_cooldown_ms: int = 120_000,
     magic_cooldown_ms: int = 300_000,
     magic_reserve_cooldown_ms: int = 180_000,
 ) -> AutoplayBucketScheduler:
-    transformations, sequences = _silvermoon_candidates(
-        common_window=common_window,
-        rare_window=rare_window,
-        spell_window=spell_window,
+    transformations = (
+        _transformation(
+            "fox", _autoplay("commonTransform", 8, *common_window, "globalTransform")
+        ),
+        _transformation(
+            "rabbit", _autoplay("commonTransform", 3, *common_window, "globalTransform")
+        ),
+        _transformation(
+            "wolf", _autoplay("rareEvent", 2, *rare_window, "globalTransform")
+        ),
+        _transformation(
+            "stag", _autoplay("majorTransform", 4, *major_window, "majorMagic", "magicReserve")
+        ),
     )
     return AutoplayBucketScheduler(
         transformations,
-        sequences,
         (
             PetCooldownGroupDefinition(
                 "globalTransform", transform_cooldown_ms
@@ -115,93 +79,60 @@ def _silvermoon_like_scheduler(
                 "magicReserve", magic_reserve_cooldown_ms
             ),
         ),
-        default_form=DEFAULT_FORM,
         rng=rng,
     )
 
 
-def test_common_rare_and_spell_buckets_use_approved_windows():
-    scheduler = _silvermoon_like_scheduler(random.Random(3))
+def test_each_transformation_bucket_uses_its_configured_window():
+    scheduler = _scheduler(random.Random(3))
 
     scheduler.reset(1_000)
 
     deadlines = scheduler.deadlines
     assert 181_000 <= deadlines["commonTransform"] <= 361_000
     assert 481_000 <= deadlines["rareEvent"] <= 901_000
-    assert 721_000 <= deadlines["majorSpell"] <= 1_201_000
+    assert 721_000 <= deadlines["majorTransform"] <= 1_201_000
     assert scheduler.next_deadline_ms() == min(deadlines.values())
 
 
 def test_candidates_have_stable_kind_key_definition_and_autoplay_fields():
-    scheduler = _silvermoon_like_scheduler(random.Random(0))
+    scheduler = _scheduler(random.Random(0))
 
     candidates = {candidate.key: candidate for candidate in scheduler.candidates}
 
     assert isinstance(candidates["fox"], AutoplayCandidate)
     assert candidates["fox"].kind == "transformation"
     assert candidates["fox"].definition.key == "fox"
-    assert candidates["corpse"].kind == "sequence"
-    assert candidates["corpse"].autoplay.bucket == "rareEvent"
+    assert candidates["fox"].autoplay.bucket == "commonTransform"
+    assert candidates["fox"].form == DEFAULT_FORM
 
 
-def test_common_bucket_only_chooses_its_two_transformations():
-    transformations, _ = _silvermoon_candidates(
-        common_window=(0, 0), rare_window=(10_000, 10_000)
-    )
-    scheduler = AutoplayBucketScheduler(
-        transformations[:2],
-        (),
-        (PetCooldownGroupDefinition("globalTransform", 0),),
-        default_form=DEFAULT_FORM,
-        rng=random.Random(1),
+def test_due_bucket_weights_only_its_transformations():
+    scheduler = _scheduler(
+        random.Random(1),
+        common_window=(0, 0),
+        rare_window=(10_000, 10_000),
+        major_window=(20_000, 20_000),
     )
     scheduler.reset(0)
-    seen: set[str] = set()
+    counts = {"fox": 0, "rabbit": 0}
 
-    for seed in range(100):
+    for seed in range(2_000):
         choice = scheduler.choose_due(0, DEFAULT_FORM, random.Random(seed))
         assert choice is not None
         assert choice.kind == "transformation"
-        seen.add(choice.key)
-
-    assert seen == {"fox", "rabbit"}
-
-
-def test_rare_bucket_uses_weights_across_transformations_and_sequences():
-    transformations, sequences = _silvermoon_candidates(
-        common_window=(10_000, 10_000),
-        rare_window=(0, 0),
-        spell_window=(10_000, 10_000),
-    )
-    scheduler = AutoplayBucketScheduler(
-        transformations,
-        sequences,
-        (
-            PetCooldownGroupDefinition("globalTransform", 0),
-            PetCooldownGroupDefinition("majorMagic", 0),
-            PetCooldownGroupDefinition("magicReserve", 0),
-        ),
-        default_form=DEFAULT_FORM,
-        rng=random.Random(1),
-    )
-    scheduler.reset(0)
-    counts = {"corpse": 0, "han": 0, "wolf": 0}
-
-    for _ in range(2_000):
-        choice = scheduler.choose_due(0, DEFAULT_FORM, random.Random(_))
-        assert choice is not None
         assert choice.key in counts
         counts[choice.key] += 1
 
-    assert counts["corpse"] > counts["han"] > counts["wolf"] > 0
+    assert counts["fox"] > counts["rabbit"] > 0
 
 
 def test_due_offer_is_not_consumed_until_automatic_start_is_accepted():
-    scheduler = _silvermoon_like_scheduler(
+    scheduler = _scheduler(
         random.Random(0),
         common_window=(100, 100),
         rare_window=(10_000, 10_000),
-        spell_window=(20_000, 20_000),
+        major_window=(20_000, 20_000),
     )
     scheduler.reset(0)
     due_deadline = scheduler.deadlines["commonTransform"]
@@ -222,11 +153,11 @@ def test_due_offer_is_not_consumed_until_automatic_start_is_accepted():
 
 
 def test_recording_one_transform_group_candidate_blocks_every_group_member():
-    scheduler = _silvermoon_like_scheduler(
+    scheduler = _scheduler(
         random.Random(0),
         common_window=(0, 0),
         rare_window=(0, 0),
-        spell_window=(1_000_000, 1_000_000),
+        major_window=(1_000_000, 1_000_000),
     )
     scheduler.reset(0)
     fox = next(candidate for candidate in scheduler.candidates if candidate.key == "fox")
@@ -250,20 +181,20 @@ def test_every_named_shared_cooldown_blocks_a_two_group_candidate(
     reserve_cooldown: int,
     last_deadline: int,
 ):
-    scheduler = _silvermoon_like_scheduler(
+    scheduler = _scheduler(
         random.Random(0),
         common_window=(10_000, 10_000),
         rare_window=(20_000, 20_000),
-        spell_window=(0, 0),
+        major_window=(0, 0),
         magic_cooldown_ms=major_cooldown,
         magic_reserve_cooldown_ms=reserve_cooldown,
     )
     scheduler.reset(0)
-    spell = next(
-        candidate for candidate in scheduler.candidates if candidate.key == "moonSpell"
+    stag = next(
+        candidate for candidate in scheduler.candidates if candidate.key == "stag"
     )
 
-    scheduler.record_started(spell, 100)
+    scheduler.record_started(stag, 100)
 
     assert scheduler.cooldown_deadlines == {
         "globalTransform": 0,
@@ -278,17 +209,17 @@ def test_every_named_shared_cooldown_blocks_a_two_group_candidate(
         )
         is None
     )
-    assert scheduler.choose_due(last_deadline, DEFAULT_FORM, random.Random(0)) == spell
+    assert scheduler.choose_due(last_deadline, DEFAULT_FORM, random.Random(0)) == stag
 
 
 def test_an_earlier_started_record_cannot_shorten_shared_cooldowns():
-    scheduler = _silvermoon_like_scheduler(
+    scheduler = _scheduler(
         random.Random(0),
         magic_cooldown_ms=300,
         magic_reserve_cooldown_ms=200,
     )
-    spell = next(
-        candidate for candidate in scheduler.candidates if candidate.key == "moonSpell"
+    stag = next(
+        candidate for candidate in scheduler.candidates if candidate.key == "stag"
     )
     expected = {
         "globalTransform": 0,
@@ -296,14 +227,14 @@ def test_an_earlier_started_record_cannot_shorten_shared_cooldowns():
         "magicReserve": 1_200,
     }
 
-    scheduler.record_started(spell, 1_000)
-    scheduler.record_started(spell, 500)
+    scheduler.record_started(stag, 1_000)
+    scheduler.record_started(stag, 500)
 
     assert scheduler.cooldown_deadlines == expected
 
 
 def test_record_started_rejects_a_foreign_candidate_without_mutating_state():
-    scheduler = _silvermoon_like_scheduler(random.Random(0))
+    scheduler = _scheduler(random.Random(0))
     scheduler.reset(0)
     foreign_definition = _transformation(
         "foreign",
@@ -320,6 +251,7 @@ def test_record_started_rejects_a_foreign_candidate_without_mutating_state():
         foreign_definition.key,
         foreign_definition,
         foreign_definition.autoplay,
+        foreign_definition.from_form,
     )
     expected_deadlines = dict(scheduler.deadlines)
     expected_cooldowns = dict(scheduler.cooldown_deadlines)
@@ -332,8 +264,8 @@ def test_record_started_rejects_a_foreign_candidate_without_mutating_state():
 
 
 def test_value_equal_candidate_from_another_scheduler_is_still_foreign():
-    scheduler = _silvermoon_like_scheduler(random.Random(0))
-    other_scheduler = _silvermoon_like_scheduler(random.Random(1))
+    scheduler = _scheduler(random.Random(0))
+    other_scheduler = _scheduler(random.Random(1))
     scheduler.reset(0)
     owned = next(
         candidate for candidate in scheduler.candidates if candidate.key == "fox"
@@ -376,11 +308,11 @@ def test_pauses_keep_an_expired_bucket_due(
     current_form: str,
     pause_flags: dict[str, bool],
 ):
-    scheduler = _silvermoon_like_scheduler(
+    scheduler = _scheduler(
         random.Random(0),
         common_window=(0, 0),
         rare_window=(10_000, 10_000),
-        spell_window=(20_000, 20_000),
+        major_window=(20_000, 20_000),
     )
     scheduler.reset(100)
     expired_deadline = scheduler.deadlines["commonTransform"]
@@ -402,11 +334,11 @@ def test_pauses_keep_an_expired_bucket_due(
 
 
 def test_defer_shortly_moves_due_poll_without_drawing_a_new_bucket_window():
-    scheduler = _silvermoon_like_scheduler(
+    scheduler = _scheduler(
         random.Random(0),
         common_window=(180_000, 360_000),
         rare_window=(480_000, 900_000),
-        spell_window=(720_000, 1_200_000),
+        major_window=(720_000, 1_200_000),
     )
     scheduler.reset(-1_000_000)
     assert scheduler.deadlines["commonTransform"] <= 0
@@ -421,7 +353,7 @@ def test_defer_shortly_moves_due_poll_without_drawing_a_new_bucket_window():
 
 
 def test_manual_start_is_bookkept_even_when_scheduler_would_not_deliver_it():
-    scheduler = _silvermoon_like_scheduler(random.Random(0))
+    scheduler = _scheduler(random.Random(0))
     scheduler.reset(0)
     fox = next(candidate for candidate in scheduler.candidates if candidate.key == "fox")
 
@@ -437,24 +369,22 @@ def test_manual_start_is_bookkept_even_when_scheduler_would_not_deliver_it():
 def test_scheduler_rejects_non_positive_integer_autoplay_weights(
     weight: int | float,
 ):
-    invalid = _sequence("invalid", _autoplay("invalidBucket", weight, 0, 0))
+    invalid = _transformation("invalid", _autoplay("invalidBucket", weight, 0, 0))
 
     with pytest.raises(ValueError, match="weight must be a positive integer"):
         AutoplayBucketScheduler(
-            (),
             (invalid,),
             (),
-            default_form=DEFAULT_FORM,
             rng=random.Random(0),
         )
 
 
 def test_one_hundred_thousand_picks_preserve_windows_eligibility_and_cooldowns():
-    scheduler = _silvermoon_like_scheduler(
+    scheduler = _scheduler(
         random.Random(41),
         common_window=(1, 6),
         rare_window=(2, 8),
-        spell_window=(3, 9),
+        major_window=(3, 9),
         transform_cooldown_ms=4,
         magic_cooldown_ms=5,
         magic_reserve_cooldown_ms=7,
@@ -464,7 +394,7 @@ def test_one_hundred_thousand_picks_preserve_windows_eligibility_and_cooldowns()
     windows = {
         "commonTransform": (1, 6),
         "rareEvent": (2, 8),
-        "majorSpell": (3, 9),
+        "majorTransform": (3, 9),
     }
     all_keys = {candidate.key for candidate in scheduler.candidates}
     seen: set[str] = set()
