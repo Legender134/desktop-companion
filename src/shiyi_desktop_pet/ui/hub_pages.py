@@ -16,11 +16,11 @@ from ..update_service import format_size
 from ..wallpaper_service import wallpaper_for_pet
 from .gaze_compass import GazeCompassWidget
 from .icons import icon
-from .state import FORM_SWITCH_MODES, INTENSITIES, SCALES, SPEEDS, capabilities
+from .state import FORM_SWITCH_MODES, INTENSITIES, SCALE_MAX, SCALE_MIN, SCALES, SPEEDS, capabilities
 from .theme import THEME_OPTIONS
 from .widgets import (
-    CENTER, LEFT, FigurePlate, FlowLayout, PetChoiceButton, SegmentedPill, SpiritPillButton,
-    ToggleSwitch, column, label, row, surface,
+    CENTER, LEFT, TIER_NAMES, ElidedLabel, FigurePlate, FlowLayout, PetChoiceButton, ScaleControl, SegmentedPill,
+    SpiritPillButton, ToggleSwitch, column, label, row, surface, tier_tooltip,
 )
 
 
@@ -29,6 +29,7 @@ class HubPage(QWidget):
         super().__init__()
         self.hub, self.state, self.theme = hub, hub.manager.state, hub.theme
         self._progress_widgets = {}
+        self._wallpaper_buttons = {}
         self.setObjectName("page")
         self.body = column(self, 21, 13)
         self.head = row(gap=6)
@@ -88,6 +89,25 @@ class HubPage(QWidget):
             else:
                 bar.setRange(0, 0)
             message.setText(task.message)
+
+    def wallpaper_button(self, pet_id, text, *, name, tooltip):
+        button = self.button(text, MenuCommand("download_wallpaper", pet_id), name=name, symbol="download")
+        button.setToolTip(tooltip)
+        button.setAccessibleDescription(tooltip)
+        self._wallpaper_buttons[pet_id] = button
+        wallpapers = self.hub.wallpapers
+        if wallpapers is not None and wallpapers.active_pet_id == pet_id:
+            button.setEnabled(False)
+            self.update_wallpaper_progress(wallpapers, pet_id)
+        return button
+
+    def update_wallpaper_progress(self, controller, pet_id):
+        button = self._wallpaper_buttons.get(pet_id)
+        if button is not None:
+            percent = controller.progress_percent
+            text = f"壁纸下载中… {percent}%" if percent is not None else "壁纸下载中…"
+            button.setText(text)
+            button.setAccessibleName(text)
 
     def group(self, title, *, gap=6, accessory=None):
         frame = surface()
@@ -246,21 +266,22 @@ class GalleryPage(HubPage):
         installed_uhd = pet.pack_tier == "uhd" or store_uhd
         uhd_update, hd_update, std_update = self._pack_updates(pet)
         tags = capabilities(pet)
-        if installed_uhd and not standard and not installed_hd and "超清 60fps" not in tags:
-            tags += ("超清 60fps",)
-        elif installed_hd and not standard and "高清 24fps" not in tags:
-            tags += ("高清 24fps",)
+        if installed_uhd and not standard and not installed_hd and "母带" not in tags:
+            tags += ("母带",)
+        elif installed_hd and not standard and "原画" not in tags:
+            tags += ("原画",)
         if uhd_update or hd_update or std_update:
-            tags += ("有新版可更新",)
+            tags += ("有新版",)
         bio = self._exhibit(pet, s.preview(pet_id), s.theme(pet_id), "浏览中", tags)
         actions = FlowLayout(spacing=8)
         bio.addLayout(actions)
 
         active = s.pet_id == pet_id
-        use = self.button("当前陪伴中" if active else "使用这只灵伴", MenuCommand("pet", pet.pet_id),
+        use = self.button("当前陪伴中" if active else "使用灵伴", MenuCommand("pet", pet.pet_id),
                           name="usePet", role="" if active else "primary",
                           symbol="check" if active else "actions")
         use.setEnabled(not active)
+        use.setToolTip("当前正在桌面陪伴中" if active else f"将桌面灵伴切换为「{pet.display_name}」")
         actions.addWidget(use)
 
         store_task = store.tasks.get(pet_id) if store is not None else None
@@ -286,60 +307,111 @@ class GalleryPage(HubPage):
                     actions, pet_id, hd_entry, lambda: hd_packs.download_pack(pet_id), update=installed_hd,
                 )
         if standard and std_update:
-            size = format_size(variants["standard"].size_bytes)
-            suffix = f"（{size}）" if size else ""
-            actions.addWidget(self.button(
-                f"更新标准版{suffix}", lambda: store.download_variant(pet_id, "standard"),
+            btn = self.button(
+                "更新轻享", lambda: store.download_variant(pet_id, "standard"),
                 name=f"galleryStandardUpdate_{pet_id}", role="" if (uhd_update or hd_update) else "primary",
                 symbol="download",
-            ))
+            )
+            tip = tier_tooltip(
+                "standard", variants["standard"], installed=True, active=pet.pack_tier == "standard",
+                has_update=True, action_hint="点击更新轻享资源包", size_formatter=format_size,
+            )
+            btn.setToolTip(tip)
+            btn.setAccessibleDescription(tip)
+            actions.addWidget(btn)
 
         installed_tiers = []
+        tier_entries = {
+            "default": variants.get("standard"),
+            "hd": variants.get("hd") or (hd_packs.entry_for(pet_id) if hd_packs is not None else None),
+            "uhd": variants.get("uhd"),
+        }
         if standard:
-            installed_tiers.append(("default", "标准版"))
+            installed_tiers.append(("default", "轻享"))
         if installed_hd:
-            installed_tiers.append(("hd", "高清 24fps"))
+            installed_tiers.append(("hd", "原画"))
         if installed_uhd:
-            installed_tiers.append(("uhd", "超清 60fps"))
+            installed_tiers.append(("uhd", "母带"))
 
         if standard and not pet.is_bundled:
-            actions.addWidget(self.button(
-                "删除标准版", MenuCommand("store_remove_variant", "standard", pet_id),
+            remove_std = self.button(
+                "删除轻享", MenuCommand("store_remove_variant", "standard", pet_id),
                 name=f"galleryStandardRemove_{pet_id}", role="quiet",
-            ))
+            )
+            std_bytes = store.installed_size_bytes(pet_id, "standard") if store is not None else 0
+            std_tip = tier_tooltip(
+                "standard", tier_entries["default"], installed=True, active=pet.pack_tier == "standard",
+                local_bytes=std_bytes, action_hint="点击两次确认删除本地轻享资源包", size_formatter=format_size,
+            )
+            remove_std.setToolTip(std_tip)
+            remove_std.setAccessibleDescription(std_tip)
+            actions.addWidget(remove_std)
         if len(installed_tiers) >= 2:
             if installed_uhd:
                 remove_uhd = self.button(
-                    "删除超清包", MenuCommand("store_remove_variant", "uhd", pet_id),
+                    "删除母带", MenuCommand("store_remove_variant", "uhd", pet_id),
                     name=f"galleryUhdRemove_{pet_id}", role="quiet",
                 )
-                if store_uhd:
-                    size = store.installed_size_bytes(pet_id, "uhd")
-                    if size:
-                        remove_uhd.setToolTip(f"已占用 {format_size(size)}")
-                        remove_uhd.setAccessibleDescription(remove_uhd.toolTip())
+                uhd_bytes = store.installed_size_bytes(pet_id, "uhd") if store_uhd else 0
+                uhd_tip = tier_tooltip(
+                    "uhd", tier_entries["uhd"], installed=True, active=pet.pack_tier == "uhd",
+                    local_bytes=uhd_bytes, action_hint="点击两次确认删除本地母带资源包", size_formatter=format_size,
+                )
+                remove_uhd.setToolTip(uhd_tip)
+                remove_uhd.setAccessibleDescription(uhd_tip)
                 actions.addWidget(remove_uhd)
             if installed_hd:
                 command = MenuCommand("store_remove_variant", "hd", pet_id) if store_hd else MenuCommand(
                     "hd_pack_remove", target=pet_id,
                 )
-                remove = self.button("删除高清包", command, name=f"galleryHdRemove_{pet_id}", role="quiet")
-                if store_hd:
-                    size = store.installed_size_bytes(pet_id, "hd")
-                    if size:
-                        remove.setToolTip(f"已占用 {format_size(size)}")
-                        remove.setAccessibleDescription(remove.toolTip())
+                remove = self.button("删除原画", command, name=f"galleryHdRemove_{pet_id}", role="quiet")
+                hd_bytes = (
+                    store.installed_size_bytes(pet_id, "hd")
+                    if store_hd
+                    else (hd_packs.installed_size_bytes(pet_id) if hd_packs is not None else 0)
+                )
+                hd_tip = tier_tooltip(
+                    "hd", tier_entries["hd"], installed=True, active=pet.pack_tier == "hd",
+                    local_bytes=hd_bytes, action_hint="点击两次确认删除本地原画资源包", size_formatter=format_size,
+                )
+                remove.setToolTip(hd_tip)
+                remove.setAccessibleDescription(hd_tip)
                 actions.addWidget(remove)
             active_mode = (
                 "uhd" if pet.pack_tier == "uhd" else ("hd" if pet.is_hd_pack else "default")
             )
-            self._add_tier_mode(bio, pet_id, tuple(installed_tiers), active_mode)
+            mode_tips = {}
+            for mode_key, _ in installed_tiers:
+                t_key = "standard" if mode_key == "default" else mode_key
+                local_bytes = 0
+                if t_key == "uhd" and store_uhd:
+                    local_bytes = store.installed_size_bytes(pet_id, "uhd")
+                elif t_key == "hd":
+                    local_bytes = (
+                        store.installed_size_bytes(pet_id, "hd")
+                        if store_hd
+                        else (hd_packs.installed_size_bytes(pet_id) if hd_packs is not None else 0)
+                    )
+                elif t_key == "standard" and store is not None and store.is_standard_installed(pet_id):
+                    local_bytes = store.installed_size_bytes(pet_id, "standard")
+                mode_tips[mode_key] = tier_tooltip(
+                    t_key,
+                    tier_entries.get(mode_key),
+                    installed=True,
+                    active=active_mode == mode_key,
+                    local_bytes=local_bytes,
+                    action_hint="当前正在使用" if active_mode == mode_key else f"点击切换至{TIER_NAMES[t_key]}",
+                    size_formatter=format_size,
+                )
+            self._add_tier_mode(bio, pet_id, tuple(installed_tiers), active_mode, tooltips=mode_tips)
         if not standard and "standard" in variants:
-            actions.addWidget(self._store_download_button(pet_id, "standard", variants["standard"], "补充标准版"))
+            actions.addWidget(self._store_download_button(pet_id, "standard", variants["standard"], "下载轻享"))
 
         if store is not None and not pet.is_bundled:
-            actions.addWidget(self.button("卸载灵伴", MenuCommand("store_remove_pet", target=pet_id),
-                                          name=f"galleryUninstallPet_{pet_id}", role="quiet"))
+            uninstall = self.button("卸载", MenuCommand("store_remove_pet", target=pet_id),
+                                    name=f"galleryUninstallPet_{pet_id}", role="quiet")
+            uninstall.setToolTip(f"卸载本地灵伴「{pet.display_name}」及全部已下载档位（点击两次确认）")
+            actions.addWidget(uninstall)
         self._add_wallpaper_button(actions, pet_id)
         self._add_pet_addon_controls(bio, actions, pet_id)
         self._add_download_error(bio, store_task)
@@ -369,35 +441,51 @@ class GalleryPage(HubPage):
                 self.track_progress(addon_ctrl, entry.key, "modular", bar, msg)
                 continue
             installed = addon_ctrl.is_installed(pet_id, entry.addon_id)
-            size_s = f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else ""
+            size_text = format_size(entry.size_bytes) if entry.size_bytes else ""
+            addon_tip_parts = [entry.display_name]
+            if entry.action_count:
+                addon_tip_parts.append(f"{entry.action_count} 个动作")
+            if entry.resolution:
+                addon_tip_parts.append(entry.resolution)
+            if size_text:
+                addon_tip_parts.append(size_text)
+            addon_tip = " · ".join(addon_tip_parts)
+            if entry.description:
+                addon_tip += f"\n{entry.description}"
             if installed:
                 if addon_ctrl.has_update(entry) and entry.download_url:
-                    actions.addWidget(self.button(
-                        f"更新{entry.display_name}{size_s}",
+                    btn = self.button(
+                        "更新扩展",
                         lambda p=pet_id, a=entry.addon_id: addon_ctrl.start_download(p, a),
                         name=f"galleryAddonUpdate_{pet_id}_{entry.addon_id}",
                         symbol="download",
                         role="primary",
-                    ))
-                actions.addWidget(self.button(
-                    f"删除{entry.display_name}",
+                    )
+                    btn.setToolTip(f"{addon_tip}\n点击更新扩展包")
+                    actions.addWidget(btn)
+                rm_btn = self.button(
+                    "删除扩展",
                     MenuCommand("addon_pack_remove", entry.addon_id, pet_id),
                     name=f"galleryAddonRemove_{pet_id}_{entry.addon_id}",
                     role="quiet",
-                ))
+                )
+                rm_btn.setToolTip(f"{addon_tip}\n点击两次确认删除")
+                actions.addWidget(rm_btn)
             elif entry.download_url:
-                actions.addWidget(self.button(
-                    f"下载{entry.display_name}{size_s}",
+                btn = self.button(
+                    "下载扩展",
                     lambda p=pet_id, a=entry.addon_id: addon_ctrl.start_download(p, a),
                     name=f"galleryAddonDownload_{pet_id}_{entry.addon_id}",
                     symbol="download",
-                ))
+                )
+                btn.setToolTip(f"{addon_tip}\n点击下载并安装")
+                actions.addWidget(btn)
             if task.phase == "error" and task.message:
                 bio.addWidget(label(task.message, "warning", wrap=True))
 
-    def _add_tier_mode(self, bio, pet_id, options, current_mode):
+    def _add_tier_mode(self, bio, pet_id, options, current_mode, *, tooltips=None):
         switch_row = row(gap=6)
-        switch_row.addWidget(label("资源画质", "caption"))
+        switch_row.addWidget(label("资源档位", "caption"))
         switch_row.addWidget(SegmentedPill(
             options,
             current_mode,
@@ -405,56 +493,69 @@ class GalleryPage(HubPage):
                 MenuCommand("pack_tier_mode", "standard" if mode == "default" else mode, pet_id)
             ),
             key=f"gallery_hd_mode_{pet_id}",
+            tooltips=tooltips,
         ), 1)
         bio.addLayout(switch_row)
 
     def _add_hd_mode(self, bio, pet_id, using_hd):
         self._add_tier_mode(
-            bio, pet_id, (("default", "标准版"), ("hd", "高清 24fps")),
+            bio, pet_id, (("default", "轻享"), ("hd", "原画")),
             "hd" if using_hd else "default",
         )
 
     def _add_uhd_action(self, actions, pet_id, variant, download, *, update=False):
-        size = f"（{format_size(variant.size_bytes)}）" if variant.size_bytes else ""
-        title = "更新" if update else "下载"
+        title = "更新母带" if update else "下载母带"
         action = "Update" if update else "Download"
-        actions.addWidget(self.button(f"{title}超清 {variant.fps}fps 版{size}", download,
-                                      name=f"galleryUhd{action}_{pet_id}", symbol="download",
-                                      role="primary" if update else ""))
+        btn = self.button(title, download, name=f"galleryUhd{action}_{pet_id}", symbol="download",
+                          role="primary" if update else "")
+        tip = tier_tooltip(
+            "uhd", variant, installed=update, has_update=update,
+            action_hint="点击更新母带资源包" if update else "点击下载母带资源包",
+            size_formatter=format_size,
+        )
+        btn.setToolTip(tip)
+        btn.setAccessibleDescription(tip)
+        actions.addWidget(btn)
 
     def _add_hd_action(self, actions, pet_id, variant, download, *, update=False):
-        size = f"（{format_size(variant.size_bytes)}）" if variant.size_bytes else ""
-        title = "更新" if update else "下载"
+        title = "更新原画" if update else "下载原画"
         action = "Update" if update else "Download"
-        actions.addWidget(self.button(f"{title}高清 {variant.fps}fps 版{size}", download,
-                                      name=f"galleryHd{action}_{pet_id}", symbol="download",
-                                      role="primary" if update else ""))
+        btn = self.button(title, download, name=f"galleryHd{action}_{pet_id}", symbol="download",
+                          role="primary" if update else "")
+        tip = tier_tooltip(
+            "hd", variant, installed=update, has_update=update,
+            action_hint="点击更新原画资源包" if update else "点击下载原画资源包",
+            size_formatter=format_size,
+        )
+        btn.setToolTip(tip)
+        btn.setAccessibleDescription(tip)
+        actions.addWidget(btn)
 
     def _add_cloud_exhibit(self, entry):
         pet_id = entry.pet_id
         store = self.store
         preview = store.preview_for(pet_id)
         bio = self._exhibit(entry, preview, self.state.cloud_theme(entry.accent_color, preview),
-                            "云端灵伴 · 杭州高速直链", entry.tags)
+                            "云端灵伴 · 悬停按钮查看各档规格", entry.tags)
         task = store.tasks.get(pet_id)
         if self._add_download_progress(bio, task, store, pet_id, "galleryStore"):
             return
         actions = FlowLayout(spacing=8)
         bio.addLayout(actions)
-        uhd = entry.variants.get("uhd")
-        hd = entry.variants.get("hd")
         standard = entry.variants.get("standard")
-        if uhd is not None:
+        hd = entry.variants.get("hd")
+        uhd = entry.variants.get("uhd")
+        if standard is not None:
             actions.addWidget(self._store_download_button(
-                pet_id, "uhd", uhd, f"下载超清 {uhd.fps}fps 版", primary=True,
+                pet_id, "standard", standard, "下载轻享", primary=hd is None and uhd is None,
             ))
         if hd is not None:
             actions.addWidget(self._store_download_button(
-                pet_id, "hd", hd, f"下载高清 {hd.fps}fps 版", primary=uhd is None,
+                pet_id, "hd", hd, "下载原画", primary=True,
             ))
-        if standard is not None:
+        if uhd is not None:
             actions.addWidget(self._store_download_button(
-                pet_id, "standard", standard, "下载标准版", primary=uhd is None and hd is None,
+                pet_id, "uhd", uhd, "下载母带", primary=hd is None,
             ))
         self._add_wallpaper_button(actions, pet_id)
         self._add_download_error(bio, task)
@@ -463,26 +564,23 @@ class GalleryPage(HubPage):
         asset = wallpaper_for_pet(pet_id)
         if asset is None:
             return
-        wallpapers = getattr(self.hub, "wallpapers", None)
-        busy = wallpapers is not None and wallpapers.active_pet_id == pet_id
-        size = f"（{format_size(asset.size_bytes)}）" if asset.size_bytes else ""
-        text = "壁纸下载中…" if busy else f"下载 4K 原画壁纸{size}"
-        btn = self.button(
-            text,
-            MenuCommand("download_wallpaper", pet_id),
-            name=f"galleryWallpaper_{pet_id}",
-            symbol="download",
-        )
-        btn.setEnabled(not busy)
-        btn.setToolTip(f"直连服务器下载 {asset.title}（{asset.resolution} 无损 PNG 原图，不压缩画质）")
-        actions.addWidget(btn)
+        size = f" · {format_size(asset.size_bytes)}" if asset.size_bytes else ""
+        tip = f"{asset.title}（{asset.resolution}{size} · 无损 PNG 原图，不压缩画质）"
+        actions.addWidget(self.wallpaper_button(pet_id, "4K 壁纸", name=f"galleryWallpaper_{pet_id}", tooltip=tip))
 
     def _store_download_button(self, pet_id, tier, variant, title, *, primary=False):
-        size = f"（{format_size(variant.size_bytes)}）" if variant.size_bytes else ""
         suffix = {"uhd": "Uhd", "hd": "Hd", "standard": "Std"}.get(tier, "Std")
-        return self.button(f"{title}{size}", lambda: self.store.download_variant(pet_id, tier),
-                           name=f"galleryStoreDownload{suffix}_{pet_id}", symbol="download",
-                           role="primary" if primary else "")
+        btn = self.button(title, lambda: self.store.download_variant(pet_id, tier),
+                          name=f"galleryStoreDownload{suffix}_{pet_id}", symbol="download",
+                          role="primary" if primary else "")
+        tip = tier_tooltip(
+            tier, variant, installed=False,
+            action_hint=f"点击下载{TIER_NAMES.get(tier, tier)}资源包",
+            size_formatter=format_size,
+        )
+        btn.setToolTip(tip)
+        btn.setAccessibleDescription(tip)
+        return btn
 
     def _add_download_progress(self, bio, task, controller, pet_id, prefix):
         if task is None or task.phase not in {"downloading", "extracting"}:
@@ -564,19 +662,12 @@ class ActionsPage(HubPage):
         self.head.addWidget(self.button("动作展示", MenuCommand("showcase"), name="showcase", symbol="showcase"))
         wallpaper_asset = wallpaper_for_pet(s.pet_id)
         if wallpaper_asset is not None:
-            wallpapers = getattr(hub, "wallpapers", None)
-            busy = wallpapers is not None and wallpapers.active_pet_id == s.pet_id
-            wp_btn = self.button(
-                "壁纸下载中…" if busy else "下载 4K 原画壁纸",
-                MenuCommand("download_wallpaper", s.pet_id),
+            tip = f"直连服务器下载 {wallpaper_asset.title}（{wallpaper_asset.resolution} 无损 PNG 原图，不压缩画质）"
+            self.head.addWidget(self.wallpaper_button(
+                s.pet_id, "下载 4K 原画壁纸",
                 name=f"actionsWallpaper_{s.pet_id}",
-                symbol="download",
-            )
-            wp_btn.setEnabled(not busy)
-            wp_btn.setToolTip(
-                f"直连服务器下载 {wallpaper_asset.title}（{wallpaper_asset.resolution} 无损 PNG 原图，不压缩画质）"
-            )
-            self.head.addWidget(wp_btn)
+                tooltip=tip,
+            ))
         if not s.has_multiple_forms and s.app.multiform.engaged:
             self.head.addWidget(self.button("结束演出", MenuCommand("restore_form"), name="restore", symbol="restore"))
         if s.has_multiple_forms or s.sequences:
@@ -728,21 +819,27 @@ class ActionsPage(HubPage):
                 if task.phase in {"downloading", "extracting"}:
                     continue
                 if not music_ctrl.is_installed(entry.pack_id) and entry.download_url:
-                    size_s = f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else ""
-                    controls.addWidget(self.button(
-                        f"下载官方音乐包{size_s}",
+                    size_s = f" · {format_size(entry.size_bytes)}" if entry.size_bytes else ""
+                    count_s = f" · {entry.track_count} 首" if entry.track_count else ""
+                    btn = self.button(
+                        "下载音乐包",
                         lambda p=entry.pack_id: music_ctrl.start_download(p),
                         name=f"actionsMusicPackDownload_{entry.pack_id}",
                         symbol="download",
                         role="primary" if not tracks else "",
-                    ))
+                    )
+                    btn.setToolTip(f"{entry.display_name}{count_s}{size_s}\n{entry.description or '点击下载官方原声曲库'}")
+                    controls.addWidget(btn)
                 elif music_ctrl.has_update(entry) and entry.download_url:
-                    controls.addWidget(self.button(
-                        "更新官方音乐包",
+                    size_s = f" · {format_size(entry.size_bytes)}" if entry.size_bytes else ""
+                    btn = self.button(
+                        "更新音乐包",
                         lambda p=entry.pack_id: music_ctrl.start_download(p),
                         name=f"actionsMusicPackUpdate_{entry.pack_id}",
                         symbol="download",
-                    ))
+                    )
+                    btn.setToolTip(f"更新「{entry.display_name}」{size_s}")
+                    controls.addWidget(btn)
         group.addLayout(controls)
         if music_ctrl is not None:
             for entry in music_ctrl.all_known_entries():
@@ -886,15 +983,17 @@ class ActionsPage(HubPage):
                 self.track_progress(music_ctrl, entry.pack_id, "modular", bar, msg)
                 continue
             if entry.download_url:
-                size_s = f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else ""
+                size_s = f" · {format_size(entry.size_bytes)}" if entry.size_bytes else ""
                 count_s = f" · {entry.track_count} 首" if entry.track_count else ""
-                controls.addWidget(self.button(
-                    f"下载{entry.display_name}{count_s}{size_s}",
+                btn = self.button(
+                    "下载音乐包",
                     lambda p=entry.pack_id: music_ctrl.start_download(p),
                     name=f"actionsMusicPackDownload_{entry.pack_id}",
                     symbol="download",
                     role="primary",
-                ))
+                )
+                btn.setToolTip(f"{entry.display_name}{count_s}{size_s}\n{entry.description or '点击下载官方原声曲库'}")
+                controls.addWidget(btn)
             if task.phase == "error" and task.message:
                 group.addWidget(label(task.message, "warning", wrap=True))
         controls.addWidget(self.button("导入本地曲目", MenuCommand("music_import"), name="hubMusicImport", symbol="folder"))
@@ -1095,8 +1194,17 @@ class DisplayPage(HubPage):
         super().__init__(hub, "显示、系统与关于")
         s, cfg = self.state, self.state.settings
         scales, layout = self.group("桌宠尺寸")
-        self.segments(layout, "scale", [(p, f"{p}%\n{s.scale_label(p)}") for p in SCALES], cfg.scale_percent)
-        layout.addWidget(label(f"{s.catalog.display_name} · {s.form_label} · 宽 × 高（像素）", "caption"))
+        layout.addWidget(ScaleControl(
+            cfg.scale_percent,
+            s.scale_label,
+            lambda n: self.hub.manager.run(MenuCommand("scale", n)),
+            on_preview=getattr(s.app, "preview_scale", None),
+            on_cancel=getattr(s.app, "clear_scale_preview", None),
+            presets=SCALES,
+            minimum=SCALE_MIN,
+            maximum=SCALE_MAX,
+        ))
+        layout.addWidget(label(f"{s.catalog.display_name} · {s.form_label} · 支持 50%–300% 滑动或输入数字，300% 推荐使用「母带」包", "caption"))
         self.body.addWidget(scales)
         pair = row(gap=9)
         self.body.addLayout(pair)
@@ -1167,7 +1275,7 @@ class DisplayPage(HubPage):
         card.setObjectName("storageCard")
 
         active_root = app.active_storage_root()
-        path_lbl = label(f"当前目录：{active_root}", wrap=True)
+        path_lbl = ElidedLabel(f"当前目录：{active_root}", "")
         path_lbl.setObjectName("storagePathLabel")
         layout.addWidget(path_lbl)
 
@@ -1175,11 +1283,11 @@ class DisplayPage(HubPage):
         if usage.total_bytes > 0:
             parts = []
             if usage.standard_bytes > 0:
-                parts.append(f"标准版 {format_storage_size(usage.standard_bytes)}")
+                parts.append(f"轻享 {format_storage_size(usage.standard_bytes)}")
             if usage.hd_bytes > 0:
-                parts.append(f"高清 24fps {format_storage_size(usage.hd_bytes)}")
+                parts.append(f"原画 {format_storage_size(usage.hd_bytes)}")
             if usage.uhd_bytes > 0:
-                parts.append(f"超清 60fps {format_storage_size(usage.uhd_bytes)}")
+                parts.append(f"母带 {format_storage_size(usage.uhd_bytes)}")
             if usage.addon_bytes > 0:
                 parts.append(f"横幅大招 {format_storage_size(usage.addon_bytes)}")
             if usage.music_bytes > 0:

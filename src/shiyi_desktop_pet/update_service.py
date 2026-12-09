@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 import hashlib
 import hmac
@@ -20,15 +22,16 @@ import threading
 import time
 from typing import Any, Callable
 import urllib.error
-import urllib.parse
 import urllib.request
+from urllib.parse import urlsplit
 from uuid import uuid4
-import zipfile
 
 from PySide6.QtCore import QObject, Qt, Signal
 
 from ._delta_apply import APPLY_SCRIPT, INSTALLER_SCRIPT
-from .product import PRODUCT_VERSION, resolve_server_url
+from ._pack_archive_io import open_http, read_bounded, stream_download, validate_http_url
+from ._release_signing import verify_release_manifest
+from .product import APP_IDENTIFIER, PRODUCT_VERSION, RELEASE_SIGNING_PUBLIC_KEYS, resolve_server_url
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -39,8 +42,11 @@ _WINDOWS_DEVICE_RE = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT
 _UNINSTALL_FILE_RE = re.compile(r"unins.*\.(?:exe|dat|msg)", re.I)
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
 _MAX_MANIFEST_BYTES = 4 * 1024 * 1024
-_DELTA_BATCH_SIZE = 2000
+_MAX_INSTALLER_BYTES = 1024 * 1024 * 1024
+_DELTA_PROGRESS_INTERVAL = 0.1
+_CAS_OBJECTS_ENDPOINT = "/api/v1/update/objects/{sha256}"
 _APP_EXE = "DesktopCompanion.exe"
+_INSTALLED_MANIFEST = ".installed-manifest.json"
 _UPDATE_SUFFIXES = frozenset({".exe", ".tmp", ".part", ".zip"})
 
 
@@ -74,10 +80,7 @@ def safe_installer_filename(filename: str, fallback_version: str) -> str:
 
 
 def _validate_http_url(url: str) -> str:
-    parsed = urllib.parse.urlparse((url or "").strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("无效的下载地址，仅支持 http/https 协议。")
-    return parsed.geturl()
+    return validate_http_url(url, pack_name="更新")
 
 
 def format_size(num_bytes: int) -> str:
@@ -101,33 +104,67 @@ class ReleaseManifest:
     filename: str = ""
     delta_available: bool = False
     files_manifest_url: str = ""
-    delta_url: str = ""
+    delta_url: str = ""  # Legacy metadata, never used for downloading.
+    signature: str = ""
+    signature_key_id: str = ""
+    files_manifest_sha256: str = ""
+    product: str = APP_IDENTIFIER
+    format_version: int = 1
+    cas_objects_url_template: str = ""
+    cas_objects_available: bool | None = None
+
+    @property
+    def supports_cas_objects(self) -> bool:
+        return bool(self.cas_objects_url_template) and self.cas_objects_available is not False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], server_url: str = "") -> ReleaseManifest:
         version = str(data.get("version", "") or "").strip()
         if not version:
             raise ValueError("服务器返回的更新清单缺少版本号。")
+
         def endpoint(key: str) -> str:
             value = str(data.get(key, "") or "").strip()
-            return f"{server_url.rstrip('/')}{value}" if value.startswith("/") and server_url else value
+            if value.startswith("/") and not value.startswith("//") and server_url:
+                return f"{server_url.rstrip('/')}{value}"
+            return value
+
+        def optional_text(key: str) -> str:
+            value = data.get(key)
+            return value.strip() if isinstance(value, str) else ""
+
+        product = data.get("product", APP_IDENTIFIER)
+        format_version = data.get("format_version", 1)
+        if not isinstance(product, str) or type(format_version) is not int:
+            raise ValueError("更新清单的产品或签名格式无效。")
+        download_url = endpoint("download_url")
+        if download_url:
+            download_url = _validate_http_url(download_url)
         try:
             size_bytes = max(0, int(data.get("size_bytes", 0) or 0))
         except (TypeError, ValueError):
             size_bytes = 0
+        cas_template = endpoint("cas_objects_url_template")
         return cls(
             version=version,
             published_at=str(data.get("published_at", "") or "").strip(),
             mandatory=bool(data.get("mandatory", False)),
             min_supported_version=str(data.get("min_supported_version", "") or "").strip(),
             notes=str(data.get("notes", "") or "").strip(),
-            download_url=endpoint("download_url"),
+            download_url=download_url,
             sha256=str(data.get("sha256", "") or "").strip().lower(),
             size_bytes=size_bytes,
             filename=str(data.get("filename", "") or "").strip(),
             delta_available=data.get("delta_available") is True,
             files_manifest_url=endpoint("files_manifest_url"),
             delta_url=endpoint("delta_url"),
+            signature=optional_text("signature"),
+            signature_key_id=optional_text("signature_key_id"),
+            files_manifest_sha256=optional_text("files_manifest_sha256").lower(),
+            product=product,
+            format_version=format_version,
+            cas_objects_url_template=cas_template,
+            cas_objects_available=data.get("cas_objects_available", bool(cas_template)) is True,
         )
 
 
@@ -253,6 +290,29 @@ def _hash_file(path: Path) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def _read_managed_paths(root: Path) -> set[str]:
+    path = root / _INSTALLED_MANIFEST
+    info = _path_info(path)
+    if info is None:
+        return set()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_MANIFEST_BYTES:
+        raise ValueError("本地安装清单无效。")
+    with path.open("rb") as handle:
+        data = json.loads(read_bounded(handle, _MAX_MANIFEST_BYTES, label="本地安装清单"))
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, list) or len(files) > 10000:
+        raise ValueError("本地安装清单无效。")
+    managed = set()
+    for relative in files:
+        parts = _relative_parts(relative)
+        key = relative.casefold()
+        if (key in managed or parts[0].casefold() == _INSTALLED_MANIFEST
+                or any(_UNINSTALL_FILE_RE.fullmatch(part) for part in parts)):
+            raise ValueError("本地安装清单包含重复或受保护的路径。")
+        managed.add(key)
+    return managed
+
+
 def compute_delta_plan(
     install_dir: Path,
     remote_files: list[dict[str, Any]],
@@ -261,10 +321,12 @@ def compute_delta_plan(
     target_version: str = "",
     staging_dir: Path | None = None,
 ) -> DeltaUpdatePlan:
+    """Plan deletions only for existing files listed in the prior installation manifest."""
     root = _directory(install_dir)
     if not root.is_dir() or _protected_install_root(root):
         raise ValueError("安装目录无效。")
-    preserved = frozenset(name.casefold() for name in preserved_names)
+    managed = _read_managed_paths(root)
+    preserved = frozenset(name.casefold() for name in preserved_names) | {_INSTALLED_MANIFEST}
     files = _validate_remote_files(remote_files, preserved)
     by_hash = {entry["sha256"]: entry["size"] for entry in files}
     sizes = set(by_hash.values())
@@ -310,7 +372,10 @@ def compute_delta_plan(
         target_version=target_version,
         files_manifest=files,
         changed_files=tuple(changed),
-        deleted_paths=tuple(sorted(relative for relative, _ in local_files.values())),
+        deleted_paths=tuple(sorted(
+            relative for key, (relative, _) in local_files.items()
+            if key in managed and key != _APP_EXE.casefold()
+        )),
         download_bytes=sum(by_hash[digest] for digest in missing),
         full_bytes=sum(entry["size"] for entry in files),
         staging_dir=staging_dir if staging_dir is not None else Path(tempfile.gettempdir()) / f"delta-{uuid4().hex}",
@@ -320,32 +385,59 @@ def compute_delta_plan(
     )
 
 
-def fetch_files_manifest(release: ReleaseManifest, *, timeout: float = 10.0) -> list[dict[str, Any]]:
+def _check_release_signature(
+    manifest: Mapping[str, Any], public_keys: Mapping[str, str] | None, require_signature: bool | None,
+) -> None:
+    keys = RELEASE_SIGNING_PUBLIC_KEYS if public_keys is None else public_keys
+    if (keys or require_signature) and not verify_release_manifest(manifest, keys):
+        raise ValueError("更新清单的发布签名缺失或无效。")
+
+
+def fetch_release_files(
+    release: ReleaseManifest,
+    *,
+    timeout: float = 10.0,
+    opener: Callable[..., Any] | None = None,
+    public_keys: Mapping[str, str] | None = None,
+    require_signature: bool | None = None,
+) -> list[dict[str, Any]]:
+    _check_release_signature(asdict(release), public_keys, require_signature)
     url = _validate_http_url(release.files_manifest_url)
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        body = response.read(_MAX_MANIFEST_BYTES + 1)
-    if len(body) > _MAX_MANIFEST_BYTES:
-        raise ValueError("增量文件清单过大。")
+    with (opener or open_http)(request, timeout=timeout) as response:
+        body = read_bounded(response, _MAX_MANIFEST_BYTES, label="增量文件清单")
+    digest = release.files_manifest_sha256
+    if digest and (not _SHA256_RE.fullmatch(digest) or not hmac.compare_digest(hashlib.sha256(body).hexdigest(), digest)):
+        raise ValueError("增量文件清单完整性校验失败（SHA-256 不匹配）。")
     data = json.loads(body)
     if not isinstance(data, dict) or data.get("version") != release.version:
         raise ValueError("增量文件清单的版本已变更。")
     return data.get("files", [])
 
 
+fetch_files_manifest = fetch_release_files
+
+
 def _copy_verified_object(
     stream: Any, destination: Path, digest: str, size: int, cancel: threading.Event | None,
+    on_chunk: Callable[[int], None] | None = None,
 ) -> None:
     hasher = hashlib.sha256()
     length = 0
     with destination.open("xb") as output:
-        while chunk := stream.read(_DOWNLOAD_CHUNK_BYTES):
+        while True:
             _check_cancelled(cancel)
+            chunk = stream.read(min(_DOWNLOAD_CHUNK_BYTES, size - length + 1))
+            _check_cancelled(cancel)
+            if not chunk:
+                break
             length += len(chunk)
             if length > size:
                 raise ValueError("增量文件大小不匹配。")
             hasher.update(chunk)
             output.write(chunk)
+            if on_chunk is not None:
+                on_chunk(len(chunk))
     if length != size or not hmac.compare_digest(hasher.hexdigest(), digest):
         raise ValueError("增量文件完整性校验失败（SHA-256 或大小不匹配）。")
 
@@ -361,6 +453,10 @@ def download_delta_update(
 ) -> Path:
     if plan.target_version != release.version:
         raise ValueError("增量更新计划的版本已变更。")
+    template = release.cas_objects_url_template
+    if (not release.supports_cas_objects or template.count("{sha256}") != 1
+            or not urlsplit(template).path.endswith(_CAS_OBJECTS_ENDPOINT)):
+        raise ValueError("增量对象下载地址模板不可用。")
     _check_cancelled(cancel_event)
     parent = _directory(plan.staging_dir.parent, create=True)
     stage = parent / plan.staging_dir.name
@@ -375,12 +471,12 @@ def download_delta_update(
         for entry in plan.changed_files:
             by_hash.setdefault(entry["sha256"], []).append(entry)
 
-        def stage_object(digest: str, stream: Any) -> None:
+        def stage_object(digest: str, stream: Any, on_chunk: Callable[[int], None] | None = None) -> None:
             entries = by_hash[digest]
             first = entries[0]
             target = payload.joinpath(*_relative_parts(first["path"]))
             target.parent.mkdir(parents=True, exist_ok=True)
-            _copy_verified_object(stream, target, digest, first["size"], cancel_event)
+            _copy_verified_object(stream, target, digest, first["size"], cancel_event, on_chunk)
             for item in entries[1:]:
                 _check_cancelled(cancel_event)
                 copy = payload.joinpath(*_relative_parts(item["path"]))
@@ -397,60 +493,54 @@ def download_delta_update(
 
         missing = [digest for digest in by_hash if digest not in plan.local_sources]
         downloaded = 0
-        archive_path = stage / "patch.zip"
-        for offset in range(0, len(missing), _DELTA_BATCH_SIZE):
-            batch = missing[offset:offset + _DELTA_BATCH_SIZE]
-            expected = {digest: by_hash[digest][0]["size"] for digest in batch}
-            batch_bytes = sum(expected.values())
-            byte_limit = batch_bytes * 2 + max(1024 * 1024, len(batch) * 512)
-            request = urllib.request.Request(
-                _validate_http_url(release.delta_url), method="POST",
-                data=json.dumps({"version": release.version, "hashes": batch}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Accept": "application/zip"},
-            )
-            try:
-                with (opener or urllib.request.urlopen)(request, timeout=timeout) as response:
-                    total = plan.download_bytes
-                    wire_length = response.headers.get("Content-Length", "")
-                    if len(missing) <= _DELTA_BATCH_SIZE and wire_length.isascii() and wire_length.isdecimal():
-                        total = int(wire_length)
-                    start = downloaded
-                    with archive_path.open("xb") as output:
-                        while True:
-                            _check_cancelled(cancel_event)
-                            chunk = response.read(_DOWNLOAD_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            downloaded += len(chunk)
-                            if downloaded - start > byte_limit:
-                                raise ValueError("增量压缩包超出大小限制。")
-                            output.write(chunk)
-                            if progress_cb is not None:
-                                progress_cb(downloaded, total)
-                with zipfile.ZipFile(archive_path) as archive:
-                    members = archive.infolist()
-                    if len(members) != len(expected) or {m.filename for m in members} != expected.keys():
-                        raise ValueError("增量压缩包中的对象与请求不一致。")
-                    for member in members:
-                        _check_cancelled(cancel_event)
-                        file_type = stat.S_IFMT(member.external_attr >> 16)
-                        if (member.orig_filename != member.filename or file_type not in {0, stat.S_IFREG}
-                                or member.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
-                                or member.file_size != expected[member.filename]):
-                            raise ValueError("增量压缩包包含无效文件。")
-                        with archive.open(member) as stream:
-                            stage_object(member.filename, stream)
-            finally:
-                archive_path.unlink(missing_ok=True)
+        last_progress = float("-inf")
+        progress_lock = threading.Lock()
+
+        def report_progress(count: int) -> None:
+            nonlocal downloaded, last_progress
+            with progress_lock:
+                downloaded += count
+                now = time.monotonic()
+                if progress_cb is not None and now - last_progress >= _DELTA_PROGRESS_INTERVAL:
+                    last_progress = now
+                    progress_cb(downloaded, plan.download_bytes)
+
+        if missing:
+            open_fn = opener or open_http
+            failed = threading.Event()
+
+            def fetch_object(digest: str) -> None:
+                if failed.is_set():
+                    return
+                try:
+                    _check_cancelled(cancel_event)
+                    request = urllib.request.Request(
+                        _validate_http_url(template.replace("{sha256}", digest)),
+                        headers={"Accept": "application/octet-stream"},
+                    )
+                    try:
+                        with open_fn(request, timeout=timeout) as response:
+                            stage_object(digest, response, report_progress)
+                    except urllib.error.HTTPError as error:
+                        error.close()
+                        raise
+                except BaseException:
+                    failed.set()
+                    raise
+
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                for _ in executor.map(fetch_object, missing):
+                    pass
 
         _check_cancelled(cancel_event)
-        if progress_cb is not None:
-            progress_cb(downloaded, downloaded)
+        report_progress(0)
+        _check_cancelled(cancel_event)
         (stage / "apply_plan.json").write_text(json.dumps({
             "version": plan.target_version,
             "install_dir": str(plan.install_dir),
             "changed_files": plan.changed_files,
             "deleted_paths": plan.deleted_paths,
+            "managed_paths": [entry["path"] for entry in plan.files_manifest],
             "exe_path": str(plan.install_dir / _APP_EXE),
         }, ensure_ascii=False), encoding="utf-8")
         return stage
@@ -598,11 +688,13 @@ def _active_apply_lease(path: Path) -> bool:
         return True  # The helper holds the file with FileShare.None.
 
 
-def fetch_latest_manifest(
+def fetch_latest_release(
     server_url: str,
     *,
     timeout: float = 10.0,
     opener: Callable[..., Any] | None = None,
+    public_keys: Mapping[str, str] | None = None,
+    require_signature: bool | None = None,
 ) -> ReleaseManifest:
     base = _validate_http_url(server_url).rstrip("/")
     url = f"{base}/api/v1/update/latest"
@@ -614,10 +706,10 @@ def fetch_latest_manifest(
         },
         method="GET",
     )
-    open_fn = opener or urllib.request.urlopen
+    open_fn = opener or open_http
     try:
         with open_fn(request, timeout=timeout) as response:
-            raw = response.read(256 * 1024)
+            raw = read_bounded(response, 256 * 1024, label="更新清单")
     except urllib.error.HTTPError as error:
         raise RuntimeError(f"更新服务器响应异常（HTTP {error.code}）。") from error
     except urllib.error.URLError as error:
@@ -633,7 +725,11 @@ def fetch_latest_manifest(
         raise RuntimeError("更新服务器返回了无法解析的数据。") from error
     if not isinstance(data, dict):
         raise RuntimeError("更新清单格式无效。")
+    _check_release_signature(data, public_keys, require_signature)
     return ReleaseManifest.from_dict(data, server_url=base)
+
+
+fetch_latest_manifest = fetch_latest_release
 
 
 def download_and_verify_installer(
@@ -646,6 +742,8 @@ def download_and_verify_installer(
     opener: Callable[..., Any] | None = None,
 ) -> Path:
     url = _validate_http_url(release.download_url)
+    if release.size_bytes > _MAX_INSTALLER_BYTES:
+        raise ValueError("安装包超过下载大小上限。")
     if not _SHA256_RE.fullmatch(release.sha256.lower()):
         raise ValueError("安装包缺少有效的 SHA-256，无法验证下载。")
     if release.filename:
@@ -663,38 +761,28 @@ def download_and_verify_installer(
         headers={"User-Agent": f"DesktopCompanion/{PRODUCT_VERSION}"},
         method="GET",
     )
-    open_fn = opener or urllib.request.urlopen
-    hasher = hashlib.sha256()
-    downloaded = 0
-    total = release.size_bytes
-
+    open_fn = opener or open_http
+    part_created = False
     try:
+        _check_cancelled(cancel_event)
         with open_fn(request, timeout=timeout) as response:
-            header_len = response.headers.get("Content-Length") if hasattr(response, "headers") else None
-            if header_len and str(header_len).isdigit():
-                total = int(header_len)
             with part_path.open("xb") as output:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise DownloadCancelledError("已取消下载。")
-                    chunk = response.read(_DOWNLOAD_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    output.write(chunk)
-                    hasher.update(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb is not None:
-                        progress_cb(downloaded, total)
-        if cancel_event is not None and cancel_event.is_set():
-            raise DownloadCancelledError("已取消下载。")
+                part_created = True
+                downloaded, digest = stream_download(
+                    response, output, max_bytes=_MAX_INSTALLER_BYTES, expected_size=release.size_bytes,
+                    progress_cb=progress_cb, check_cancelled=lambda: _check_cancelled(cancel_event),
+                    disk_path=target_dir, label="安装包",
+                )
+        _check_cancelled(cancel_event)
         if downloaded <= 0:
             raise RuntimeError("下载的安装包为空。")
-        if not hmac.compare_digest(hasher.hexdigest(), release.sha256.lower()):
+        if not hmac.compare_digest(digest, release.sha256.lower()):
             raise ValueError("安装包完整性校验失败（SHA-256 不匹配），已自动清理。")
         part_path.replace(final_path)
         return final_path
     except BaseException:
-        part_path.unlink(missing_ok=True)
+        if part_created:
+            part_path.unlink(missing_ok=True)
         raise
 
 
@@ -728,6 +816,8 @@ class UpdateController(QObject):
         updates_dir: Path | None = None,
         install_dir: Path | None = None,
         manifest_fetcher: Callable[[str], ReleaseManifest] | None = None,
+        public_keys: Mapping[str, str] | None = None,
+        require_signature: bool | None = None,
         downloader: Callable[..., Path] | None = None,
         installer_launcher: Callable[[Path], None] | None = None,
         logger: logging.Logger | None = None,
@@ -741,7 +831,9 @@ class UpdateController(QObject):
         self.install_dir = Path(install_dir) if install_dir is not None else (
             Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else None
         )
-        self._fetch_manifest = manifest_fetcher or fetch_latest_manifest
+        self._fetch_manifest = manifest_fetcher
+        self._public_keys = dict(RELEASE_SIGNING_PUBLIC_KEYS if public_keys is None else public_keys)
+        self._require_signature = require_signature
         self._download_installer = downloader or download_and_verify_installer
         self._launch_installer = installer_launcher
         self._logger = logger or _LOGGER
@@ -794,15 +886,24 @@ class UpdateController(QObject):
         worker.start()
         return True
 
+    def _fetch_verified_manifest(self) -> ReleaseManifest:
+        if self._fetch_manifest is None:
+            return fetch_latest_release(
+                self.server_url, public_keys=self._public_keys, require_signature=self._require_signature,
+            )
+        manifest = self._fetch_manifest(self.server_url)
+        _check_release_signature(asdict(manifest), self._public_keys, self._require_signature)
+        return manifest
+
     def _run_check(self, silent: bool) -> None:
         try:
-            manifest = self._fetch_manifest(self.server_url)
+            manifest = self._fetch_verified_manifest()
         except Exception as error:
             if not self._stopped:
                 self._checkFinished.emit(False, None, None, str(error), silent)
             return
         plan = None
-        if (self.install_dir is not None and manifest.delta_available
+        if (self.install_dir is not None and manifest.supports_cas_objects
                 and is_newer_version(manifest.version, self.current_version)):
             try:
                 install_dir = _directory(self.install_dir)
@@ -811,7 +912,9 @@ class UpdateController(QObject):
                 with tempfile.TemporaryFile(dir=install_dir):
                     pass  # os.access on Windows does not check directory ACLs.
                 plan = compute_delta_plan(
-                    install_dir, fetch_files_manifest(manifest), target_version=manifest.version,
+                    install_dir, fetch_release_files(
+                        manifest, public_keys=self._public_keys, require_signature=self._require_signature,
+                    ), target_version=manifest.version,
                     staging_dir=self.updates_dir / f"delta-{uuid4().hex}",
                 )
                 if not any(entry["path"].casefold() == _APP_EXE.casefold() for entry in plan.files_manifest):
@@ -966,15 +1069,14 @@ class UpdateController(QObject):
                     raise
                 except Exception as error:
                     _check_cancelled(cancel_event)
-                    if isinstance(error, urllib.error.HTTPError) and error.code == 409:
-                        error.close()
+                    if isinstance(error, urllib.error.HTTPError) and error.code == 404:
                         # A release swap can prune the old installer's download URL.
                         try:
-                            latest = self._fetch_manifest(self.server_url)
+                            latest = self._fetch_verified_manifest()
                             if latest.download_url and is_newer_version(latest.version, self.current_version):
                                 release = latest
                         except Exception as refresh_error:
-                            self._logger.info("Could not refresh release after delta conflict: %s", refresh_error)
+                            self._logger.info("Could not refresh release after a missing update object: %s", refresh_error)
                         _check_cancelled(cancel_event)
                     if not release.download_url:
                         raise

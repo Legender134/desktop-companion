@@ -6,6 +6,7 @@ import pytest
 
 from shiyi_desktop_pet.app import main, parse_args, run_self_test, _write_stdout
 from shiyi_desktop_pet.logging_setup import configure_logging, install_exception_hook
+from shiyi_desktop_pet.single_instance import SingleInstanceGuard
 
 from app_support import (
     FakeHook,
@@ -301,21 +302,55 @@ def test_atlas_failure_still_releases_guard_when_dialog_fails(
     assert guard.closed
 
 
-def test_duplicate_and_quit_existing_exit_without_building_runtime(qapp):
+def test_duplicate_exits_without_building_runtime(qapp):
     duplicate = GuardSpy(acquired=False)
     assert main(
         [], qapp=qapp, guard_factory=lambda: duplicate, run_event_loop=False
     ) == 0
     assert duplicate.commands == ["activate"]
 
-    quitter = GuardSpy(acquired=False)
+
+@pytest.mark.parametrize(("delivered", "released", "exit_code"), [
+    (False, False, 2), (True, False, 3), (True, True, 0),
+])
+def test_quit_existing_reports_delivery_failure_and_waits_for_release(qapp, delivered, released, exit_code):
+    class QuitGuard(GuardSpy):
+        last_delivery_succeeded = delivered
+        waits = []
+
+        def wait_for_release(self, *, timeout_sec):
+            self.waits.append(timeout_sec)
+            return released
+
+    quitter = QuitGuard(acquired=False)
     assert main(
         ["--quit-existing"],
         qapp=qapp,
         guard_factory=lambda: quitter,
         run_event_loop=False,
-    ) == 0
+    ) == exit_code
     assert quitter.commands == ["quit"]
+    assert quitter.waits == ([8.0] if delivered else [])
+    assert quitter.close_calls == 1
+
+
+def test_release_wait_closes_every_mutex_probe(monkeypatch):
+    probes = []
+
+    class Mutex:
+        def __init__(self, name):
+            self.already_exists = not probes
+            self.closed = False
+            probes.append(self)
+
+        def close(self):
+            self.closed = True
+
+    guard = SingleInstanceGuard(mutex_factory=Mutex)
+    monkeypatch.setattr(guard, "_wait_with_events", lambda ms: None)
+    assert guard.wait_for_release()
+    assert len(probes) == 2
+    assert all(mutex.closed for mutex in probes)
 
 
 def test_self_test_cli_writes_one_json_object(qapp):

@@ -22,9 +22,10 @@ if TYPE_CHECKING:
 class _Utterance:
     id: int
     clip: VoiceClipDefinition
-    started_ms: int
+    requested_ms: int
     gain: float
     envelope: SpeechEnvelope
+    started_ms: int | None = None
     visual_started: bool = False
 
 
@@ -142,11 +143,18 @@ class VoiceController(QObject):
 
         audio_id = None
         if self.voice_enabled:
+            # Older injected players can still implement only the completion callback.
+            start_callback = {}
+            if getattr(self._player, "reports_playback_start", False) is True:
+                start_callback["on_started"] = lambda _audio_id: self._audio_started(utterance.id)
+            else:
+                utterance.started_ms = utterance.requested_ms
             audio_id = self._player.play(
                 clip.file,
                 volume=self.voice_volume * utterance.gain,
                 duration_ms=clip.duration_ms,
                 on_finished=lambda _audio_id, success: self._audio_finished(utterance.id, success),
+                **start_callback,
             )
         if self._utterance is not utterance:
             return False
@@ -170,7 +178,7 @@ class VoiceController(QObject):
     def speech_visual_state(self, token: int, now_ms: int) -> tuple[bool, int]:
         """Return (mouth_active, active_speech_ms) for the active speaking utterance."""
         utterance = self._utterance
-        if utterance is None or utterance.id != token:
+        if utterance is None or utterance.id != token or utterance.started_ms is None:
             return False, 0
         elapsed = max(0, now_ms - utterance.started_ms)
         clip = utterance.clip
@@ -191,7 +199,7 @@ class VoiceController(QObject):
 
     def _sync_speech_visual(self) -> None:
         utterance = self._utterance
-        if utterance is None or self._speaking_action is None:
+        if utterance is None or utterance.started_ms is None or self._speaking_action is None:
             return
         clip = utterance.clip
         elapsed = self._now_ms() - utterance.started_ms
@@ -241,6 +249,8 @@ class VoiceController(QObject):
 
     def _arm_fallback(self, utterance: _Utterance) -> None:
         self._cancel_fallback()
+        if utterance.started_ms is None:
+            utterance.started_ms = utterance.requested_ms
         elapsed_ms = max(0, self._now_ms() - utterance.started_ms)
         if self._fallback_timer is None:
             self._fallback_timer = QTimer(self)
@@ -254,12 +264,20 @@ class VoiceController(QObject):
         self._fallback_slot = finish
         self._fallback_timer.timeout.connect(finish)
         self._fallback_timer.start(max(0, utterance.clip.duration_ms - elapsed_ms))
+        self._sync_speech_visual()
 
     def _cancel_fallback(self) -> None:
         if self._fallback_timer is not None and self._fallback_slot is not None:
             self._fallback_timer.stop()
             self._fallback_timer.timeout.disconnect(self._fallback_slot)
             self._fallback_slot = None
+
+    def _audio_started(self, token: int) -> None:
+        utterance = self._utterance
+        if utterance is None or utterance.id != token or utterance.started_ms is not None:
+            return
+        utterance.started_ms = self._now_ms()
+        self._sync_speech_visual()
 
     def _audio_finished(self, token: int, success: bool) -> None:
         utterance = self._utterance

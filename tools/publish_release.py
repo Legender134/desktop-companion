@@ -17,15 +17,20 @@ import urllib.parse
 import urllib.request
 
 
+ROOT = Path(__file__).absolute().parents[1]
 if __package__ in ("", None):
-    sys.path.insert(0, str(Path(__file__).absolute().parents[1]))
+    sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 
 from server.desktop_companion_server.app import (
     MAX_RELEASE_FILES,
     MAX_RELEASE_HASHES,
     _path_mode,
     _release_path_parts,
+    _serialize_release_files,
 )
+from shiyi_desktop_pet._release_signing import sign_release_manifest
+from shiyi_desktop_pet.product import APP_IDENTIFIER, DEFAULT_RELEASE_KEY_ID
 
 
 def _file_digest(path: Path) -> tuple[str, int]:
@@ -50,6 +55,8 @@ def collect_distribution(dist_dir: Path) -> tuple[list[dict[str, Any]], dict[str
         for path in sorted(directory.iterdir()):
             mode = _path_mode(path)
             relative = path.relative_to(root).as_posix()
+            if relative.casefold() == ".installed-manifest.json" and stat.S_ISREG(mode):
+                continue  # Generated installer metadata, managed independently by the updater.
             _release_path_parts(relative)
             if stat.S_ISDIR(mode):
                 collect(path)
@@ -84,13 +91,13 @@ class ReleasePublisher:
             _NoRedirect(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
         )
 
-    def request(
+    def request_bytes(
         self, path: str, *, method: str = "GET", data: Any = None, headers: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
+    ) -> bytes:
         request = urllib.request.Request(self.base_url + path, data=data, method=method, headers=headers or {})
         try:
             with self.opener.open(request, timeout=120) as response:
-                return json.load(response)
+                return response.read()
         except urllib.error.HTTPError as error:
             with error:
                 try:
@@ -98,6 +105,11 @@ class ReleasePublisher:
                 except (ValueError, AttributeError):
                     detail = ""
             raise RuntimeError(f"{method} {path}: HTTP {error.code} {detail}".rstrip()) from error
+
+    def request(
+        self, path: str, *, method: str = "GET", data: Any = None, headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return json.loads(self.request_bytes(path, method=method, data=data, headers=headers))
 
     def post(self, path: str, data: dict[str, Any]) -> dict[str, Any]:
         return self.request(path, method="POST", data=json.dumps(data, ensure_ascii=False).encode("utf-8"),
@@ -114,10 +126,12 @@ class ReleasePublisher:
 
 def publish_release(
     *, dist_dir: Path, installer_path: Path, version: str, notes: str, server_url: str, password: str,
+    signing_key: Path | None = None, key_id: str = DEFAULT_RELEASE_KEY_ID,
 ) -> None:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,39}", version) or ".." in version:
         raise ValueError("Invalid release version")
-    if not password or len(notes.strip()) > 10000:
+    notes = notes.strip()
+    if not password or len(notes) > 10000:
         raise ValueError("An admin password is required and notes must be at most 10000 characters")
     installer_path = installer_path.absolute()
     if installer_path.suffix.casefold() != ".exe":
@@ -127,11 +141,22 @@ def publish_release(
     if not installer_size:
         raise ValueError("The full installer is empty")
     safe_version = version.replace("+", "_")
-    installer_name = (
-        installer_path.name
-        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.exe", installer_path.name)
-        else f"DesktopCompanion-{safe_version}-setup.exe"
-    )
+    installer_name = f"DesktopCompanion-{safe_version}-{installer_digest[:32]}-setup.exe"
+    files_manifest = {"version": version, "total_bytes": sum(item["size"] for item in files), "files": files}
+    files_manifest_sha256 = hashlib.sha256(_serialize_release_files(files_manifest)).hexdigest()
+    manifest = {
+        "version": version,
+        "min_supported_version": "3.0.0",
+        "mandatory": False,
+        "notes": notes,
+        "filename": installer_name,
+        "sha256": installer_digest,
+        "size_bytes": installer_size,
+        "files_manifest_sha256": files_manifest_sha256,
+    }
+    if signing_key is not None:
+        manifest["product"] = APP_IDENTIFIER
+        manifest = sign_release_manifest(manifest, signing_key.read_text(encoding="utf-8-sig").strip(), key_id=key_id)
 
     publisher = ReleasePublisher(server_url)
     publisher.post("/admin/login", {"password": password})
@@ -149,16 +174,15 @@ def publish_release(
 
     publisher.upload(f"/admin/api/release/upload/{installer_name}", installer_path, installer_digest, installer_size)
     publisher.post("/admin/api/release/files", {"version": version, "files": files})
-    publisher.post("/admin/api/release/metadata", {
-        "version": version, "notes": notes, "filename": installer_name, "sha256": installer_digest,
-    })
+    publisher.post("/admin/api/release/metadata", manifest)
     latest = publisher.request("/api/v1/update/latest")
-    manifest = publisher.request("/api/v1/update/files")
-    expected = {"version": version, "total_bytes": sum(item["size"] for item in files), "files": files}
-    if (latest.get("version") != version or latest.get("delta_available") is not True
-            or latest.get("filename") != installer_name or latest.get("sha256") != installer_digest
-            or latest.get("size_bytes") != installer_size or manifest != expected):
-        raise RuntimeError("Public installer metadata or delta manifest failed verification")
+    served_files = publisher.request_bytes("/api/v1/update/files")
+    if (latest.get("delta_available") is not False
+            or latest.get("cas_objects_available") is not True
+            or latest.get("cas_objects_url_template") != "/api/v1/update/objects/{sha256}"
+            or any(latest.get(field) != value for field, value in manifest.items())
+            or hashlib.sha256(served_files).hexdigest() != files_manifest_sha256):
+        raise RuntimeError("Public installer metadata or CAS manifest failed verification")
     print(f"Published {version}: {len(files)} files, {uploaded_count}/{len(hashes)} objects uploaded")
 
 
@@ -172,12 +196,17 @@ def main(argv: list[str] | None = None) -> int:
     notes.add_argument("--notes-file", type=Path, help="UTF-8 release notes file")
     parser.add_argument("--server-url", required=True)
     parser.add_argument("--password", help="Defaults to COMPANION_ADMIN_PASSWORD")
+    parser.add_argument("--signing-key", type=Path, default=os.environ.get("COMPANION_RELEASE_SIGNING_KEY") or None,
+                        help="Ed25519 seed hex file. Defaults to the COMPANION_RELEASE_SIGNING_KEY path")
+    parser.add_argument("--key-id", default=DEFAULT_RELEASE_KEY_ID,
+                        help="Release signing key ID (default: %(default)s)")
     args = parser.parse_args(argv)
     try:
         publish_release(
             dist_dir=args.dist_dir, installer_path=args.installer_path, version=args.version,
             notes=args.notes_file.read_text(encoding="utf-8-sig") if args.notes_file else args.notes,
             server_url=args.server_url, password=args.password or os.environ.get("COMPANION_ADMIN_PASSWORD", ""),
+            signing_key=args.signing_key, key_id=args.key_id,
         )
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(1, f"Publish failed: {error}\n")

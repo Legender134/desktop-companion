@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from tempfile import TemporaryDirectory
 import tomllib
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication, QImage
@@ -43,10 +45,15 @@ SORT_ORDER = {
 }
 VERSION = "1.0.0"
 _VARIANT_DEFAULTS = {
-    "standard": {"label": "标准轻享版", "fps": 24, "pixel_ratio": 1.0, "description": "原版动画与资源分辨率"},
-    "hd": {"label": "高清 24fps 极速版", "fps": 24, "pixel_ratio": 2.0, "description": "24 FPS + HiDPI 逐行分片版"},
-    "uhd": {"label": "超清 60fps 极速版", "fps": 60, "pixel_ratio": 2.0, "description": "60 FPS + HiDPI 逐行分片版"},
+    "standard": {"label": "轻享", "fps": 11, "pixel_ratio": 1.0, "description": "低帧率 · 轻量分辨率 · 省空间流畅随行"},
+    "hd": {"label": "原画", "fps": 24, "pixel_ratio": 1.5, "description": "24 FPS · 动漫原片高精 · 日常主力画质"},
+    "uhd": {"label": "母带", "fps": 60, "pixel_ratio": 3.0, "description": "60 FPS · 4K 母带超分 · 支持 300% 缩放不糊"},
 }
+_STANDARD_ZIP_NAME = re.compile(
+    r"(?P<pet_id>[A-Za-z0-9][A-Za-z0-9_-]{0,63}?)-standard"
+    r"(?:-v(?P<version>[A-Za-z0-9][A-Za-z0-9._-]{0,39}))?\.zip"
+)
+_STORE_ZIP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,123}\.zip")
 
 
 def _pack_files(definition: PetDefinition, excludes: list[str]) -> list[Path]:
@@ -61,7 +68,7 @@ def _pack_files(definition: PetDefinition, excludes: list[str]) -> list[Path]:
     ]
 
 
-def _write_pack(path: Path, pet_id: str, files: list[Path]) -> None:
+def _write_pack(path: Path, pet_id: str, files: Iterable[Path]) -> None:
     with ZipFile(path, "w") as archive:
         for source in files:
             info = ZipInfo(f"{pet_id}/{source.name}")
@@ -100,6 +107,90 @@ def _metadata(path: Path) -> dict[str, str | int]:
         }
 
 
+def _standard_sources(
+    directory: Path, pet_ids: list[str] | tuple[str, ...] | None,
+) -> dict[str, tuple[Path, dict]]:
+    """Find standard ZIPs and validated-pipeline output directories by pet ID."""
+    sources: dict[str, tuple[Path, dict]] = {}
+    candidates: dict[str, list[tuple[Path, dict]]] = {}
+
+    def selected(pet_id: str) -> bool:
+        return pet_ids is None or pet_id in pet_ids
+
+    def add_metadata(pet_id: str, meta: dict, meta_path: Path) -> None:
+        if meta.get("pet_id", pet_id) != pet_id or meta.get("tier", "standard") != "standard":
+            raise ValueError(f"Unexpected pet ID or tier in {meta_path}")
+        if not selected(pet_id):
+            return
+        filename = meta.get("filename")
+        if not isinstance(filename, str) or not _STORE_ZIP_NAME.fullmatch(filename) or ".." in filename:
+            raise ValueError(f"Invalid standard archive filename in {meta_path}")
+        sources[pet_id] = (directory / filename, meta)
+
+    index_path = directory / "standard_tiers.meta.json"
+    if index_path.is_file():
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        if not isinstance(index, dict) or not isinstance(index.get("packs"), list):
+            raise ValueError(f"Expected a standard pack list in {index_path}")
+        for meta in index["packs"]:
+            if not isinstance(meta, dict) or not is_valid_pet_id(meta.get("pet_id")):
+                raise ValueError(f"Invalid standard pack entry in {index_path}")
+            pet_id = meta["pet_id"]
+            if pet_id in sources:
+                raise ValueError(f"Duplicate standard pack for {pet_id} in {index_path}")
+            add_metadata(pet_id, meta, index_path)
+
+    suffix = "-standard.meta.json"
+    for meta_path in sorted(directory.glob(f"*{suffix}")):
+        pet_id = meta_path.name.removesuffix(suffix)
+        if is_valid_pet_id(pet_id) and selected(pet_id):
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                raise ValueError(f"Expected a standard pack object in {meta_path}")
+            add_metadata(pet_id, meta, meta_path)
+
+    for path in sorted(directory.iterdir()):
+        archive = _STANDARD_ZIP_NAME.fullmatch(path.name) if path.is_file() else None
+        if archive is not None:
+            pet_id = archive["pet_id"]
+            if selected(pet_id) and pet_id not in sources:
+                if ".." in path.name:
+                    raise ValueError(f"Invalid standard archive filename: {path.name}")
+                candidates.setdefault(pet_id, []).append((path, {"version": archive["version"]}))
+        elif is_valid_pet_id(path.name) and selected(path.name) and (path / "pet.json").is_file():
+            candidates.setdefault(path.name, [])
+
+    for pet_id, archives in candidates.items():
+        if pet_id in sources:
+            continue
+        if len(archives) > 1:
+            raise ValueError(f"Multiple standard archives for {pet_id}; select one with {pet_id}{suffix}")
+        sources[pet_id] = archives[0] if archives else (directory / pet_id, {})
+    return sources
+
+
+def _variant_metadata(
+    archive: Path, tier: str, definition: PetDefinition, catalog: AnimationCatalog, meta: dict,
+) -> dict:
+    idle = catalog.definition(catalog.idle_action).spec
+    defaults = _VARIANT_DEFAULTS[tier]
+    width, height = catalog.base_body_size(catalog.default_form)
+    fps = max(1, round(1000 * idle.frame_count / idle.cycle_ms))
+    return {
+        "filename": archive.name,
+        "label": str(meta.get("label") or defaults["label"]),
+        "version": str(meta.get("version") or VERSION),
+        "fps": fps if tier == "standard" else int(meta.get("fps") or fps),
+        "resolution": str(meta.get("resolution") or f"{width}×{height}"),
+        "pixel_ratio": (
+            definition.pixel_ratio if tier == "standard"
+            else float(meta.get("pixel_ratio") or definition.pixel_ratio)
+        ),
+        "description": str(meta.get("description") or defaults["description"]),
+        **_metadata(archive),
+    }
+
+
 def _load_packaged_variant(
     pet_id: str, tier: str, artifacts_dir: Path, work: Path,
 ) -> tuple[dict, Path] | None:
@@ -116,29 +207,23 @@ def _load_packaged_variant(
     staged_zip = work / archive_name
     shutil.copy2(source_zip, staged_zip)
     definition, catalog = _validate_pack(staged_zip, pet_id, work / f"extract-{pet_id}-{tier}")
-    idle = catalog.definition(catalog.idle_action).spec
-    defaults = _VARIANT_DEFAULTS[tier]
-    width, height = catalog.base_body_size(catalog.default_form)
-    variant = {
-        "filename": archive_name,
-        "label": str(meta.get("label") or defaults["label"]),
-        "version": str(meta.get("version") or VERSION),
-        "fps": int(meta.get("fps") or max(1, round(1000 * idle.frame_count / idle.cycle_ms))),
-        "resolution": str(meta.get("resolution") or f"{width}×{height}"),
-        "pixel_ratio": float(meta.get("pixel_ratio") or definition.pixel_ratio),
-        "description": str(meta.get("description") or defaults["description"]),
-        **_metadata(staged_zip),
-    }
-    return variant, staged_zip
+    return _variant_metadata(staged_zip, tier, definition, catalog, meta), staged_zip
 
 
 def build_catalog(
-    pet_ids: list[str] | tuple[str, ...],
+    pet_ids: list[str] | tuple[str, ...] | None = None,
     output: Path = OUTPUT,
     *,
+    standard_artifacts: Path | None = None,
     hd_artifacts: Path | None = None,
     uhd_artifacts: Path | None = None,
 ) -> dict:
+    standard_sources = (
+        _standard_sources(Path(standard_artifacts), pet_ids)
+        if standard_artifacts is not None else {}
+    )
+    if pet_ids is None:
+        pet_ids = (*DEFAULT_PETS, *sorted(standard_sources))
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     _app = QGuiApplication.instance() or QGuiApplication([])
     with (ROOT / "pyproject.toml").open("rb") as project_file:
@@ -153,28 +238,26 @@ def build_catalog(
         for pet_id in dict.fromkeys(pet_ids):
             if not is_valid_pet_id(pet_id):
                 raise ValueError(f"Invalid pet ID: {pet_id}")
-            source = PetRegistry._load_definition(SOURCE_PETS / pet_id, is_bundled=False)
             archive = work / f"{pet_id}-standard-v{VERSION}.zip"
-            _write_pack(archive, pet_id, _pack_files(source, excludes))
+            imported = standard_sources.get(pet_id)
+            source_path, meta = imported or (SOURCE_PETS / pet_id, {})
+            if imported and source_path.suffix == ".zip":
+                archive = work / source_path.name
+                shutil.copy2(source_path, archive)
+            else:
+                source = PetRegistry._load_definition(source_path, is_bundled=False)
+                files = _declared_pack_files(source) if imported else _pack_files(source, excludes)
+                _write_pack(archive, pet_id, files)
             definition, catalog = _validate_pack(archive, pet_id, work / f"extract-{pet_id}")
 
+            standard = _variant_metadata(archive, "standard", definition, catalog, meta)
+            for field in ("sha256", "size_bytes"):
+                if field in meta and meta[field] != standard[field]:
+                    raise ValueError(f"{source_path} does not match its standard pack {field} metadata")
             preview = work / f"{pet_id}.webp"
             accent = _write_preview(catalog, preview)
             preview_info = _metadata(preview)
-            idle = catalog.definition(catalog.idle_action).spec
-            width, height = catalog.base_body_size(catalog.default_form)
-            variants: dict[str, dict] = {
-                "standard": {
-                    "filename": archive.name,
-                    "label": "标准轻享版",
-                    "version": VERSION,
-                    "fps": max(1, round(1000 * idle.frame_count / idle.cycle_ms)),
-                    "resolution": f"{width}×{height}",
-                    "pixel_ratio": definition.pixel_ratio,
-                    "description": "原版动画与资源分辨率",
-                    **_metadata(archive),
-                }
-            }
+            variants: dict[str, dict] = {"standard": standard}
             for tier, art_dir in (("hd", hd_artifacts), ("uhd", uhd_artifacts)):
                 if art_dir is not None:
                     loaded = _load_packaged_variant(pet_id, tier, Path(art_dir), work)
@@ -193,6 +276,12 @@ def build_catalog(
                 "variants": variants,
             })
 
+        archive_names = [
+            variant["filename"].casefold()
+            for entry in entries for variant in entry["variants"].values()
+        ]
+        if len(archive_names) != len(set(archive_names)):
+            raise ValueError("Catalog variants must have distinct archive filenames")
         result = {"pets": entries}
         catalog_path = work / "catalog.json"
         catalog_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -236,8 +325,12 @@ def _publish(catalog: dict, output: Path, server: str, password: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pets", nargs="+", default=DEFAULT_PETS, metavar="PET_ID")
+    parser.add_argument(
+        "--pets", nargs="+", metavar="PET_ID",
+        help="Select pet IDs (default: built-ins and imported standard packs)",
+    )
     parser.add_argument("--output", type=Path, default=OUTPUT, help="Output directory for generated packs")
+    parser.add_argument("--standard-dir", type=Path, help="Directory with prebuilt standard ZIPs or pet pack directories")
     parser.add_argument("--hd-dir", type=Path, default=None, help="Directory with packaged HD .zip + .meta.json files")
     parser.add_argument("--uhd-dir", type=Path, default=None, help="Directory with packaged UHD .zip + .meta.json files")
     parser.add_argument("--include-hd", action="store_true", help="Include artifacts/hd-packs when --hd-dir is omitted")
@@ -253,10 +346,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.upload and not password:
         parser.error("--upload requires --password or COMPANION_ADMIN_PASSWORD")
     try:
-        catalog = build_catalog(args.pets, output=output, hd_artifacts=hd_dir, uhd_artifacts=uhd_dir)
+        catalog = build_catalog(
+            args.pets, output=output, standard_artifacts=args.standard_dir,
+            hd_artifacts=hd_dir, uhd_artifacts=uhd_dir,
+        )
         if args.upload:
             _publish(catalog, output, resolve_server_url(args.server), password)
-    except (OSError, RuntimeError, ValueError) as error:
+    except (BadZipFile, OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"Pet store build failed: {error}\n")
     print(f"Built {len(catalog['pets'])} pet store packs in {output}")
     return 0

@@ -63,6 +63,92 @@ def _archive(directory: Path) -> bytes:
     return payload.getvalue()
 
 
+@pytest.fixture
+def mapped_hd_archive(tmp_path):
+    from PIL import Image
+
+    manifest = dynamic_manifest("mappedPet")
+    manifest["pixelRatio"] = 2
+    for action in manifest["actions"].values():
+        for layer in action["layers"]:
+            layer.update(anchorX=16, anchorY=32)
+    manifest["atlases"]["character"].update(cellWidth=32, cellHeight=32)
+    rest = manifest["actions"]["rest"]
+    body = {**rest["layers"][0], "startColumn": 2, "frameMap": [26, 1, 3, 1] * 6}
+    overlay = {**body, "hitTest": False, "frameMap": [None, 1, 20, 1] * 6}
+    skipped = {**overlay, "frameMap": [None, 1] * 12}
+    rest.update(frameCount=24, frameMs=42, layers=[body, overlay, skipped])
+
+    directory = write_manifest(tmp_path, manifest)
+    sheet = Image.new("RGBA", (8 * 32, 4 * 32))
+    colors = {28: "red", 5: "blue", 22: "lime"}
+    for index in range(32):
+        row, col = divmod(index, 8)
+        x, y = 32 * col, 32 * row
+        sheet.paste(colors.get(index, "white"), (x + 4, y + 4, x + 28, y + 28))
+    sheet.save(directory / "spritesheet.webp", lossless=True)
+    source = tmp_path / "source-hd.zip"
+    source.write_bytes(_archive(directory))
+    return source
+
+
+def test_standard_from_hd_compacts_referenced_cells_and_preserves_nulls(qapp, tmp_path, mapped_hd_archive):
+    from PIL import Image
+    from tools.build_standard_from_hd import build_standard_from_hd
+
+    destination = tmp_path / "standard.zip"
+    build_standard_from_hd("mappedPet", mapped_hd_archive, destination, version="1.0.0", display_name="Mapped")
+    with zipfile.ZipFile(destination) as archive:
+        manifest = json.loads(archive.read("mappedPet/pet.json"))
+        rest = manifest["actions"]["rest"]
+        assert (rest["frameCount"], rest["frameMs"]) == (12, 84)
+        body, overlay, skipped = rest["layers"]
+        assert body["frameMap"] == [0, 1] * 6
+        assert overlay["frameMap"] == [None, 0] * 6
+        assert skipped["frameMap"] == [None] * 12
+
+        for layer, channels in ((body, (0, 2)), (overlay, (1,))):
+            atlas = manifest["atlases"][layer["atlas"]]
+            assert (atlas["cellWidth"], atlas["cellHeight"]) == (16, 16)
+            with Image.open(io.BytesIO(archive.read(f"mappedPet/{atlas['path']}"))) as sheet:
+                columns = sheet.width // 16
+                for offset, channel in enumerate(channels):
+                    row, col = divmod(layer["row"] * columns + layer["startColumn"] + offset, columns)
+                    pixel = sheet.getpixel((col * 16 + 8, row * 16 + 8))
+                    assert pixel[3] == 255
+                    assert pixel[channel] > 200
+                    assert all(pixel[other] < 50 for other in range(3) if other != channel)
+
+
+def test_standard_from_hd_validates_staged_zip_before_replacing_healthy_output(
+    qapp, tmp_path, mapped_hd_archive, monkeypatch,
+):
+    from tools import build_standard_from_hd as builder
+
+    destination = tmp_path / "standard.zip"
+    options = {"version": "1.0.0", "display_name": "Mapped"}
+    metadata = builder.build_standard_from_hd("mappedPet", mapped_hd_archive, destination, **options)
+    original = destination.read_bytes()
+    assert metadata["sha256"] == hashlib.sha256(original).hexdigest()
+    validated = []
+
+    def reject_staged_zip(path, pet_id):
+        validated.append(path)
+        assert pet_id == "mappedPet"
+        assert path.name == "standard.zip.tmp"
+        assert destination.read_bytes() == original
+        with zipfile.ZipFile(path) as archive:
+            assert archive.testzip() is None
+        raise ValueError("rejected staged archive")
+
+    monkeypatch.setattr(builder, "_validate_zip", reject_staged_zip)
+    with pytest.raises(ValueError, match="rejected staged archive"):
+        builder.build_standard_from_hd("mappedPet", mapped_hd_archive, destination, **options)
+    assert destination.read_bytes() == original
+    assert len(validated) == 1
+    assert not validated[0].exists()
+
+
 def _sha(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
@@ -252,21 +338,21 @@ def test_pet_registry_overlay_priority_uhd_over_hd_over_standard(tmp_path: Path)
     assert pet is not None
     assert pet.pack_tier == "standard" and not pet.is_hd_pack
     assert pet.manifest_path.parent == std_dir
-    assert "超清 60fps" not in capabilities(pet) and "高清 24fps" not in capabilities(pet)
+    assert "母带" not in capabilities(pet) and "原画" not in capabilities(pet)
 
     # HD enabled -> hd
     hd_enabled.add("nangongwan")
     pet = registry.refresh().by_id("nangongwan")
     assert pet.pack_tier == "hd" and pet.is_hd_pack
     assert pet.manifest_path.parent == hd_dir
-    assert "高清 24fps" in capabilities(pet)
+    assert "原画" in capabilities(pet)
 
     # Both HD and UHD enabled -> uhd takes precedence over hd
     uhd_enabled.add("nangongwan")
     pet = registry.refresh().by_id("nangongwan")
     assert pet.pack_tier == "uhd" and pet.is_hd_pack
     assert pet.manifest_path.parent == uhd_dir
-    assert "超清 60fps" in capabilities(pet)
+    assert "母带" in capabilities(pet)
 
     # Corrupt UHD -> falls back cleanly to HD
     (uhd_dir / "pet.json").write_text("{}", encoding="utf-8")
@@ -282,7 +368,7 @@ def test_store_variant_parsing_and_controller_uhd_lifecycle(qapp, qtbot, tmp_pat
     )
     assert variant is not None
     assert variant.tier == "uhd"
-    assert variant.label == "超清版"
+    assert variant.label == "母带"
     assert variant.fps == 60
     assert variant.pixel_ratio == 2.0
 
@@ -560,7 +646,7 @@ def test_pipeline_and_builder_60fps_uhd_support(tmp_path: Path, monkeypatch):
     pet_id = "nangongwan3d"
     pkg_pets = tmp_path / "package" / "resources" / "pets"
     std_dir = _write_tier_pack(pkg_pets, pet_id, pixel_ratio=1.0, frame_ms=100)
-    uhd_dir = _write_tier_pack(tmp_path / "uhd_src", pet_id, pixel_ratio=1.5, frame_ms=42)
+    uhd_dir = _write_tier_pack(tmp_path / "uhd_src", pet_id, pixel_ratio=3.0, frame_ms=42)
 
     monkeypatch.setattr(build_hd_packs, "REPO_ROOT", tmp_path)
     meta = build_hd_packs.package_hd_zip(pet_id, uhd_dir, tier="uhd")
@@ -606,7 +692,9 @@ def test_real_uhd_row_strips_pack_qa_and_runtime(qapp, tmp_path):
     assert len(definition.atlases[0].row_strips) == 24
     catalog = AnimationCatalog.load_definition(definition)
     last = catalog.rendered_frame("idle", 383)
-    assert not last.cacheable and last.body_image.pixelColor(120, 60).alpha() == 255
+    assert last.cacheable and catalog.rendered_frame("idle", 383) is last
+    assert last.image.format() == QImage.Format.Format_ARGB32_Premultiplied
+    assert last.body_image.pixelColor(120, 60).alpha() == 255
     assert catalog._atlas_cache.is_cell_resident("main", 23)
 
 def test_colab_tier_pool_preserves_raw_anchors_and_rescales_events():
@@ -660,3 +748,128 @@ def test_colab_vfi_cache_requires_matching_tiers(tmp_path, monkeypatch):
                                     max_height=24, vfi_ds=0.5)
         assert set(plan["idle"]["tiers"]) == set(tiers)
     assert extractions == [source, source]
+
+
+def test_colab_standard_profile_downsamples_hd_spec(tmp_path):
+    from tools import colab_vfi60_build as colab
+
+    profile = build_hd_packs.STANDARD_PROFILES["songyu"]
+    hd = build_hd_packs.HD_PROFILES["songyu"]
+    action = {
+        "label": "Idle", "role": "idle", "video": "idle.mp4",
+        "frame_count": 24, "frame_ms": 42, "sample_frames": list(range(24)),
+        "travel_start_frame": 5, "travel_end_frame": 19,
+    }
+    raw = {
+        "id": "songyu", "display_name": "Songyu", "actions": {"idle": action},
+        "atlas": {key: hd[key] for key in ("pixel_ratio", "cell_width", "cell_height", "row_strips", "webp_quality")},
+    }
+
+    tiers = colab._plan_action_tiers("songyu", action, 24, ["standard", "hd"], swap_frame=8)
+    plan = tiers["standard"]
+    spec = colab._build_tier_spec(
+        "songyu", "standard", tmp_path / "pet.yaml", raw, {"idle": {"tiers": tiers}}, tmp_path / "out"
+    )
+
+    assert spec.atlas.pixel_ratio == profile["pixel_ratio"] == 1.0
+    assert spec.atlas.row_strips is profile["row_strips"] is False
+    for field in ("cell_width", "cell_height", "columns_per_row", "max_rows_per_atlas", "webp_quality"):
+        assert getattr(spec.atlas, field) == profile[field]
+    idle = spec.actions[0]
+    assert idle.frame_count == round(24 * 42 / profile["target_frame_ms"]) < tiers["hd"]["frame_count"]
+    assert sum(idle.frame_durations) == 24 * 42
+    assert round(idle.frame_count * 1000 / sum(idle.frame_durations)) == profile["fps"]
+    assert plan["positions"][idle.travel_start_frame] == 5
+    assert plan["positions"][idle.travel_end_frame] == 19
+    assert plan["positions"][plan["boundaries"][8]] == 8
+
+    burst = colab._plan_action_tiers(
+        "songyu", {"role": "burstMove", "frame_count": 4, "frame_ms": 42}, 4, ["standard"]
+    )["standard"]
+    assert burst["frame_count"] == 3
+    assert burst["positions"][0] == 0 and burst["positions"][-1] == 3
+
+
+def test_colab_cleanup_resumes_only_from_current_phase_fingerprints(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tools import colab_vfi60_build as colab
+    from tools.pet_pipeline.spec import MattingConfig
+
+    cuda = SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoModelForImageSegmentation=None))
+    monkeypatch.setattr(colab, "probe_video", lambda _: {"width": 32, "height": 24})
+    monkeypatch.setattr(colab, "_load_realesrgan_x2plus", lambda _: object())
+    monkeypatch.setattr(colab, "_upscale_batch_realesrgan", lambda _, frames, **kw: frames)
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"fixture")
+    action = ActionSpec("idle", "Idle", "idle", video=source, frame_count=4, frame_ms=42,
+                        overlay_alpha_mode="additive_black")
+    spec = SimpleNamespace(actions=[action], matting=MattingConfig(), reference_image=None)
+    raw = {"actions": {"idle": {"frame_count": 4, "frame_ms": 42, "overlay_alpha_mode": "additive_black"}}}
+    extractions = []
+
+    def extract(video, directory, **options):
+        directory.mkdir(parents=True)
+        extractions.append((video, options["max_height"]))
+        files = [directory / f"raw_{index:05d}.png" for index in range(1, 5)]
+        for file in files:
+            colab.Image.new("RGB", (4, 4), "red").save(file)
+        return files
+
+    monkeypatch.setattr(colab, "_extract_raw_24fps", extract)
+
+    def build(vfi_ds=0.5):
+        sr_dirs = colab._run_phase05_super_res(
+            "songyu", spec, raw, ["hd"], tmp_path, max_height=48, sr_min_height=30,
+            sr_weights_path=tmp_path / "weights.pth", vfi_ds=vfi_ds,
+        )
+        plan = colab._run_phase1_vfi(
+            "songyu", spec, raw, ["hd"], tmp_path, tmp_path, max_height=48, sr_min_height=30,
+            sr_dirs=sr_dirs, vfi_ds=vfi_ds, cleanup_intermediates=True,
+        )
+        colab._run_phase2_birefnet(spec, plan, tmp_path, cleanup_intermediates=True)
+        assert not sr_dirs["idle"].exists()
+        assert not (tmp_path / "vfi_rgb" / "idle").exists()
+
+    def pack_only(vfi_ds=0.5):
+        return colab._load_pack_only_cache(
+            "songyu", spec, raw, ["hd"], tmp_path, max_height=48, sr_min_height=30,
+            vfi_ds=vfi_ds, birefnet_batch=0,
+        )
+
+    build()
+    build()
+    assert extractions == [(source, 0)]
+    assert len(pack_only()[1]["idle"]) == 4
+
+    with pytest.raises(RuntimeError, match=r"stale action plan for idle.*--gpu-only"):
+        pack_only(vfi_ds=0.75)
+    build(vfi_ds=0.75)
+    assert extractions == [(source, 0)] * 2
+
+    spec.matting = MattingConfig(corner_zero_px=7)
+    with pytest.raises(RuntimeError, match=r"stale matted frames for idle.*--gpu-only"):
+        pack_only(vfi_ds=0.75)
+    build(vfi_ds=0.75)
+    assert extractions == [(source, 0)] * 3
+
+    (tmp_path / "matted" / "idle" / "m_0000.png").unlink()
+    with pytest.raises(RuntimeError, match=r"missing or stale matted frames for idle.*--gpu-only"):
+        pack_only(vfi_ds=0.75)
+    build(vfi_ds=0.75)
+    assert extractions == [(source, 0)] * 4
+
+
+def test_colab_realesrgan_rejects_same_size_unpinned_weights_before_load(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from tools import colab_vfi60_build as colab
+
+    weights = tmp_path / "RealESRGAN_x2plus.pth"
+    weights.write_bytes(b"invalid")
+    monkeypatch.setattr(colab, "_REALESRGAN_SIZE", weights.stat().st_size)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(load=lambda *a, **kw: pytest.fail("unverified torch.load")))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        colab._load_realesrgan_x2plus(weights)

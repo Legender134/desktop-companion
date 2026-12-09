@@ -14,31 +14,32 @@ from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.models import ActionRole
 
 
-# Each action includes every ordered RGBA frame, duration, loop, hold, label and weight.
+# Each action includes every ordered premultiplied RGBA frame, duration, loop, hold,
+# label and weight. Pixel hashes come from premultiplying the approved straight RGBA frames.
 # Gaze is measured separately by angle so the original implicit 16 directions also count.
 GOLDEN = {
     "shiyi": (
-        "4a24e1b98a4fe2ed2b0bcac1c02c7153bea15f907c305d1470dd99bdbed5b97b",
-        "8a92c6ec134aefd7aaf47a727d926ccc1e0fad59721a28629dfb8d63c69cd775",
-        "90df96dc0e513d863cf301a6fd38a19662abd8e89c4034cc16a2223fd914227c",
+        "46353dead99b883fac1dff31bbe01f1b2e28525b6729a70e9dd865c9b46df953",
+        "8a6efcec87bbf3e6f8aa75f94e1968f82cdaeaaa5a011020cb76d7711a626a8c",
+        "b4ab390769d4110c8665eb7cae04578b128a4fbc5553e5334cdf1b23a09652f4",
         "8ba08c7a377add70c4d6312490550ac3fbbbfaa4f33069edd42c180bbd71f21d",
     ),
     "nangongwan": (
-        "03bf1a7c591c0cbddbb64ee109ea05c25dbe0444f0cebda51e5cd11da9af847a",
-        "e01b6ee9f38c6486e5367b7a38cd1b9fce9244e381cf0ac72661a65524cf53a7",
-        "4cc157ff3e41e37ddae0e3b64b97c4d20d26e48254e54b353bd931b51335e2b9",
+        "9fb88edc893668f6acf84294179d17deb355fe6ed79d1c0579603820b2ba5684",
+        "b26049b3aca37bc7a1338c73dc143f9c822ff2a48335248e74c221d3fc605943",
+        "49da24130d65bedd56a94ed36538b75342beb85f9682908d10005d4be6dc8d6f",
         "b2bcefc4a363d412e286af3e845824d12fe31350e1ab6618275e8eadbc6ad4a2",
     ),
     "ziling": (
-        "cf5434873b8aa15b0872154c68265621723ec18f8d12b627eb597940d7591b8d",
+        "27f7c5fbe0f654fbb4a2d2aba2d408706c65981c1ca9d13d9d854c7683963b3b",
         "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-        "4440f242de909e494b7cc03b283faba51d45fd355576511b2cf0082fadd83fa7",
+        "03125f518bd6f995fdd4536a1ca14defd693364d789c0d768ac5861d918eeb06",
         "7b47dd728b4c95c194c4405e20b7207b854caaff44fdb60d337c4c35fdf89216",
     ),
     "songyu": (
-        "8452c0c6d0f1caa4e5b008e9640fa0e5bc01d582ffffc7b44d2eecf98f394f77",
+        "160bb168eb65e8dbc67d44c12820973a6980e4b9daf85524f69cdc0161f3c6b2",
         "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-        "72b3f555d3c24ab7b909fc4bd16c5618c5d303c82b381f82f5c7711ee48f1e46",
+        "dd1b28f366a5f47712541ca0755f34757afd217cf9a26dfe2f15e2dbdfd0aea9",
         "592b5aff4892767239c73c8aad1f3bf3d781991f9d41a5fb1451204107d26750",
     ),
 }
@@ -50,8 +51,9 @@ def digest(value):
 
 
 def pixels(image):
-    assert image.format() == QImage.Format.Format_RGBA8888
-    return sha256(image.constBits()).hexdigest()
+    assert image.format() == QImage.Format.Format_ARGB32_Premultiplied
+    rgba = image.convertToFormat(QImage.Format.Format_RGBA8888_Premultiplied)
+    return sha256(rgba.constBits()).hexdigest()
 
 
 @pytest.mark.parametrize("pet_id", GOLDEN)

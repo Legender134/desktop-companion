@@ -107,7 +107,7 @@ class _LayeredAnimationFrames:
             composed = body_image
         else:
             composed = QImage(
-                union.width(), union.height(), QImage.Format.Format_RGBA8888
+                union.width(), union.height(), QImage.Format.Format_ARGB32_Premultiplied
             )
             if composed.isNull():
                 raise AtlasFrameError(body_layer.atlas_id, ValueError("could not allocate layer canvas"))
@@ -152,7 +152,7 @@ class _LayeredAnimationFrames:
         )
         return RenderedFrame(
             composed, body_image, translated_body, anchor, identity,
-            getattr(self, "pixel_ratio", 1.0), cacheable=self.spec(action).frame_count <= 64,
+            getattr(self, "pixel_ratio", 1.0),
         )
 
     def _prefetch_layer_cells(
@@ -167,12 +167,14 @@ class _LayeredAnimationFrames:
             return None
 
         chunk_key = (definition.action_id, quality)
-        if self._prefetched_chunk is not None:
-            key, start, end, images = self._prefetched_chunk
-            if key == chunk_key and start <= frame_index < end:
-                return images
-            self._prefetched_chunk = None
-            del images
+        with self._frame_cache_lock:
+            generation = self._frame_cache_generation
+            if self._prefetched_chunk is not None:
+                key, start, end, images = self._prefetched_chunk
+                if key == chunk_key and start <= frame_index < end:
+                    return images
+                self._prefetched_chunk = None
+                del images
 
         pixels_per_frame = sum(
             self._atlas_definitions[layer.atlas_id].cell_width
@@ -192,7 +194,9 @@ class _LayeredAnimationFrames:
         # Each atlas is decoded at most once per group, and the resulting cells
         # own their data independently of the raw atlas LRU.
         images = self._atlas_cache.copy_cells(requested)
-        self._prefetched_chunk = (chunk_key, frame_index, end, images)
+        with self._frame_cache_lock:
+            if generation == self._frame_cache_generation:
+                self._prefetched_chunk = (chunk_key, frame_index, end, images)
         return images
 
     def _layer_image(
@@ -227,7 +231,7 @@ class _LayeredAnimationFrames:
     def _image_with_opacity(image: QImage, opacity_percent: int) -> QImage:
         if opacity_percent == 100:
             return image
-        result = QImage(image.size(), QImage.Format.Format_RGBA8888)
+        result = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
         result.fill(Qt.GlobalColor.transparent)
         painter = QPainter(result)
         painter.setOpacity(opacity_percent / 100)
@@ -243,7 +247,7 @@ class _LayeredAnimationFrames:
             *_scaled_layer_size(
                 atlas_definition.cell_width, atlas_definition.cell_height, layer.scale_percent
             ),
-            QImage.Format.Format_RGBA8888,
+            QImage.Format.Format_ARGB32_Premultiplied,
         )
         image.fill(Qt.GlobalColor.transparent)
         return image

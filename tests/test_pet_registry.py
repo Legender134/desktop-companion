@@ -406,7 +406,7 @@ def _remove_character_atlas(directory: Path) -> None:
 
 def _make_atlas_total_too_large(directory: Path) -> None:
     with directory.joinpath("character.webp").open("wb") as stream:
-        stream.seek(1024 * 1024 * 1024)
+        stream.seek(2560 * 1024 * 1024)
         stream.write(b"x")
 
 
@@ -560,7 +560,7 @@ def _add_mismatched_sequence_autoplay(pack: dict[str, object]) -> None:
             None,
             "minDurationMs cannot exceed maxDurationMs",
         ),
-        (lambda pack: None, _make_atlas_total_too_large, "1024 MiB"),
+        (lambda pack: None, _make_atlas_total_too_large, "2560 MiB"),
         (
             lambda pack: pack.update(description="unsafe\ndescription"),
             None,
@@ -1001,6 +1001,32 @@ def test_preview_cache_invalidates_on_same_size_pack_edit(tmp_path, changed_file
     warm, _ = registry.refresh_with_selected(("selected",))
     assert warm.previews.get("peer") is not None
     assert not warm.previews.has_pending
+
+
+def test_row_strip_preview_cache_tracks_the_selected_icon_file(tmp_path):
+    root = tmp_path / "pets"
+    manifest = dynamic_manifest("peer")
+    manifest["iconFrame"] = {"atlas": "character", "row": 1, "column": 0}
+    strips = [f"row{row}.webp" for row in range(4)]
+    manifest["atlases"]["character"].update(path=strips[0], rowStrips=strips)
+    peer = write_manifest(root, manifest)
+    atlas = dynamic_atlas()
+    for row, filename in enumerate(strips):
+        strip = atlas.copy(0, row * 208, atlas.width(), 208)
+        assert strip.save(str(peer / filename), "WEBP")
+    _write_pack(root, "selected")
+    registry = PetRegistry(root, None, preview_cache_dir=tmp_path / "previews")
+    cold, _ = registry.refresh_with_selected(("selected",))
+    assert cold.previews.ensure("peer") is not None
+
+    # The legacy atlas path aliases row zero, but the preview reads row one.
+    for row, expect_cached in ((0, True), (1, False)):
+        strip_path = peer / strips[row]
+        previous = strip_path.stat()
+        os.utime(strip_path, ns=(previous.st_atime_ns, previous.st_mtime_ns + 2_000_000_000))
+        current, _ = registry.refresh_with_selected(("selected",))
+        assert (current.previews.get("peer") is not None) == expect_cached
+    assert current.previews.ensure("peer") is not None
 
 
 def test_deferred_preview_does_not_write_cache_after_pack_changes(tmp_path):

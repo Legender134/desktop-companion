@@ -120,6 +120,21 @@ class SingleInstanceGuard(QObject):
         self._owner = True
         return True
 
+    def wait_for_release(self, *, timeout_sec: float = 8.0) -> bool:
+        """Wait until a fresh mutex can be created, without opening an IPC server."""
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            mutex = self._mutex_factory(self.instance_name)
+            try:
+                if not mutex.already_exists:
+                    return True
+            finally:
+                mutex.close()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._wait_with_events(max(1, int(min(0.1, remaining) * 1_000)))
+
     def _send(self, command: str) -> bool:
         deadline = time.monotonic() + self.timeout_ms / 1000.0
         while True:

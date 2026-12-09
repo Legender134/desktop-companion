@@ -219,11 +219,21 @@ def stylesheet(t: Theme) -> str:
     QMenu::item:selected {{ background: {t.tint}; color: {t.accent}; }}
     QMenu::item:disabled {{ color: {t.muted}; }}
     QMenu::separator {{ height: 1px; background: {t.line}; margin: 4px 8px; }}
-    QLineEdit, QPlainTextEdit {{ background: {t.canvas}; color: {t.text}; border: 1px solid {t.line};
+    QLineEdit, QPlainTextEdit, QSpinBox {{ background: {t.canvas}; color: {t.text}; border: 1px solid {t.line};
         border-radius: 6px; padding: 6px 8px; selection-background-color: {t.accent};
         selection-color: {t.on_accent}; }}
-    QLineEdit:focus, QPlainTextEdit:focus {{ border-color: {t.accent}; }}
-    QLineEdit:disabled, QPlainTextEdit:disabled {{ color: {t.muted}; background: {t.elevated}; }}
+    QSpinBox {{ padding: 3px 6px; }}
+    QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus {{ border-color: {t.accent}; }}
+    QLineEdit:disabled, QPlainTextEdit:disabled, QSpinBox:disabled {{ color: {t.muted}; background: {t.elevated}; }}
+    QSlider::groove:horizontal {{ height: 4px; border-radius: 2px; background: {t.line}; }}
+    QSlider::sub-page:horizontal {{ background: {t.accent}; border-radius: 2px; }}
+    QSlider::handle:horizontal {{
+        background: {t.accent}; width: 12px; height: 12px; margin: -5px 0; border-radius: 7px;
+        border: 1px solid {t.panel};
+    }}
+    QSlider::handle:horizontal:focus, QSlider::handle:horizontal:hover {{ border-color: {t.text}; }}
+    QToolTip {{ background: {t.panel}; color: {t.text}; border: 1px solid {t.line};
+        border-radius: 6px; padding: 6px 8px; font-size: 12px; }}
     QProgressBar {{ background: {t.canvas}; border: 1px solid {t.line}; border-radius: 5px;
         text-align: center; color: {t.text}; min-height: 16px; max-height: 16px; font-size: 11px; }}
     QProgressBar::chunk {{ background: {t.accent}; border-radius: 4px; }}

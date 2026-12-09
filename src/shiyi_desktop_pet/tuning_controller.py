@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, Signal
 
 from .settings import AppSettings, PetOverrides
 from .tuning_catalog import TuningCatalog
@@ -23,10 +23,6 @@ class AppSettingsController(QObject):
         self._app = app
         self._catalogs: dict[str, TuningCatalog] = {}
         self._dirty = False
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.setInterval(250)
-        self._timer.timeout.connect(self.flush)
 
     @property
     def settings(self) -> AppSettings:
@@ -90,17 +86,17 @@ class AppSettingsController(QObject):
             self.petOverridesChanged.emit(pet_id)
         if self._dirty:
             if defer:
-                self._timer.start()
+                self._app._schedule_save_settings()
             else:
                 self.flush()
 
     def flush(self) -> None:
-        self._timer.stop()
         if self._dirty:
             try:
                 self._app._save_settings()
             except OSError as error:
                 self._app.logger.warning("Could not save pet tuning: %s", error)
                 self.saveFailed.emit(f"设置尚未保存 · {error}")
-            else:
-                self._dirty = False
+
+    def settings_saved(self) -> None:
+        self._dirty = False

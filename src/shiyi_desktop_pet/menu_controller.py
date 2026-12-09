@@ -254,9 +254,13 @@ def _menu_items(
     base_size: tuple[int, int] | None = None,
     *,
     voice_available: bool = False,
+    current_scale: int | None = None,
 ) -> tuple[MenuItem, ...]:
     action_details = action_details or {}
-    scales = (75, 100, 125, 150)
+    preset_scales = {75, 100, 125, 150, 200, 300}
+    if isinstance(current_scale, int) and 50 <= current_scale <= 300:
+        preset_scales.add(current_scale)
+    scales = tuple(sorted(preset_scales))
     scaled_sizes = {}
     if base_size is not None:
         width, height = base_size
@@ -571,7 +575,7 @@ def _menu_items(
                     "pet_id",
                     "pet",
                     f"立即切换为“{display_name}”，中断当前动作和闲逛，并重新载入它的图集、"
-                    "动作名称、帧参数、注视方向及托盘图标。当前屏幕位置、75%–150%大小、"
+                    "动作名称、帧参数、注视方向及托盘图标。当前屏幕位置、50%–300%大小、"
                     "动画/移动速度、闲逛、注视和详情开关保持不变；宠物 ID 会立即写入设置。",
                 )
                 for pet_id, display_name in pet_choices
@@ -799,6 +803,11 @@ class MenuController:
 
     @property
     def items(self) -> tuple[MenuItem, ...]:
+        current_scale = None
+        try:
+            current_scale = int(self._settings_supplier().scale_percent)
+        except Exception:
+            current_scale = None
         return _menu_items(
             self._pet_choices(),
             self._action_items(),
@@ -812,6 +821,7 @@ class MenuController:
             self._audio_available(self._sound_available_supplier, "sound"),
             self._base_size(),
             voice_available=self._audio_available(self._voice_available_supplier, "voice"),
+            current_scale=current_scale,
         )
 
     def _base_size(self) -> tuple[int, int] | None:

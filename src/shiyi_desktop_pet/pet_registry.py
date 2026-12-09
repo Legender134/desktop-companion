@@ -10,7 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from .addon_pack import apply_installed_addons
+from .addon_pack import apply_addon_pack, discover_pet_addon_dirs
 from ._animation_atlas import _inspect_atlases
 from ._pet_manifest import _load_manifest
 from ._pet_pack_files import _MANIFEST_NAME, _read_manifest, is_valid_pet_id
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 
 _PACK_ERRORS = (OSError, TypeError, ValueError)
+_ADDON_ERRORS = (*_PACK_ERRORS, OverflowError, RecursionError)
 
 
 @dataclass(frozen=True)
@@ -245,32 +246,52 @@ class PetRegistry:
                         definition = self._load_definition(effective_dir, is_bundled=is_bundled)
                         if effective_tier != "standard":
                             definition = replace(definition, is_hd_pack=True, pack_tier=effective_tier)
-                        if self.addon_root is not None:
-                            definition = apply_installed_addons(
-                                definition, self.addon_root, logger=self._logger
-                            )
                         if not defer_previews and definition.pet_id in seen:
                             raise ValueError(f"duplicate pet id: {definition.pet_id}")
                         icon_atlas = definition.icon_atlas or definition.atlases[0].key
                         source = None
                         if cache_dir is not None:
-                            atlas_path = next(atlas.path for atlas in definition.atlases if atlas.key == icon_atlas)
+                            atlas = next(atlas for atlas in definition.atlases if atlas.key == icon_atlas)
+                            icon_row, _ = definition.icon_frame
+                            if atlas.row_strips:
+                                if not 0 <= icon_row < len(atlas.row_strips):
+                                    raise ValueError("iconFrame is outside the atlas")
+                                icon_path = atlas.row_strips[icon_row]
+                            else:
+                                icon_path = atlas.path
                             source = _PreviewSource(
-                                definition.pet_id, definition.manifest_path, atlas_path, definition.icon_frame,
-                                manifest_stamp, _file_stamp(atlas_path),
+                                definition.pet_id, definition.manifest_path, icon_path, definition.icon_frame,
+                                manifest_stamp, _file_stamp(icon_path),
                             )
                         inspection = _inspect_atlases(definition, icon_atlas)
                         result = None
                         # An overlay must be usable before it can mask its standard pack.
-                        if not defer_previews or (effective_dir != directory and preferred_ids and definition.pet_id == preferred_ids[0]):
+                        validate_preview = not defer_previews or (
+                            effective_dir != directory and preferred_ids and definition.pet_id == preferred_ids[0]
+                        )
+                        if validate_preview:
                             if callable(release_previous_frames):
                                 release_previous_frames()
                                 release_previous_frames = None
-                            if source is not None:
-                                result = self._load_catalog(definition, inspection)
-                                previews.prepare(source, partial(self._load_preview_icon, definition, inspection))
-                            elif self._validator is not None:
+                            if self._validator is not None:
                                 result = self._validator(definition)
+                        for addon_dir in discover_pet_addon_dirs(self.addon_root, definition.pet_id):
+                            try:
+                                candidate = apply_addon_pack(definition, addon_dir)
+                                if candidate is definition:
+                                    continue
+                                candidate_inspection = _inspect_atlases(candidate, icon_atlas)
+                                candidate_result = self._validator(candidate) if self._validator is not None else None
+                            except _ADDON_ERRORS as error:
+                                issues.append(PetLoadIssue(addon_dir, str(error)))
+                                self._logger.warning(
+                                    "Skipping invalid addon pack %s for pet %s: %s", addon_dir, definition.pet_id, error
+                                )
+                                continue
+                            definition, inspection, result = candidate, candidate_inspection, candidate_result
+                        if validate_preview and source is not None:
+                            result = self._load_catalog(definition, inspection)
+                            previews.prepare(source, partial(self._load_preview_icon, definition, inspection))
                     except _PACK_ERRORS as error:
                         if effective_dir != directory:
                             self._logger.warning(

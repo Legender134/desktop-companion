@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+from threading import Lock
 from types import MappingProxyType
 from typing import ClassVar
 
@@ -29,11 +30,12 @@ from .resource_locator import resource_root
 
 
 _RENDERED_ACTION_CACHE_LIMIT = 4
-_RENDERED_ACTION_CACHE_PIXELS = 48_000_000
+_RENDERED_ACTION_CACHE_PIXELS = 96_000_000
 _RENDERED_FRAME_CACHE_LIMIT = 160
-_RENDERED_FRAME_CACHE_PIXELS = 72_000_000
+_RENDERED_FRAME_CACHE_PIXELS = 160_000_000
 _ASYNC_PRELOAD_ATLAS_PIXELS = 16_000_000
 _ASYNC_PRELOAD_STRIP_PIXELS = 2_000_000
+_RESIDENT_LOOP_BYTES = 128 * 1024 * 1024
 
 
 def _seconds(milliseconds: int) -> str:
@@ -153,6 +155,8 @@ class AnimationCatalog(_LayeredAnimationFrames):
         ] = OrderedDict()
         self._rendered_frame_pixels = 0
         self._last_streamed_frame = None
+        self._frame_cache_lock = Lock()
+        self._frame_cache_generation = 0
 
         default_form = self._form_map[self.default_form]
         first_interaction = next((
@@ -435,29 +439,40 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self, action: ActionKey, index: int, effects_quality: str = "full"
     ) -> RenderedFrame:
         """Compose a single frame for playback, with a bounded cache of recent frames."""
+        return self._get_rendered_frame(action, index, effects_quality, retain=True)
+
+    def _get_rendered_frame(
+        self, action: ActionKey, index: int, effects_quality: str, *, retain: bool
+    ) -> RenderedFrame:
         self._check_effects_quality(effects_quality)
         if type(index) is not int or not 0 <= index < self.spec(action).frame_count:
             raise IndexError(f"frame {index} is outside action {action}")
         action_key = (action, effects_quality)
-        cached_action = self._rendered_actions.get(action_key)
-        if cached_action is not None:
-            self._rendered_actions.move_to_end(action_key)
-            return cached_action[index]
-
         key = (action, effects_quality, index)
-        frame = self._rendered_frame_cache.get(key)
-        if frame is not None:
-            self._rendered_frame_cache.move_to_end(key)
-            return frame
-
-        if self._last_streamed_frame is not None and self._last_streamed_frame[0] == key:
-            return self._last_streamed_frame[1]
+        with self._frame_cache_lock:
+            cached_action = self._rendered_actions.get(action_key)
+            if cached_action is not None:
+                self._rendered_actions.move_to_end(action_key)
+                return cached_action[index]
+            frame = self._rendered_frame_cache.get(key)
+            if frame is not None:
+                self._rendered_frame_cache.move_to_end(key)
+                return frame
+            if self._last_streamed_frame is not None and self._last_streamed_frame[0] == key:
+                return self._last_streamed_frame[1]
+            generation = self._frame_cache_generation
         frame = self._compose_frame(action, index, effects_quality)
-        if not frame.cacheable:
-            self._last_streamed_frame = key, frame
+        if not retain:
             return frame
         pixels = _frame_pixels(frame)
-        if pixels <= _RENDERED_FRAME_CACHE_PIXELS:
+        with self._frame_cache_lock:
+            if generation != self._frame_cache_generation or key in self._rendered_frame_cache:
+                return frame
+            # Large cycles stream through the separate sized surface LRU. Keep
+            # just the most recent native frame when the cycle exceeds this budget.
+            if pixels * self.spec(action).frame_count > _RENDERED_FRAME_CACHE_PIXELS:
+                self._last_streamed_frame = key, frame
+                return frame
             while self._rendered_frame_cache and (
                 len(self._rendered_frame_cache) >= _RENDERED_FRAME_CACHE_LIMIT
                 or self._rendered_frame_pixels + pixels > _RENDERED_FRAME_CACHE_PIXELS
@@ -474,12 +489,18 @@ class AnimationCatalog(_LayeredAnimationFrames):
         """Materialize an action's complete, anchor-aligned frame tuple."""
         self._check_effects_quality(effects_quality)
         cache_key = (action, effects_quality)
-        if cache_key in self._rendered_actions:
-            self._rendered_actions.move_to_end(cache_key)
-            return self._rendered_actions[cache_key]
+        with self._frame_cache_lock:
+            if cache_key in self._rendered_actions:
+                self._rendered_actions.move_to_end(cache_key)
+                return self._rendered_actions[cache_key]
+            generation = self._frame_cache_generation
         rendered = self._compose_frames(action, effects_quality)
         pixels = _rendered_pixels(rendered)
-        if pixels <= _RENDERED_ACTION_CACHE_PIXELS:
+        if pixels > _RENDERED_ACTION_CACHE_PIXELS:
+            return rendered
+        with self._frame_cache_lock:
+            if generation != self._frame_cache_generation or cache_key in self._rendered_actions:
+                return rendered
             cached_pixels = sum(
                 _rendered_pixels(frames) for frames in self._rendered_actions.values()
             )
@@ -546,22 +567,33 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self, from_form: str, to_form: str, index: int, effects_quality: str = "full"
     ) -> RenderedFrame:
         """Draw the authored effect over idle frame zero, sharing one world anchor."""
+        return self._get_transition_frame(from_form, to_form, index, effects_quality, retain=True)
+
+    def _get_transition_frame(
+        self, from_form: str, to_form: str, index: int, effects_quality: str, *, retain: bool
+    ) -> RenderedFrame:
         effect = self.form_transition_effect
         if effect is None or not 0 <= index < self.spec(effect.action).frame_count:
             raise ValueError("transition frame is outside the configured formTransitionEffect")
-        identity = (self.pet_id, "formTransitionEffect", from_form, to_form, effect.action, index, effects_quality)
-        if self._last_transition_frame is not None and self._last_transition_frame.identity == identity:
-            return self._last_transition_frame
+        identity = self.frame_request_key(effect.action, index, effects_quality, overlay=(from_form, to_form))
+        with self._frame_cache_lock:
+            previous = self._last_transition_frame
+            if previous is not None and previous.identity == identity:
+                return previous
+            generation = self._frame_cache_generation
         form = from_form if index < effect.swap_frame else to_form
         idle = self.rendered_frame(self.idle_action_for(form), 0, effects_quality)
-        overlay = self.rendered_frame(effect.action, index, effects_quality)
+        overlay = (
+            self.rendered_frame(effect.action, index, effects_quality) if retain
+            else self._get_rendered_frame(effect.action, index, effects_quality, retain=False)
+        )
         idle_rect = QRect(-idle.anchor, idle.image.size())
         overlay_rect = QRect(-overlay.anchor, overlay.image.size())
         bounds = idle_rect.united(overlay_rect)
         origin = bounds.topLeft()
         try:
             self._check_transition_canvas(bounds.width(), bounds.height())
-            image = QImage(bounds.size(), QImage.Format.Format_RGBA8888)
+            image = QImage(bounds.size(), QImage.Format.Format_ARGB32_Premultiplied)
             if image.isNull():
                 raise ValueError("could not allocate the formTransitionEffect canvas")
         except ValueError as error:
@@ -573,20 +605,88 @@ class AnimationCatalog(_LayeredAnimationFrames):
             painter.drawImage(overlay_rect.topLeft() - origin, overlay.image)
         frame = RenderedFrame(
             image, idle.body_image, idle.body_rect.translated(idle_rect.topLeft() - origin),
-            -origin, identity,
-            getattr(self, "pixel_ratio", 1.0), cacheable=overlay.cacheable,
+            -origin, identity, self.pixel_ratio,
         )
-        self._last_transition_frame = frame
+        if retain:
+            with self._frame_cache_lock:
+                if generation == self._frame_cache_generation:
+                    self._last_transition_frame = frame
         return frame
+
+    def frame_request_key(
+        self, action: ActionKey, index: int, effects_quality: str = "full", *,
+        overlay: tuple[str, str] | None = None,
+    ) -> tuple[object, ...]:
+        """Return the rendered identity without touching atlas pixels."""
+        if overlay is not None:
+            effect = self.form_transition_effect
+            if effect is None:
+                raise ValueError("formTransitionEffect is not configured")
+            return self.pet_id, "formTransitionEffect", *overlay, effect.action, index, effects_quality
+        layers = tuple(
+            (layer.atlas_id, local_index)
+            for layer in self.definition(action).layers
+            if (effects_quality != "simplified" or not layer.optional_in_simplified)
+            and (local_index := _local_frame_index(layer, index)) is not None
+        )
+        return self.pet_id, action, effects_quality, index, layers
+
+    def preload_frame(
+        self, action: ActionKey, index: int, effects_quality: str = "full", *,
+        overlay: tuple[str, str] | None = None,
+    ) -> RenderedFrame:
+        """Compose a frame for the sized surface cache without duplicating native cache entries."""
+        if overlay is not None:
+            return self._get_transition_frame(*overlay, index, effects_quality, retain=False)
+        return self._get_rendered_frame(action, index, effects_quality, retain=False)
+
+    def streams_action(self, action: ActionKey) -> bool:
+        """Whether playback should avoid waiting for cold frames or scaling on the GUI."""
+        definition = self.definition(action)
+        spec = self.spec(action)
+        if spec.frame_count <= 1:
+            return False
+        fast = spec.cycle_ms < spec.frame_count * 33
+        for layer in definition.layers:
+            aid = layer.atlas_id
+            if self._atlas_cache.has_row_strips(aid):
+                if self._atlas_cache.strip_pixel_size(aid) >= _ASYNC_PRELOAD_STRIP_PIXELS or (
+                    self.pixel_ratio > 1 and fast
+                ):
+                    return True
+            elif self.pixel_ratio > 1 and self._atlas_cache.pixel_size(aid) >= _ASYNC_PRELOAD_ATLAS_PIXELS:
+                return True
+        return False
+
+    def prefers_resident_surfaces(
+        self, action: ActionKey, scale_percent: int, screen_dpr: float
+    ) -> bool:
+        """Reserve reuse priority for idle or movement cycles with a modest byte footprint."""
+        definition = self.definition(action)
+        if definition.role not in {ActionRole.IDLE, ActionRole.MOVE}:
+            return False
+        bounds = QRect()
+        body_pixels = 0
+        for layer in definition.layers:
+            atlas = self._atlas_definitions[layer.atlas_id]
+            width, height = _scaled_layer_size(atlas.cell_width, atlas.cell_height, layer.scale_percent)
+            bounds = bounds.united(QRect(*_layer_position(layer), width, height))
+            if layer.hit_test:
+                body_pixels = width * height
+        ratio = scale_percent / 100 * screen_dpr / self.pixel_ratio
+        scaled_pixels = max(1, round(bounds.width() * ratio)) * max(1, round(bounds.height() * ratio))
+        native_pixels = bounds.width() * bounds.height() + body_pixels
+        return (scaled_pixels + native_pixels) * self.spec(action).frame_count * 4 <= _RESIDENT_LOOP_BYTES
 
     def needs_async_preload(
         self, action: ActionKey, effects_quality: str = "full"
     ) -> bool:
         """Return True when *action* requires decoding a large non-resident HD atlas or strip."""
-        if (action, effects_quality) in self._rendered_actions:
-            return False
-        if (action, effects_quality, 0) in self._rendered_frame_cache:
-            return False
+        with self._frame_cache_lock:
+            if (action, effects_quality) in self._rendered_actions:
+                return False
+            if (action, effects_quality, 0) in self._rendered_frame_cache:
+                return False
         definition = self._action_map.get(action)
         if definition is None:
             return False
@@ -673,17 +773,11 @@ class AnimationCatalog(_LayeredAnimationFrames):
         )
         if not layers:
             return ()
-        looping = definition.spec.loops is None or self.is_speaking_action(action)
         if lookahead_frames is None:
             lookahead_frames = min(64, max(1, round(600 * frame_count / definition.spec.cycle_ms)))
         upcoming = []
         checked: set[tuple[str, int]] = set()
-        for step in range(1, min(lookahead_frames, frame_count) + 1):
-            idx = frame_index + step
-            if idx >= frame_count:
-                if not looping:
-                    break
-                idx %= frame_count
+        for idx in self.upcoming_frame_indices(action, frame_index, lookahead_frames=lookahead_frames):
             for layer in layers:
                 aid = layer.atlas_id
                 local_idx = _local_frame_index(layer, idx)
@@ -699,6 +793,15 @@ class AnimationCatalog(_LayeredAnimationFrames):
                     if len(upcoming) == 6:
                         return tuple(upcoming)
         return tuple(upcoming)
+
+    def upcoming_frame_indices(
+        self, action: ActionKey, frame_index: int, *, loop: bool | None = None, lookahead_frames: int = 5
+    ) -> tuple[int, ...]:
+        spec = self.spec(action)
+        if loop is None:
+            loop = spec.loops != 1 or self.is_speaking_action(action)
+        ahead = range(frame_index + 1, frame_index + 1 + min(lookahead_frames, spec.frame_count - 1))
+        return tuple(index % spec.frame_count for index in ahead if loop or index < spec.frame_count)
 
     def next_unloaded_row_for_action(self, action, frame_index, effects_quality="full", *, lookahead_frames=None):
         rows = self.upcoming_rows_for_action(action, frame_index, effects_quality, lookahead_frames=lookahead_frames)
@@ -748,12 +851,14 @@ class AnimationCatalog(_LayeredAnimationFrames):
     def clear_frame_cache(self) -> None:
         """Release animation data while keeping the copied icon available."""
         self._atlas_cache.clear()
-        self._rendered_actions.clear()
-        self._rendered_frame_cache.clear()
-        self._rendered_frame_pixels = 0
-        self._last_streamed_frame = None
-        self._prefetched_chunk = None
-        self._last_transition_frame = None
+        with self._frame_cache_lock:
+            self._frame_cache_generation += 1
+            self._rendered_actions.clear()
+            self._rendered_frame_cache.clear()
+            self._rendered_frame_pixels = 0
+            self._last_streamed_frame = None
+            self._prefetched_chunk = None
+            self._last_transition_frame = None
 
     def validate_atlases(self) -> None:
         """Fully check every atlas, including unused atlases, one image at a time."""

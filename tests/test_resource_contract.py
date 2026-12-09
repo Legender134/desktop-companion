@@ -260,7 +260,7 @@ def test_packaged_nangongwan_resource_preserves_actions_and_resident_boundaries(
     manifest = json.loads(resource_path(f"{root}/pet.json").read_text(encoding="utf-8"))
 
     assert manifest["id"] == "nangongwan"
-    assert manifest["displayName"] == "南宫婉"
+    assert manifest["displayName"] == "南宫婉Q版"
     assert manifest["spriteVersionNumber"] == 4
     assert manifest["atlases"]["character"]["path"] == "spritesheet.webp"
     assert len(manifest["actions"]) == 32

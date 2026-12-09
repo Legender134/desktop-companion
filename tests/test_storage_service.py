@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 import shutil
+import threading
 import time
 
 import pytest
@@ -17,6 +18,7 @@ from shiyi_desktop_pet.pet_store_service import PetStoreController
 from shiyi_desktop_pet.resource_locator import resource_root
 from shiyi_desktop_pet.settings import AppSettings, CURRENT_SCHEMA_VERSION, PetOverrides, SettingsStore
 from shiyi_desktop_pet.storage_service import (
+    StorageMigrationController,
     format_storage_size,
     measure_storage_usage,
     resolve_pack_storage,
@@ -113,6 +115,51 @@ def test_measure_storage_usage_and_formatting(tmp_path: Path):
     assert format_storage_size(2 * 1024**3).endswith("GB")
 
 
+def test_storage_validation_distinguishes_full_from_unknown_disk(tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(100, 100, 0))
+    with pytest.raises(ValueError, match="当前可用 0 B"):
+        validate_target_storage_dir(target, source, required_bytes=1)
+
+    def inaccessible(path):
+        raise OSError("disk usage unavailable")
+
+    monkeypatch.setattr(shutil, "disk_usage", inaccessible)
+    assert validate_target_storage_dir(target, source, required_bytes=1) == target.resolve()
+
+
+def test_migration_second_rename_failure_restores_all_target_packs(qapp, tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    staging = target / ".migrate-staging-test"
+    packs = []
+    for pet_id in ("first", "second"):
+        old = source / "pets" / pet_id
+        packs.append(("pets", pet_id, old))
+        for pack, marker in ((old, "source"), (staging / "pets" / pet_id, "new"),
+                             (target / "pets" / pet_id, "original target")):
+            pack.mkdir(parents=True)
+            (pack / "pet.json").write_text(marker, encoding="utf-8")
+
+    original_rename = Path.rename
+    def fail_second_swap(path, destination):
+        if path == staging / "pets" / "second":
+            raise OSError("injected second rename failure")
+        return original_rename(path, destination)
+
+    def unexpected_commit(*args):
+        pytest.fail("Commit ran after a failed directory swap")
+
+    monkeypatch.setattr(Path, "rename", fail_second_swap)
+    controller = StorageMigrationController(commit_callback=unexpected_commit)
+    controller._finalize_commit(source, target, True, packs, staging)
+    assert controller.state.phase == "error"
+    for _, pet_id, old in packs:
+        assert (old / "pet.json").read_text(encoding="utf-8") == "source"
+        assert (target / "pets" / pet_id / "pet.json").read_text(encoding="utf-8") == "original target"
+    assert not list((target / "pets").glob(".previous-*"))
+    _spin_until(qapp, lambda: not staging.exists())
+
+
 def _make_fake_startup():
     class _Startup:
         def is_enabled(self) -> bool:
@@ -207,8 +254,32 @@ def test_live_storage_migration_and_rollback_and_offline_startup(
         custom_dir = tmp_path / "D_Drive" / "MyPets"
         results: list[tuple[bool, str]] = []
         app.storage_migration.migrationCompleted.connect(lambda ok, msg: results.append((ok, msg)))
-        assert app.switch_pack_storage(custom_dir, migrate_existing=True)
-        _spin_until(qapp, lambda: len(results) == 1)
+        app.wallpapers._active_pet_id = "songyu"
+        with pytest.raises(ValueError, match="正在下载"):
+            app.switch_pack_storage(custom_dir, migrate_existing=True)
+        assert not app.storage_migration.start_switch(default_root, custom_dir, migrate_existing=True)
+        app.wallpapers._active_pet_id = None
+
+        cleanup_started = threading.Event()
+        allow_cleanup = threading.Event()
+        original_rmtree = shutil.rmtree
+        def observe_cleanup(path, *args, **kwargs):
+            if path == default_root / "pets" / "cloudPet":
+                assert threading.current_thread() is not threading.main_thread()
+                cleanup_started.set()
+                allow_cleanup.wait(5)
+            return original_rmtree(path, *args, **kwargs)
+
+        with monkeypatch.context() as cleanup_patch:
+            cleanup_patch.setattr(shutil, "rmtree", observe_cleanup)
+            try:
+                assert app.switch_pack_storage(custom_dir, migrate_existing=True)
+                _spin_until(qapp, cleanup_started.is_set)
+                assert app.storage_migration.state.phase == "cleaning"
+                assert not app.wallpapers.start_download("songyu", tmp_path / "wallpaper.png")
+            finally:
+                allow_cleanup.set()
+            _spin_until(qapp, lambda: len(results) == 1)
         assert results[0][0] is True
 
         # Settings.ini stays in APPDATA with pack_storage_dir pointing to custom_dir

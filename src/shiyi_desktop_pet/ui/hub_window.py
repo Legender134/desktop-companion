@@ -295,10 +295,16 @@ class CompanionHubWindow(QWidget):
             self.show_page("actions", keep_scroll=True)
 
     def _wallpapers_changed(self):
-        if self.wallpapers is not None and self.wallpapers.message:
-            self.set_status(self.wallpapers.message)
+        wallpapers = self.wallpapers
+        if wallpapers is None:
+            return
+        if wallpapers.message:
+            self.set_status(wallpapers.message)
         if isinstance(self.page, (GalleryPage, ActionsPage)):
-            self.show_page(self.page_key, keep_scroll=True)
+            if (pet_id := wallpapers.progress_pet_id) is not None:
+                self.page.update_wallpaper_progress(wallpapers, pet_id)
+            else:
+                self.show_page(self.page_key, keep_scroll=True)
 
     def _storage_changed(self):
         if self.storage_migration is None:

@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 import tomllib
 
 from PyInstaller.utils.hooks.qt import pyside6_library_info
@@ -165,3 +166,20 @@ coll = COLLECT(
     upx_exclude=[],
     name="DesktopCompanion",
 )
+
+# The installer lays down this ownership list with the distribution.
+# The updater replaces it after each successful CAS update.
+dist_dir = Path(coll.name)
+installed_manifest = dist_dir / ".installed-manifest.json"
+managed_files = sorted(
+    path.relative_to(dist_dir).as_posix()
+    for path in dist_dir.rglob("*")
+    if path.is_file() and path != installed_manifest
+)
+with NamedTemporaryFile(mode="w", dir=dist_dir, suffix=".tmp", encoding="utf-8", delete=False) as stream:
+    temporary_manifest = Path(stream.name)
+    json.dump({"files": managed_files}, stream, ensure_ascii=False, separators=(",", ":"))
+try:
+    temporary_manifest.replace(installed_manifest)
+finally:
+    temporary_manifest.unlink(missing_ok=True)

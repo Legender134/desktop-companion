@@ -1,7 +1,9 @@
 import shutil
+import threading
 
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet import _animation_atlas, app as app_module
+from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.resource_locator import resource_root
@@ -9,6 +11,32 @@ from shiyi_desktop_pet.settings import AppSettings
 
 from app_support import FakeHook, FakeStartup, FakeTray, _controller, _install_test_pet
 from pack_support import dynamic_atlas, dynamic_manifest, write_manifest
+
+
+def test_detached_preload_reports_drain_without_publishing_stale_result(qtbot):
+    preloader = AsyncAtlasPreloader()
+    started = threading.Event()
+    release = threading.Event()
+    delivered = []
+    preloader.preloadFinished.connect(lambda gen, payload, error: delivered.append((gen, payload, error)))
+
+    def decode():
+        started.set()
+        release.wait(5)
+
+    try:
+        preloader.request(decode, "stale")
+        assert started.wait(2)
+        drained = preloader.detach()
+        assert drained is not None and not drained.is_set()
+        with qtbot.waitSignal(preloader.preloadFinished, timeout=3000):
+            current = preloader.request(lambda: None, "current")
+            release.set()
+        assert drained.is_set()
+        assert delivered == [(current, "current", None)]
+    finally:
+        release.set()
+        preloader.shutdown()
 
 
 def test_default_startup_warms_missing_previews_only_after_show(qapp, qtbot, monkeypatch, tmp_path):
@@ -77,6 +105,28 @@ def test_pet_switch_is_immediate_and_persisted(qapp):
     controller.shutdown()
 
 
+def test_pet_switch_restores_preview_anchor_before_staging(qapp, monkeypatch):
+    controller, store, *_ = _controller(qapp)
+    try:
+        original = controller.window.geometry()
+        stage = controller._stage_pet_window
+
+        def stage_after_preview(pet, settings, **kwargs):
+            assert controller._preview_scale_percent is None
+            assert controller.window.scale_percent == settings.scale_percent == 100
+            assert controller.window.geometry() == original
+            return stage(pet, settings, **kwargs)
+
+        monkeypatch.setattr(controller, "_stage_pet_window", stage_after_preview)
+        controller.preview_scale(300)
+        assert controller.window.geometry() != original
+        controller.dispatch_menu(MenuCommand("pet", "ziling"))
+        assert controller.window.scale_percent == store.saved[-1].scale_percent == 100
+        assert store.saved[-1].pet_id == "ziling"
+    finally:
+        controller.shutdown()
+
+
 def test_dynamic_pet_pack_refresh_switch_and_open_directory(tmp_path, qapp):
     user_root = tmp_path / "pets"
     opened = []
@@ -91,7 +141,7 @@ def test_dynamic_pet_pack_refresh_switch_and_open_directory(tmp_path, qapp):
         open_pet_directory=lambda path: opened.append(path) or True,
     )
     bundled_choices = (
-        ("nangongwan", "南宫婉"),
+        ("nangongwan", "南宫婉Q版"),
         ("shiyi", "十一"),
         ("songyu", "宋玉"),
         ("ziling", "紫灵"),

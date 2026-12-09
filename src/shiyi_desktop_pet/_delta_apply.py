@@ -79,6 +79,39 @@ function New-TrackedDirectory([string]$Path, [string]$Root) {
     }
 }
 
+function Get-ManagedPaths($Entries, [string]$Root) {
+    if ($Entries -isnot [array] -or $Entries.Count -gt 10000) {
+        throw 'Invalid managed file list'
+    }
+    $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($relative in $Entries) {
+        if ($relative -isnot [string] -or ($relative.Split('/')[0] -ieq '.installed-manifest.json') -or
+            -not $paths.Add($relative)) {
+            throw 'Invalid or duplicate managed file path'
+        }
+        $null = Get-UpdatePath $Root $relative
+    }
+    return ,$paths
+}
+
+function Copy-ManifestAtomically([string]$Source, [string]$Destination) {
+    $temporary = Join-Path ([IO.Path]::GetDirectoryName($Destination)) ('.manifest-' + [Guid]::NewGuid().ToString('N'))
+    $replaced = $temporary + '.old'
+    try {
+        [IO.File]::Copy($Source, $temporary, $false)
+        if ($null -eq (Get-Attributes $Destination)) {
+            [IO.File]::Move($temporary, $Destination)
+        } else {
+            [IO.File]::Replace($temporary, $Destination, $replaced)
+        }
+    } finally {
+        foreach ($path in @($temporary, $replaced)) {
+            try { [IO.File]::Delete($path) }
+            catch { [Console]::Error.WriteLine($_) }
+        }
+    }
+}
+
 function Remove-EmptyParents([string]$Path, [string]$Root) {
     while ($Path -ne $Root) {
         if ($null -eq (Get-Attributes $Path) -or
@@ -160,9 +193,22 @@ try {
     }
     $mayRestart = $true
     $items = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::OrdinalIgnoreCase)
+    $manifestName = '.installed-manifest.json'
+    $manifestPath = Get-UpdatePath $root $manifestName
+    $newManaged = Get-ManagedPaths $plan.managed_paths $root
+    if (-not $newManaged.Contains('DesktopCompanion.exe')) { throw 'Missing managed application executable' }
+    $oldPaths = @()
+    if ($null -ne (Get-Attributes $manifestPath)) {
+        $manifestInfo = Get-Item -LiteralPath $manifestPath -Force
+        if ($manifestInfo.PSIsContainer -or $manifestInfo.Length -gt 4194304) { throw 'Invalid installed manifest' }
+        $oldManifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $oldPaths = $oldManifest.files
+    }
+    $oldManaged = Get-ManagedPaths $oldPaths $root
     $payload = Get-UpdatePath $stage 'payload'
     foreach ($entry in $plan.changed_files) {
         $relative = [string]$entry.path
+        if (-not $newManaged.Contains($relative)) { throw "File is not in the new manifest: $relative" }
         $source = Get-UpdatePath $payload $relative
         $item = Get-Item -LiteralPath $source -Force
         if ($item.PSIsContainer -or $item.Length -ne $entry.size -or
@@ -173,9 +219,14 @@ try {
         $items.Add($relative, $source)
     }
     foreach ($relative in $plan.deleted_paths) {
-        if ($relative -ieq 'DesktopCompanion.exe') { throw 'Cannot delete the application executable' }
+        if ($relative -isnot [string] -or -not $oldManaged.Contains($relative) -or $newManaged.Contains($relative)) {
+            throw "Refusing to delete a file outside the old managed set: $relative"
+        }
         $items.Add($relative, $null)
     }
+    $newManifest = Get-UpdatePath $stage 'next-installed-manifest.json'
+    [IO.File]::WriteAllText($newManifest, (ConvertTo-Json -InputObject @{ files = $plan.managed_paths } -Compress))
+    $items.Add($manifestName, $newManifest)
 
     # Finish every backup before writing or deleting any installed file.
     $operations = foreach ($relative in $items.Keys) {
@@ -188,14 +239,19 @@ try {
             $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($saved))
             [IO.File]::Copy($dest, $saved, $false)
         }
-        [pscustomobject]@{ Destination = $dest; Source = $items[$relative]; Saved = $saved }
+        [pscustomobject]@{
+            Destination = $dest; Source = $items[$relative]; Saved = $saved; IsManifest = $relative -eq $manifestName
+        }
     }
 
     if ($operations) {
         [IO.File]::WriteAllText((Get-UpdatePath $stage '.recovery'), 'Update in progress. Preserve backup if interrupted.')
     }
     foreach ($op in $operations) {
-        if ($op.Source) {
+        if ($op.IsManifest) {
+            $touched.Add($op)
+            Copy-ManifestAtomically $op.Source $op.Destination
+        } elseif ($op.Source) {
             New-TrackedDirectory ([IO.Path]::GetDirectoryName($op.Destination)) $root
             $touched.Add($op)
             [IO.File]::Copy($op.Source, $op.Destination, $true)
@@ -217,7 +273,9 @@ try {
     for ($i = $touched.Count - 1; $i -ge 0; $i--) {
         $op = $touched[$i]
         try {
-            if ($op.Saved) {
+            if ($op.IsManifest -and $op.Saved) {
+                Copy-ManifestAtomically $op.Saved $op.Destination
+            } elseif ($op.Saved) {
                 [IO.File]::Copy($op.Saved, $op.Destination, $true)
             } else {
                 [IO.File]::Delete($op.Destination)

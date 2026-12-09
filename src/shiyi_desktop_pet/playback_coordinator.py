@@ -16,7 +16,7 @@ from .async_preloader import AsyncAtlasPreloader
 from .behavior import BehaviorEngine, BehaviorMode
 from .gaze import GazeSmoother
 from .geometry import Point
-from .models import ActionId, ActionKey, ActionRole, AnimationSpec, PetActionDefinition, RenderedFrame
+from .models import ActionId, ActionKey, ActionRole, AnimationSpec, PetActionDefinition
 from .multiform import MultiformController, RuntimeCommand, RuntimeCommandKind
 from .wander_motion import mirrored_sequence_actions, transition_action
 
@@ -172,7 +172,7 @@ class PlaybackCoordinator(QObject):
             index = app.catalog.spec(loop.action).frame_index_at(active_speech_ms)
         else:
             index = 0
-        app._show_frame(app.catalog.rendered_frame(loop.action, index, app._effects_quality()))
+        app._show_action_frame(loop.action, index)
 
     def _preload_hidden_frame(self, app: DesktopPetApplication, action: ActionKey, index: int) -> None:
         # The underlying timeline keeps advancing while speech owns the window.
@@ -262,9 +262,12 @@ class PlaybackCoordinator(QObject):
 
         def start() -> None:
             if overlay is not None and self._visible_speech is None:
-                app._show_frame(self._runtime_frame(app, action, 0))
-                app.window.repaint()
-                if app.catalog.form_transition_effect.swap_frame > 0:
+                app._show_action_frame(action, 0, overlay=overlay, loop=False, synchronous=True)
+                effect = app.catalog.form_transition_effect
+                if effect.swap_frame > 0 and not app.catalog.streams_action(effect.action):
+                    # Paint the opening pose before composing the landing pose.
+                    # Streamed effects prepare upcoming frames on the worker.
+                    app.window.repaint()
                     idle = app.catalog.idle_action_for(overlay[1])
                     app.catalog.rendered_frame(idle, 0, app._effects_quality())
             elif definition.role is ActionRole.BURST_MOVE:
@@ -274,7 +277,7 @@ class PlaybackCoordinator(QObject):
                 app._record_runtime_started(command)
             self.timeline.start(authored, now_ms, performed_action=action)
             if overlay is None and definition.role is not ActionRole.BURST_MOVE and self._visible_speech is None:
-                app._show_frame(self._runtime_frame(app, action, 0))
+                app._show_action_frame(action, 0, synchronous=True)
             self.last_action_played_ms[action] = now_ms
             if app._started:
                 app.music.ensure_playing_for_action(action)
@@ -284,7 +287,7 @@ class PlaybackCoordinator(QObject):
 
     def _prepare_burst_frame(self, app: DesktopPetApplication, definition: PetActionDefinition) -> None:
         if self._visible_speech is None:
-            app._show_frame(app.catalog.rendered_frame(definition.action_id, 0, app._effects_quality()))
+            app._show_action_frame(definition.action_id, 0, synchronous=True)
         app._motion.prepare_manual_burst(app, definition)
 
     def _reset_runtime_movement(self, app: DesktopPetApplication) -> None:
@@ -333,7 +336,7 @@ class PlaybackCoordinator(QObject):
             now_ms = app._now_ms()
             self.start(action, now_ms)
             if definition.role is not ActionRole.BURST_MOVE and self._visible_speech is None:
-                app._show_frame(app.catalog.rendered_frame(action, 0, app._effects_quality()))
+                app._show_action_frame(action, 0, synchronous=True)
             self.last_action_played_ms[action] = now_ms
             if app._started:
                 app.music.ensure_playing_for_action(action)
@@ -514,7 +517,7 @@ class PlaybackCoordinator(QObject):
         def start() -> None:
             initial = app._motion.phase is None
             app._motion.phase = phase
-            self._show_wander_frame(app, action, 0)
+            self._show_wander_frame(app, action, 0, synchronous=True)
             started_ms = app._now_ms()
             self.start(action, started_ms)
             if initial and app._motion.action is not None:
@@ -523,16 +526,18 @@ class PlaybackCoordinator(QObject):
 
         app._start_when_ready(action, PlaybackOwner.WANDER, start)
 
-    def _show_wander_frame(self, app: DesktopPetApplication, action: ActionKey, index: int) -> None:
+    def _show_wander_frame(
+        self, app: DesktopPetApplication, action: ActionKey, index: int, *, synchronous: bool = False,
+    ) -> None:
         if self._visible_speech is None:
-            app._show_frame(app.catalog.rendered_frame(action, index, app._effects_quality()))
+            app._show_action_frame(action, index, synchronous=synchronous)
         else:
             self._preload_hidden_frame(app, action, index)
 
     def _show_wander_idle(self, app: DesktopPetApplication, now_ms: int) -> None:
         idle = app.catalog.idle_action_for(app._current_form())
         self.start(idle, now_ms)
-        self._show_wander_frame(app, idle, 0)
+        self._show_wander_frame(app, idle, 0, synchronous=True)
 
     def advance_wander(self, app: DesktopPetApplication, now_ms: int, delta_seconds: float) -> None:
         if not self._can_wander(app) or app.wander_target is None:
@@ -639,12 +644,14 @@ class PlaybackCoordinator(QObject):
         step = self.timeline.advance(adjusted_now, playback_spec)
         if self._visible_speech is None:
             effect = app.catalog.form_transition_effect
+            overlay = None
             if self._preview_clip and effect is not None and action == effect.action:
                 form = app._current_form()
-                frame = app.catalog.transition_frame(form, form, step.frame_index, app._effects_quality())
-            else:
-                frame = app.catalog.rendered_frame(action, step.frame_index, app._effects_quality())
-            app._show_frame(frame)
+                overlay = (form, form)
+            app._show_action_frame(
+                action, step.frame_index, overlay=overlay,
+                loop=playback_spec.loops != 1 and not step.finished,
+            )
         else:
             self._preload_hidden_frame(app, action, step.frame_index)
         if definition.role is ActionRole.BURST_MOVE:
@@ -670,7 +677,7 @@ class PlaybackCoordinator(QObject):
         if app._runtime_hold_until_ms is not None:
             if self._visible_speech is None:
                 last_index = app.catalog.spec(action).frame_count - 1
-                app._show_frame(self._runtime_frame(app, action, last_index))
+                app._show_action_frame(action, last_index, overlay=controller.transition_overlay, loop=False)
             if now_ms < app._runtime_hold_until_ms:
                 return
             app._runtime_hold_until_ms = None
@@ -680,7 +687,10 @@ class PlaybackCoordinator(QObject):
         spec = _scripted_spec(app.catalog.spec(self.timeline.action), controller)
         step, elapsed_ms = self._runtime_step(app, action, now_ms, spec)
         if self._visible_speech is None:
-            app._show_frame(self._runtime_frame(app, action, step.frame_index))
+            app._show_action_frame(
+                action, step.frame_index, overlay=controller.transition_overlay,
+                loop=not step.finished and (spec.loops != 1 or app._runtime_repeat_remaining > 1),
+            )
         else:
             hidden = app.catalog.form_transition_effect.action if controller.transition_overlay is not None else action
             self._preload_hidden_frame(app, hidden, step.frame_index)
@@ -881,9 +891,7 @@ class PlaybackCoordinator(QObject):
         if self.timeline.action != idle:
             self.start(idle, now_ms)
             step = self.timeline.advance(now_ms, spec)
-        app._show_frame(
-            app.catalog.rendered_frame(idle, step.frame_index, app._effects_quality())
-        )
+        app._show_action_frame(idle, step.frame_index, loop=spec.loops is None)
 
     def _render_runtime_frame(
         self, app: DesktopPetApplication, action: ActionKey, now_ms: int
@@ -894,15 +902,7 @@ class PlaybackCoordinator(QObject):
             spec = _scripted_spec(app.catalog.spec(self.timeline.action), app.multiform)
             step, _ = self._runtime_step(app, action, now_ms, spec)
             index = step.frame_index
-        app._show_frame(self._runtime_frame(app, action, index))
-
-    @staticmethod
-    def _runtime_frame(app: DesktopPetApplication, action: ActionKey, index: int) -> RenderedFrame:
-        quality = app._effects_quality()
-        overlay = app.multiform.transition_overlay
-        if overlay is not None:
-            return app.catalog.transition_frame(*overlay, index, quality)
-        return app.catalog.rendered_frame(action, index, quality)
+        app._show_action_frame(action, index, overlay=app.multiform.transition_overlay)
 
     def render_current_frame(self, app: DesktopPetApplication) -> None:
         if loop := self._visible_speech:
@@ -931,9 +931,7 @@ class PlaybackCoordinator(QObject):
                 self.adjusted_time(app, now_ms),
                 app.catalog.spec(action),
             )
-            app._show_frame(
-                app.catalog.rendered_frame(action, step.frame_index, app._effects_quality())
-            )
+            app._show_action_frame(action, step.frame_index)
         else:
             self.render_base(app, now_ms)
 

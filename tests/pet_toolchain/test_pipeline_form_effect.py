@@ -346,9 +346,12 @@ def test_pipeline_uses_expanded_atlas_count(tmp_path) -> None:
     assert report["all_gates_pass"], report
     assert len(report["atlases"]) == 128
 
-    overflow = ActionSpec("overflow", "Overflow", "interaction")
-    overflow_spec = replace(spec, actions=(*spec.actions, overflow), output_dir=tmp_path / "overflow")
-    with pytest.raises(ValueError, match="more than 128 atlases"):
+    overflow_spec = replace(
+        spec,
+        actions=(*spec.actions, *(ActionSpec(f"extra{i}", f"Extra {i}", "interaction") for i in range(385))),
+        output_dir=tmp_path / "overflow",
+    )
+    with pytest.raises(ValueError, match="more than 512 atlases"):
         pack_and_qa.pack_and_verify(
             overflow_spec, {action.name: aligned for action in overflow_spec.actions}
         )

@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 from pathlib import Path
+import socket
 import sys
 import threading
 import urllib.error
 import urllib.request
-import zipfile
 
 import pytest
 
@@ -18,11 +19,12 @@ _SERVER_PARENT = Path(__file__).resolve().parents[1] / "server"
 if str(_SERVER_PARENT) not in sys.path:
     sys.path.insert(0, str(_SERVER_PARENT))
 
+from desktop_companion_server import app as server_module
 from desktop_companion_server.app import ServerConfig, create_server
 
 
 @pytest.fixture
-def live_server(tmp_path: Path):
+def live_http_server(tmp_path: Path):
     config = ServerConfig(
         host="127.0.0.1",
         port=0,
@@ -36,15 +38,19 @@ def live_server(tmp_path: Path):
         login_limit_window_sec=60,
     )
     server = create_server(config)
-    port = server.server_port
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{port}", config
+        yield server
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.fixture
+def live_server(live_http_server):
+    return f"http://127.0.0.1:{live_http_server.server_port}", live_http_server.app.config
 
 
 def _request(
@@ -187,7 +193,7 @@ def test_admin_auth_and_login_throttle(live_server):
     assert status == 429
 
 
-def test_release_upload_publish_download_and_range(live_server):
+def test_release_upload_publish_download_and_range(live_server, live_http_server, monkeypatch):
     base_url, _ = live_server
     cookie = _login_cookie(base_url)
     payload = b"MZ-fake-installer-binary-" + (b"0123456789" * 1000)
@@ -251,40 +257,82 @@ def test_release_upload_publish_download_and_range(live_server):
     assert partial == payload[:16]
     assert headers["Content-Range"] == f"bytes 0-15/{len(payload)}"
 
-    # Publishing a newer release prunes older installer binaries so server keeps ONLY latest
+    for invalid_range in ("bytes=-", "bytes=12-1", "bytes=0-" + "9" * 4500):
+        status, headers, body = _request(latest["download_url"], headers={"Range": invalid_range})
+        assert (status, headers["Content-Range"], body) == (416, f"bytes */{len(payload)}", b"")
+
+    # An upload using the active installer name cannot replace its bytes.
     payload_v2 = b"MZ-installer-v3.2.0-binary"
+    first_filename = latest["filename"]
     status, _, _ = _request(
-        f"{base_url}/admin/api/release/upload/DesktopCompanion-Setup-3.2.0.exe",
+        f"{base_url}/admin/api/release/upload/{first_filename}",
         method="PUT",
         headers={"Cookie": cookie},
         raw_body=payload_v2,
     )
     assert status == 200
+    assert _request(latest["download_url"])[2] == payload
     status, _, _ = _request(
         f"{base_url}/admin/api/release/metadata",
         method="POST",
         headers={"Cookie": cookie},
-        json_body={
-            "version": "3.2.0",
-            "filename": "DesktopCompanion-Setup-3.2.0.exe",
-            "notes": "- v3.2.0",
-        },
+        json_body={"version": "3.2.0", "filename": first_filename},
+    )
+    assert status == 400
+    assert _request(latest["download_url"])[2] == payload
+    second_filename = "DesktopCompanion-Setup-3.2.0.exe"
+    assert _request(
+        f"{base_url}/admin/api/release/upload/{second_filename}",
+        method="PUT", headers={"Cookie": cookie}, raw_body=payload_v2,
+    )[0] == 200
+    metadata_url = f"{base_url}/admin/api/release/metadata"
+    metadata = {"version": "3.2.0", "filename": second_filename, "notes": "- v3.2.0"}
+    for malformed in ([], {}, True, float("nan"), float("inf")):
+        assert _request(metadata_url, method="POST", headers={"Cookie": cookie},
+                        json_body={**metadata, "size_bytes": malformed})[0] == 400
+    store = live_http_server.app.releases
+    original_write = store._atomic_write
+
+    def fail_latest_switch(path, body):
+        if path == store.manifest_path:
+            raise OSError("simulated rename failure")
+        original_write(path, body)
+
+    with monkeypatch.context() as failed:
+        failed.setattr(store, "_atomic_write", fail_latest_switch)
+        assert _request(metadata_url, method="POST", headers={"Cookie": cookie}, json_body=metadata)[0] == 500
+    assert _request(f"{base_url}/downloads/{second_filename}")[0] == 404
+    assert json.loads(_request(f"{base_url}/api/v1/update/latest")[2]) == latest
+    assert _request(latest["download_url"])[2] == payload
+    status, _, body = _request(
+        metadata_url,
+        method="POST",
+        headers={"Cookie": cookie},
+        json_body=metadata,
     )
     assert status == 200
+    second = json.loads(body)["manifest"]
+    assert second["filename"] != first_filename
+    assert _request(second["download_url"])[2] == payload_v2
+    assert _request(latest["download_url"])[2] == payload
     status, _, body = _request(f"{base_url}/admin/api/release", headers={"Cookie": cookie})
     assert status == 200
     files = [entry["filename"] for entry in json.loads(body)["files"]]
-    assert files == ["DesktopCompanion-Setup-3.2.0.exe"]
-    # Old file is gone
-    status, _, _ = _request(f"{base_url}/downloads/DesktopCompanion-Setup-3.1.0.exe")
-    assert status == 404
+    assert set(files) == {first_filename, second["filename"]}
+    assert _request(
+        f"{base_url}/admin/api/release/metadata", method="POST", headers={"Cookie": cookie},
+        json_body={"version": "3.3.0"},
+    )[0] == 200
+    assert _request(latest["download_url"])[0] == 404
+    assert _request(second["download_url"])[2] == payload_v2
 
 
-def test_release_delta_publication_and_single_version_gc(live_server, monkeypatch):
+def test_release_cas_publication_and_grace_period_gc(live_server, live_http_server, monkeypatch):
     base, config = live_server
     headers = {"Cookie": _login_cookie(base)}
     admin = f"{base}/admin/api/release"
     update = f"{base}/api/v1/update"
+    store = live_http_server.app.releases
     first = b"old program"
     next_program = b"new program"
     unchanged = b"unchanged library"
@@ -302,6 +350,7 @@ def test_release_delta_publication_and_single_version_gc(live_server, monkeypatc
         return _request(url, method="POST", json_body=data, headers=admin_headers)
 
     assert latest()["delta_available"] is False
+    assert latest()["cas_objects_available"] is False
     assert _request(f"{update}/files")[0] == 404
     assert post(f"{admin}/objects/check", {"hashes": [old_sha]}, {})[0] == 401
     assert _request(f"{admin}/object/{old_sha}", method="PUT", raw_body=first)[0] == 401
@@ -310,8 +359,8 @@ def test_release_delta_publication_and_single_version_gc(live_server, monkeypatc
     assert status == 200
     assert json.loads(body)["missing"] == [old_sha, unchanged_sha]
     upload(old_sha, b"incorrect bytes", expected=400)
-    objects_dir = config.data_dir / "releases" / "objects"
-    assert not list(objects_dir.iterdir())
+    objects_dir = config.data_dir / "releases" / "cas" / "objects"
+    assert not [path for path in objects_dir.rglob("*") if path.is_file()]
     upload(old_sha, first)
     upload(unchanged_sha, unchanged)
     empty_sha = hashlib.sha256(b"").hexdigest()
@@ -319,31 +368,44 @@ def test_release_delta_publication_and_single_version_gc(live_server, monkeypatc
 
     library = {"path": "_internal/共享.dll", "sha256": unchanged_sha, "size": len(unchanged)}
     executable = {"path": "DesktopCompanion.exe", "sha256": old_sha, "size": len(first)}
-    for name in ("../x.dll", "C:/x.dll", "_internal\\x.dll", "/x.dll", "unins000.dat"):
+    for name in ("../x.dll", "C:/x.dll", "_internal\\x.dll", "/x.dll", "unins000.dat", ".installed-manifest.json"):
         assert post(f"{admin}/files", {"version": "3.1", "files": [dict(executable, path=name)]})[0] == 400
     assert post(f"{admin}/files", {"version": "3.1", "files": [dict(executable, sha256=new_sha)]})[0] == 400
     assert post(f"{admin}/files", {"version": "3.1", "files": [dict(executable, size=0)]})[0] == 400
     assert post(f"{admin}/files", {"version": "3.1", "files": [executable, dict(executable, path="desktopcompanion.EXE")]})[0] == 400
     assert post(f"{admin}/files", {"version": "3.1", "files": [executable, library]})[0] == 200
     assert latest()["delta_available"] is False
+    assert latest()["cas_objects_available"] is False
+    assert _request(f"{update}/objects/{old_sha}")[0] == 404
     assert post(f"{admin}/metadata", {"version": "3.1"})[0] == 200
     manifest = latest()
-    assert manifest["delta_available"] is True
+    assert manifest["delta_available"] is False
+    assert manifest["cas_objects_available"] is True
     assert manifest["files_manifest_url"] == "/api/v1/update/files"
-    assert manifest["delta_url"] == "/api/v1/update/delta"
+    assert manifest["cas_objects_url_template"] == "/api/v1/update/objects/{sha256}"
     status, _, body = _request(f"{update}/files")
     assert status == 200
     assert json.loads(body) == {"version": "3.1", "files": [executable, library], "total_bytes": len(first + unchanged)}
-    from desktop_companion_server.app import CompanionRequestHandler, ReleaseStore
+    files_bytes = body
+    assert (objects_dir / old_sha[:2] / old_sha).read_bytes() == first
+    object_url = f"{update}/objects/{old_sha}"
+    for method in ("GET", "HEAD"):
+        status, object_headers, body = _request(object_url, method=method)
+        assert (status, body) == (200, first if method == "GET" else b"")
+        assert object_headers["Cache-Control"] == "public, max-age=31536000, immutable"
+        assert object_headers["ETag"] == f'"{old_sha}"'
+        assert object_headers["Accept-Ranges"] == "bytes"
+    status, object_headers, body = _request(object_url, headers={"Range": "bytes=-3"})
+    assert (status, body) == (206, first[-3:])
+    assert object_headers["Content-Range"] == f"bytes {len(first) - 3}-{len(first) - 1}/{len(first)}"
+    assert object_headers["ETag"] == f'"{old_sha}"'
+    assert _request(object_url + ";extra")[0] == 404
+    for digest in (new_sha, empty_sha, old_sha.upper(), "junk", f"{old_sha}/extra"):
+        assert _request(f"{update}/objects/{digest}")[0] == 404
 
     observed = {}
-    current_files = ReleaseStore.current_files
-    def capture_store(store):
-        observed["store"] = store
-        return current_files(store)
-
     def lock_is_free():
-        lock = observed["store"]._lock
+        lock = store._lock
         acquired = []
         def check():
             if lock.acquire(timeout=1):
@@ -354,47 +416,101 @@ def test_release_delta_publication_and_single_version_gc(live_server, monkeypatc
         thread.join(2)
         return bool(acquired)
 
-    write_member = zipfile.ZipFile.write
-    def checked_write(archive, *args, **kwargs):
-        observed["compression"] = lock_is_free()
-        return write_member(archive, *args, **kwargs)
-
-    serve_file = CompanionRequestHandler._serve_file
-    def checked_serve(handler, *args):
+    serve_file = server_module.CompanionRequestHandler._serve_file
+    def checked_serve(handler, *args, **kwargs):
         observed["network"] = lock_is_free()
-        return serve_file(handler, *args)
+        return serve_file(handler, *args, **kwargs)
 
-    monkeypatch.setattr(ReleaseStore, "current_files", capture_store)
-    monkeypatch.setattr(zipfile.ZipFile, "write", checked_write)
-    monkeypatch.setattr(CompanionRequestHandler, "_serve_file", checked_serve)
-    status, zip_headers, archive = post(f"{update}/delta", {"hashes": [old_sha, old_sha, unchanged_sha]}, {})
-    assert status == 200
-    assert zip_headers["Content-Type"] == "application/zip"
-    assert int(zip_headers["Content-Length"]) == len(archive)
-    with zipfile.ZipFile(io.BytesIO(archive)) as patch:
-        assert patch.namelist() == [old_sha, unchanged_sha]
-        assert patch.read(old_sha) == first
-        assert patch.read(unchanged_sha) == unchanged
-    assert post(f"{update}/delta", {"hashes": [old_sha] * 2001}, {})[0] in {400, 413}
-    assert post(f"{update}/delta", {"hashes": ["invalid"]}, {})[0] == 400
-    assert post(f"{update}/delta", {"hashes": [new_sha]}, {})[0] == 409
+    monkeypatch.setattr(server_module.CompanionRequestHandler, "_serve_file", checked_serve)
+    assert _request(object_url)[2] == first
     assert _request(f"{base}/downloads/objects/{old_sha}", method="HEAD")[0] == 200
-
-    assert observed["compression"] and observed["network"]
+    assert observed["network"]
 
     upload(new_sha, next_program)
     executable.update(sha256=new_sha, size=len(next_program))
     assert post(f"{admin}/files", {"version": "3.2", "files": [executable, library]})[0] == 200
-    assert sorted(p.name for p in objects_dir.iterdir()) == sorted([new_sha, unchanged_sha])
+    assert post(f"{admin}/metadata", {"version": "3.2", "files_manifest_sha256": "f" * 64})[0] == 400
+    with monkeypatch.context() as bounded:
+        def unexpected_stat(*_args, **_kwargs):
+            raise AssertionError("cached update metadata touched the CAS")
+
+        bounded.setattr(store, "_object_present", unexpected_stat)
+        assert latest() == manifest
+        assert _request(f"{update}/files")[2] == files_bytes
+    assert _request(f"{update}/objects/{new_sha}")[0] == 404
     assert post(f"{admin}/metadata", {"version": "3.2"})[0] == 200
-    assert post(f"{update}/delta", {"version": "3.1", "hashes": [unchanged_sha]}, {})[0] == 409
-    assert post(f"{update}/delta", {"hashes": [old_sha]}, {})[0] == 409
-    assert _request(f"{base}/downloads/objects/{old_sha}")[0] == 404
-    (objects_dir / unchanged_sha).unlink()
-    assert latest()["delta_available"] is False
+    assert _request(object_url)[2] == first
+    restarted = server_module.ReleaseStore(store.releases_dir)
+    with restarted.open_object(old_sha) as handle:
+        assert handle.read() == first
+    assert post(f"{admin}/metadata", {"version": "3.3"})[0] == 200
+    assert _request(object_url)[0] == 404
+    assert _request(f"{update}/objects/{new_sha}")[2] == next_program
+    assert not (objects_dir / old_sha[:2] / old_sha).exists()
 
 
-def test_publish_release_cli_reuses_objects_and_prunes_previous_release(live_server, tmp_path, capsys):
+def test_legacy_delta_returns_gone_without_reading_the_request_body(live_http_server, monkeypatch):
+
+    def unexpected_read(*_args, **_kwargs):
+        pytest.fail("Retired endpoint must not read the request body")
+
+    monkeypatch.setattr(server_module.CompanionRequestHandler, "_read_json_body", unexpected_read)
+    connection = http.client.HTTPConnection("127.0.0.1", live_http_server.server_port, timeout=5)
+    try:
+        # Send headers only. A handler that waits for the promised bytes cannot return 410.
+        connection.request("POST", "/api/v1/update/delta", headers={"Content-Length": "4096"})
+        with connection.getresponse() as response:
+            assert response.status == 410
+            assert response.getheader("Connection") == "close"
+            assert json.loads(response.read()) == {
+                "error": "legacy_delta_retired",
+                "message": (
+                    "Dynamic delta ZIP endpoint is retired; download the full installer "
+                    "or use /api/v1/update/objects/<sha256>."
+                ),
+            }
+    finally:
+        connection.close()
+
+
+def test_latest_cas_availability_tracks_a_missing_and_restored_object(live_server, live_http_server):
+    base, _ = live_server
+    store = live_http_server.app.releases
+    body = b"object"
+    digest = hashlib.sha256(body).hexdigest()
+    store.save_object(digest, io.BytesIO(body), len(body), 1024)
+    store.save_files({"version": "3.1", "files": [{"path": "object.bin", "sha256": digest, "size": len(body)}]})
+    assert store.save_metadata({"version": "3.1"}, base)["cas_objects_available"] is True
+
+    store.resolve_object(digest).unlink()
+    restarted = server_module.ReleaseStore(store.releases_dir)
+    assert restarted.get_manifest(base)["cas_objects_available"] is False
+    assert _request(f"{base}/api/v1/update/objects/{digest}")[0] == 404
+    assert json.loads(_request(f"{base}/api/v1/update/latest")[2])["cas_objects_available"] is False
+
+    store.save_object(digest, io.BytesIO(body), len(body), 1024)
+    assert json.loads(_request(f"{base}/api/v1/update/latest")[2])["cas_objects_available"] is True
+
+
+def test_request_pool_rejects_overload(live_server, live_http_server):
+    base, _ = live_server
+    slots = live_http_server._request_slots
+    count = server_module.HTTP_WORKERS + server_module.HTTP_PENDING_REQUESTS
+    for _ in range(count):
+        assert slots.acquire(blocking=False)
+    try:
+        # The saturated pool rejects at accept time, before reading an HTTP request.
+        with socket.create_connection(live_http_server.server_address, timeout=5) as sock:
+            with http.client.HTTPResponse(sock) as response:
+                response.begin()
+                assert (response.status, response.getheader("Retry-After"), response.read()) == (503, "1", b"")
+    finally:
+        for _ in range(count):
+            slots.release()
+    assert _request(f"{base}/health")[0] == 200
+
+
+def test_publish_release_cli_reuses_objects_and_keeps_previous_release(live_server, tmp_path, capsys):
     from tools.publish_release import main
 
     base, config = live_server
@@ -418,18 +534,102 @@ def test_publish_release_cli_reuses_objects_and_prunes_previous_release(live_ser
     publish("3.2.0", b"second")
     assert "1/2 objects uploaded" in capsys.readouterr().out
     releases = config.data_dir / "releases"
-    assert len(list(releases.glob("*.exe"))) == 1
-    assert len(list((releases / "objects").iterdir())) == 2
+    assert len(list(releases.glob("*.exe"))) == 2
+    assert len([path for path in (releases / "cas" / "objects").glob("*/*") if path.is_file()]) == 3
+
+
+@pytest.mark.parametrize(("name", "identity", "field"), [
+    ("hd-packs", {"pet_id": "sample"}, "pixel_ratio"),
+    ("addon-packs", {"pet_id": "sample", "addon_id": "testing"}, "action_count"),
+    ("music-packs", {"pack_id": "sample"}, "track_count"),
+])
+def test_legacy_pack_upsert_preserves_healthy_and_pending_archives(live_server, name, identity, field):
+    base, _ = live_server
+    headers = {"Cookie": _login_cookie(base)}
+    admin = f"{base}/admin/api/{name}"
+    public = f"{base}/downloads/{name}"
+
+    def upload(filename, payload):
+        return _request(f"{admin}/upload/{filename}", method="PUT", raw_body=payload, headers=headers)
+
+    def upsert(**fields):
+        return _request(
+            f"{admin}/upsert", method="POST", json_body={**identity, **fields}, headers=headers,
+        )
+
+    assert upload("healthy.zip", b"healthy")[0] == 200
+    assert _request(f"{public}/healthy.zip")[0] == 404
+    assert upsert(filename="healthy.zip")[0] == 200
+    assert upload("other.zip", b"pending")[0] == 200
+    assert upsert(filename="missing.zip")[0] == 400
+    for malformed in ([], {}, False, float("nan"), float("inf")):
+        assert upsert(filename="healthy.zip", **{field: malformed})[0] == 400
+    assert _request(f"{public}/healthy.zip")[2] == b"healthy"
+
+    assert upload("healthy.zip", b"replacement")[0] == 200
+    assert _request(f"{public}/healthy.zip")[2] == b"healthy"
+    assert upsert(filename="healthy.zip")[0] == 200
+    assert _request(f"{public}/healthy.zip")[2] == b"replacement"
+    assert _request(f"{public}/other.zip")[0] == 404
+    assert upsert(filename="other.zip")[0] == 200
+    assert _request(f"{public}/other.zip")[2] == b"pending"
+    assert _request(f"{public}/healthy.zip")[0] == 404
+
+
+def test_pet_store_delete_one_tier(live_server, live_http_server):
+    base, _ = live_server
+    app = live_http_server.app
+    store = app.pet_store
+    for filename in ("standard.zip", "hd.zip"):
+        store.save_upload_stream(filename, io.BytesIO(b"pet pack"), 8, 1024, preview=False)
+    app.hd_packs.save_upload_stream("legacy.zip", io.BytesIO(b"legacy"), 6, 1024)
+    app.hd_packs.upsert_pack({"pet_id": "sample", "filename": "legacy.zip"}, base)
+    pet = {"pet_id": "sample", "variants": {
+        "standard": {"filename": "standard.zip"},
+        "hd": {"filename": "hd.zip"},
+    }}
+    store.upsert_pet(pet, base)
+    store.upsert_pet({"pet_id": "sample", "variants": {"standard": {"filename": "standard.zip"}}}, base)
+    assert set(store.get_catalog(base)[0]["variants"]) == {"standard", "hd"}
+    status, _, body = _request(
+        f"{base}/admin/api/pet-store/sample/hd", method="DELETE",
+        headers={"Cookie": _login_cookie(base)},
+    )
+    assert status == 200
+    assert set(json.loads(body)["pets"][0]["variants"]) == {"standard"}
+    assert set(store.get_catalog(base)[0]["variants"]) == {"standard"}
+    assert _request(f"{base}/downloads/pet-store/hd.zip")[0] == 404
+    assert _request(f"{base}/downloads/pet-store/standard.zip")[2] == b"pet pack"
+    assert _request(f"{base}/downloads/hd-packs/legacy.zip")[2] == b"legacy"
 
 def test_admin_origin_proxy_and_cookie_policy(live_server):
     base, _ = live_server
     url = base + "/admin/login"
     for headers in ({"Origin": "https://example.org"}, {"Sec-Fetch-Site": "cross-site"}):
-        assert _request(url, method="POST", headers=headers, json_body={})[0] == 403
+        assert _request(url, method="POST", headers=headers)[0] == 403
     for proto, secure in (("https", True), ("http", False)):
         status, headers, _ = _request(url, method="POST", headers={"X-Forwarded-Proto": proto},
                                      json_body={"password": "test-admin-secret-password"})
         assert status == 200 and ("; Secure" in headers["Set-Cookie"]) == secure
+
+
+def test_public_base_url_rejects_invalid_host_and_prefers_configuration(monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    handler = object.__new__(server_module.CompanionRequestHandler)
+    config = ServerConfig()
+    handler.server = SimpleNamespace(app=SimpleNamespace(config=config), server_port=8080)
+    handler.client_address = ("127.0.0.1", 1234)
+    for host in ("updates.example.test:443", "localhost", "[::1]:80"):
+        handler.headers = {"Host": host, "X-Forwarded-Proto": "https"}
+        assert handler._public_base_url() == f"https://{host}"
+    for host in ("remote@localhost", "a/b", "example.test:65536", "bad..test",
+                 "example.test?x", "example.test#x", "bad\r\nheader", "[::z]"):
+        handler.headers = {"Host": host}
+        assert handler._public_base_url() == "http://127.0.0.1:8080"
+    monkeypatch.setattr(handler.server.app, "config", replace(config, public_base_url="https://updates.example.test"))
+    assert handler._public_base_url() == "https://updates.example.test"
 
 
 def test_untrusted_forwarding_and_bounded_limiter(monkeypatch):
@@ -441,7 +641,7 @@ def test_untrusted_forwarding_and_bounded_limiter(monkeypatch):
     handler.client_address = ("192.0.2.10", 1234)
     handler.headers = {"Host": "localhost", "X-Forwarded-Proto": "https", "X-Forwarded-For": "192.0.2.1"}
     assert handler._public_base_url() == "http://localhost" and handler._client_ip() == "192.0.2.10"
-    assert handler.timeout == 30 and ServerConfig().max_upload_mb == 1536
+    assert handler.timeout == 30 and ServerConfig().max_upload_mb == 2560
     assert not server.SessionManager("test").verify("².nonce." + "0" * 64)
     clock = [1.0]
     monkeypatch.setattr(server.time, "monotonic", lambda: clock[0])

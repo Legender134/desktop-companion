@@ -20,21 +20,24 @@ _FileStamp = tuple[int, int]
 
 
 def _ink_bounds(image: QImage) -> QRect:
-    """Find non-transparent bounds in an RGBA8888 image, including faint hair."""
+    """Find non-transparent bounds, including faint hair, in any image format."""
     width, height = image.width(), image.height()
-    if image.bytesPerLine() != width * 4:
-        image = image.copy()
-    alpha = bytes(image.constBits())[3::4]
+    alpha_image = image.convertToFormat(QImage.Format.Format_Alpha8)
+    if alpha_image.isNull():
+        return QRect()
+    alpha = alpha_image.constBits()
+    stride = alpha_image.bytesPerLine()
     left, top, right, bottom = width, height, 0, 0
     for y in range(height):
-        row = alpha[y * width:(y + 1) * width]
+        start = y * stride
+        row = alpha[start:start + width].tobytes()
         opaque = row.lstrip(b"\0")
         if opaque:
             left = min(left, width - len(opaque))
             right = max(right, len(row.rstrip(b"\0")))
             top = min(top, y)
             bottom = y + 1
-    return QRect(left, top, right - left, bottom - top)
+    return QRect(left, top, right - left, bottom - top) if bottom else QRect()
 
 
 def _fit(image: QImage, width: int, height: int) -> QImage:
@@ -203,11 +206,10 @@ class PetPreviewStore:
         pending = self._pending.pop(pet_id, None)
         if not isinstance(icon, QImage) or icon.isNull():
             return
-        rgba = icon.convertToFormat(QImage.Format.Format_RGBA8888)
-        bounds = _ink_bounds(rgba)
+        bounds = _ink_bounds(icon)
         if bounds.isEmpty():
             return
-        body = rgba.copy(bounds)
+        body = icon.copy(bounds)
         upper = body.copy(0, 0, body.width(), max(1, round(body.height() * .52)))
         shoulders = upper.copy(_ink_bounds(upper))
         head = shoulders

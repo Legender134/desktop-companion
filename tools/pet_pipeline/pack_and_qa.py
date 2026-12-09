@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import subprocess
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -27,7 +30,7 @@ from shiyi_desktop_pet._pet_pack_files import (
     _read_manifest,
 )
 
-from .align import AlignedAction, measure_body_motion
+from .align import AlignedAction, DiskFrameSequence, measure_body_motion
 from .spec import ActionSpec, PetSpec
 from .video_extract import extract_synced_audio
 
@@ -144,12 +147,26 @@ def _verify_qt_webp(webp_path: Path, expected_size: tuple[int, int]) -> dict[str
         return {"checked": False, "ok": False, "error": str(exc)}
 
 
-def _check_corners_transparent(frames: tuple[Image.Image, ...]) -> bool:
-    for f in frames:
-        a = np.asarray(f.getchannel("A"))
-        if int(a[0, 0]) != 0 or int(a[0, -1]) != 0 or int(a[-1, 0]) != 0 or int(a[-1, -1]) != 0:
-            return False
-    return True
+def _check_corners_transparent(frames: Sequence[Image.Image]) -> bool:
+    def _ok(frame: Image.Image) -> bool:
+        a = np.asarray(frame.getchannel("A"))
+        return int(a[0, 0]) == 0 and int(a[0, -1]) == 0 and int(a[-1, 0]) == 0 and int(a[-1, -1]) == 0
+
+    if isinstance(frames, DiskFrameSequence) and len(frames) >= 16:
+        workers = min(8, max(1, os.cpu_count() or 1))
+        batch_limit = workers * 2
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = []
+            for idx in range(len(frames)):
+                pending.append(pool.submit(lambda i=idx: _ok(frames[i])))
+                if len(pending) >= batch_limit:
+                    if not pending.pop(0).result():
+                        return False
+            for fut in pending:
+                if not fut.result():
+                    return False
+        return True
+    return all(_ok(f) for f in frames)
 
 
 def _durations_for(action: ActionSpec, frame_count: int) -> list[int]:
@@ -266,28 +283,41 @@ def _write_atlas_strips(
 ) -> list[str]:
     cw, ch = cell_size if cell_size is not None else (spec.atlas.cell_width, spec.atlas.cell_height)
     cols = cols if cols is not None else spec.atlas.columns_per_row
-    row_frames: dict[int, list[tuple[int, Image.Image]]] = {}
+    row_slots: dict[int, list[tuple[int, str, int]]] = {}
+    all_disk_backed = True
     for name, (key, start_row, _) in owners.items():
         if key != atlas_key:
             continue
-        for idx, frame in enumerate(aligned_actions[name].frames):
+        seq = aligned_actions[name].frames
+        if not isinstance(seq, DiskFrameSequence):
+            all_disk_backed = False
+        for idx in range(len(seq)):
             dr, dc = divmod(idx, cols)
-            row_frames.setdefault(start_row + dr, []).append((dc, frame))
-    strip_names: list[str] = []
-    for row_idx in range(rows):
+            row_slots.setdefault(start_row + dr, []).append((dc, name, idx))
+
+    webp_method = 4 if spec.atlas.pixel_ratio > 1.0 else 6
+
+    def _encode_row(row_idx: int) -> str:
         strip_name = f"{stem}_r{row_idx:02d}.webp"
         with closing(Image.new("RGBA", (sheet_w, ch))) as strip:
-            for dc, frame in row_frames.get(row_idx, ()):
+            for dc, name, idx in row_slots.get(row_idx, ()):
+                frame = aligned_actions[name].frames[idx]
                 strip.paste(frame, (dc * cw, 0))
+                del frame
             strip.save(
                 pack_dir / strip_name,
                 format="WEBP",
                 lossless=spec.atlas.webp_lossless,
                 quality=spec.atlas.webp_quality,
-                method=4 if spec.atlas.pixel_ratio > 1.0 else 6,
+                method=webp_method,
             )
-        strip_names.append(strip_name)
-    return strip_names
+        return strip_name
+
+    if rows >= 4 and all_disk_backed:
+        workers = min(8, max(4, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_encode_row, range(rows)))
+    return [_encode_row(row_idx) for row_idx in range(rows)]
 
 
 def _verify_atlas_strips(

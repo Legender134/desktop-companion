@@ -16,7 +16,7 @@ import logging
 from pathlib import Path
 import re
 
-from ._pet_manifest import _parse_actions, _parse_atlases, _parse_sequences
+from ._pet_manifest import _parse_actions, _parse_atlases, _parse_sequences, _validate_references
 from ._pet_pack_files import (
     _MAX_ATLASES,
     _MAX_MANIFEST_BYTES,
@@ -107,12 +107,17 @@ def _rescale_addon_actions(
     ratio: float,
 ) -> tuple[PetActionDefinition, ...]:
     """Keep logical size consistent if addon pixelRatio differs from base pet pixelRatio."""
-    if abs(ratio - 1.0) <= 0.01:
+    if ratio == 1.0:
         return actions
     adjusted: list[PetActionDefinition] = []
     for act in actions:
         layers = tuple(
-            replace(layer, scale_percent=max(10, round(layer.scale_percent * ratio)))
+            replace(
+                layer,
+                scale_percent=max(10, round(layer.scale_percent * ratio)),
+                offset_x=round(layer.offset_x * ratio),
+                offset_y=round(layer.offset_y * ratio),
+            )
             for layer in act.layers
         )
         adjusted.append(replace(act, layers=layers))
@@ -164,7 +169,7 @@ def apply_addon_pack(base_def: PetDefinition, addon_dir: Path) -> PetDefinition:
     if addon_id in base_def.installed_addons:
         return base_def
 
-    addon_pixel_ratio = float(raw.get("pixelRatio", base_def.pixel_ratio))
+    addon_pixel_ratio = raw.get("pixelRatio", base_def.pixel_ratio)
     if not _is_number_between(addon_pixel_ratio, 1.0, 4.0):
         raise ValueError("addon.json pixelRatio must be between 1 and 4")
 
@@ -178,7 +183,7 @@ def apply_addon_pack(base_def: PetDefinition, addon_dir: Path) -> PetDefinition:
         raise ValueError(f"merged atlases exceed limit of {_MAX_ATLASES}")
 
     addon_actions = _parse_actions(raw.get("actions"), addon_dir)
-    addon_actions = _rescale_addon_actions(addon_actions, base_def.pixel_ratio / addon_pixel_ratio)
+    addon_actions = _rescale_addon_actions(addon_actions, base_def.pixel_ratio / float(addon_pixel_ratio))
     base_action_keys = {a.key for a in base_def.actions}
     dup_actions = base_action_keys & {a.key for a in addon_actions}
     if dup_actions:
@@ -247,11 +252,15 @@ def apply_addon_pack(base_def: PetDefinition, addon_dir: Path) -> PetDefinition:
     merged_transforms = tuple(updated_transforms)
 
     # Merge sequences (overwrite or append cleanly)
-    raw_seqs = raw.get("sequences") or {}
-    addon_seqs = _parse_sequences(raw_seqs, merged_forms, merged_actions, base_def.default_form) if raw_seqs else ()
+    addon_seqs = _parse_sequences(raw.get("sequences"), merged_forms, merged_actions, base_def.default_form)
     addon_seq_keys = {s.key for s in addon_seqs}
     # Allow addon sequences to enrich/replace a base sequence with the same key (e.g. nascentSoulFinale)
     merged_sequences = tuple(s for s in base_def.sequences if s.key not in addon_seq_keys) + addon_seqs
+    _validate_references(
+        merged_atlases, merged_actions, merged_forms, base_def.default_form,
+        merged_transforms, base_def.cooldown_groups, merged_sequences,
+        base_def.icon_atlas or merged_atlases[0].key, base_def.form_transition_effect,
+    )
 
     merged_voice = _merge_voice_bindings(
         base_def.voice_pack,

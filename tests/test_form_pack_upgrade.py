@@ -405,8 +405,8 @@ def test_transition_rejects_oversize_canvas_before_rendering(peer_pack, monkeypa
         for form in manifest["forms"].values():
             actions[form["idleAction"]]["layers"][0].update(offsetX=10_000)
     else:
-        # The axis lengths individually fit. Layer scale pushes the union over 128M pixels.
-        actions["swirl"]["layers"][0].update(offsetX=11_300, offsetY=11_300, scalePercent=1_000)
+        # The axis lengths individually fit. Layer scale pushes the union over 256M pixels.
+        actions["swirl"]["layers"][0].update(offsetX=16_000, offsetY=16_000, scalePercent=1_000)
 
     def unexpected_composition(*args, **kwargs):
         pytest.fail("invalid transition geometry must fail before allocating a composed frame")

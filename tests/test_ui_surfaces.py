@@ -44,7 +44,9 @@ def library(qapp):
 
 
 @pytest.fixture
-def make_app(qapp, qtbot, library):
+def make_app(qapp, qtbot, library, tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
     controllers = []
 
     def build(pet="shiyi", *, snapshot=library, **preferences):
@@ -192,12 +194,20 @@ def test_opening_release_is_consumed_before_target_even_if_delivered_to_pet(make
     qapp.sendEvent(c.window, release)
     assert release.isAccepted() and not p._first_release and p.isVisible()
     original = c.settings.scale_percent
-    click(p, "scale_125", qtbot)
+    click(p, "scale_150", qtbot)
     click(p, "act_waving", qtbot)
     click(p, "wander", qtbot)
-    assert original == 100 and c.settings.scale_percent == 125 and c.settings.wander_enabled
+    assert original == 100 and c.settings.scale_percent == 150 and c.settings.wander_enabled
     assert p is c.ui.popover and p.isVisible()
-    assert button(p.scroll.widget(), "scale_125").isChecked()
+    assert button(p.scroll.widget(), "scale_150").isChecked()
+    from PySide6.QtWidgets import QSlider, QSpinBox
+    slider = p.scroll.widget().findChild(QSlider, "scaleSlider")
+    spin = p.scroll.widget().findChild(QSpinBox, "scaleSpinBox")
+    assert slider is not None and spin is not None
+    c.preview_scale(225)
+    assert c.window.scale_percent == 225 and c.settings.scale_percent == 150
+    spin.setValue(275)
+    assert c.settings.scale_percent == 275 and c.window.scale_percent == 275
     assert c.current_action == "waving"
     qtbot.keyClick(p, Qt.Key.Key_Escape)
     assert c.ui.popover is None
@@ -303,11 +313,13 @@ def test_gallery_store_updates_clear_independently_and_updates_page_tracks_hd_pr
     assert hd.catalog == ()
     hub = app.ui.open_hub()
     assert button(hub.page, "pet_ziling").status == "桌面使用中 · 有新版"
-    assert any(tag.text() == "有新版可更新" for tag in hub.page.findChildren(QLabel))
+    assert any(tag.text() == "有新版" for tag in hub.page.findChildren(QLabel))
     standard_update = button(hub.page, "galleryStandardUpdate_ziling")
-    assert standard_update.text() == "更新标准版（1.0 KB）" and standard_update.property("role") == ""
+    assert standard_update.text() == "更新轻享" and standard_update.property("role") == ""
+    assert "1.0 KB" in standard_update.toolTip()
     hd_update = button(hub.page, "galleryHdUpdate_ziling")
-    assert hd_update.text() == "更新高清 24fps 版（3.0 KB）" and hd_update.property("role") == "primary"
+    assert hd_update.text() == "更新原画" and hd_update.property("role") == "primary"
+    assert "3.0 KB" in hd_update.toolTip() and "24 FPS" in hd_update.toolTip()
     calls = []
 
     def begin_update(pet_id, tier):
@@ -371,12 +383,12 @@ def test_gallery_store_updates_clear_independently_and_updates_page_tracks_hd_pr
     click(hub, "nav_gallery", qtbot)
     assert hub.page.findChild(QAbstractButton, "galleryHdUpdate_ziling") is None
     assert button(hub.page, "pet_ziling").status == "桌面使用中"
-    assert not any(tag.text() == "有新版可更新" for tag in hub.page.findChildren(QLabel))
+    assert not any(tag.text() == "有新版" for tag in hub.page.findChildren(QLabel))
 
 
 @pytest.mark.parametrize("page,action,text", [
-    ("gallery", "galleryHdUpdate_ziling", "更新高清 24fps 版（4.0 KB）"),
-    ("updates_feedback", "updatesHdUpdate_ziling", "更新高清包（4.0 KB）"),
+    ("gallery", "galleryHdUpdate_ziling", "更新原画"),
+    ("updates_feedback", "updatesHdUpdate_ziling", "更新原画"),
 ])
 def test_legacy_hd_updates_show_and_clear_on_receipt_change(
     make_app, tmp_path, qapp, qtbot, monkeypatch, page, action, text,
@@ -392,8 +404,9 @@ def test_legacy_hd_updates_show_and_clear_on_receipt_change(
     hub = app.ui.open_hub(page)
     update = button(hub.page, action)
     assert update.text() == text and update.property("role") == "primary"
+    assert "4.0 KB" in update.toolTip()
     if page == "updates_feedback":
-        assert hub.page.findChild(QLabel, "updatesHdUpdateTag_ziling").text() == "有新版可更新"
+        assert hub.page.findChild(QLabel, "updatesHdUpdateTag_ziling").text() == "原画有新版"
         assert button(hub.page, "hdPackUseHd_ziling").isVisible()
         assert button(hub.page, "hdPackRemove_ziling").isVisible()
     calls = []
@@ -503,12 +516,23 @@ def test_behavior_preferences_keep_child_values_and_report_failed_hook(make_app,
 
 
 def test_display_about_system_switch_and_real_pixel_sizes(make_app, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QSlider, QSpinBox
     c = make_app("songyu")
     c.dispatch_menu(MenuCommand("about"))
     h = c.ui.hub
     assert h.page_key == "display" and h.page.findChild(QWidget, "aboutCard") is not None
-    assert "222×286" in button(h.page, "scale_75").text()
-    assert "444×573" in button(h.page, "scale_150").text()
+    assert "444×573" in button(h.page, "scale_150").toolTip()
+    assert "888×1146" in button(h.page, "scale_300").toolTip()
+    slider = h.page.findChild(QSlider, "scaleSlider")
+    spin = h.page.findChild(QSpinBox, "scaleSpinBox")
+    assert slider is not None and (slider.minimum(), slider.maximum()) == (50, 300)
+    assert spin is not None and (spin.minimum(), spin.maximum()) == (50, 300)
+    spin.setValue(240)
+    assert c.settings.scale_percent == 240
+    assert h.page.findChild(QLabel, "scalePixelLabel").text() == "710×917 px"
+    click(h.page, "scale_300", qtbot)
+    assert c.settings.scale_percent == 300
+    assert c.window.scale_percent == 300
     click(h.page, "ui_theme_light", qtbot)
     assert not h.theme.dark and c.settings_store.saved[-1].ui_theme == "light"
     click(h.page, "ui_theme_dark", qtbot)
@@ -520,8 +544,8 @@ def test_display_about_system_switch_and_real_pixel_sizes(make_app, qtbot, monke
     platform_hints().colorSchemeChanged.emit(Qt.ColorScheme.Dark)
     assert h.theme.dark
     c.dispatch_menu(MenuCommand("pet", "shiyi"))
-    assert "144×156" in button(h.page, "scale_75").text()
-    assert "288×312" in button(h.page, "scale_150").text()
+    assert "288×312" in button(h.page, "scale_150").toolTip()
+    assert "576×624" in button(h.page, "scale_300").toolTip()
     assert h.page.findChild(SpiritPillButton, "effects_quality_full") is None
 
 
@@ -636,3 +660,132 @@ def test_optional_effects_and_packaged_notices_are_reachable(make_app, qtbot, mo
     monkeypatch.setattr(coordinator.QDesktopServices, "openUrl", lambda url: opened.append(url) or True)
     click(hub.page, "notices", qtbot)
     assert Path(opened[0].toLocalFile()) == notice
+
+
+def test_wallpaper_download_throttles_intermediate_progress(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from io import BytesIO
+
+    from shiyi_desktop_pet import _pack_archive_io, wallpaper_service
+
+    chunk = 64 * 1024
+    payload = b"x" * (8 * chunk)
+    asset = replace(wallpaper_service.PET_WALLPAPERS["songyu"], size_bytes=len(payload),
+                    sha256=sha256(payload).hexdigest())
+    timestamps = iter((0, 0.02, 0.04, 0.11, 0.12, 0.15, 0.22, 0.23, 0.24))
+    monkeypatch.setattr(_pack_archive_io, "monotonic", lambda: next(timestamps))
+    progress = []
+    saved = wallpaper_service.download_wallpaper(
+        asset, tmp_path / "4k.png", opener=lambda *args, **kwargs: BytesIO(payload),
+        on_progress=lambda done, total: progress.append((done, total)),
+    )
+
+    assert saved.read_bytes() == payload
+    assert progress == [(n * chunk, len(payload)) for n in (0, 3, 6, 8)]
+
+
+@pytest.mark.parametrize("page_key", ["gallery", "actions"])
+def test_wallpaper_progress_updates_existing_button_and_rebuilds_only_on_transitions(
+    make_app, qtbot, monkeypatch, tmp_path, page_key,
+):
+    from shiyi_desktop_pet import wallpaper_service
+
+    app = make_app("songyu")
+    hub = app.ui.open_hub(page_key)
+    rebuilds = []
+    finish = Event()
+    completed = []
+    show_page = hub.show_page
+
+    def track_rebuild(key, **kwargs):
+        rebuilds.append(key)
+        return show_page(key, **kwargs)
+
+    def download(asset, destination, *, on_progress, **kwargs):
+        on_progress(asset.size_bytes // 2 + 1, asset.size_bytes)
+        if finish.wait(5):
+            on_progress(asset.size_bytes, asset.size_bytes)
+        return destination
+
+    monkeypatch.setattr(wallpaper_service, "download_wallpaper", download)
+    monkeypatch.setattr(hub, "show_page", track_rebuild)
+    app.wallpapers.completed.connect(lambda *args: completed.append(args))
+    name = f"{page_key}Wallpaper_songyu"
+    destination = tmp_path / "saved.png"
+    try:
+        assert app.wallpapers.start_download("songyu", destination)
+        page = hub.page
+        wallpaper_button = button(page, name)
+        assert not wallpaper_button.isEnabled()
+        qtbot.waitUntil(lambda: "50%" in wallpaper_button.text())
+        assert hub.page is page and button(hub.page, name) is wallpaper_button
+        assert rebuilds == [page_key]
+    finally:
+        finish.set()
+    qtbot.waitUntil(lambda: bool(completed))
+    assert rebuilds == [page_key, page_key]
+    assert hub.page is not page and button(hub.page, name).isEnabled()
+    assert app.wallpapers.progress_pet_id is None
+
+
+def test_wallpaper_shutdown_cancels_joins_and_cleans_up_worker(tmp_path, qapp):
+    from io import BytesIO
+
+    from shiyi_desktop_pet.wallpaper_service import WallpaperDownloadController
+
+    read_started = Event()
+
+    class BlockingResponse(BytesIO):
+        def read(self, size):
+            cancel = controller._cancel_event
+            read_started.set()
+            assert cancel.wait(5)
+            return super().read(size)
+
+    controller = WallpaperDownloadController(opener=lambda *args, **kwargs: BlockingResponse(b"wallpaper"))
+    notices = []
+    controller.stateChanged.connect(lambda: notices.append(controller.progress_pet_id))
+    controller.completed.connect(lambda *args: notices.append(args))
+    controller.failed.connect(lambda *args: notices.append(args))
+    destination = tmp_path / "wallpaper.png"
+
+    assert controller.start_download("songyu", destination)
+    worker = controller._worker
+    try:
+        assert read_started.wait(2)
+        controller._doneRelay.emit("songyu", str(destination), "", False)
+    finally:
+        controller.shutdown()
+    qapp.processEvents()
+
+    assert worker is not None and not worker.is_alive()
+    assert notices == [None]
+    assert not controller.busy and not controller.start_download("songyu", destination)
+    assert not destination.exists() and not list(tmp_path.glob(".wallpaper-*.tmp"))
+
+
+@pytest.mark.parametrize("controller_name, key", [
+    ("AddonPackController", "songyu/wide-spells"),
+    ("MusicPackController", "soundtrack"),
+])
+def test_modular_shutdown_ignores_already_queued_worker_signals(qapp, controller_name, key):
+    from shiyi_desktop_pet import modular_pack_service
+    from shiyi_desktop_pet.hd_pack_service import HdPackTaskState
+
+    controller = getattr(modular_pack_service, controller_name)()
+    cancel = controller._cancels[key] = Event()
+    controller._tasks[key] = HdPackTaskState(phase="downloading", bytes_total=10)
+    notices = []
+    controller.stateChanged.connect(lambda: notices.append("changed"))
+    controller.packInstalled.connect(lambda *args: notices.append(args))
+    controller._taskProgress.emit(key, 10, 10)
+    controller._taskPhase.emit(key, "extracting")
+    controller._taskFinished.emit(key, True, "", False)
+    controller._catalogFinished.emit(True, (object(),), "", False)
+
+    controller.shutdown()
+    qapp.processEvents()
+
+    assert cancel.is_set() and not controller.is_busy
+    assert notices == [] and controller.catalog == ()
+    assert controller.task_for_key(key).phase == "idle"

@@ -309,9 +309,9 @@ def validate_target_storage_dir(
         try:
             free_bytes = shutil.disk_usage(resolved if resolved.exists() else Path(resolved.anchor)).free
         except OSError:
-            free_bytes = 0
+            free_bytes = None
         needed = required_bytes + _FREE_SPACE_MARGIN_BYTES
-        if 0 < free_bytes < needed:
+        if free_bytes is not None and free_bytes < needed:
             raise ValueError(
                 f"目标磁盘剩余空间不足（需要约 {format_storage_size(needed)}，"
                 f"当前可用 {format_storage_size(free_bytes)}）。"
@@ -461,18 +461,21 @@ class StorageMigrationController(QObject):
     _progressUpdated = Signal(object, object, str)
     _stagingReady = Signal(object, object, object, object)
     _workerFailed = Signal(str)
+    _cleanupFinished = Signal(object, str, int)
 
     def __init__(
         self,
         *,
         commit_callback: Callable[[Path, Path, bool, list[tuple[str, str, Path]], Path | None], None],
         file_access: PackFileAccess | None = None,
+        downloads_active: Callable[[], bool] = lambda: False,
         logger: logging.Logger | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self._commit_callback = commit_callback
         self.file_access = file_access
+        self._downloads_active = downloads_active
         self._logger = logger or _LOGGER
         self.state = StorageMigrationState()
         self._stopped = False
@@ -480,6 +483,7 @@ class StorageMigrationController(QObject):
         self._progressUpdated.connect(self._on_progress, Qt.ConnectionType.QueuedConnection)
         self._stagingReady.connect(self._on_staging_ready, Qt.ConnectionType.QueuedConnection)
         self._workerFailed.connect(self._on_worker_failed, Qt.ConnectionType.QueuedConnection)
+        self._cleanupFinished.connect(self._on_cleanup_finished, Qt.ConnectionType.QueuedConnection)
 
     @property
     def is_busy(self) -> bool:
@@ -495,7 +499,7 @@ class StorageMigrationController(QObject):
         *,
         migrate_existing: bool,
     ) -> bool:
-        if self._stopped or self.is_busy:
+        if self._stopped or self.is_busy or self._downloads_active():
             return False
         source = Path(source_root).resolve()
         target = Path(target_root).resolve()
@@ -523,7 +527,11 @@ class StorageMigrationController(QObject):
             name="DesktopCompanionStorageMigrate",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except RuntimeError as error:
+            self._on_worker_failed(str(error))
+            return False
         return True
 
     def _run_stage_copy(self, source: Path, target: Path) -> None:
@@ -573,7 +581,9 @@ class StorageMigrationController(QObject):
                     if written != expected_size:
                         raise OSError(f"迁移校验失败，文件长度不一致：{rel_path}")
 
-            if not self._stopped:
+            if self._stopped:
+                shutil.rmtree(staging, ignore_errors=True)
+            else:
                 self._progressUpdated.emit(
                     total_bytes,
                     total_bytes,
@@ -608,7 +618,7 @@ class StorageMigrationController(QObject):
     ) -> None:
         if self._stopped:
             if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
+                self._start_cleanup(target, "", [staging])
             return
         self.state = StorageMigrationState(
             phase="switching",
@@ -645,66 +655,94 @@ class StorageMigrationController(QObject):
                         if dst_final.exists():
                             backup = dst_final.parent / f".previous-{dst_final.name}-{uuid4().hex[:8]}"
                             dst_final.rename(backup)
-                        src_staged.rename(dst_final)
                         moved_pairs.append((dst_final, src_staged, backup))
+                        src_staged.rename(dst_final)
 
             # Commit callback runs on GUI thread: releases audio/atlas handles,
             # rebinds registry/store/hd controllers, saves settings.ini, and reloads pets.
             self._commit_callback(source, target, migrate_existing, packs, staging)
 
-            # Commit succeeded! Retire any pre-existing backups in target, remove staging dir,
-            # and clean migrated pack directories out of source (never removing source root or settings.ini).
-            for _, _, backup in moved_pairs:
-                if backup is not None:
-                    shutil.rmtree(backup, ignore_errors=True)
-            if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
-
-            cleanup_warnings = 0
-            if migrate_existing and packs:
-                for sub, _, old_pack_dir in packs:
-                    try:
-                        if old_pack_dir.exists():
-                            shutil.rmtree(old_pack_dir)
-                    except OSError as exc:
-                        cleanup_warnings += 1
-                        self._logger.warning("Could not remove migrated pack %s: %s", old_pack_dir, exc)
-                for sub in STORAGE_SUBDIRS:
-                    old_sub = source / sub
-                    try:
-                        if old_sub.is_dir() and not any(old_sub.iterdir()):
-                            old_sub.rmdir()
-                    except OSError:
-                        pass
-
-            done_msg = (
-                f"已切换存储路径并迁移 {len(packs)} 个资源包。"
-                if migrate_existing and packs
-                else "已切换灵宠资源存储路径。"
-            )
-            if cleanup_warnings:
-                done_msg += f"（有 {cleanup_warnings} 个旧目录因占用未自动删除，可稍后手动清理）"
-            self.state = StorageMigrationState(phase="done", message=done_msg, target_root=target)
-            self.stateChanged.emit()
-            self.migrationCompleted.emit(True, done_msg)
         except Exception as exc:
             self._logger.exception("Pack storage switch failed; rolling back")
-            # Roll back target directory mutations safely
+            rollback_failed = False
             with _PACK_INSTALL_LOCK:
-                for dst_final, _, backup in reversed(moved_pairs):
+                for dst_final, src_staged, backup in reversed(moved_pairs):
                     try:
-                        if dst_final.exists():
-                            shutil.rmtree(dst_final, ignore_errors=True)
-                        if backup is not None and backup.exists():
+                        if not src_staged.exists() and dst_final.exists():
+                            dst_final.rename(src_staged)
+                        if backup is not None:
                             backup.rename(dst_final)
                     except OSError:
-                        self._logger.warning("Could not roll back %s", dst_final)
+                        rollback_failed = True
+                        self._logger.exception("Could not restore %s from %s", dst_final, backup)
             if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
-            err_msg = f"切换存储路径失败，已自动回滚：{exc}"
+                self._start_cleanup(target, "", [staging])
+            err_msg = (
+                f"切换存储路径失败，部分目标目录未能回滚：{exc}" if rollback_failed
+                else f"切换存储路径失败，已自动回滚：{exc}"
+            )
             self.state = StorageMigrationState(phase="error", message=err_msg)
             self.stateChanged.emit()
             self.migrationCompleted.emit(False, err_msg)
+            return
+
+        done_msg = (
+            f"已切换存储路径并迁移 {len(packs)} 个资源包。"
+            if migrate_existing and packs else "已切换灵宠资源存储路径。"
+        )
+        obsolete = [backup for _, _, backup in moved_pairs if backup is not None]
+        if staging is not None:
+            obsolete.append(staging)
+        if migrate_existing:
+            obsolete.extend(old_pack_dir for _, _, old_pack_dir in packs)
+        if obsolete:
+            self.state = StorageMigrationState(
+                phase="cleaning", message="正在后台清理旧资源目录…", target_root=target,
+                migrate_existing=migrate_existing,
+            )
+            self.stateChanged.emit()
+            self._start_cleanup(target, done_msg, obsolete, source if packs else None)
+        else:
+            self._on_cleanup_finished(target, done_msg, 0)
+
+    def _start_cleanup(
+        self, target: Path, message: str, obsolete: list[Path], source: Path | None = None,
+    ) -> None:
+        def cleanup() -> None:
+            warnings = 0
+            for directory in obsolete:
+                try:
+                    shutil.rmtree(directory)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    warnings += 1
+                    self._logger.exception("Could not remove migration directory %s", directory)
+            if source is not None:
+                for sub in STORAGE_SUBDIRS:
+                    try:
+                        (source / sub).rmdir()
+                    except OSError:
+                        pass
+            if message and not self._stopped:
+                self._cleanupFinished.emit(target, message, warnings)
+
+        worker = threading.Thread(target=cleanup, name="DesktopCompanionStorageCleanup", daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            self._logger.exception("Could not start storage cleanup for %s", obsolete)
+            if message:
+                self._on_cleanup_finished(target, message, len(obsolete))
+
+    def _on_cleanup_finished(self, target: Path, message: str, warnings: int) -> None:
+        if self._stopped:
+            return
+        if warnings:
+            message += f"（有 {warnings} 个旧目录未自动删除，可稍后手动清理）"
+        self.state = StorageMigrationState(phase="done", message=message, target_root=target)
+        self.stateChanged.emit()
+        self.migrationCompleted.emit(True, message)
 
     def _on_worker_failed(self, error: str) -> None:
         if self._stopped:

@@ -3,17 +3,21 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+from threading import Event, get_ident
 
 import pytest
 from PIL import Image
+from PySide6.QtCore import QRect
 from PySide6.QtGui import QColor, QImage, QImageReader
 
 from shiyi_desktop_pet import _animation_atlas as atlas_runtime, _animation_layers
 from shiyi_desktop_pet import animation_catalog as catalog_module
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.app_cli import run_self_test
+from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader, SurfaceCache
 from shiyi_desktop_pet.models import PetAtlasDefinition
 from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.ui.previews import _ink_bounds
 
 from pack_support import body_layer, dynamic_manifest, write_manifest
 
@@ -43,7 +47,7 @@ def _small_pack(
     directory = write_manifest(root, manifest)
     for index, key in enumerate(keys):
         image = QImage(8, 4, QImage.Format.Format_RGBA8888)
-        image.fill(QColor(127, index, 159))
+        image.fill(QColor(127, index % 256, 159))
         image.setPixelColor(7, 0, QColor(0, 0, 0, 0))
         assert image.save(str(directory / f"{key}.webp"), "WEBP", 100)
     return directory
@@ -217,21 +221,21 @@ def test_scan_rejects_bad_secondary_atlas_headers_before_any_decode(tmp_path, mo
     assert not decoded
 
 
-def test_128_atlases_are_accepted_and_129_are_rejected(tmp_path, monkeypatch):
+def test_512_atlases_are_accepted_and_513_are_rejected(tmp_path, monkeypatch):
     decoded = _track_decodes(monkeypatch)
     accepted = tmp_path / "accepted"
     rejected = tmp_path / "rejected"
-    keys = ("character", *(f"extra{index}" for index in range(127)))
+    keys = ("character", *(f"extra{index}" for index in range(511)))
     _small_pack(accepted, keys, suffixes=())
     _small_pack(rejected, (*keys, "tooMany"), suffixes=())
 
     accepted_snapshot = PetRegistry(accepted, None, validator=AnimationCatalog.load_definition).refresh()
     assert accepted_snapshot.issues == ()
-    assert len(accepted_snapshot.pets[0].atlases) == 128
+    assert len(accepted_snapshot.pets[0].atlases) == 512
     assert decoded == ["character"]
     rejected_snapshot = PetRegistry(rejected, None, validator=AnimationCatalog.load_definition).refresh()
     assert rejected_snapshot.pets == ()
-    assert "1 through 128" in rejected_snapshot.issues[0].message
+    assert "1 through 512" in rejected_snapshot.issues[0].message
     assert decoded == ["character"]
 
 
@@ -243,14 +247,14 @@ def _resize_lossless_header(path: Path, width: int, height: int) -> None:
     path.write_bytes(webp[:21] + header.to_bytes(4, "little") + webp[25:])
 
 
-def test_header_budget_accepts_16_billion_pixels_without_decoding_them(tmp_path, monkeypatch):
-    keys = ("character", *(f"extra{index}" for index in range(126)))
+def test_header_budget_accepts_48_billion_pixels_without_decoding_them(tmp_path, monkeypatch):
+    keys = ("character", *(f"extra{index}" for index in range(189)))
     directory = _small_pack(tmp_path, keys, suffixes=())
+    # 187 × 256,000,000 plus the two smaller atlases and icon total 48,000,000,000.
     for key in keys[1:-2]:
-        _resize_lossless_header(directory / f"{key}.webp", 10_000, 12_800)
+        _resize_lossless_header(directory / f"{key}.webp", 16_000, 16_000)
     _resize_lossless_header(directory / f"{keys[-2]}.webp", 10_000, 12_799)
     last = directory / f"{keys[-1]}.webp"
-    # 32 icon pixels + 124 × 128M + 127,990,000 + 9,968 is exactly 16.0B.
     _resize_lossless_header(last, 8, 1_246)
     decoded = _track_decodes(monkeypatch)
     registry = PetRegistry(tmp_path, None, validator=AnimationCatalog.load_definition)
@@ -258,13 +262,13 @@ def test_header_budget_accepts_16_billion_pixels_without_decoding_them(tmp_path,
     snapshot, catalog = registry.refresh_with_selected(("lazyPack",))
     assert snapshot.issues == ()
     total = sum(w * h for w, h in catalog._atlas_dimensions.values())
-    assert total == 16_000_000_000
+    assert total == 48_000_000_000
     assert decoded == ["character"]
 
     _resize_lossless_header(last, 8, 1_247)
     rejected = registry.refresh()
     assert rejected.pets == ()
-    assert "16,000,000,000 decoded pixels" in rejected.issues[0].message
+    assert "48,000,000,000 decoded pixels" in rejected.issues[0].message
     assert decoded == ["character"]
 
 
@@ -273,10 +277,10 @@ def test_single_atlas_pixel_limit_and_both_dimension_checks(tmp_path, monkeypatc
     wide = directory / "wide.webp"
     decoded = _track_decodes(monkeypatch)
     registry = PetRegistry(tmp_path, None, validator=AnimationCatalog.load_definition)
-    _resize_lossless_header(wide, 12_000, 12_000)
+    _resize_lossless_header(wide, 16_100, 16_100)
 
     too_many_pixels = registry.refresh()
-    assert "128,000,000 decoded pixels" in too_many_pixels.issues[0].message
+    assert "256,000,000 decoded pixels" in too_many_pixels.issues[0].message
     assert not decoded
 
     monkeypatch.setattr(atlas_runtime, "_MAX_ATLAS_DIMENSION", 8)
@@ -300,13 +304,23 @@ def test_lazy_decode_rechecks_atlas_dimensions_on_the_open_file(tmp_path):
     assert "modified" not in catalog._atlas_cache._images
 
 
-def test_checked_image_temporarily_expands_qt_allocation_limit(tmp_path):
+def test_checked_image_temporarily_expands_qt_allocation_limit(tmp_path, monkeypatch):
     path = tmp_path / "atlas.webp"
     image = QImage(768, 512, QImage.Format.Format_RGBA8888)
     image.fill(QColor(0, 0, 0, 0))
     image.setPixelColor(0, 0, QColor(11, 22, 33, 155))
     assert image.save(str(path), "WEBP", 100)
     del image
+    lock_limits = []
+
+    class RecordingLock:
+        def __enter__(self):
+            lock_limits.append(("enter", QImageReader.allocationLimit()))
+
+        def __exit__(self, *_args):
+            lock_limits.append(("exit", QImageReader.allocationLimit()))
+
+    monkeypatch.setattr(atlas_runtime, "_QT_DECODE_LOCK", RecordingLock())
     previous_limit = QImageReader.allocationLimit()
     QImageReader.setAllocationLimit(1)
     try:
@@ -314,8 +328,39 @@ def test_checked_image_temporarily_expands_qt_allocation_limit(tmp_path):
         loaded = atlas_runtime._decode_atlas_image(atlas, (768, 512))
         assert loaded.pixelColor(0, 0).alpha() == 155
         assert QImageReader.allocationLimit() == 1
+        assert lock_limits == [("enter", 1), ("exit", 1)]
     finally:
         QImageReader.setAllocationLimit(previous_limit)
+
+
+def test_row_strip_within_qt_limit_decodes_without_serializing(tmp_path, monkeypatch):
+    directory = _small_pack(tmp_path, ("character",))
+    path = directory / "character.webp"
+    atlas = PetAtlasDefinition("character", path, 1, 4, (path,))
+
+    class ForbiddenLock:
+        def __enter__(self):
+            pytest.fail("A strip within Qt's allocation limit acquired the decode lock")
+
+    monkeypatch.setattr(atlas_runtime, "_QT_DECODE_LOCK", ForbiddenLock())
+    previous_limit = QImageReader.allocationLimit()
+    QImageReader.setAllocationLimit(1)
+    try:
+        image = atlas_runtime._decode_webp_path_image(path, atlas, "character[row 0]", (8, 4))
+    finally:
+        QImageReader.setAllocationLimit(previous_limit)
+    assert image.format() == QImage.Format.Format_ARGB32_Premultiplied
+    assert image.pixelColor(0, 0).alpha() == 255 and image.pixelColor(7, 0).alpha() == 0
+
+
+@pytest.mark.parametrize("image_format", [QImage.Format.Format_RGBA8888, QImage.Format.Format_ARGB32_Premultiplied])
+def test_ink_bounds_finds_faint_alpha_and_ignores_stride_padding(image_format):
+    image = QImage(7, 5, image_format)
+    image.fill(0)
+    assert _ink_bounds(image).isEmpty()
+    image.setPixelColor(5, 1, QColor(30, 40, 50, 1))
+    image.setPixelColor(2, 3, QColor(80, 90, 100, 255))
+    assert _ink_bounds(image) == QRect(2, 1, 4, 3)
 
 
 def _long_clip(directory: Path, *effect_atlases: str):
@@ -369,6 +414,59 @@ def test_indexed_renderer_composes_only_requested_frames_with_a_pixel_budget(tmp
     assert final.identity == batch[511].identity
     assert final.image == batch[511].image
     assert catalog.rendered_frame("longClip", 511) is batch[511]
+
+
+def test_frame_preloader_prioritizes_current_frame_and_returns_sized_surface(qtbot, tmp_path):
+    catalog = _long_clip(_small_pack(tmp_path, ("character",)))
+    preloader = AsyncAtlasPreloader(prepare_window_mask=True)
+    entered, resume = Event(), Event()
+    rendered = []
+
+    def block_initial_work():
+        entered.set()
+        assert resume.wait(3)
+
+    def render(index):
+        rendered.append((index, get_ident()))
+        return catalog.preload_frame("longClip", index)
+
+    upcoming = catalog.frame_request_key("longClip", 10)
+    current = catalog.frame_request_key("longClip", 4)
+    try:
+        preloader.request(block_initial_work, None)
+        assert entered.wait(3)
+        preloader.request_frame(upcoming, lambda: render(10), 300, 1.5)
+        preloader.request_frame(current, lambda: render(4), 300, 1.5, urgent=True)
+        assert preloader.ready_frame(current, 300, 1.5) is None
+        resume.set()
+        qtbot.waitUntil(lambda: preloader.ready_frame(upcoming, 300, 1.5) is not None)
+        frame, surface, mask = preloader.ready_frame(current, 300, 1.5)
+        assert [index for index, _ in rendered] == [4, 10]
+        assert all(thread != get_ident() for _, thread in rendered)
+        assert frame.identity == current and frame.cacheable
+        assert surface.format() == QImage.Format.Format_ARGB32_Premultiplied
+        assert surface.width() == surface.height() == 5 and surface.devicePixelRatio() == 1.5
+        assert mask is not None and mask.width() == mask.height() == 3 and mask.depth() == 1
+        assert preloader.surface_cache.bytes_used >= 2 * (surface.sizeInBytes() + mask.sizeInBytes())
+        assert not catalog._rendered_frame_cache
+        assert catalog.upcoming_frame_indices("longClip", 510, loop=True, lookahead_frames=3) == (511, 0, 1)
+        assert catalog.upcoming_frame_indices("longClip", 510, loop=False, lookahead_frames=3) == (511,)
+    finally:
+        resume.set()
+        preloader.shutdown()
+
+
+def test_surface_cache_evicts_streaming_frames_before_resident_loops():
+    image = QImage(2, 2, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(0)
+    cache = SurfaceCache(max_bytes=image.sizeInBytes() * 2)
+    assert cache.put("idle", 300, 1.0, image, resident=True)
+    for index in range(480):
+        assert cache.put(index, 300, 1.0, image)
+    assert cache.get("idle", 300, 1.0) is image
+    assert cache.get(0, 300, 1.0) is None
+    assert cache.get(479, 300, 1.0) is image
+    assert len(cache) == 2 and cache.bytes_used == 2 * image.sizeInBytes()
 
 
 def test_two_active_atlases_reuse_the_raw_cache_without_prefetch(tmp_path, monkeypatch):

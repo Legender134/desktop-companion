@@ -24,7 +24,7 @@ from app_support import FakeHook, FakeStartup, FakeTray
 from pack_support import dynamic_manifest, write_fixture_atlases, write_manifest
 from shiyi_desktop_pet import _animation_atlas, audio_player, hd_pack_service, pet_store_service
 from shiyi_desktop_pet.app import DesktopPetApplication
-from shiyi_desktop_pet.hd_pack_service import HdPackController
+from shiyi_desktop_pet.hd_pack_service import HdPackController, PackFileAccess
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.pet_store_service import (
@@ -101,6 +101,97 @@ def _archive(directory, *, extra=None):
 
 def _sha(payload):
     return hashlib.sha256(payload).hexdigest()
+
+
+@pytest.mark.parametrize("source_kind", ("index", "sidecar", "standalone", "directory"))
+def test_build_store_ingests_prebuilt_standard_packs(qapp, tmp_path, monkeypatch, source_kind):
+    from tools import build_pet_store_packs as builder
+
+    pet_id = "nangongwan3d"
+    source_dir = tmp_path / "standard"
+    source_dir.mkdir()
+    pack = _write_pack(source_dir if source_kind == "directory" else tmp_path / "pack", pet_id)
+    atlas_path = pack / "spritesheet.webp"
+    atlas = QImage(str(atlas_path))
+    atlas.setPixelColor(4, 4, QColor("red"))
+    assert atlas.save(str(atlas_path), "WEBP")
+
+    filename = f"{pet_id}-standard-v2.3.0.zip"
+    supplied_bytes = _archive(pack)
+    if source_kind != "directory":
+        (source_dir / filename).write_bytes(supplied_bytes)
+    meta = {
+        "pet_id": pet_id, "tier": "standard", "filename": filename, "version": "2.3.0",
+        "fps": 24, "pixel_ratio": 1.5,  # Packaging derives these two fields from the actual pack.
+        "sha256": _sha(supplied_bytes), "size_bytes": len(supplied_bytes),
+    }
+    if source_kind in ("index", "sidecar"):
+        (source_dir / f"{pet_id}-standard-v1.0.0.zip").write_bytes(b"unselected older archive")
+    if source_kind == "index":
+        (source_dir / "standard_tiers.meta.json").write_text(json.dumps({"packs": [meta]}), encoding="utf-8")
+    if source_kind == "sidecar":
+        (source_dir / f"{pet_id}-standard.meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    bundled_root = tmp_path / "bundled"
+    _write_pack(bundled_root, "nangongwan")
+    monkeypatch.setattr(builder, "PACKAGE", bundled_root)
+    monkeypatch.setattr(builder, "SOURCE_PETS", bundled_root)
+    monkeypatch.setattr(builder, "DEFAULT_PETS", ("nangongwan",))
+
+    uploads = {}
+    upserts = {}
+
+    class RecordingPublisher:
+        def __init__(self, server):
+            assert server == "https://example.test"
+
+        def post(self, route, payload):
+            if route == "/admin/api/pet-store/upsert":
+                upserts[payload["pet_id"]] = payload
+
+        def upload(self, route, path, sha256, size_bytes):
+            payload = path.read_bytes()
+            assert sha256 == _sha(payload)
+            assert size_bytes == len(payload)
+            uploads[route] = payload
+
+    monkeypatch.setattr(builder, "ReleasePublisher", RecordingPublisher)
+    output = source_dir if source_kind == "index" else tmp_path / "output"
+    assert builder.main([
+        "--standard-dir", str(source_dir), "--output", str(output),
+        "--upload", "--server", "https://example.test", "--password", "fixture",
+    ]) == 0
+    built_in, imported = json.loads((output / "catalog.json").read_text(encoding="utf-8"))["pets"]
+    assert built_in["pet_id"] == "nangongwan"
+    assert imported["pet_id"] == pet_id
+    standard = imported["variants"]["standard"]
+    assert standard["fps"] == 6
+    assert standard["pixel_ratio"] == 1.0
+    assert standard["resolution"] == "192×208"
+    if source_kind == "directory":
+        assert standard["version"] == builder.VERSION
+        with zipfile.ZipFile(output / standard["filename"]) as archive:
+            assert archive.read(f"{pet_id}/pet.json") == (pack / "pet.json").read_bytes()
+    else:
+        assert standard["filename"] == filename
+        assert standard["version"] == "2.3.0"
+        assert (output / filename).read_bytes() == supplied_bytes
+        assert standard["sha256"] == _sha(supplied_bytes)
+        assert standard["size_bytes"] == len(supplied_bytes)
+        assert uploads[f"/admin/api/pet-store/upload/{filename}"] == supplied_bytes
+
+    preview = output / "previews" / imported["preview_filename"]
+    preview_bytes = preview.read_bytes()
+    preview_image = QImage.fromData(preview_bytes)
+    assert preview_image.hasAlphaChannel()
+    assert preview_image.pixelColor(1, 0).alpha() == 0
+    assert imported["preview_sha256"] == _sha(preview_bytes)
+    assert imported["preview_size_bytes"] == len(preview_bytes)
+    assert uploads[f"/admin/api/pet-store/preview/{preview.name}"] == preview_bytes
+    published = upserts[pet_id]["variants"]["standard"]
+    assert published["filename"] == standard["filename"]
+    assert published["fps"] == standard["fps"]
+    assert published["pixel_ratio"] == standard["pixel_ratio"]
 
 
 @pytest.fixture
@@ -477,6 +568,54 @@ def test_store_failed_directory_swap_restores_old_pack(backend, published_pet, t
     assert list(root.iterdir()) == [installed]
 
 
+@pytest.mark.parametrize("accept", [True, False])
+def test_store_verifies_replacement_before_receipt_and_success(qtbot, controller, published_pet, accept):
+    pet_id, *_ = published_pet
+    controller.refresh_catalog()
+    qtbot.waitUntil(lambda: controller.catalog_loaded, timeout=6000)
+    variant = controller.entry_for(pet_id).variants["standard"]
+    root = controller.user_pets_root
+    target = download_and_install_store_pack(pet_id, variant, root)
+    marker = target / "old-pack-marker"
+    marker.write_bytes(b"old pack")
+    old_receipt = (target / ".pack-receipt.json").read_bytes()
+    gui_thread = threading.get_ident()
+    verified, installed = [], []
+
+    def verify(candidate_pet_id, tier, transaction):
+        assert threading.get_ident() == gui_thread
+        assert (candidate_pet_id, tier, transaction.directory) == (pet_id, "standard", target)
+        assert controller.is_busy
+        assert not installed
+        assert not (target / ".pack-receipt.json").exists()
+        assert not marker.exists()
+        [previous] = root.glob(".previous-*")
+        assert (previous / marker.name).read_bytes() == b"old pack"
+        verified.append(pet_id)
+        if not accept:
+            raise ValueError("preview verification failed")
+        transaction.commit()
+
+    controller.file_access = PackFileAccess(controller)
+    controller.install_verifier = verify
+    controller.packInstalled.connect(
+        lambda installed_pet, tier: installed.append((installed_pet, tier, controller.task_for(pet_id).install_verified))
+    )
+    assert controller.download_variant(pet_id, "standard")
+    qtbot.waitUntil(lambda: not controller.is_busy, timeout=6000)
+    assert verified == [pet_id]
+    if accept:
+        assert installed == [(pet_id, "standard", True)]
+        assert controller.installed_sha256(pet_id) == variant.sha256
+        assert not marker.exists()
+    else:
+        assert installed == []
+        assert controller.task_for(pet_id).message == "preview verification failed"
+        assert marker.read_bytes() == b"old pack"
+        assert (target / ".pack-receipt.json").read_bytes() == old_receipt
+    qtbot.waitUntil(lambda: list(root.iterdir()) == [target], timeout=6000)
+
+
 def test_controller_cancels_active_download(qapp, qtbot, controller, published_pet, monkeypatch):
     pet_id, *_ = published_pet
     began, ended = threading.Event(), threading.Event()
@@ -596,6 +735,45 @@ def test_rescan_during_active_pack_swap_preserves_selection(qtbot, gallery_app, 
             assert app.catalog.pet_id == app.settings_store.load().pet_id == pet_id
         finally:
             reader_arrived.set()
+
+
+def test_hot_reload_restores_previous_pack_if_settings_save_fails(qtbot, gallery_app, published_pet, monkeypatch):
+    app = gallery_app
+    store = app.pet_store
+    pet_id, *_ = published_pet
+    store.refresh_catalog()
+    qtbot.waitUntil(lambda: store.catalog_loaded, timeout=6000)
+    with qtbot.waitSignal(store.packInstalled, timeout=6000):
+        assert store.download_variant(pet_id, "standard")
+    app.dispatch_menu(MenuCommand("pet", pet_id))
+    settings = app.settings
+    target = store.user_pets_root / pet_id
+    marker = target / "old-pack-marker"
+    marker.write_bytes(b"before update")
+    old_receipt = (target / ".pack-receipt.json").read_bytes()
+    save = app._save_settings
+    attempts = []
+
+    def fail_first_save(*args, **kwargs):
+        attempts.append(True)
+        if len(attempts) == 1:
+            assert not (target / ".pack-receipt.json").exists()
+            assert not marker.exists()
+            raise OSError("settings unavailable")
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(app, "_save_settings", fail_first_save)
+    installed = []
+    store.packInstalled.connect(lambda *args: installed.append(args))
+    assert store.download_variant(pet_id, "standard")
+    qtbot.waitUntil(lambda: not store.is_busy, timeout=6000)
+    assert attempts and installed == []
+    assert store.task_for(pet_id).message == "settings unavailable"
+    assert marker.read_bytes() == b"before update"
+    assert (target / ".pack-receipt.json").read_bytes() == old_receipt
+    assert app.catalog.pet_id == pet_id
+    assert app.catalog.manifest_path.parent == target
+    assert app.settings == app.settings_store.load() == settings
 
 
 def _write_revision_pack(root, pet_id, *, tier, revision):
@@ -772,7 +950,10 @@ def test_cloud_update_button_reloads_active_pack(
     assert hub.page.findChild(QAbstractButton, update_button) is None
     assert app.settings == app.settings_store.load() == settings
     assert app.catalog.pet_id == pet_id and app.catalog.is_hd_pack == enabled
-    assert gui_decodes == [app.catalog.manifest_path.with_name("spritesheet.webp")]
+    expected_decodes = [app.catalog.manifest_path.with_name("spritesheet.webp")]
+    if tier == "hd" and not enabled:
+        expected_decodes.append(target / "spritesheet.webp")
+    assert sorted(gui_decodes) == sorted(expected_decodes)
 
     if tier == "hd" and not enabled:
         assert rendered_colors() == before_colors
