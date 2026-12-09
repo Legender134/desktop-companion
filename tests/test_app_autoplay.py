@@ -2,6 +2,7 @@ from dataclasses import replace
 
 from shiyi_desktop_pet.behavior import BehaviorMode
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.geometry import Point, Rect
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.models import ActionId
 from shiyi_desktop_pet.settings import AppSettings
@@ -66,23 +67,30 @@ def test_autonomous_actions_wait_randomly_without_gaze_and_respect_toggle(qapp):
     controller.shutdown()
 
 
-def test_action_showcase_plays_every_in_place_action_once(qapp):
-    controller, _, _, _, _ = _controller(qapp)
-    controller.start(startup=True)
-    controller.animation_timer.stop()
-    controller.gaze_timer.stop()
-    controller.autonomous_timer.stop()
-    expected = controller.catalog.showcase_actions()
+def test_single_form_showcase_plays_interactions_and_travels(qapp):
+    controller, *_ = _controller(qapp)
+    try:
+        clock = [0]
+        controller._now_ms = lambda: clock[0]
+        controller._current_screen_area = lambda: Rect(0, 0, 1200, 800)
+        controller._move_window(Point(0, 0))
+        controller.dispatch_menu(MenuCommand("showcase"))
+        for action in controller.catalog.showcase_actions():
+            assert controller.current_action is action
+            clock[0] += 100_000
+            controller._animation_tick()
 
-    controller.dispatch_menu(MenuCommand("showcase"))
-    for action in expected:
-        assert controller.current_action is action
-        controller.timeline.started_ms = 0
-        controller._advance_manual(100_000)
-
-    assert controller.current_action == ActionId.IDLE
-    assert not controller._showcase_active
-    controller.shutdown()
+        assert controller.wander_target is not None
+        for _ in range(100):
+            if not controller._showcase_active:
+                break
+            clock[0] += 100
+            controller._animation_tick()
+        assert controller.current_action == ActionId.IDLE
+        assert not controller._showcase_active
+        assert controller._pet_position().x > 0
+    finally:
+        controller.shutdown()
 
 
 def test_complete_showcase_ends_cleanly_and_can_be_interrupted(qapp):
@@ -162,7 +170,7 @@ def test_random_interaction_fallback_uses_current_form_pool(qapp, tmp_path):
         controller.shutdown()
 
 
-def test_manual_start_records_cooldown_once_without_consuming_bucket(
+def test_legacy_sequence_is_not_scheduled_or_counted_as_autoplay(
     qapp, tmp_path, monkeypatch
 ):
     controller, *_ = _multiform_controller(qapp, tmp_path)
@@ -179,11 +187,14 @@ def test_manual_start_records_cooldown_once_without_consuming_bucket(
     try:
         scheduler.deadlines["rare"] = 500
 
+        assert controller.catalog.sequences
+        assert all(candidate.kind == "transformation" for candidate in scheduler.candidates)
+        assert not controller.trigger_sequence("ritual", manual=False)
         assert controller.trigger_sequence("ritual", manual=True)
 
-        assert calls == [("sequence", "ritual", False)]
+        assert calls == []
         assert scheduler.deadlines["rare"] == 500
-        assert scheduler.cooldown_deadlines["magic"] == 1_100
+        assert scheduler.cooldown_deadlines["magic"] == 0
     finally:
         controller.shutdown()
 
@@ -247,7 +258,8 @@ def test_busy_manual_overwrite_records_only_last_pending_candidate(
         now[0] = 500
         controller._advance_manual(now[0])
 
-        assert calls == [("sequence", "ritual", False)]
+        assert controller.multiform.playing_sequence
+        assert calls == []
     finally:
         controller.shutdown()
 

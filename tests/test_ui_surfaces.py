@@ -8,7 +8,7 @@ import weakref
 import pytest
 import shiboken6
 from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, QSize, Qt, QTimer
-from PySide6.QtGui import QImageReader, QMouseEvent
+from PySide6.QtGui import QEnterEvent, QImageReader, QMouseEvent
 from PySide6.QtWidgets import QAbstractButton, QLabel, QProgressBar, QWidget
 
 from app_support import _controller
@@ -161,17 +161,17 @@ def test_open_browse_reopen_reads_only_thumbnails_and_destroys_windows(make_app,
     assert sorted(fetches) == ["hd", "store"]
 
 
-@pytest.mark.parametrize("pet,forms,sequences,sound,gaze", [
-    ("songyu", 2, 3, True, False), ("shiyi", 0, 0, False, True),
-    ("nangongwan", 1, 0, False, True), ("ziling", 4, 6, True, False),
+@pytest.mark.parametrize("pet,forms,sound,gaze", [
+    ("songyu", 2, True, False), ("shiyi", 0, False, True),
+    ("nangongwan", 1, False, True), ("ziling", 4, True, False),
 ])
-def test_quick_controls_are_scoped_to_each_pack(make_app, qtbot, pet, forms, sequences, sound, gaze):
+def test_quick_controls_are_scoped_to_each_pack(make_app, qtbot, pet, forms, sound, gaze):
     c = make_app(pet)
     p = quick(c)
     def names():
         return [b.objectName() for b in p.scroll.widget().findChildren(QAbstractButton)]
     assert sum(k.startswith("transformation_") for k in names()) == forms
-    assert sum(k.startswith("sequence_") for k in names()) == sequences
+    assert not any(k.startswith("sequence_") for k in names())
     assert ("sound" in names(), "gaze" in names()) == (sound, gaze)
     assert "quit" not in names()
     assert len([n for n in names() if n.startswith("act_")]) <= 6
@@ -218,7 +218,10 @@ def test_hint_changes_without_delay_and_details_persist(make_app, qtbot, qapp):
     p = quick(c)
     act = button(p, "act_blowTea")
     qapp.processEvents()
-    qtbot.mouseMove(act, act.rect().center())
+    center = act.rect().center()
+    qapp.sendEvent(act, QEnterEvent(
+        QPointF(center), QPointF(act.mapTo(p, center)), QPointF(act.mapToGlobal(center)),
+    ))
     assert "端盏吹茶" in p.whisper.summary.text()
     # Focus-in is also immediate, including for a keyboard-only user.
     act.setFocus(Qt.FocusReason.TabFocusReason)
@@ -633,16 +636,16 @@ def test_public_action_outside_all_form_pools_can_be_played(make_app, qtbot, mon
     assert c.settings.menu_details_enabled and "每帧" in hub.page.detail.text()
 
 
-def test_sequence_and_pin_keep_active_popup_and_keyboard_focus(make_app, qapp, qtbot):
-    c = make_app("songyu")
+def test_form_switch_and_pin_keep_active_popup_and_keyboard_focus(make_app, qapp, qtbot):
+    c = make_app("songyu", auto_form_switch_enabled=False, form_switch_mode="instant")
     c.start()
     p = quick(c)
     click(p.scroll.widget(), "pin", qtbot)
     qapp.processEvents()
     assert p.isVisible() and not c.settings.always_on_top
     qtbot.waitUntil(lambda: c.ui.focus_blocks_digits)
-    click(p.scroll.widget(), "sequence_flightSortie", qtbot)
-    assert c.multiform.engaged and p.isVisible()
+    click(p.scroll.widget(), "transformation_enterGuzheng", qtbot)
+    assert c.multiform.current_form == "guzheng" and p.isVisible()
     assert button(p.scroll.widget(), "restore").isVisible()
 
 
@@ -691,6 +694,8 @@ def test_wallpaper_progress_updates_existing_button_and_rebuilds_only_on_transit
     from shiyi_desktop_pet import wallpaper_service
 
     app = make_app("songyu")
+    # Keep independent online catalog refreshes out of this wallpaper progress test.
+    app._auto_check_updates = False
     hub = app.ui.open_hub(page_key)
     rebuilds = []
     finish = Event()

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import array
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 import math
 from pathlib import Path
 import sys
 import wave
+
+from .hd_pack_service import PackFileAccess
 
 
 _BUCKET_MS = 25
@@ -17,6 +20,7 @@ _OPEN_PEAK_RATIO = 0.045
 _CLOSE_PEAK_RATIO = 0.025
 _MIN_OPEN_RMS = 0.008
 _MIN_CLOSE_RMS = 0.004
+_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="speech-envelope")
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,24 +54,25 @@ def load_speech_envelope(path: Path) -> SpeechEnvelope:
     """Return a cached speech-activity envelope for a WAV voice clip."""
     try:
         stat = path.stat()
-    except OSError:
+        return _cached_speech_envelope(str(path), stat.st_mtime_ns, stat.st_size)
+    except (OSError, wave.Error, EOFError):
         return SpeechEnvelope.make_continuous()
-    return _cached_speech_envelope(str(path), stat.st_mtime_ns, stat.st_size)
+
+
+def request_speech_envelope(path: Path) -> Future[SpeechEnvelope]:
+    return _worker.submit(load_speech_envelope, path)
 
 
 @lru_cache(maxsize=128)
 def _cached_speech_envelope(path_str: str, _mtime_ns: int, _size: int) -> SpeechEnvelope:
-    try:
-        with wave.open(path_str, "rb") as stream:
-            channels = stream.getnchannels()
-            sampwidth = stream.getsampwidth()
-            framerate = stream.getframerate()
-            nframes = stream.getnframes()
-            if channels <= 0 or framerate <= 0 or nframes <= 0 or sampwidth not in {1, 2}:
-                return SpeechEnvelope.make_continuous()
-            raw = stream.readframes(nframes)
-    except (OSError, wave.Error, EOFError):
-        return SpeechEnvelope.make_continuous()
+    with PackFileAccess.reading(), wave.open(path_str, "rb") as stream:
+        channels = stream.getnchannels()
+        sampwidth = stream.getsampwidth()
+        framerate = stream.getframerate()
+        nframes = stream.getnframes()
+        if channels <= 0 or framerate <= 0 or nframes <= 0 or sampwidth not in {1, 2}:
+            return SpeechEnvelope.make_continuous()
+        raw = stream.readframes(nframes)
 
     bucket_frames = max(1, (framerate * _BUCKET_MS) // 1000)
     rms_values: list[float] = []

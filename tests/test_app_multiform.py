@@ -63,7 +63,7 @@ def test_menu_definitions_refresh_after_switching_to_single_form(qapp, tmp_path)
         assert "变身" in multiform_labels
         assert "White fox" in multiform_labels
         assert "Full human" in multiform_labels
-        assert "Ritual" in multiform_labels
+        assert "Ritual" not in multiform_labels
         assert "Leave as fox" not in multiform_labels
 
         controller.dispatch_menu(MenuCommand("pet", "shiyi"))

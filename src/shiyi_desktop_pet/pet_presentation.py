@@ -36,7 +36,11 @@ class HoverSnapshot:
     cursor_hit: bool | None = None
 
     def hit_test(self) -> bool:
-        if not self.visible or self.scale <= 0:
+        if not self.visible:
+            return False
+        if self.cursor_hit is not None:
+            return self.cursor_hit
+        if self.scale <= 0:
             return False
         local_x = self.cursor_x - self.window_x
         local_y = self.cursor_y - self.window_y
@@ -49,8 +53,6 @@ class HoverSnapshot:
         source_y = int(local_y / self.scale)
         if not (0 <= source_x < self.width and 0 <= source_y < self.height):
             return False
-        if self.cursor_hit is not None:
-            return self.cursor_hit
         offset = source_y * self.bytes_per_line + source_x
         return offset < len(self.alpha) and self.alpha[offset] > 0
 
@@ -193,30 +195,33 @@ class PetPresentation:
             self.hover_snapshot = _EMPTY_HOVER_SNAPSHOT
             return
         body_global = self.window.body_global_rect()
-        body_rect = frame.body_rect
-        scale = (
-            body_global.width() / body_rect.width()
-            if body_rect.width() > 0
-            else 0.0
-        )
+        body_w = body_global.width()
+        body_h = body_global.height()
+        img_w = frame.body_image.width()
+        img_h = frame.body_image.height()
+        scale = body_w / img_w if img_w > 0 else 0.0
         x, y = cursor.x() - body_global.x(), cursor.y() - body_global.y()
         hit = False
-        if scale > 0 and 0 <= x < body_global.width() and 0 <= y < body_global.height():
-            sx, sy = int(x / scale), int(y / scale)
-            if sx < frame.body_image.width() and sy < frame.body_image.height():
+        if body_w > 0 and body_h > 0 and 0 <= x < body_w and 0 <= y < body_h:
+            sx, sy = int(x * img_w / body_w), int(y * img_h / body_h)
+            if 0 <= sx < img_w and 0 <= sy < img_h:
+                if getattr(frame, "mirrored", False):
+                    sx = img_w - 1 - sx
                 hit = frame.body_image.pixelColor(sx, sy).alpha() > 0
+        visible = self.window.isVisible()
+        cx, cy = float(cursor.x()), float(cursor.y())
         self.hover_snapshot = HoverSnapshot(
             alpha=b"",
             cursor_hit=hit,
-            width=frame.body_image.width(),
-            height=frame.body_image.height(),
+            width=img_w,
+            height=img_h,
             bytes_per_line=0,
             scale=scale,
             window_x=body_global.x(),
             window_y=body_global.y(),
-            visible=self.window.isVisible(),
-            cursor_x=float(cursor.x()),
-            cursor_y=float(cursor.y()),
+            visible=visible,
+            cursor_x=cx,
+            cursor_y=cy,
         )
 
     def alpha_bytes(self, frame: RenderedFrame) -> tuple[bytes, int]:

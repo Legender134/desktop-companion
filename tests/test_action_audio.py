@@ -539,6 +539,7 @@ def test_bundled_songyu_sequences_and_transformations_route_action_audio(
     controller.start()
     try:
         assert controller.window.isVisible() and controller._audio_warmup.isActive()
+        assert controller._audio_warmup.interval() == 1500
         assert not backend_checks and not recording_effect.instances
         assert "动作音效" in controller.menu_controller.flattened_labels()
         assert not controller.catalog.supports_gaze
@@ -556,6 +557,7 @@ def test_bundled_songyu_sequences_and_transformations_route_action_audio(
 
         first_queued = next(controller._catalog_audio_paths(controller.catalog))
         controller._audio_warmup.timeout.emit()
+        assert controller._audio_warmup.interval() == 100
         assert len(recording_effect.instances) == 1 + (first_queued != first_playing.source)
 
         qtbot.waitUntil(lambda: not controller._audio_warmup.isActive())

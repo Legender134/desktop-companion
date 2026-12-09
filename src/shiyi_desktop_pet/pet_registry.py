@@ -154,6 +154,8 @@ class PetRegistry:
         defer_previews = cache_dir is not None and not validate_all
         previews = PetPreviewStore(cache_dir)
         inspections: dict[Path, _AtlasInspection] = {}
+        seen_manifests: set[Path] = set()
+        deferred_duplicate_icons: dict[Path, str] = {}
         preview_sources: dict[Path, _PreviewSource] = {}
         selected_overlay: AnimationCatalog | None = None
         selected_result: object | None = None
@@ -240,9 +242,15 @@ class PetRegistry:
                     except OSError as error:
                         self._logger.warning("Cannot inspect HD pack %s: %s", overlay, error)
 
+                already_loaded = False
                 for effective_dir, effective_tier in candidates:
+                    manifest_file = effective_dir / _MANIFEST_NAME
+                    if manifest_file in seen_manifests:
+                        # Both standard roots can select the same installed overlay.
+                        already_loaded = True
+                        break
                     try:
-                        manifest_stamp = _file_stamp(effective_dir / _MANIFEST_NAME) if cache_dir is not None else None
+                        manifest_stamp = _file_stamp(manifest_file) if cache_dir is not None else None
                         definition = self._load_definition(effective_dir, is_bundled=is_bundled)
                         if effective_tier != "standard":
                             definition = replace(definition, is_hd_pack=True, pack_tier=effective_tier)
@@ -263,6 +271,13 @@ class PetRegistry:
                                 definition.pet_id, definition.manifest_path, icon_path, definition.icon_frame,
                                 manifest_stamp, _file_stamp(icon_path),
                             )
+                        if defer_previews and definition.pet_id in seen:
+                            # Defer full atlas header inspection for a distinct duplicate
+                            # directory unless the primary candidate fails icon decode.
+                            inspection = None
+                            result = None
+                            deferred_duplicate_icons[definition.manifest_path] = icon_atlas
+                            break
                         inspection = _inspect_atlases(definition, icon_atlas)
                         result = None
                         # An overlay must be usable before it can mask its standard pack.
@@ -304,8 +319,12 @@ class PetRegistry:
                     break
                 else:
                     continue
-                if source is not None:
+                if already_loaded:
+                    continue
+                if inspection is not None:
                     inspections[definition.manifest_path] = inspection
+                seen_manifests.add(manifest_file)
+                if source is not None:
                     preview_sources[definition.manifest_path] = source
                 seen.add(definition.pet_id)
                 icon_image = getattr(result, "icon_image", None)
@@ -315,7 +334,8 @@ class PetRegistry:
                 pets.append(definition)
                 if defer_previews and preferred_ids and definition.pet_id == preferred_ids[0]:
                     # An HD overlay was already decoded to validate it against its standard fallback.
-                    selected_overlay = result
+                    if selected_overlay is None:
+                        selected_overlay = result
                 elif preferred_ids is not None and not defer_previews:
                     rank = self._selection_rank(definition, preferred_ids)
                     if selected_rank is None or rank < selected_rank:
@@ -328,7 +348,7 @@ class PetRegistry:
             assert preferred_ids is not None
             selected_result = self._prepare_cached_scan(
                 preferred_ids, pets, issues, unavailable_pet_ids, previews, inspections, preview_sources,
-                selected_overlay,
+                selected_overlay, deferred_duplicate_icons,
             )
 
         return (
@@ -353,7 +373,18 @@ class PetRegistry:
         inspections: dict[Path, _AtlasInspection],
         preview_sources: dict[Path, _PreviewSource],
         selected_overlay: AnimationCatalog | None,
+        deferred_duplicate_icons: dict[Path, str],
     ) -> AnimationCatalog | None:
+        def ensure_inspection(definition: PetDefinition) -> _AtlasInspection:
+            inspection = inspections.get(definition.manifest_path)
+            if inspection is None:
+                icon_atlas = deferred_duplicate_icons.get(
+                    definition.manifest_path, definition.icon_atlas or definition.atlases[0].key
+                )
+                inspection = _inspect_atlases(definition, icon_atlas)
+                inspections[definition.manifest_path] = inspection
+            return inspection
+
         def prepare_preview(definition: PetDefinition, inspection: _AtlasInspection) -> None:
             previews.prepare(
                 preview_sources[definition.manifest_path],
@@ -366,9 +397,9 @@ class PetRegistry:
                 selected = selected_overlay
                 break
             pet_id = definition.pet_id
-            inspection = inspections[definition.manifest_path]
-            prepare_preview(definition, inspection)
             try:
+                inspection = ensure_inspection(definition)
+                prepare_preview(definition, inspection)
                 selected = self._load_catalog(definition, inspection)
             except _PACK_ERRORS as error:
                 self._record_issue(definition.manifest_path.parent, error, issues, unavailable_pet_ids)
@@ -391,7 +422,14 @@ class PetRegistry:
                 continue
             seen.add(pet_id)
             if selected is None or pet_id != selected.pet_id:
-                prepare_preview(definition, inspections[definition.manifest_path])
+                try:
+                    inspection = ensure_inspection(definition)
+                except _PACK_ERRORS as error:
+                    self._record_issue(definition.manifest_path.parent, error, issues, unavailable_pet_ids)
+                    pets.remove(definition)
+                    previews.discard(pet_id)
+                    continue
+                prepare_preview(definition, inspection)
         return selected
 
     def load_inspected_catalog(

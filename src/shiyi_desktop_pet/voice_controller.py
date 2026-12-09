@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from time import monotonic_ns
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, QTimer, Qt
 
-from .voice_envelope import SpeechEnvelope, load_speech_envelope
+from .voice_envelope import SpeechEnvelope, request_speech_envelope
 from .voice_pack import VoiceClipDefinition, VoiceClipSelector, VoicePackDefinition
 from .voice_player import VoicePlayer
 
@@ -24,7 +25,8 @@ class _Utterance:
     clip: VoiceClipDefinition
     requested_ms: int
     gain: float
-    envelope: SpeechEnvelope
+    envelope_job: Future[SpeechEnvelope] | None
+    envelope: SpeechEnvelope = SpeechEnvelope.make_continuous()
     started_ms: int | None = None
     visual_started: bool = False
 
@@ -135,8 +137,9 @@ class VoiceController(QObject):
             return False
         self.release_media()
         self._utterance_id += 1
-        envelope = load_speech_envelope(clip.file)
-        utterance = _Utterance(self._utterance_id, clip, now, pack.volume * clip.volume, envelope)
+        utterance = _Utterance(
+            self._utterance_id, clip, now, pack.volume * clip.volume, request_speech_envelope(clip.file),
+        )
         self._utterance = utterance
         if self._on_busy_changed is not None:
             self._on_busy_changed(True)
@@ -185,6 +188,10 @@ class VoiceController(QObject):
         end = clip.speech_end_ms if clip.speech_end_ms is not None else clip.duration_ms
         if elapsed < clip.speech_start_ms or elapsed >= end:
             return False, 0
+        if utterance.envelope_job is not None and utterance.envelope_job.done():
+            job, utterance.envelope_job = utterance.envelope_job, None
+            if not job.cancelled() and job.exception() is None:
+                utterance.envelope = job.result()
         return utterance.envelope.sample(elapsed, speech_start_ms=clip.speech_start_ms)
 
     def retire_visual(self) -> None:
@@ -296,6 +303,8 @@ class VoiceController(QObject):
         self._speech_timer.stop()
         self._speaking_action = None
         utterance, self._utterance = self._utterance, None
+        if utterance is not None and utterance.envelope_job is not None:
+            utterance.envelope_job.cancel()
         self._cancel_fallback()
         if self._bubble is not None:
             self._bubble.dismiss(fade=fade)

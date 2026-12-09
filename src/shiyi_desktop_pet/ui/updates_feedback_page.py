@@ -187,7 +187,7 @@ class UpdatesFeedbackPage(HubPage):
         card.setObjectName("addonPacksCard")
         layout.addWidget(
             label(
-                "将全屏 16:9 宽幅大招与多幕电影演出拆分为独立扩展包，按需下载，安装后无需重启立即生效。",
+                "全屏 16:9 宽幅大招扩展包可按需下载，安装后立即生效，无需重启。",
                 "caption",
                 wrap=True,
             )

@@ -152,7 +152,7 @@ class _LayeredAnimationFrames:
         )
         return RenderedFrame(
             composed, body_image, translated_body, anchor, identity,
-            getattr(self, "pixel_ratio", 1.0),
+            pixel_ratio=definition.pixel_ratio or getattr(self, "pixel_ratio", 1.0),
         )
 
     def _prefetch_layer_cells(

@@ -192,6 +192,14 @@ class PetPreviewStore:
         if self._pending:
             self.ensure(next(iter(self._pending)))
 
+    def next_pending(self) -> _PendingPreview | None:
+        return next(iter(self._pending.values()), None)
+
+    def finish_pending(self, pending: _PendingPreview, image: QImage | None) -> None:
+        pet_id = pending.source.pet_id
+        if self._pending.get(pet_id) is pending:
+            self.capture(pet_id, image if pending.source.matches() else None)
+
     def ensure(self, pet_id: str) -> PetPreview | None:
         pending = self._pending.get(pet_id)
         if pending is not None:

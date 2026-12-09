@@ -56,7 +56,7 @@ def test_real_v4_fixture_resolves_after_settings_restart(tmp_path: Path):
     assert AnimationCatalog.load_definition(restarted_definition).pet_id == "multiformV4"
 
 
-def test_timed_transformation_entrance_can_be_shown_in_showcase():
+def test_timed_transformation_entrance_is_reserved_for_the_showcase_form_switch():
     definition, _ = _load_fixture()
     entry = definition.transformations[0].enter_action
     actions = tuple(
@@ -65,7 +65,7 @@ def test_timed_transformation_entrance_can_be_shown_in_showcase():
         for action in definition.actions
     )
     catalog = AnimationCatalog.load_definition(replace(definition, actions=actions))
-    assert entry in catalog.showcase_actions()
+    assert all(entry not in catalog.showcase_actions(form.key) for form in catalog.forms)
 
 
 def test_fixture_manifest_validates_against_the_published_schema(repo_root: Path):
@@ -290,23 +290,23 @@ def test_real_application_cleanup_strips_wide_effect_without_a_qt_event_loop():
     assert cleanup_frame.image.size() == QSize(192, 208)
 
 
-def test_fixture_autoplay_uses_one_bucket_deadline_and_shared_cooldown():
+def test_fixture_autoplay_schedules_only_transformations_with_shared_cooldown():
     definition, _ = _load_fixture()
+    assert any(sequence.key == "shapeBurst" for sequence in definition.sequences)
     scheduler = AutoplayBucketScheduler(
         definition.transformations,
-        definition.sequences,
         definition.cooldown_groups,
-        default_form=definition.default_form,
         rng=random.Random(5),
     )
 
     scheduler.reset(0)
+    assert [candidate.key for candidate in scheduler.candidates] == ["becomeAnimal"]
     assert scheduler.deadlines == {"shapeEvents": 100}
     assert scheduler.choose_due(99, "defaultHuman", random.Random(0)) is None
     candidate = scheduler.choose_due(100, "defaultHuman", random.Random(0))
-    assert (candidate.kind, candidate.key) == ("sequence", "shapeBurst")
+    assert (candidate.kind, candidate.key) == ("transformation", "becomeAnimal")
     alternate = scheduler.choose_due(100, "defaultHuman", random.Random(1))
-    assert (alternate.kind, alternate.key) == ("transformation", "becomeAnimal")
+    assert alternate is candidate
 
     scheduler.record_started(candidate, 100, automatic=False)
     assert scheduler.deadlines == {"shapeEvents": 100}

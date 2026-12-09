@@ -13,6 +13,7 @@ from shiyi_desktop_pet.models import (
     PetAutoplayDefinition,
     PetSequenceDefinition,
     PetSequenceStep,
+    PetTransformationDefinition,
 )
 from shiyi_desktop_pet.multiform import MultiformController, RuntimeCommandKind
 from shiyi_desktop_pet.settings import AppSettings, PetOverrides
@@ -94,21 +95,19 @@ def test_positive_movement_override_enables_initially_manual_form_wandering(qapp
         app.shutdown()
 
 
-def test_scheduler_compiles_positive_weight_for_each_active_form():
+def test_scheduler_applies_override_to_each_transformation_source_form():
     autoplay = PetAutoplayDefinition("movement", 25, 100, 100, ())
-    default_steps = (PetSequenceStep("moveRight", 1, 0, None, True),)
-    other_steps = (PetSequenceStep("floatRight", 1, 0, None, True),)
-    sequence = PetSequenceDefinition(
-        "local", "Move", True, default_steps, autoplay, "moveRight",
-        {"default": default_steps, "float": other_steps, "hidden": other_steps},
+    default = PetTransformationDefinition(
+        "fromDefault", "Transform", "default", "next", "enter", (), "exit",
+        1_000, 2_000, True, autoplay,
     )
+    floating = replace(default, key="fromFloat", from_form="float")
+    hidden = replace(default, key="fromHidden", from_form="hidden")
     overrides = {"default": 0, "float": 80, "hidden": 0}
     rng = Random(0)
     scheduler = AutoplayBucketScheduler(
-        (), (sequence,), (),
-        default_form="default",
+        (default, floating, hidden), (),
         rng=rng,
-        forms=("default", "float", "hidden"),
         effective_weight=lambda _, form: overrides[form],
     )
     scheduler.reset(0)
@@ -117,7 +116,7 @@ def test_scheduler_compiles_positive_weight_for_each_active_form():
     ]
     assert scheduler.next_deadline_ms("default") is None
     assert scheduler.choose_due(100, "hidden", rng) is None
-    assert scheduler.choose_due(100, "float", rng).key == "local"
+    assert scheduler.choose_due(100, "float", rng).key == "fromFloat"
 
 
 def test_runtime_scheduler_rebuilds_live_and_an_all_zero_bucket_stays_empty(qapp, tmp_path):
@@ -129,8 +128,9 @@ def test_runtime_scheduler_rebuilds_live_and_an_all_zero_bucket_stays_empty(qapp
     try:
         candidates = app.form_autoplay.candidates
         assert candidates
+        assert all(entry.kind == "transformation" for entry in candidates)
         weights = {candidate.key: 0 for candidate in candidates}
-        surviving = next(entry for entry in candidates if entry.kind == "sequence")
+        surviving = candidates[0]
         _edit_runtime(app, action_weights={**weights, surviving.key: 94})
         assert [(entry.key, entry.autoplay.weight) for entry in app.form_autoplay.candidates] == [
             (surviving.key, 94)
@@ -143,28 +143,23 @@ def test_runtime_scheduler_rebuilds_live_and_an_all_zero_bucket_stays_empty(qapp
         app.shutdown()
 
 
-@pytest.mark.parametrize("kind", ["sequence", "transformation"])
-def test_due_active_form_event_starts_and_consumes_its_bucket(qapp, tmp_path, monkeypatch, kind):
+def test_due_active_form_event_starts_and_consumes_its_bucket(qapp, tmp_path, monkeypatch):
     pet = _multiform_definition(tmp_path)
     autoplay = PetAutoplayDefinition("activeForm", 28, 100, 100, ())
-    if kind == "sequence":
-        by_form = {
-            form.key: (PetSequenceStep(form.move_right_action, 1, 0, None, True),)
-            for form in pet.forms
-        }
-        sequence = PetSequenceDefinition(
-            "activePatrol", "Patrol", True, by_form[pet.default_form], autoplay,
-            "moveRight", by_form,
-        )
-        pet = replace(pet, sequences=(*pet.sequences, sequence))
-        first_action = "foxRight"
-    else:
-        change = replace(
-            pet.transformations[1],
-            key="foxToHuman", from_form="whiteFox", enter_action="finalPose", autoplay=autoplay,
-        )
-        pet = replace(pet, transformations=(*pet.transformations, change))
-        first_action = "finalPose"
+    by_form = {
+        form.key: (PetSequenceStep(form.move_right_action, 1, 0, None, True),)
+        for form in pet.forms
+    }
+    sequence = PetSequenceDefinition(
+        "activePatrol", "Patrol", True, by_form[pet.default_form], autoplay,
+        "moveRight", by_form,
+    )
+    change = replace(
+        pet.transformations[1],
+        key="foxToHuman", from_form="whiteFox", enter_action="finalPose", autoplay=autoplay,
+    )
+    pet = replace(pet, sequences=(*pet.sequences, sequence), transformations=(*pet.transformations, change))
+    first_action = "finalPose"
 
     app, *_ = _controller(
         qapp,
@@ -174,8 +169,8 @@ def test_due_active_form_event_starts_and_consumes_its_bucket(qapp, tmp_path, mo
     clock = [0]
     monkeypatch.setattr(app, "_now_ms", lambda: clock[0])
     try:
-        if kind == "transformation":
-            assert not app.trigger_transformation("foxToHuman", manual=False)
+        assert all(entry.kind != "sequence" for entry in app.form_autoplay.candidates)
+        assert not app.trigger_transformation("foxToHuman", manual=False)
         app._request_form("whiteFox")
         assert app._current_form() == "whiteFox"
         app.form_autoplay.deadlines["activeForm"] = 100

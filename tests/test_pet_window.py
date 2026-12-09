@@ -1,5 +1,6 @@
+import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSizeF, Qt
-from PySide6.QtGui import QColor, QGuiApplication, QImage, QMouseEvent
+from PySide6.QtGui import QColor, QGuiApplication, QImage, QMouseEvent, QPainter
 
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.models import ActionId, RenderedFrame
@@ -188,6 +189,18 @@ def test_single_left_click_emits_delayed_random_response_without_drag(qtbot):
         qtbot.mouseClick(window, Qt.LeftButton, pos=QPoint(96, 150))
 
     assert signal.args == [ActionId.RANDOM]
+
+
+def test_another_intent_can_discard_the_delayed_click(qtbot):
+    catalog = AnimationCatalog.load_default()
+    window = PetWindow(catalog)
+    qtbot.addWidget(window)
+    window.set_frame(catalog.rendered_frame(ActionId.IDLE, 0), scale_percent=100)
+
+    qtbot.mouseClick(window, Qt.MouseButton.LeftButton, pos=QPoint(96, 150))
+    assert window._single_click_timer.isActive()
+    window.cancel_pending_click()
+    assert not window._single_click_timer.isActive()
 
 
 def test_mask_and_size_follow_frame_scale(qtbot):
@@ -473,3 +486,251 @@ def test_fractional_drag_subtracts_before_rounding(qtbot):
     )
 
     assert events == [("started", None), ("moved", QPoint(120, 220))]
+
+
+def test_preview_scale_uses_current_surface_without_rehydrating(qtbot, monkeypatch):
+    catalog = AnimationCatalog.load_default()
+    window = PetWindow(catalog)
+    qtbot.addWidget(window)
+
+    rehydrate_calls = []
+
+    def fail_rehydrate(frame):
+        rehydrate_calls.append(frame)
+        raise AssertionError("preview=True must not call rehydrate_frame")
+
+    monkeypatch.setattr(catalog, "rehydrate_frame", fail_rehydrate)
+
+    compact_img = QImage(96, 104, QImage.Format.Format_ARGB32_Premultiplied)
+    compact_img.fill(QColor(40, 120, 220, 255))
+    compact = RenderedFrame(
+        image=compact_img,
+        body_image=compact_img,
+        body_rect=QRect(0, 0, 192, 208),
+        anchor=QPoint(96, 208),
+        identity=("shiyi", ActionId.IDLE, "full", 0, ()),
+        pixel_ratio=1.0,
+        native_size=(192, 208),
+    )
+    window.set_frame(compact, 100, preserve_anchor=False, prescaled=compact_img)
+    window.set_frame(compact, 50, preserve_anchor=False, preview=True)
+    window.set_frame(compact, 150, preserve_anchor=False, preview=True)
+
+    assert rehydrate_calls == []
+    assert (window.width(), window.height()) == (288, 312)
+    assert window._preview_base_image is compact_img
+
+
+def test_rehydration_respects_media_blocked_and_atlas_error_handler(qtbot, monkeypatch):
+    from shiyi_desktop_pet._animation_atlas import AtlasFrameError
+
+    catalog = AnimationCatalog.load_default()
+    window = PetWindow(catalog)
+    qtbot.addWidget(window)
+
+    compact_img = QImage(96, 104, QImage.Format.Format_ARGB32_Premultiplied)
+    compact_img.fill(QColor(80, 160, 200, 255))
+    compact = RenderedFrame(
+        image=compact_img,
+        body_image=compact_img,
+        body_rect=QRect(0, 0, 192, 208),
+        anchor=QPoint(96, 208),
+        identity=("shiyi", ActionId.IDLE, "full", 0, ()),
+        pixel_ratio=1.0,
+        native_size=(192, 208),
+    )
+
+    rehydrate_calls = []
+
+    def broken_rehydrate(frame):
+        rehydrate_calls.append(frame)
+        raise AtlasFrameError("main", ValueError("corrupted strip"))
+
+    monkeypatch.setattr(catalog, "rehydrate_frame", broken_rehydrate)
+
+    # 1. When pack media is blocked, rehydration is skipped completely and SurfaceCache is not poisoned.
+    window.media_blocked_supplier = lambda: True
+    window.set_frame(compact, 150, preserve_anchor=False)
+    assert rehydrate_calls == []
+    assert window._surface_cache.get(compact.identity, 150, max(1.0, float(window.devicePixelRatioF()))) is None
+
+    # 2. When unblocked, AtlasFrameError is routed to atlas_error_handler instead of escaping.
+    caught = []
+    window.media_blocked_supplier = lambda: False
+    window.atlas_error_handler = caught.append
+    window.set_frame(compact, 150, preserve_anchor=False)
+    assert len(rehydrate_calls) == 1
+    assert len(caught) == 1 and caught[0].atlas_id == "main"
+
+    # 3. DevicePixelRatioChange event never lets AtlasFrameError escape into Qt's C++ loop.
+    window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
+    assert len(caught) == 2
+
+
+def _mirror_strip_catalog(tmp_path):
+    from shiyi_desktop_pet.models import (
+        ActionRole,
+        AnimationSpec,
+        PetActionDefinition,
+        PetActionLayerDefinition,
+        PetAtlasDefinition,
+        PetDefinition,
+        PetFormDefinition,
+    )
+
+    strip_path = tmp_path / "strip.webp"
+    strip = QImage(128, 64, QImage.Format.Format_ARGB32_Premultiplied)
+    strip.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(strip)
+    painter.fillRect(0, 0, 32, 64, QColor(40, 80, 160))
+    painter.fillRect(64, 0, 32, 64, QColor(180, 50, 30))
+    painter.end()
+    assert strip.save(str(strip_path), "WEBP", 100)
+
+    atlas = PetAtlasDefinition("main", strip_path, 64, 64, (strip_path,))
+    spec = AnimationSpec(row=0, frame_count=1, frame_ms=17, loops=None)
+    idle_layer = PetActionLayerDefinition("main", 0, 0, 24, 64, hit_test=True)
+    burst_layer = PetActionLayerDefinition("main", 0, 1, 24, 64, hit_test=True)
+    idle = PetActionDefinition("idle", "idle", "Idle", 10, spec, ActionRole.IDLE, layers=(idle_layer,))
+    right = PetActionDefinition(
+        "burstRight", "burstRight", "Right", 0, spec, ActionRole.BURST_MOVE, layers=(burst_layer,),
+    )
+    left = PetActionDefinition(
+        "burstLeft", "burstLeft", "Left", 0, spec, ActionRole.BURST_MOVE,
+        mirror_of="burstRight", layers=(burst_layer,),
+    )
+    form = PetFormDefinition("default", "Default", "idle", None, None, None, "idle", ())
+    definition = PetDefinition(
+        "mirrorStrip", "Mirror strip", "", tmp_path / "pet.json", False, (0, 0),
+        (idle, right, left), (atlas,), (form,), "default", pixel_ratio=3.0,
+    )
+    return AnimationCatalog.load_definition(definition)
+
+
+@pytest.mark.parametrize("composed_fallback", [False, True])
+def test_strip_mirror_survives_dpr_round_trip(qtbot, tmp_path, monkeypatch, composed_fallback):
+    from shiyi_desktop_pet.async_preloader import scale_surface
+
+    catalog = _mirror_strip_catalog(tmp_path)
+    window = PetWindow(catalog, use_window_mask=False)
+    qtbot.addWidget(window)
+    dpr = [1.75]
+    monkeypatch.setattr(window, "devicePixelRatioF", lambda: dpr[0])
+    right = catalog.rendered_frame("burstRight", 0)
+    left = catalog.rendered_frame("burstLeft", 0)
+    initial = scale_surface(right, 100, dpr[0])
+    strip_frame = catalog.make_strip_rendered_frame("burstLeft", 0, "full", initial)
+    canonical = catalog.strip_surface_key("burstRight", 0)
+    assert canonical is not None
+    assert catalog.strip_surface_key("burstLeft", 0) == canonical
+    assert window._surface_cache.put(canonical, 100, dpr[0], initial)
+    window.set_frame(strip_frame, 100, preserve_anchor=False, prescaled=initial)
+    anchor = window.global_anchor()
+
+    if composed_fallback:
+        monkeypatch.setattr(catalog, "rehydrate_strip_frame", lambda frame: None)
+
+    for current_dpr in (2.0, 1.75):
+        dpr[0] = current_dpr
+        window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
+        assert window.global_anchor() == anchor
+        assert window.current_frame is not None
+        assert window.current_frame.mirrored == (not composed_fallback)
+        assert not window.body_hit_test(QPointF(4.0, 10.0))
+        assert window.body_hit_test(QPointF(17.0, 10.0))
+        expected = scale_surface(left if composed_fallback else right, 100, current_dpr)
+        assert window._scaled_image == expected
+        cached = window._surface_cache.get(canonical, 100, current_dpr)
+        if composed_fallback and current_dpr == 2.0:
+            assert cached is None
+        else:
+            assert cached == scale_surface(right, 100, current_dpr)
+
+
+def test_scaled_surface_cache_separates_cpu_and_native_capped_targets(qtbot, monkeypatch):
+    window = PetWindow(AnimationCatalog.load_default(), use_window_mask=False)
+    qtbot.addWidget(window)
+    monkeypatch.setattr(window, "devicePixelRatioF", lambda: 1.0)
+    frame = _body_frame()
+    window.set_frame(frame, 200, preserve_anchor=False)
+    assert window._scaled_image.size().width() == 384
+
+    monkeypatch.setattr(PetWindow, "hardware_accelerated", property(lambda self: True))
+    window.set_frame(frame, 200, preserve_anchor=False)
+    assert window._scaled_image.size().width() == 192
+    assert window._surface_cache.get(frame.identity, 200, 1.0, cap_to_native=True).width() == 192
+    assert window._surface_cache.get(frame.identity, 200, 1.0, cap_to_native=False).width() == 384
+
+
+def test_render_time_mirroring_flips_paint_hit_test_and_hover_snapshot(qtbot):
+    from shiyi_desktop_pet.pet_presentation import HoverSnapshot, PetPresentation
+
+    catalog = AnimationCatalog.load_default()
+    window = PetWindow(catalog)
+    qtbot.addWidget(window)
+
+    # Asymmetric 100x100 image: opaque red on LEFT half (x 0..49), transparent on RIGHT half (x 50..99).
+    img = QImage(100, 100, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(img)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+    painter.fillRect(0, 0, 50, 100, QColor(220, 40, 40, 255))
+    painter.end()
+
+    mirrored = RenderedFrame(
+        image=img,
+        body_image=img,
+        body_rect=QRect(0, 0, 100, 100),
+        anchor=QPoint(50, 100),
+        identity=("mirror-test",),
+        mirrored=True,
+    )
+    window.set_frame(mirrored, 100, preserve_anchor=False)
+
+    # With mirrored=True, opaque pixels appear on the RIGHT half (x=75), NOT left half (x=25)!
+    assert not window.body_hit_test(QPointF(25.0, 50.0))
+    assert window.body_hit_test(QPointF(75.0, 50.0))
+
+    # Masked window flips its 1-bit alpha mask horizontally too.
+    assert not window.mask().contains(QPoint(25, 50))
+    assert window.mask().contains(QPoint(75, 50))
+
+    # Paint via CPU QPainter (unmasked so QWidget.render doesn't shift mask.topLeft to (0,0))
+    # to verify QPainter.scale(-1, 1) renders opaque pixels on the right!
+    unmasked = PetWindow(catalog, use_window_mask=False, enable_dcomp=False)
+    qtbot.addWidget(unmasked)
+    unmasked.set_frame(mirrored, 100, preserve_anchor=False)
+    rendered = QImage(100, 100, QImage.Format.Format_ARGB32_Premultiplied)
+    rendered.fill(QColor(0, 0, 0, 0))
+    unmasked.render(rendered)
+    assert rendered.pixelColor(25, 50).alpha() == 0
+    assert rendered.pixelColor(75, 50).alpha() > 200
+
+    # PetPresentation.refresh_hover_snapshot respects mirrored=True and HoverSnapshot.hit_test()
+    # returns cursor_hit even when width-only scale diverges at the bottom edge!
+    presentation = PetPresentation(window)
+    origin = window.body_global_rect().topLeft().toPoint()
+    presentation.refresh_hover_snapshot(origin + QPoint(75, 50))
+    assert presentation.hover_snapshot.cursor_hit is True
+    presentation.refresh_hover_snapshot(origin + QPoint(25, 50))
+    assert presentation.hover_snapshot.cursor_hit is False
+
+    # Direct regression test for single-axis Y-scale bottom-edge HoverSnapshot bug:
+    snap = HoverSnapshot(
+        alpha=b"",
+        width=100,
+        height=100,
+        bytes_per_line=0,
+        scale=0.98,  # height * scale = 98.0 < local_y = 99.0
+        window_x=0.0,
+        window_y=0.0,
+        visible=True,
+        cursor_x=50.0,
+        cursor_y=99.0,
+        cursor_hit=True,
+    )
+    assert snap.hit_test() is True
+    assert HoverSnapshot(
+        alpha=b"", width=100, height=100, bytes_per_line=0, scale=0.98,
+        window_x=0.0, window_y=0.0, visible=False, cursor_x=50.0, cursor_y=99.0, cursor_hit=True,
+    ).hit_test() is False

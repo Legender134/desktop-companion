@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from shiyi_desktop_pet.models import PetAutoplayDefinition, PetSequenceStep
+from shiyi_desktop_pet.models import PetAutoplayDefinition
 from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.resource_locator import resource_root
 from shiyi_desktop_pet.settings import PetOverrides
@@ -51,16 +51,12 @@ def test_unweighted_interaction_pool_exposes_actual_legacy_weight_and_can_be_dis
     assert catalog.pool_weight(row, muted_weight, auto_form_switch_enabled=True) == 0
 
 
-def test_script_matrix_mass_respects_steps_and_destination_exclusions():
+def test_legacy_sequence_weights_are_preserved_without_an_editable_row():
     pet = metadata("songyu")
-    sequence = replace(pet.sequences[0], autoplay=PetAutoplayDefinition("shows", 12, 100, 100, ()),
-                       steps=(PetSequenceStep("blowTea", 1, 0, "bell", True),))
+    sequence = replace(pet.sequences[0], autoplay=PetAutoplayDefinition("shows", 12, 100, 100, ()))
     catalog = TuningCatalog(replace(pet, sequences=(sequence,)))
-    row = next(row for row in catalog.rows if row.command_kind == "sequence")
-    def mass(overrides):
-        return catalog.pool_weight(row, overrides, auto_form_switch_enabled=True)
-    assert mass(PetOverrides()) == 12
-    assert mass(PetOverrides(action_weights={sequence.key: 70})) == 70
-    assert mass(PetOverrides(action_weights={sequence.key: 70, "blowTea": 0})) == 0
-    assert mass(PetOverrides(form_weights={"bell": 0})) == 0
-    assert mass(PetOverrides(form_weights=dict.fromkeys(catalog.form_defaults, 0))) == 12
+    assert all(sequence.key not in row.ids for row in catalog.rows)
+    assert PetOverrides(action_weights={sequence.key: 70}).normalized(catalog).action_weights == {
+        sequence.key: 70,
+    }
+    assert PetOverrides(action_weights={sequence.key: 12}).normalized(catalog).action_weights == {}

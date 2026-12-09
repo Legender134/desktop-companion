@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import stat
 from types import MappingProxyType
 
 from .models import (
@@ -27,6 +28,7 @@ from ._pet_pack_files import (
     _ATLAS_PATH,
     _MAX_ATLAS_BYTES,
     _MAX_ATLASES,
+    _MAX_ROW_STRIPS,
     _PACK_KEY,
     _is_int_between,
     _is_number_between,
@@ -35,6 +37,9 @@ from ._pet_pack_files import (
 )
 from .music_pack import load_music_pack
 from .voice_pack import load_voice_pack
+
+
+_MAX_ACTION_FRAMES = 2400
 
 
 def _load_manifest(
@@ -182,6 +187,19 @@ def _parse_digit_shortcuts(
     return tuple(shortcuts)
 
 
+def _stat_regular_atlas_file(path: Path, missing_msg: str, link_msg: str) -> int:
+    """Validate a regular non-symlink atlas file and return its byte size in one syscall."""
+    try:
+        info = path.stat(follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        raise ValueError(missing_msg) from None
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(link_msg)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(missing_msg)
+    return info.st_size
+
+
 def _parse_atlases(
     value: object, directory: Path
 ) -> tuple[PetAtlasDefinition, ...]:
@@ -222,11 +240,11 @@ def _parse_atlases(
             raise ValueError(f"atlases.{key}.cellHeight must be a positive integer")
 
         path = directory / path_value
-        if not path.is_file():
-            raise ValueError(f"atlases.{key} atlas file is missing")
-        if path.is_symlink():
-            raise ValueError(f"atlases.{key} atlas file cannot be a link")
-        size = path.stat().st_size
+        size = _stat_regular_atlas_file(
+            path,
+            f"atlases.{key} atlas file is missing",
+            f"atlases.{key} atlas file cannot be a link",
+        )
         if size <= 0:
             raise ValueError(f"atlases.{key} atlas file is empty")
         encoded_bytes += size
@@ -239,8 +257,10 @@ def _parse_atlases(
         row_strips: list[Path] = []
         raw_strips = raw_entry.get("rowStrips")
         if raw_strips is not None:
-            if not isinstance(raw_strips, list) or not 1 <= len(raw_strips) <= 128:
-                raise ValueError(f"atlases.{key}.rowStrips must list 1 through 128 bare WebP filenames")
+            if not isinstance(raw_strips, list) or not 1 <= len(raw_strips) <= _MAX_ROW_STRIPS:
+                raise ValueError(
+                    f"atlases.{key}.rowStrips must list 1 through {_MAX_ROW_STRIPS} bare WebP filenames"
+                )
             seen_in_atlas: set[str] = set()
             for idx, strip_name in enumerate(raw_strips):
                 if (
@@ -255,14 +275,16 @@ def _parse_atlases(
                 if strip_name != path_value and strip_name in paths:
                     raise ValueError("v4 atlases must use distinct files")
                 strip_path = directory / strip_name
-                if not strip_path.is_file():
-                    raise ValueError(f"atlases.{key} row strip file is missing: {strip_name}")
-                if strip_path.is_symlink():
-                    raise ValueError(f"atlases.{key} row strip file cannot be a link")
-                strip_size = strip_path.stat().st_size
-                if strip_size <= 0:
-                    raise ValueError(f"atlases.{key} row strip file is empty: {strip_name}")
-                if strip_name != path_value:
+                if strip_name == path_value:
+                    strip_size = size
+                else:
+                    strip_size = _stat_regular_atlas_file(
+                        strip_path,
+                        f"atlases.{key} row strip file is missing: {strip_name}",
+                        f"atlases.{key} row strip file cannot be a link",
+                    )
+                    if strip_size <= 0:
+                        raise ValueError(f"atlases.{key} row strip file is empty: {strip_name}")
                     encoded_bytes += strip_size
                     if encoded_bytes > _MAX_ATLAS_BYTES:
                         raise ValueError(
@@ -351,8 +373,8 @@ def _parse_actions(
                 raise ValueError(f"actions.{key}.{field} must be a safe action id")
 
         frame_count = raw_entry["frameCount"]
-        if not _is_int_between(frame_count, 1, 600):
-            raise ValueError(f"actions.{key}.frameCount must be 1 through 600")
+        if not _is_int_between(frame_count, 1, _MAX_ACTION_FRAMES):
+            raise ValueError(f"actions.{key}.frameCount must be 1 through {_MAX_ACTION_FRAMES}")
         frame_ms = raw_entry.get("frameMs")
         durations_value = raw_entry.get("frameDurations")
         if (frame_ms is None) == (durations_value is None):
@@ -599,12 +621,12 @@ def _parse_layer(
             raise ValueError(f"{prefix}.frameMap length must match frameCount")
         if any(
             item is not None
-            and not _is_int_between(item, 0, 599)
+            and not _is_int_between(item, 0, _MAX_ACTION_FRAMES - 1)
             for item in frame_map_value
         ):
             raise ValueError(
                 f"{prefix}.frameMap entries must be null or integers "
-                "from 0 through 599"
+                f"from 0 through {_MAX_ACTION_FRAMES - 1}"
             )
         frame_map = tuple(frame_map_value)
     return PetActionLayerDefinition(
@@ -635,9 +657,10 @@ def _parse_forms(value: object) -> tuple[PetFormDefinition, ...]:
         "interactionActions",
     }
     movement_fields = {"moveRightAction", "moveLeftAction"}
+    extra_movement_fields = ("extraMoveRightActions", "extraMoveLeftActions")
     burst_fields = {"burstRightAction", "burstLeftAction"}
     duration_fields = {"minDurationMs", "maxDurationMs"}
-    allowed = required | movement_fields | burst_fields | duration_fields | {
+    allowed = required | movement_fields | set(extra_movement_fields) | burst_fields | duration_fields | {
         "gazeAction", "allowWander", "speakingAction",
     }
     for key, raw_entry in value.items():
@@ -651,6 +674,18 @@ def _parse_forms(value: object) -> tuple[PetFormDefinition, ...]:
         movement_keys = movement_fields.intersection(raw_entry)
         if movement_keys and movement_keys != movement_fields:
             raise ValueError(f"forms.{key} must provide both movement directions")
+        extra_moves = []
+        for field in extra_movement_fields:
+            entries = raw_entry.get(field, [])
+            if (
+                not isinstance(entries, list)
+                or any(not isinstance(item, str) or _ACTION_KEY.fullmatch(item) is None for item in entries)
+                or len(set(entries)) != len(entries)
+            ):
+                raise ValueError(f"forms.{key}.{field} must contain distinct safe action ids")
+            if entries and not movement_keys:
+                raise ValueError(f"forms.{key}.{field} requires both primary movement directions")
+            extra_moves.append(tuple(entries))
         allow_wander = raw_entry.get("allowWander")
         if "allowWander" in raw_entry and not isinstance(allow_wander, bool):
             raise ValueError(f"forms.{key}.allowWander must be boolean")
@@ -702,6 +737,8 @@ def _parse_forms(value: object) -> tuple[PetFormDefinition, ...]:
                 min_duration_ms=minimum,
                 max_duration_ms=maximum,
                 speaking_action=raw_entry.get("speakingAction"),
+                extra_move_right_actions=extra_moves[0],
+                extra_move_left_actions=extra_moves[1],
             )
         )
     return tuple(definitions)
@@ -1080,6 +1117,18 @@ def _validate_references(
                 or speaking.spec is None or speaking.spec.loops is None
             ):
                 raise ValueError(f"forms.{form.key}.speakingAction must reference a finite interaction action")
+        for field, primary, extras, direction in (
+            ("extraMoveRightActions", form.move_right_action, form.extra_move_right_actions, 1),
+            ("extraMoveLeftActions", form.move_left_action, form.extra_move_left_actions, -1),
+        ):
+            for key in extras:
+                if key == primary:
+                    raise ValueError(f"forms.{form.key}.{field} cannot repeat the primary move")
+                move = action_map.get(key)
+                if move is None:
+                    raise ValueError(f"forms.{form.key}.{field} references an unknown action: {key}")
+                if move.role is not ActionRole.MOVE or move.direction != direction:
+                    raise ValueError(f"forms.{form.key}.{field} must reference a move in the matching direction: {key}")
         for field, key, direction in (
             ("burstRightAction", form.burst_right_action, 1),
             ("burstLeftAction", form.burst_left_action, -1),

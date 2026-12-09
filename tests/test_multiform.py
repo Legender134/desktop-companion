@@ -517,7 +517,6 @@ def test_controller_rejects_non_default_form_without_a_declared_exit():
     (
         ("transformation", "whiteFoxChange", True),
         ("sequence", "spell", True),
-        ("sequence", "spell", False),
     ),
 )
 def test_start_command_carries_unambiguous_request_identity(kind, key, manual):
@@ -531,6 +530,12 @@ def test_start_command_carries_unambiguous_request_identity(kind, key, manual):
     assert command.started_kind == kind
     assert command.started_key == key
     assert command.started_manual is manual
+
+
+def test_legacy_sequence_cannot_start_automatically():
+    controller = _controller()
+    assert controller.request_sequence("spell", manual=False, now_ms=0) is None
+    assert not controller.busy
 
 
 def test_non_default_switch_reports_start_only_after_exit_completes():

@@ -12,11 +12,13 @@ import threading
 import zipfile
 
 from PIL import Image
+from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 import pytest
 
 from shiyi_desktop_pet.addon_pack import apply_addon_pack, apply_installed_addons
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.async_preloader import scale_surface, surface_sizes
 from shiyi_desktop_pet.modular_pack_service import (
     AddonPackController,
     AddonPackEntry,
@@ -122,10 +124,19 @@ def _make_base_pet(pet_dir: Path, pet_id: str = "demo") -> Path:
     return pet_dir
 
 
-def _make_wide_addon_zip(tmp_path: Path, pet_id: str = "demo", addon_id: str = "wide-spells") -> tuple[Path, str, int]:
+def _make_wide_addon_zip(
+    tmp_path: Path,
+    pet_id: str = "demo",
+    addon_id: str = "wide-spells",
+    *,
+    cell_size: tuple[int, int] = (320, 180),
+    anchor: tuple[int, int] = (160, 170),
+    frame_ms: int = 42,
+) -> tuple[Path, str, int]:
     stage = tmp_path / f"stage-{addon_id}"
     stage.mkdir(parents=True, exist_ok=True)
-    _write_webp(stage / "wide_r0.webp", 640, 180, (90, 40, 160, 255))
+    width, height = cell_size
+    _write_webp(stage / "wide_r0.webp", 2 * width, height, (90, 40, 160, 255))
     addon_json = {
         "schemaVersion": 1,
         "petId": pet_id,
@@ -138,8 +149,8 @@ def _make_wide_addon_zip(tmp_path: Path, pet_id: str = "demo", addon_id: str = "
         "atlases": {
             "wide": {
                 "path": "wide_r0.webp",
-                "cellWidth": 320,
-                "cellHeight": 180,
+                "cellWidth": width,
+                "cellHeight": height,
                 "rowStrips": ["wide_r0.webp"],
             }
         },
@@ -148,12 +159,12 @@ def _make_wide_addon_zip(tmp_path: Path, pet_id: str = "demo", addon_id: str = "
                 "label": "轮回神光",
                 "role": "interaction",
                 "frameCount": 2,
-                "frameMs": 42,
+                "frameMs": frame_ms,
                 "loop": False,
                 "repeatCount": 1,
                 "showInMenu": True,
                 "autoplayWeight": 15,
-                "layers": [{"atlas": "wide", "row": 0, "startColumn": 0, "anchorX": 160, "anchorY": 170, "hitTest": True}],
+                "layers": [{"atlas": "wide", "row": 0, "startColumn": 0, "anchorX": anchor[0], "anchorY": anchor[1], "hitTest": True}],
             }
         },
         "formAdditions": {"default": {"interactionActions": ["cosmicUltimate"]}},
@@ -229,6 +240,7 @@ def test_addon_pack_overlay_and_storage_measurement(tmp_path: Path):
     assert any(s.key == "grandFinale" for s in pet_full.sequences)
 
     cat = AnimationCatalog.load_definition(pet_full)
+    assert cat.showcase_actions() == ("wave", "cosmicUltimate")
     frame = cat.rendered_frame("cosmicUltimate", 0, "full").body_image
     assert (frame.width(), frame.height()) == (320, 180)
 
@@ -271,7 +283,33 @@ def test_invalid_addon_does_not_hide_healthy_addon_or_hd_pet(tmp_path: Path, fai
     assert [issue.pet_directory for issue in snapshot.issues] == [broken]
 
 
-def test_addon_scales_offsets_and_can_sequence_base_actions(tmp_path: Path):
+@pytest.mark.parametrize("base_ratio", [1.0, 1.5, 3.0], ids=["standard", "hd", "uhd"])
+def test_wide_addon_renders_at_native_ratio_across_base_tiers(tmp_path, monkeypatch, base_ratio):
+    bundled = tmp_path / "bundled"
+    _make_base_pet(bundled / "demo")
+    base = PetRegistry(bundled, None).refresh().by_id("demo")
+    _make_wide_addon_zip(tmp_path, cell_size=(2560, 1440), anchor=(1280, 1440), frame_ms=17)
+    merged = apply_addon_pack(replace(base, pixel_ratio=base_ratio), tmp_path / "stage-wide-spells")
+    catalog = AnimationCatalog.load_definition(merged)
+    action = "cosmicUltimate"
+    assert catalog.definition(action).pixel_ratio == 2.0
+    assert catalog.definition(action).layers[0].scale_percent == 100
+    assert catalog.streams_action(action)
+    assert catalog.needs_async_preload(action)
+
+    def unexpected_scale(*args, **kwargs):
+        pytest.fail("native addon frames must not call QImage.scaled")
+
+    monkeypatch.setattr(QImage, "scaled", unexpected_scale)
+    for frame in (catalog.preload_frame(action, 0), catalog.rendered_frame(action, 1)):
+        assert (frame.image.width(), frame.image.height()) == (2560, 1440)
+        assert frame.pixel_ratio == 2.0
+        assert surface_sizes(frame, 100, 2.0) == (1280, 720, 2560, 1440)
+        assert (frame.anchor.x() / frame.pixel_ratio, frame.anchor.y() / frame.pixel_ratio) == (640, 720)
+        assert scale_surface(frame, 100, 2.0).devicePixelRatio() == 2.0
+
+
+def test_addon_preserves_authored_offsets_and_can_sequence_base_actions(tmp_path: Path):
     bundled = tmp_path / "bundled"
     _make_base_pet(bundled / "demo")
     base = PetRegistry(bundled, None).refresh().by_id("demo")
@@ -287,8 +325,13 @@ def test_addon_scales_offsets_and_can_sequence_base_actions(tmp_path: Path):
 
     merged = apply_addon_pack(base, staged)
 
-    layer = next(action for action in merged.actions if action.key == "cosmicUltimate").layers[0]
-    assert (layer.scale_percent, layer.offset_x, layer.offset_y) == (50, 8, -12)
+    action = next(action for action in merged.actions if action.key == "cosmicUltimate")
+    layer = action.layers[0]
+    assert action.pixel_ratio == 4.0
+    assert (layer.scale_percent, layer.offset_x, layer.offset_y) == (100, 16, -24)
+    frame = AnimationCatalog.load_definition(merged).rendered_frame(action.key, 0)
+    assert surface_sizes(frame, 100, 1.0)[:2] == (80, 45)
+    assert (frame.anchor.x() / frame.pixel_ratio, frame.anchor.y() / frame.pixel_ratio) == (36, 48.5)
     assert [step.action_id for step in merged.sequences[0].steps] == ["wave", "cosmicUltimate"]
 
 

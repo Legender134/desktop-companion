@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QUrl
@@ -48,6 +48,12 @@ class ActionAudioPlayer:
         self._media_player: object | None = None
         self._audio_output: object | None = None
         self._pending_media_play: bool = False
+        self._active_media = False
+        self._on_finished: Callable[[], None] | None = None
+
+    def set_finished_callback(self, callback: Callable[[], None]) -> None:
+        """Notify the playback owner when its sound stops or finishes."""
+        self._on_finished = callback
 
     @staticmethod
     def _detect_backend() -> bool:
@@ -128,53 +134,83 @@ class ActionAudioPlayer:
         *,
         volume: float = 0.75,
         loop: bool = False,
-    ) -> None:
+    ) -> bool:
         self.stop()
         if not self._enabled:
-            return
+            return False
         resolved = Path(path)
         if not resolved.is_file() or not self._has_backend():
-            return
+            return False
         clamped_volume = max(0.0, min(1.0, float(volume)))
         try:
             if resolved.suffix.lower() == ".wav" and QSoundEffect is not None:
                 effect = self._get_or_create_wav_effect(resolved)
                 if effect is None:
-                    return
+                    return False
                 effect.setVolume(clamped_volume)
                 effect.setLoopCount(
                     QSoundEffect.Loop.Infinite if loop else 1
                 )
-                effect.play()
                 self._active_wav = effect
-                return
+                effect.play()
+                if (
+                    hasattr(effect, "isPlaying")
+                    and not effect.isPlaying()
+                    and effect.status() != QSoundEffect.Status.Loading
+                ):
+                    self._finish_wav(effect)
+                return self._active_wav is effect
             if QMediaPlayer is not None and QAudioOutput is not None:
                 player, output = self._ensure_media_player()
                 output.setVolume(clamped_volume)
                 player.setLoops(
                     QMediaPlayer.Loops.Infinite if loop else 1
                 )
+                self._active_media = True
                 self._pending_media_play = True
                 player.setSource(QUrl.fromLocalFile(str(resolved)))
-                status = player.mediaStatus() if hasattr(player, "mediaStatus") else None
-                if status is None or status != QMediaPlayer.MediaStatus.LoadingMedia:
-                    player.play()
+                if player.mediaStatus() != QMediaPlayer.MediaStatus.LoadingMedia:
+                    self._start_pending_media()
+                return self._active_media
         except Exception as error:
             self._logger.warning("Could not play action audio %s: %s", resolved, error)
+            self.stop()
+        return False
 
     def stop(self) -> None:
+        effect, self._active_wav = self._active_wav, None
+        active_media, self._active_media = self._active_media, False
         self._pending_media_play = False
-        if self._active_wav is not None:
+        if effect is not None:
             try:
-                self._active_wav.stop()
+                effect.stop()
             except Exception:
                 pass
-            self._active_wav = None
         if self._media_player is not None:
             try:
                 self._media_player.stop()
             except Exception:
                 pass
+        if effect is not None or active_media:
+            self._notify_finished()
+
+    def _notify_finished(self) -> None:
+        if self._on_finished is not None:
+            self._on_finished()
+
+    def _finish_wav(self, effect: QSoundEffect) -> None:
+        if self._active_wav is effect:
+            self._active_wav = None
+            self._notify_finished()
+
+    def _on_wav_playing_changed(self, effect: QSoundEffect) -> None:
+        if self._active_wav is effect and not effect.isPlaying():
+            self._finish_wav(effect)
+
+    def _on_wav_status_changed(self, effect: QSoundEffect) -> None:
+        # Qt can emit Ready before it starts a play requested during Loading.
+        if self._active_wav is effect and effect.status() == QSoundEffect.Status.Error:
+            self._finish_wav(effect)
 
     def clear_cache(self) -> None:
         self.stop()
@@ -206,6 +242,9 @@ class ActionAudioPlayer:
     def _create_wav_effect(self, path: Path, parent: QObject | None) -> QSoundEffect:
         effect = QSoundEffect(parent)
         try:
+            if hasattr(effect, "playingChanged"):
+                effect.playingChanged.connect(lambda: self._on_wav_playing_changed(effect))
+                effect.statusChanged.connect(lambda: self._on_wav_status_changed(effect))
             effect.setSource(_wav_source(path))
         except BaseException:
             self._dispose_wav_effect(effect)
@@ -237,6 +276,7 @@ class ActionAudioPlayer:
             player.setAudioOutput(output)
             if hasattr(player, "mediaStatusChanged"):
                 player.mediaStatusChanged.connect(self._on_media_status_changed)
+                player.errorOccurred.connect(self._on_media_error)
             self._media_player = player
             self._audio_output = output
         return self._media_player, self._audio_output
@@ -244,8 +284,21 @@ class ActionAudioPlayer:
     def _on_media_status_changed(self, status: object) -> None:
         if QMediaPlayer is None:
             return
-        if status == QMediaPlayer.MediaStatus.LoadedMedia:
-            if self._pending_media_play and self._enabled and self._media_player is not None:
-                self._media_player.play()
-        elif status in (QMediaPlayer.MediaStatus.BufferedMedia, QMediaPlayer.MediaStatus.EndOfMedia):
+        if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            self._start_pending_media()
+        elif status in (QMediaPlayer.MediaStatus.EndOfMedia, QMediaPlayer.MediaStatus.InvalidMedia):
+            self._finish_media()
+
+    def _start_pending_media(self) -> None:
+        if self._pending_media_play and self._enabled and self._media_player is not None:
             self._pending_media_play = False
+            self._media_player.play()
+
+    def _on_media_error(self, _error: object, _message: str) -> None:
+        self._finish_media()
+
+    def _finish_media(self) -> None:
+        self._pending_media_play = False
+        if self._active_media:
+            self._active_media = False
+            self._notify_finished()
