@@ -101,6 +101,10 @@ class UIState:
         return self.app.music.has_form_music
 
     @property
+    def form_music_mode(self) -> str:
+        return self.settings.form_music_mode
+
+    @property
     def form_music_label(self) -> str:
         cfg = self.app.music.active_config
         return cfg.label if cfg is not None else "凡人音乐"

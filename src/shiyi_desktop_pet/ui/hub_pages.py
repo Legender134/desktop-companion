@@ -787,6 +787,23 @@ class ActionsPage(HubPage):
         else:
             now_playing = f"共 {len(tracks)} 首 · 点击点播或随机播放"
         panel, group = self.group(f"{s.form_music_label}　·　{now_playing}")
+        if s.has_form_music:
+            mode_row = FlowLayout(spacing=6)
+            mode_row.addWidget(self.button(
+                "抚琴动作原声",
+                MenuCommand("form_music_mode", "action_audio"),
+                name="hubFormMusicActionAudio",
+                checked=s.form_music_mode == "action_audio",
+                role="primary" if s.form_music_mode == "action_audio" else "",
+            ))
+            mode_row.addWidget(self.button(
+                "曲库伴奏（播完一曲再退形态）",
+                MenuCommand("form_music_mode", "music_library"),
+                name="hubFormMusicLibrary",
+                checked=s.form_music_mode == "music_library",
+                role="primary" if s.form_music_mode == "music_library" else "",
+            ))
+            group.addLayout(mode_row)
         controls = FlowLayout(spacing=6)
         toggle_text = "暂停播放" if s.music_playing else ("继续播放" if (s.music_paused and track is not None) else "开始播放")
         controls.addWidget(self.button(

@@ -319,6 +319,23 @@ class PetQuickPopover(GlassPanel):
         bar.addWidget(ElidedLabel(f"{s.form_music_label} · {status}", "caption"), 1)
         content.addLayout(bar)
         flow = FlowLayout()
+        if s.has_form_music:
+            flow.addWidget(self._button(
+                "动作原声",
+                MenuCommand("form_music_mode", "action_audio"),
+                name="form_music_action_audio",
+                checked=s.form_music_mode == "action_audio",
+                hint="抚琴时播放动作自带原声，不自动切入曲库音乐",
+                detail="使用抚琴动作本身的古筝音效，关闭进入形态时的自动播放曲库。",
+            ))
+            flow.addWidget(self._button(
+                "曲库伴奏",
+                MenuCommand("form_music_mode", "music_library"),
+                name="form_music_library",
+                checked=s.form_music_mode == "music_library",
+                hint="抚琴时播放曲库音乐，完整播完一首后再退出抚琴形态",
+                detail="自动从曲库选曲伴奏并静音动作古筝原声，保证整曲完整播放完毕后才自然收琴。",
+            ))
         toggle_label = "暂停" if s.music_playing else ("继续" if (s.music_paused and track is not None) else "播放")
         flow.addWidget(self._button(
             toggle_label, MenuCommand("music_toggle"), name="music_toggle",

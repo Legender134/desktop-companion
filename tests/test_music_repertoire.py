@@ -156,7 +156,15 @@ def test_form_music_autoplay_shuffle_ducking_import_and_ui(tmp_path, qapp, qtbot
     fake_player = _FakeMediaPlayer()
     fake_output = _FakeAudioOutput()
 
-    store = MemorySettingsStore(replace(AppSettings(), pet_id=definition.pet_id, gaze_enabled=False, form_switch_mode="instant"))
+    store = MemorySettingsStore(
+        replace(
+            AppSettings(),
+            pet_id=definition.pet_id,
+            gaze_enabled=False,
+            form_switch_mode="instant",
+            form_music_mode="music_library",
+        )
+    )
     voice_player = Mock(spec=VoicePlayer)
     voice_player.play.return_value = 9
     app = DesktopPetApplication(
@@ -280,7 +288,13 @@ def test_global_builtin_music_player_and_guzheng_action_guarantee(tmp_path, qapp
     fake_player = _FakeMediaPlayer()
     fake_output = _FakeAudioOutput()
     store = MemorySettingsStore(
-        replace(AppSettings(), pet_id=definition.pet_id, gaze_enabled=False, form_switch_mode="instant")
+        replace(
+            AppSettings(),
+            pet_id=definition.pet_id,
+            gaze_enabled=False,
+            form_switch_mode="instant",
+            form_music_mode="music_library",
+        )
     )
     app = DesktopPetApplication(
         qapp,
@@ -341,5 +355,70 @@ def test_global_builtin_music_player_and_guzheng_action_guarantee(tmp_path, qapp
         assert app.music.playing and app.music.current_track.title == "不凡"
         app.dispatch_menu(MenuCommand("form", definition.default_form))
         assert app.music.playing and app.music.current_track.title == "不凡"
+    finally:
+        app.shutdown()
+
+
+def test_form_music_defaults_to_action_audio_and_music_library_holds_form_until_song_ends(tmp_path, qapp, qtbot):
+    from PySide6.QtMultimedia import QMediaPlayer
+
+    definition = _attach_music_pack(tmp_path, _multiform_definition(tmp_path))
+    action_wav = tmp_path / "audio_foxResident.wav"
+    action_wav.write_bytes(b"RIFF....WAVE")
+    definition = replace(
+        definition,
+        actions=tuple(
+            replace(a, audio_path=action_wav) if a.action_id == "foxResident" else a
+            for a in definition.actions
+        ),
+    )
+
+    fake_player = _FakeMediaPlayer()
+    fake_output = _FakeAudioOutput()
+    action_audio = Mock(spec=ActionAudioPlayer)
+    action_audio.play.return_value = True
+
+    store = MemorySettingsStore(
+        replace(AppSettings(), pet_id=definition.pet_id, gaze_enabled=False, form_switch_mode="instant")
+    )
+    app = DesktopPetApplication(
+        qapp,
+        settings_store=store,
+        startup_manager=FakeStartup(),
+        pet_registry=_StaticPetRegistry(definition),
+        hook_factory=FakeHook,
+        tray_factory=FakeTray,
+        voice_player=Mock(spec=VoicePlayer),
+        audio_player=action_audio,
+        auto_check_updates=False,
+    )
+    app.music._library = UserMusicLibrary(tmp_path / "user_music")
+    app.music._backend_factory = lambda _owner: (fake_player, fake_output)
+    app.music._rng = Random(9)
+    now = [1_000]
+    app._now_ms = lambda: now[0]
+    try:
+        app.start(startup=True)
+        app.animation_timer.stop()
+        # 1. Default mode is action_audio: entering whiteFox does NOT auto-play library music.
+        assert app.settings.form_music_mode == "action_audio"
+        app.dispatch_menu(MenuCommand("form", "whiteFox"))
+        assert app.music.has_form_music and not app.music.playing and not fake_player.playing
+        # Action's own audio plays cleanly in action_audio mode.
+        assert app._action_has_dedicated_audio("foxResident")
+
+        # 2. Switching to music_library starts a track and holds the form past its normal deadline.
+        app.dispatch_menu(MenuCommand("form_music_mode", "music_library"))
+        assert app.settings.form_music_mode == "music_library"
+        assert app.music.playing and app.music.holding_form_for_song
+        # Even far past residence deadline, due form switch is held while the song is playing!
+        now[0] += 600_000
+        assert app._playback.try_due_form_switch(app, now[0]) is None
+        assert app._current_form() == "whiteFox"
+
+        # 3. Once the full song reaches EndOfMedia, music stops cleanly and exits whiteFox form.
+        app.music._on_media_status_changed(QMediaPlayer.MediaStatus.EndOfMedia)
+        assert not app.music.playing
+        assert app.multiform.exit_requested or app.multiform.busy or app._current_form() == definition.default_form
     finally:
         app.shutdown()

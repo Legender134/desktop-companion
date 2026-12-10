@@ -856,3 +856,57 @@ def test_speech_bubble_is_click_through_nonactivating_and_clamps_around_pet_body
     assert bubble.isVisible()
     bubble.dismiss(fade=True)
     qtbot.waitUntil(lambda: not bubble.isVisible(), timeout=1500)
+
+
+class _VisibleHeadAnchor(QWidget):
+    def body_global_rect(self):
+        return QRect(self.mapToGlobal(self.rect().topLeft()), self.size())
+
+    def visible_body_global_rect(self):
+        # Simulate 160px empty transparent headroom above the character's actual head.
+        bounds = self.rect().adjusted(60, 160, -60, -10)
+        return QRect(self.mapToGlobal(bounds.topLeft()), bounds.size())
+
+
+def test_speech_bubble_anchors_to_visible_opaque_head_ignoring_transparent_headroom(qapp, qtbot):
+    pet = _VisibleHeadAnchor()
+    qtbot.addWidget(pet)
+    work_area = qapp.primaryScreen().availableGeometry()
+    pet.resize(300, 500)
+    pet.move(work_area.center().x() - 150, work_area.top() + 80)
+    pet.show()
+    bubble = SpeechBubbleWindow(pet)
+    qtbot.addWidget(bubble)
+    bubble.show_text("这便是天南的月色吗？")
+    assert bubble.isVisible()
+    head_top = pet.visible_body_global_rect().top()
+    # Bubble sits snugly ~8-12px right above the visible head, NOT floating 160px higher at body_global_rect().top()!
+    gap = head_top - bubble.geometry().bottom()
+    assert 4 <= gap <= 20
+    assert bubble.geometry().top() > pet.body_global_rect().top()
+
+
+def test_speech_bubble_repeated_reanchor_never_mutates_work_area_or_collapses(qapp, qtbot):
+    """Regression: work.adjust() previously shrank cached _screen_areas by 6px/call until height collapsed to 1px."""
+    pet = _VisibleHeadAnchor()
+    qtbot.addWidget(pet)
+    work_area = qapp.primaryScreen().availableGeometry()
+    pet.resize(300, 500)
+    pet.move(work_area.center().x() - 150, work_area.top() + 80)
+    pet.show()
+    bubble = SpeechBubbleWindow(pet)
+    qtbot.addWidget(bubble)
+    text = "所以我一定要闯过去，哪怕是永坠于此，小女子也认了。"
+    bubble.show_text(text)
+    initial_geom = QRect(bubble.geometry())
+    initial_areas = [QRect(area) for area in (bubble._screen_areas or [])]
+    assert initial_geom.height() >= 30
+
+    for i in range(200):
+        # Force a real reanchor layout pass every iteration (simulating repeated speaks / frame paints)
+        bubble.show_text(text if i % 2 == 0 else "当年与前辈分别后，我尝试寻找过前辈。")
+    bubble.show_text(text)
+
+    assert bubble.geometry() == initial_geom
+    assert [QRect(area) for area in (bubble._screen_areas or [])] == initial_areas
+    assert bubble.height() >= 30

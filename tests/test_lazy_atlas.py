@@ -998,10 +998,11 @@ def test_opening_strip_batch_never_deadlocks_on_retarget_and_prune_drops_stale(q
 
 def test_opening_strip_gives_first_lookahead_exclusive_decode_runway(qtbot):
     preloader = AsyncAtlasPreloader()
+    worker_count = preloader._max_strip_workers
     opening_started, finish_decode, finish_scaling = Event(), Event(), Event()
     finish_successor_decode = Event()
     release_background = Event()
-    background_started = [Event(), Event(), Event()]
+    background_started = [Event() for _ in range(worker_count + 1)]
     finished = []
     preloader.preloadFinished.connect(lambda *args: finished.append(args))
     image = QImage(4, 4, QImage.Format.Format_ARGB32_Premultiplied)
@@ -1031,7 +1032,7 @@ def test_opening_strip_gives_first_lookahead_exclusive_decode_runway(qtbot):
         )
         assert opening_started.wait(3)
         preloader.cancel_strip_work()
-        for index in range(3):
+        for index in range(worker_count + 1):
             preloader.request_strip_batch(
                 f"row{index + 1}", lambda _, __, on_decoded, i=index: lookahead(i, on_decoded),
                 100, 1.0, stagger_decode=True,
@@ -1040,7 +1041,9 @@ def test_opening_strip_gives_first_lookahead_exclusive_decode_runway(qtbot):
         assert not any(event.is_set() for event in background_started)
         finish_decode.set()
         assert background_started[0].wait(3)
-        assert not background_started[1].wait(0.05) and not background_started[2].is_set()
+        assert not background_started[1].wait(0.05) and not any(
+            event.is_set() for event in background_started[2:]
+        )
         qtbot.waitUntil(lambda: preloader.ready_frame("opening", 100, 1.0) is not None)
         assert finished == []
         finish_scaling.set()
@@ -1049,9 +1052,10 @@ def test_opening_strip_gives_first_lookahead_exclusive_decode_runway(qtbot):
         assert preloader.ready_frame("last-opening-cell", 100, 1.0) is not None
         assert not background_started[1].wait(0.05)
         finish_successor_decode.set()
-        assert background_started[1].wait(3) and not background_started[2].is_set()
+        assert all(event.wait(3) for event in background_started[1:worker_count])
+        assert not background_started[worker_count].is_set()
         release_background.set()
-        assert background_started[2].wait(3)
+        assert background_started[worker_count].wait(3)
     finally:
         finish_decode.set()
         finish_scaling.set()

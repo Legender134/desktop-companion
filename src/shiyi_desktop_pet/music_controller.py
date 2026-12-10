@@ -78,6 +78,7 @@ class MusicController(QObject):
     """Manage app-wide built-in RMJI music and form-scoped repertoire (e.g., Songyu's Guzheng)."""
 
     stateChanged = Signal()
+    formTrackFinished = Signal()
 
     def __init__(
         self,
@@ -108,6 +109,8 @@ class MusicController(QObject):
         self._paused = False
         self._ducked = False
         self._started_by_form = False
+        self._form_music_mode = "action_audio"
+        self._should_continue_after_form_track: Callable[[], bool] | None = None
         self._connected = False
         self._pending_play = False
 
@@ -151,17 +154,66 @@ class MusicController(QObject):
     def playing(self) -> bool:
         return self._config is not None and self._current is not None and not self._paused and self._sound_enabled
 
-    def configure(self, *, sound_enabled: bool, music_volume: float | None = None) -> None:
+    @property
+    def form_music_mode(self) -> str:
+        return self._form_music_mode
+
+    @property
+    def holding_form_for_song(self) -> bool:
+        """True while a form-triggered library track is actively playing and should finish before form exit."""
+        return (
+            self._form_music_mode == "music_library"
+            and self._form_config is not None
+            and self._started_by_form
+            and self.playing
+        )
+
+    def set_form_track_continue_predicate(self, callback: Callable[[], bool] | None) -> None:
+        self._should_continue_after_form_track = callback
+
+    def configure(
+        self,
+        *,
+        sound_enabled: bool,
+        music_volume: float | None = None,
+        form_music_mode: str | None = None,
+    ) -> None:
         prev_enabled = self._sound_enabled
+        prev_mode = self._form_music_mode
         self._sound_enabled = bool(sound_enabled)
         if music_volume is not None:
             self._user_volume = max(0.0, min(1.0, float(music_volume)))
+        if form_music_mode is not None and form_music_mode in {"action_audio", "music_library"}:
+            self._form_music_mode = form_music_mode
         if not self._sound_enabled:
             self._stop_backend()
+        elif self._form_music_mode != prev_mode:
+            if self._form_music_mode == "action_audio":
+                if self._started_by_form:
+                    self._stop_backend()
+                    self._current = None
+                    self._paused = False
+                    self._started_by_form = False
+            elif (
+                self._form_music_mode == "music_library"
+                and self._form_config is not None
+                and self._form_config.autoplay
+                and self._tracks
+                and not self.playing
+            ):
+                self._started_by_form = True
+                self._paused = False
+                self._play_next_internal(shuffle=self._form_config.shuffle)
+                return
         elif not prev_enabled and self._config is not None and not self._paused:
             if self._current is not None:
                 self._start_track(self._current)
-            elif self._form_config is not None and self._form_config.autoplay and self._tracks:
+            elif (
+                self._form_music_mode == "music_library"
+                and self._form_config is not None
+                and self._form_config.autoplay
+                and self._tracks
+            ):
                 self._started_by_form = True
                 self._play_next_internal(shuffle=self._form_config.shuffle)
                 return
@@ -268,14 +320,22 @@ class MusicController(QObject):
         self._current = None
         self._paused = False
         self._started_by_form = False
-        if form_config is not None and form_config.autoplay and self._sound_enabled and self._tracks:
+        if (
+            self._form_music_mode == "music_library"
+            and form_config is not None
+            and form_config.autoplay
+            and self._sound_enabled
+            and self._tracks
+        ):
             self._started_by_form = True
             self._play_next_internal(shuffle=form_config.shuffle)
         else:
             self.stateChanged.emit()
 
     def ensure_playing_for_action(self, action_key: str) -> bool:
-        """Guarantee music playback for music-bound actions (e.g., Songyu's guzheng playing)."""
+        """Guarantee music playback for music-bound actions when music_library mode is selected."""
+        if self._form_music_mode != "music_library":
+            return False
         key = str(action_key)
         is_trigger = (
             (self._form_config is not None and key in self._form_config.trigger_actions)
@@ -522,5 +582,23 @@ class MusicController(QObject):
             self._pending_play = False
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             self._pending_play = False
+            if (
+                self._started_by_form
+                and self._form_music_mode == "music_library"
+                and self._form_config is not None
+            ):
+                should_continue = (
+                    self._should_continue_after_form_track()
+                    if self._should_continue_after_form_track is not None
+                    else True
+                )
+                if not should_continue:
+                    self._current = None
+                    self._started_by_form = False
+                    self._paused = False
+                    self._stop_backend()
+                    self.stateChanged.emit()
+                    self.formTrackFinished.emit()
+                    return
             if self._config is not None and not self._paused and self._sound_enabled and self._tracks:
                 self._play_next_internal(shuffle=self._config.shuffle)
