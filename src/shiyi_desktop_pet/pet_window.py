@@ -62,6 +62,8 @@ class PetWindow(QWidget):
         self._scaled_image = QImage()
         self._preview_base_image: QImage | None = None
         self._scaled_body_rect = QRectF()
+        self._form_head_ratios: dict[tuple[str, object], tuple[float, float]] = {}
+        self._last_form_key: str | None = None
         self._scale_percent = 100
         self._scale_preview = False
         self._surface_cache = SurfaceCache()
@@ -508,6 +510,94 @@ class PetWindow(QWidget):
         origin = self._frame_geometry().topLeft()
         return self._scaled_body_rect.translated(float(origin.x()), float(origin.y()))
 
+    def visible_body_global_rect(self) -> QRectF:
+        """Return a stable, form-canonical opaque body box anchored to the character's head crown.
+
+        Uses the active form's idle pose (never per-frame VFX, sleeve sway, or
+        flight/burst bounds) so subtitles stay fixed cleanly above the head
+        without jittering or dropping during animations.
+        """
+        body = self.body_global_rect()
+        frame = self._current_frame
+        if frame is None or body.isEmpty():
+            return body
+        top_ratio, bottom_ratio = self._canonical_vertical_ratios(frame)
+        height = max(1.0, (bottom_ratio - top_ratio) * body.height())
+        return QRectF(body.left(), body.top() + top_ratio * body.height(), body.width(), height)
+
+    def _canonical_vertical_ratios(self, frame: RenderedFrame) -> tuple[float, float]:
+        """Compute and cache (head_top_ratio, body_bottom_ratio) for the active form's idle pose."""
+        catalog = self._catalog
+        identity = getattr(frame, "identity", ())
+        action = identity[1] if len(identity) > 1 else None
+        form_key = self._last_form_key
+        if action is not None and hasattr(catalog, "action_ids") and action in catalog.action_ids:
+            resolved_form = catalog.form_for_action(action, form_key)
+            if resolved_form is not None:
+                form_key = resolved_form
+                self._last_form_key = resolved_form
+        if form_key is not None and hasattr(catalog, "idle_action_for"):
+            try:
+                idle_action = catalog.idle_action_for(form_key)
+            except KeyError:
+                idle_action = catalog.idle_action()
+        else:
+            idle_action = catalog.idle_action() if hasattr(catalog, "idle_action") else ActionId.IDLE
+        cache_key = (getattr(catalog, "pet_id", ""), idle_action)
+        cached = self._form_head_ratios.get(cache_key)
+        if cached is not None:
+            return cached
+        sample: QImage | None = None
+        if action == idle_action and not frame.body_image.isNull():
+            sample = frame.body_image
+        elif hasattr(catalog, "rendered_frame") and hasattr(catalog, "action_ids") and idle_action in catalog.action_ids:
+            try:
+                idle_frame = catalog.rendered_frame(idle_action, 0)
+                if not idle_frame.body_image.isNull():
+                    sample = idle_frame.body_image
+            except AtlasFrameError:
+                sample = None
+        if sample is None or sample.isNull():
+            sample = frame.body_image if not frame.body_image.isNull() else self._scaled_image
+        ratios = self._measure_vertical_opaque_ratios(sample)
+        if ratios is None:
+            return (0.0, 1.0)
+        self._form_head_ratios[cache_key] = ratios
+        return ratios
+
+    @staticmethod
+    def _measure_vertical_opaque_ratios(img: QImage) -> tuple[float, float] | None:
+        """Measure normalized (top, bottom) opaque vertical bounds (pure Qt, zero numpy)."""
+        if img.isNull() or img.width() <= 0 or img.height() <= 0:
+            return None
+        thumb_h = min(128, img.height())
+        thumb = (
+            img.scaledToHeight(thumb_h, Qt.TransformationMode.FastTransformation)
+            if img.height() > thumb_h
+            else img
+        )
+        if thumb.format() not in (
+            QImage.Format.Format_ARGB32_Premultiplied,
+            QImage.Format.Format_ARGB32,
+        ):
+            thumb = thumb.convertToFormat(QImage.Format.Format_ARGB32)
+        tw, th = thumb.width(), thumb.height()
+        if tw <= 0 or th <= 0:
+            return None
+        stride = thumb.bytesPerLine()
+        raw = bytes(thumb.constBits())
+        min_y, max_y = th, -1
+        for y in range(th):
+            row_start = y * stride
+            alphas = raw[row_start + 3 : row_start + tw * 4 : 4]
+            if max(alphas, default=0) > 24:
+                if y < min_y:
+                    min_y = y
+                max_y = y
+        if max_y < min_y:
+            return None
+        return (min_y / th, (max_y + 1) / th)
+
     def body_hit_test(self, local_position: QPointF) -> bool:
         """Return whether *local_position* touches an opaque body pixel."""
         frame = self._current_frame
@@ -531,6 +621,8 @@ class PetWindow(QWidget):
         """Replace the active catalog without recreating the window."""
         self._catalog = catalog
         self._preview_base_image = None
+        self._form_head_ratios.clear()
+        self._last_form_key = None
         self._clear_surface_cache()
 
     def raise_(self) -> None:

@@ -13,14 +13,14 @@ def work_area_for(body: QRect, point: QPoint, areas: list[QRect]) -> QRect:
         raise ValueError("no available screen geometry")
     for area in available:
         if area.contains(point):
-            return area
+            return QRect(area)
 
     def proximity(area):
         x = max(area.left() - point.x(), 0, point.x() - area.right())
         y = max(area.top() - point.y(), 0, point.y() - area.bottom())
         return _area(area.intersected(body)), -(x*x + y*y)
 
-    return max(available, key=proximity)
+    return QRect(max(available, key=proximity))
 
 
 def place_popover_near_pet(body: QRect, point: QPoint, size: QSize, areas: list[QRect]) -> QRect:

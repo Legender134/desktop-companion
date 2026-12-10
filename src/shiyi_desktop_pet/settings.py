@@ -28,6 +28,7 @@ VALID_GAZE_MODES = frozenset({"active", "always"})
 VALID_EFFECTS_QUALITIES = frozenset({"full", "simplified"})
 VALID_UI_THEMES = frozenset({"system", "dark", "light"})
 VALID_FORM_SWITCH_MODES = frozenset({"instant", "transition"})
+VALID_FORM_MUSIC_MODES = frozenset({"action_audio", "music_library"})
 
 
 def clamp_scale_percent(value: int) -> int:
@@ -93,6 +94,7 @@ class AppSettings:
     relative_y: float = 0.75
     ui_theme: str = "system"
     form_switch_mode: str = "transition"
+    form_music_mode: str = "action_audio"
     hd_pack_pets: frozenset[str] = frozenset()
     uhd_pack_pets: frozenset[str] = frozenset()
     pet_overrides: dict[str, PetOverrides] = field(default_factory=dict)
@@ -261,6 +263,12 @@ class SettingsStore:
         switch_mode = section.get("form_switch_mode", defaults.form_switch_mode).strip().lower()
         values["form_switch_mode"] = (
             switch_mode if switch_mode in VALID_FORM_SWITCH_MODES else defaults.form_switch_mode
+        )
+        form_music_mode = section.get("form_music_mode", defaults.form_music_mode).strip().lower()
+        values["form_music_mode"] = (
+            form_music_mode
+            if form_music_mode in VALID_FORM_MUSIC_MODES
+            else defaults.form_music_mode
         )
         pet_id = section.get("pet_id", defaults.pet_id).strip()
         values["pet_id"] = pet_id if is_valid_pet_id(pet_id) else defaults.pet_id
@@ -463,6 +471,11 @@ class SettingsStore:
                 settings.form_switch_mode
                 if settings.form_switch_mode in VALID_FORM_SWITCH_MODES
                 else AppSettings.form_switch_mode
+            ),
+            form_music_mode=(
+                settings.form_music_mode
+                if settings.form_music_mode in VALID_FORM_MUSIC_MODES
+                else AppSettings.form_music_mode
             ),
             screen_name=str(settings.screen_name),
             relative_x=SettingsStore._clamp(float(settings.relative_x), AppSettings.relative_x),

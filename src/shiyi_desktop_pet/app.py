@@ -108,6 +108,7 @@ from .settings import (
     AppSettings,
     PetOverrides,
     SettingsStore,
+    VALID_FORM_MUSIC_MODES,
     VALID_FORM_SWITCH_MODES,
     VALID_UI_THEMES,
     clamp_scale_percent,
@@ -334,7 +335,14 @@ class DesktopPetApplication:
             rng=self._rng,
             logger=self.logger,
         )
-        self.music.configure(sound_enabled=self._settings.sound_enabled)
+        self.music.configure(
+            sound_enabled=self._settings.sound_enabled,
+            form_music_mode=self._settings.form_music_mode,
+        )
+        self.music.set_form_track_continue_predicate(
+            lambda: not self._settings.auto_form_switch_enabled
+        )
+        self.music.formTrackFinished.connect(self._on_form_track_finished)
         self.voice = VoiceController(
             self.window, player=voice_player,
             bubble_factory=lambda: SpeechBubbleWindow(self.window, mode=self._settings.ui_theme),
@@ -923,6 +931,15 @@ class DesktopPetApplication:
         definition = self.catalog.definition(action)
         if definition.audio_path is None:
             return False
+        if self._settings.form_music_mode == "music_library":
+            form_cfg = self.music.form_config
+            key = str(action)
+            if (
+                form_cfg is not None
+                and (key in form_cfg.trigger_actions or key.startswith("guzheng"))
+                and (self.music.playing or bool(self.music.tracks))
+            ):
+                return False
         overrides = self._settings.overrides_for(self.catalog.pet_id)
         if action in overrides.muted_actions:
             return False
@@ -1081,6 +1098,29 @@ class DesktopPetApplication:
         self.music.sync_context(
             self.catalog.pet_id, self._current_form(), self.catalog.music_pack
         )
+
+    def _on_form_track_finished(self) -> None:
+        """Exit a music-bound form cleanly once its full track finishes playing."""
+        if (
+            self._shut_down
+            or self._paused_idle_frame is not None
+            or not self._settings.auto_form_switch_enabled
+            or self._settings.form_music_mode != "music_library"
+            or self._playback.showcase_active
+            or self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}
+        ):
+            return
+        if self._current_form() == self.catalog.default_form:
+            return
+        if self.music.form_config is None:
+            return
+        now_ms = self._now_ms()
+        command = self.multiform.request_restore(now_ms, manual=False)
+        if command is not None:
+            with self._recover_atlas_errors():
+                self._execute_runtime_command(command)
+                self.form_autoplay.reset(now_ms)
+        self._schedule_autonomous()
 
     def _sync_voice_form(self, *, autoplay: bool = False, click_voice_token: int | None = None) -> None:
         self._sync_form_music()
@@ -1704,7 +1744,7 @@ class DesktopPetApplication:
             self.ui.refresh()
             return
         if command.kind in {
-            "pet", "refresh_pets", "about", "ui_theme", "form", "form_switch_mode",
+            "pet", "refresh_pets", "about", "ui_theme", "form", "form_switch_mode", "form_music_mode",
             "open_pets_directory", "open_storage_directory", "change_storage_directory",
             "reset_storage_directory", "hd_pack_mode", "pack_tier_mode", "hd_pack_remove",
             "store_remove_variant", "store_remove_pet", "store_dismiss_migration",
@@ -1797,6 +1837,21 @@ class DesktopPetApplication:
             updated = replace(self._settings, form_switch_mode=command.value)
             self._save_settings(updated)
             self._settings = updated
+            return
+        if kind == "form_music_mode":
+            mode = str(command.value or "").strip().lower()
+            if mode not in VALID_FORM_MUSIC_MODES:
+                raise ValueError(f"unsupported form music mode: {command.value}")
+            updated = replace(self._settings, form_music_mode=mode)
+            self._save_settings(updated)
+            self._settings = updated
+            self.music.configure(
+                sound_enabled=updated.sound_enabled,
+                form_music_mode=mode,
+            )
+            if mode == "music_library" and self.music.playing and self._sounding_action is not None:
+                self._stop_action_audio()
+            self._schedule_autonomous()
             return
         if kind == "toggle":
             self._dispatch_toggle(command.target, bool(command.value))
@@ -3162,13 +3217,24 @@ class DesktopPetApplication:
             )
         cell = catalog.strip_surface_key(action, frame_index, quality)
         for atlas, row, col in plans:
+            row_resident = resident or (
+                overlay is None and self._is_idle_opening_row(action, atlas, row, quality)
+            )
             self._request_strip_row(
-                action, atlas, row, col, scale, dpr, quality, resident=resident, overlay=overlay,
+                action, atlas, row, col, scale, dpr, quality, resident=row_resident, overlay=overlay,
                 urgent=cell is not None and cell[2:5] == (atlas, row, col),
             )
 
-    def _prefetch_action_opening(self, action: ActionKey | None) -> None:
-        """Protect the first two physical travel rows across the takeoff handoff."""
+    def _is_idle_opening_row(self, action: ActionKey, atlas: str, row: int, quality: str) -> bool:
+        if action != self.catalog.idle_action_for(self._current_form()):
+            return False
+        rows = self.catalog._row_frame_map(action, quality)
+        return (atlas, row) in islice(rows.keys(), 2)
+
+    def _prefetch_action_opening(
+        self, action: ActionKey | None, *, row_count: int = 2, pin_resident: bool = False
+    ) -> None:
+        """Protect opening physical rows across takeoff and action-end -> idle handoffs."""
         catalog = self.catalog
         if (action is None or not self._started or self._shut_down or self._paused_idle_frame is not None
                 or self._preview_scale_percent is not None or self._pack_media_blocked(catalog.manifest_path)
@@ -3181,16 +3247,19 @@ class DesktopPetApplication:
         scale = self._settings.scale_percent
         dpr = max(1.0, float(self.window.devicePixelRatioF()))
         cap = self._cap_to_native()
-        resident = catalog.prefers_resident_surfaces(
+        resident = pin_resident or catalog.prefers_resident_surfaces(
             action, scale, dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=cap,
         )
         rows = catalog._row_frame_map(action, quality)
-        for (atlas, row), entries in islice(rows.items(), 2):
+        for idx, ((atlas, row), entries) in enumerate(islice(rows.items(), max(1, row_count))):
             identities = catalog.row_frame_identities(action, atlas, row, quality, canonical=True)
             if all(self._preloader.is_frame_cached(key, scale, dpr, cap_to_native=cap) for key in identities):
                 continue
-            self._request_strip_row(action, atlas, row, entries[0][2], scale, dpr, quality,
-                                    resident=resident, pinned=True)
+            self._request_strip_row(
+                action, atlas, row, entries[0][2], scale, dpr, quality,
+                resident=(resident if idx < 2 else (resident and not pin_resident)),
+                pinned=True,
+            )
 
     def _queue_action_rows(
         self, action: ActionKey, frame_index: int, quality: str, *, loop: bool | None = None

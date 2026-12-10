@@ -448,12 +448,16 @@ class MultiformController:
         return self._start_sequence(sequence, manual=True)
 
     def action_finished(
-        self, now_ms: int, resident_duration_ms: Callable[[ActionKey], int] | None = None
+        self,
+        now_ms: int,
+        resident_duration_ms: Callable[[ActionKey], int] | None = None,
+        *,
+        defer_exit: bool = False,
     ) -> RuntimeCommand:
         if self._operation is _Operation.ENTER:
             return self._enter_finished(now_ms, resident_duration_ms)
         if self._operation is _Operation.RESIDENT:
-            return self._resident_finished(now_ms, resident_duration_ms)
+            return self._resident_finished(now_ms, resident_duration_ms, defer_exit=defer_exit)
         if self._operation is _Operation.EXIT:
             return self._exit_finished(now_ms)
         if self._operation is _Operation.SEQUENCE:
@@ -779,14 +783,18 @@ class MultiformController:
         return self._apply_form_change(command, transformation.from_form)
 
     def _resident_finished(
-        self, now_ms: int, resident_duration_ms: Callable[[ActionKey], int] | None
+        self,
+        now_ms: int,
+        resident_duration_ms: Callable[[ActionKey], int] | None,
+        *,
+        defer_exit: bool = False,
     ) -> RuntimeCommand:
         transformation = self._require_transformation()
         if self.exit_requested:
             return self._begin_exit(transformation)
         if self._hold_form and transformation.ramp_duration_ms is None:
             return self._hold_current_form(now_ms, previous_form=self._current_form)
-        if not self._hold_form and self._should_exit(transformation, now_ms):
+        if not self._hold_form and not defer_exit and self._should_exit(transformation, now_ms):
             return self._end_automatic_residence(transformation, now_ms)
         return self._next_resident(transformation, now_ms, resident_duration_ms)
 

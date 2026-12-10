@@ -96,6 +96,7 @@ class PlaybackCoordinator(QObject):
         self.live_gaze_active = False
         self._gaze_settled = False
         self._prefetched_wander_phase_action: ActionKey | None = None
+        self._prefetched_return_idle_token: tuple[ActionKey, int] | None = None
         self._runtime_sequence_actions: deque[ActionKey] = deque()
         self._move_elapsed_ms = 0.0
         self._move_remainder_x = 0.0
@@ -878,13 +879,34 @@ class PlaybackCoordinator(QObject):
             app._motion.advance_manual_burst(app, elapsed_ms, definition)
         elif definition.role is ActionRole.MOVE:
             self._advance_move(app, definition.direction, playback_spec, now_ms, step.finished)
+        if not step.finished and playback_spec.loops is not None:
+            total_ms = playback_spec.cycle_ms * playback_spec.loops
+            remaining_ms = total_ms - max(0, adjusted_now - self.timeline.started_ms)
+            if remaining_ms <= 500:
+                self._prefetch_return_idle(app, action)
         if step.finished:
+            self._prefetched_return_idle_token = None
             self._reset_runtime_movement(app, snap=True)
             self.behavior.manual_finished()
             if self.showcase_active:
                 self._advance_showcase(app)
                 return
             self.resume_base(app)
+
+    def _prefetch_return_idle(self, app: DesktopPetApplication, action: ActionKey) -> None:
+        token = (action, self.timeline.started_ms)
+        if self._prefetched_return_idle_token == token:
+            return
+        self._prefetched_return_idle_token = token
+        prefetch = getattr(app, "_prefetch_action_opening", None)
+        idle_for = getattr(app.catalog, "idle_action_for", None)
+        current_form = getattr(app, "_current_form", None)
+        if not (callable(prefetch) and callable(idle_for) and callable(current_form)):
+            return
+        idle = idle_for(current_form())
+        if idle == action:
+            return
+        prefetch(idle, row_count=3, pin_resident=True)
 
     def advance_runtime(self, app: DesktopPetApplication, now_ms: int) -> None:
         controller = app.multiform
@@ -923,7 +945,13 @@ class PlaybackCoordinator(QObject):
         elif not overlay and definition.role is ActionRole.MOVE and definition.direction:
             self._advance_move(app, definition.direction, spec, now_ms, step.finished)
         if not step.finished:
+            if spec.loops is not None and app._runtime_repeat_remaining <= 1:
+                total_ms = spec.cycle_ms * spec.loops
+                remaining_ms = total_ms - max(0, elapsed_ms)
+                if remaining_ms <= 500:
+                    self._prefetch_return_idle(app, action)
             return
+        self._prefetched_return_idle_token = None
         self._reset_runtime_movement(app, snap=True)
         if app._runtime_repeat_remaining > 1:
             app._runtime_repeat_remaining -= 1
@@ -976,7 +1004,9 @@ class PlaybackCoordinator(QObject):
             return math.ceil(_configured_action_duration_ms(app.catalog.spec(action)) * speed)
 
         app.multiform.set_automatic_switch_mode(app._settings.form_switch_mode)
-        command = app.multiform.action_finished(now_ms, duration)
+        command = app.multiform.action_finished(
+            now_ms, duration, defer_exit=app.music.holding_form_for_song
+        )
         self.execute_runtime_command(app, command, finished_action=self.timeline.action)
 
     def speed_multiplier(self, app: DesktopPetApplication) -> float:
@@ -1231,7 +1261,7 @@ class PlaybackCoordinator(QObject):
 
     def try_due_form_switch(self, app: DesktopPetApplication, now_ms: int) -> bool | None:
         """Return whether an offer started, or None when nothing was offered."""
-        if app.voice.busy or not self.form_switch_eligible(app):
+        if app.voice.busy or app.music.holding_form_for_song or not self.form_switch_eligible(app):
             return None
         controller = app.multiform
         if app.wander_target is None:
@@ -1306,7 +1336,7 @@ class PlaybackCoordinator(QObject):
                 activity_delay = 0
             cooldown_delay = max(0, self.autonomous_not_before_ms - now_ms)
             delays.append(max(1, activity_delay, cooldown_delay))
-        if form_ok:
+        if form_ok and not app.music.holding_form_for_song:
             residence_deadline = app.multiform.idle_exit_deadline_ms
             bucket_deadline = app.form_autoplay.next_deadline_ms(app._current_form())
             if residence_deadline is None and not app.multiform.peer_rotation and not app.multiform.uses_weighted_rotation:

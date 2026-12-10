@@ -147,9 +147,15 @@ class SpeechBubbleWindow(QWidget):
                     self.reanchor()
                 case QEvent.Type.Paint:
                     # A frame can move its body within an unchanged union window.
-                    if QRectF(self._pet.body_global_rect()).toAlignedRect() != self._body:
+                    anchor_rect = self._anchor_body_rect()
+                    if anchor_rect != self._body:
                         self.reanchor()
         return False
+
+    def _anchor_body_rect(self) -> QRect:
+        getter = getattr(self._pet, "visible_body_global_rect", None)
+        rect_f = getter() if callable(getter) else self._pet.body_global_rect()
+        return QRectF(rect_f).toAlignedRect()
 
     def reanchor(self) -> None:
         if not self._text:
@@ -157,7 +163,7 @@ class SpeechBubbleWindow(QWidget):
         if not self._pet.isVisible() or self._pet.isMinimized():
             self.hide()
             return
-        body = QRectF(self._pet.body_global_rect()).toAlignedRect()
+        body = self._anchor_body_rect()
         if body.isEmpty():
             return
         was_visible = self.isVisible()
@@ -171,15 +177,15 @@ class SpeechBubbleWindow(QWidget):
             return
         areas = self._screen_areas
         if areas is None:
-            areas = [screen.availableGeometry() for screen in QGuiApplication.screens()]
+            areas = [QRect(screen.availableGeometry()) for screen in QGuiApplication.screens()]
             self._screen_areas = areas
         if not any(not area.isEmpty() for area in areas):
             self.hide()
             return
         self._body = body
-        work = work_area_for(body, body.center(), areas)
+        work = QRect(work_area_for(body, body.center(), areas))
         margin = min(6, (work.width() - 1) // 2, (work.height() - 1) // 2)
-        work.adjust(margin, margin, -margin, -margin)
+        work = work.adjusted(margin, margin, -margin, -margin)
         limit = min(_MAX_WIDTH, work.width())
         layout_changed = limit != self._layout_limit
         if layout_changed:
