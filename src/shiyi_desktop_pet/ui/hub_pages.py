@@ -1,9 +1,11 @@
 """The companion gallery and control-room pages."""
 
+import sys
+
 from PySide6.QtCore import QTimer, QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter
 from PySide6.QtWidgets import (
-    QFrame, QGridLayout, QListWidget, QListWidgetItem, QProgressBar, QSlider, QStyle,
+    QComboBox, QFrame, QGridLayout, QListWidget, QListWidgetItem, QProgressBar, QSlider, QStyle,
     QStyledItemDelegate, QStyleOptionViewItem, QWidget,
 )
 
@@ -11,23 +13,22 @@ from ..menu_controller import SHOWCASE_DESCRIPTION, MenuCommand
 from ..models import ActionRole
 from ..product import PRODUCT_NAME, PRODUCT_VERSION
 from ..resource_locator import resource_path
-from ..storage_service import format_storage_size
+from ..storage_service import format_storage_size, format_usage_total
 from ..update_service import format_size
-from ..wallpaper_service import wallpaper_for_pet
 from .gaze_compass import GazeCompassWidget
 from .icons import icon
 from .state import FORM_SWITCH_MODES, INTENSITIES, SCALE_MAX, SCALE_MIN, SCALES, SPEEDS, capabilities
 from .theme import THEME_OPTIONS
 from .widgets import (
     CENTER, LEFT, TIER_NAMES, ElidedLabel, FigurePlate, FlowLayout, PetChoiceButton, ScaleControl, SegmentedPill,
-    SpiritPillButton, ToggleSwitch, column, label, row, surface, tier_tooltip,
+    SpiritPillButton, StorageBar, ToggleSwitch, column, label, row, surface, tier_tooltip,
 )
 
 
 class HubPage(QWidget):
     def __init__(self, hub, title):
         super().__init__()
-        self.hub, self.state, self.theme = hub, hub.manager.state, hub.theme
+        self.hub, self.state, self.theme = hub, hub.state, hub.theme
         self._progress_widgets = {}
         self._wallpaper_buttons = {}
         self.setObjectName("page")
@@ -36,8 +37,19 @@ class HubPage(QWidget):
         self.head.addWidget(label(title, "title"), 1)
         self.body.addLayout(self.head)
 
+    def add_storage_bar(self):
+        cache = getattr(self.state.app, "storage_usage_cache", None)
+        if cache is None:
+            return
+        self.storage_bar = StorageBar(
+            cache, lambda: self.hub.run(MenuCommand("change_storage_directory")), theme=self.theme,
+        )
+        migration = self.hub.storage_migration
+        self.storage_bar.set_migrating(migration is not None and migration.is_busy)
+        self.body.addWidget(self.storage_bar)
+
     def button(self, text, command, *, name="", symbol="", role="", checked=None, elide=False):
-        callback = command if callable(command) else lambda: self.hub.manager.run(command)
+        callback = command if callable(command) else lambda: self.hub.run(command)
         destructive = getattr(command, "kind", None) in {
             "hd_pack_remove", "store_remove_variant", "store_remove_pet",
             "addon_pack_remove", "music_pack_remove",
@@ -83,26 +95,39 @@ class HubPage(QWidget):
         widgets = self._progress_widgets.get((controller, pet_id, tier))
         if widgets is not None:
             bar, message = widgets
-            if task.phase == "downloading" and task.bytes_total > 0:
+            if task.phase == "downloading" and task.bytes_total:
                 bar.setRange(0, 100)
                 bar.setValue(min(100, task.bytes_downloaded * 100 // task.bytes_total))
             else:
                 bar.setRange(0, 0)
             message.setText(task.message)
 
-    def wallpaper_button(self, pet_id, text, *, name, tooltip):
-        button = self.button(text, MenuCommand("download_wallpaper", pet_id), name=name, symbol="download")
-        button.setToolTip(tooltip)
-        button.setAccessibleDescription(tooltip)
-        self._wallpaper_buttons[pet_id] = button
+    def add_wallpaper_buttons(self, layout, pet_id, page):
         wallpapers = self.hub.wallpapers
-        if wallpapers is not None and wallpapers.active_pet_id == pet_id:
-            button.setEnabled(False)
-            self.update_wallpaper_progress(wallpapers, pet_id)
-        return button
+        if wallpapers is None:
+            return
+        assets = wallpapers.catalog.for_pet(pet_id)
+        for asset in assets:
+            title = "下载壁纸" if len(assets) == 1 else asset.title
+            name = f"{page}Wallpaper_{pet_id if len(assets) == 1 else asset.id}"
+            button = self.button(title, MenuCommand("download_wallpaper_asset", asset.id), name=name, symbol="download")
+            tip = f"{asset.title}（{asset.resolution} · {format_size(asset.size_bytes)}）"
+            button.setToolTip(tip)
+            button.setAccessibleDescription(tip)
+            self._wallpaper_buttons[asset.id] = button
+            button.setEnabled(not wallpapers.download_busy)
+            if wallpapers.active_asset_id == asset.id:
+                self.update_wallpaper_progress(wallpapers, asset.id)
+            layout.addWidget(button)
+            if sys.platform == "win32":
+                apply = self.button("设为桌面壁纸", MenuCommand("set_wallpaper_asset", asset.id),
+                                    name=f"{page}SetWallpaper_{asset.id}")
+                apply.setToolTip(f"立即将「{asset.title}」设为桌面壁纸")
+                apply.setEnabled(not wallpapers.download_busy)
+                layout.addWidget(apply)
 
-    def update_wallpaper_progress(self, controller, pet_id):
-        button = self._wallpaper_buttons.get(pet_id)
+    def update_wallpaper_progress(self, controller, asset_id):
+        button = self._wallpaper_buttons.get(asset_id)
         if button is not None:
             percent = controller.progress_percent
             text = f"壁纸下载中… {percent}%" if percent is not None else "壁纸下载中…"
@@ -129,7 +154,7 @@ class HubPage(QWidget):
         if enabled is None:
             enabled = getattr(self.state.settings, key)
         if callback is None:
-            callback = lambda: self.hub.manager.run(self.state.toggle_command(key))
+            callback = lambda: self.hub.run(self.state.toggle_command(key))
         switch = ToggleSwitch(title, enabled, self.theme, callback)
         switch.setObjectName(key)
         switch.setAccessibleDescription(summary)
@@ -138,7 +163,7 @@ class HubPage(QWidget):
         return switch
 
     def segments(self, layout, key, options, current, *, enabled=True):
-        widget = SegmentedPill(options, current, lambda v: self.hub.manager.run(MenuCommand(key, v)), key=key)
+        widget = SegmentedPill(options, current, lambda v: self.hub.run(MenuCommand(key, v)), key=key)
         widget.setEnabled(enabled)
         layout.addWidget(widget)
         return widget
@@ -153,6 +178,7 @@ class GalleryPage(HubPage):
         self.head.addWidget(self.button("刷新" if self.store is not None else "重新扫描", self._refresh,
                                         name="rescan", symbol="restore", role="quiet"))
         self.head.addWidget(self.button("打开宠物目录", MenuCommand("open_pets_directory"), symbol="folder", role="quiet"))
+        self.add_storage_bar()
 
         missing = getattr(s.app, "_migrated_missing_pet_id", None)
         if self.store is not None and missing:
@@ -162,9 +188,9 @@ class GalleryPage(HubPage):
         entry = self.store.entry_for(hub.browsing) if self.store is not None and pet is None else None
         if entry is not None:
             self._add_cloud_exhibit(entry)
-        else:
+        elif pet or s.snapshot.pets:
             pet = pet or s.snapshot.by_id(s.pet_id) or s.snapshot.pets[0]
-            hub.browsing = pet.pet_id
+            hub.browsing_pet_id = pet.pet_id
             self._add_local_exhibit(pet)
 
         local_ids = {item.pet_id for item in s.snapshot.pets}
@@ -186,7 +212,9 @@ class GalleryPage(HubPage):
         self.body.addStretch()
 
     def _refresh(self):
-        self.hub.manager.run(MenuCommand("refresh_pets"))
+        self.hub.run(MenuCommand("refresh_pets"))
+        if self.hub.wallpapers is not None:
+            self.hub.wallpapers.refresh_catalog()
         if self.store is not None:
             self.store.refresh_catalog()
         if self.hub.hd_packs is not None:
@@ -276,13 +304,20 @@ class GalleryPage(HubPage):
         actions = FlowLayout(spacing=8)
         bio.addLayout(actions)
 
-        active = s.pet_id == pet_id
-        use = self.button("当前陪伴中" if active else "使用灵伴", MenuCommand("pet", pet.pet_id),
-                          name="usePet", role="" if active else "primary",
-                          symbol="check" if active else "actions")
-        use.setEnabled(not active)
-        use.setToolTip("当前正在桌面陪伴中" if active else f"将桌面灵伴切换为「{pet.display_name}」")
-        actions.addWidget(use)
+        live = s.instance_for_pet(pet_id)
+        if live is None:
+            actions.addWidget(self.button("召唤到桌面", MenuCommand("summon_pet", pet_id),
+                                          name="summonPet" if s.instance else "usePet", role="primary"))
+        else:
+            actions.addWidget(self.button("置前聚焦", MenuCommand("focus_instance", instance_id=live.instance_id),
+                                          name="focusPet", role="primary"))
+            actions.addWidget(self.button("收回桌面", MenuCommand("close_instance", instance_id=live.instance_id),
+                                          name="dismissPet"))
+        if s.instance is not None:
+            use = self.button("当前控制中" if s.pet_id == pet_id else "替换当前灵伴",
+                              MenuCommand("pet", pet_id), name="usePet", role="quiet")
+            use.setEnabled(s.pet_id != pet_id)
+            actions.addWidget(use)
 
         store_task = store.tasks.get(pet_id) if store is not None else None
         hd_task = hd_packs.task_for(pet_id) if hd_packs is not None else None
@@ -412,7 +447,7 @@ class GalleryPage(HubPage):
                                     name=f"galleryUninstallPet_{pet_id}", role="quiet")
             uninstall.setToolTip(f"卸载本地灵伴「{pet.display_name}」及全部已下载档位（点击两次确认）")
             actions.addWidget(uninstall)
-        self._add_wallpaper_button(actions, pet_id)
+        self.add_wallpaper_buttons(actions, pet_id, "gallery")
         self._add_pet_addon_controls(bio, actions, pet_id)
         self._add_download_error(bio, store_task)
         self._add_download_error(bio, hd_task)
@@ -489,7 +524,7 @@ class GalleryPage(HubPage):
         switch_row.addWidget(SegmentedPill(
             options,
             current_mode,
-            lambda mode: self.hub.manager.run(
+            lambda mode: self.hub.run(
                 MenuCommand("pack_tier_mode", "standard" if mode == "default" else mode, pet_id)
             ),
             key=f"gallery_hd_mode_{pet_id}",
@@ -557,16 +592,8 @@ class GalleryPage(HubPage):
             actions.addWidget(self._store_download_button(
                 pet_id, "uhd", uhd, "下载母带", primary=hd is None,
             ))
-        self._add_wallpaper_button(actions, pet_id)
+        self.add_wallpaper_buttons(actions, pet_id, "gallery")
         self._add_download_error(bio, task)
-
-    def _add_wallpaper_button(self, actions, pet_id):
-        asset = wallpaper_for_pet(pet_id)
-        if asset is None:
-            return
-        size = f" · {format_size(asset.size_bytes)}" if asset.size_bytes else ""
-        tip = f"{asset.title}（{asset.resolution}{size} · 无损 PNG 原图，不压缩画质）"
-        actions.addWidget(self.wallpaper_button(pet_id, "4K 壁纸", name=f"galleryWallpaper_{pet_id}", tooltip=tip))
 
     def _store_download_button(self, pet_id, tier, variant, title, *, primary=False):
         suffix = {"uhd": "Uhd", "hd": "Hd", "standard": "Std"}.get(tier, "Std")
@@ -639,7 +666,7 @@ class GalleryPage(HubPage):
                     status = f"云端 · {format_size(size)}" if size else "云端"
             else:
                 preview = self.state.preview(pet_id)
-                status = "桌面使用中" if pet_id == self.state.pet_id else ("浏览中" if selected else "")
+                status = "桌面使用中" if self.state.instance_for_pet(pet_id) else ("浏览中" if selected else "")
                 if any(self._pack_updates(item)):
                     status = f"{status} · 有新版" if status else "有新版"
             card = PetChoiceButton(item, preview, self.theme, selected,
@@ -658,19 +685,25 @@ class ActionsPage(HubPage):
     def __init__(self, hub):
         super().__init__(hub, "动作与罗盘")
         s = self.state
+        if s.instance is None:
+            self.compass = None
+            self.body.addWidget(label("召唤到桌面后可用", "caption"))
+            pet = s.snapshot.by_id(hub.browsing_pet_id)
+            if pet is not None:
+                for action in pet.actions:
+                    if action.show_in_menu:
+                        self.body.addWidget(label(action.label))
+            self.body.addStretch()
+            return
         self.head.addWidget(self.button("随机动作", s.random_command, name="random", symbol="random"))
         showcase = self.button("动作展示", MenuCommand("showcase"), name="showcase", symbol="showcase")
         showcase.setToolTip(SHOWCASE_DESCRIPTION)
         showcase.setAccessibleDescription(SHOWCASE_DESCRIPTION)
         self.head.addWidget(showcase)
-        wallpaper_asset = wallpaper_for_pet(s.pet_id)
-        if wallpaper_asset is not None:
-            tip = f"直连服务器下载 {wallpaper_asset.title}（{wallpaper_asset.resolution} 无损 PNG 原图，不压缩画质）"
-            self.head.addWidget(self.wallpaper_button(
-                s.pet_id, "下载 4K 原画壁纸",
-                name=f"actionsWallpaper_{s.pet_id}",
-                tooltip=tip,
-            ))
+        if hub.wallpapers is not None and hub.wallpapers.catalog.for_pet(s.pet_id):
+            downloads = FlowLayout(spacing=6)
+            self.body.addLayout(downloads)
+            self.add_wallpaper_buttons(downloads, s.pet_id, "actions")
         if s.has_multiple_forms:
             self._form_controls()
         if s.has_music:
@@ -744,7 +777,7 @@ class ActionsPage(HubPage):
                 angles = s.catalog.look_degrees_for(s.form)
                 control.addWidget(label(f"{len(angles)} 向 · 每格 {360/len(angles):g}°", "caption"))
                 self.compass = GazeCompassWidget(angles, self.theme, s.preview(s.pet_id))
-                self.compass.directionChosen.connect(lambda v: hub.manager.run(MenuCommand("look", v)))
+                self.compass.directionChosen.connect(lambda v: hub.run(MenuCommand("look", v)))
                 control.addWidget(self.compass, 1)
                 self.direction_label = label("", "accent")
                 self.direction_label.setAlignment(CENTER)
@@ -922,10 +955,10 @@ class ActionsPage(HubPage):
             if active_row >= 0:
                 track_list.setCurrentRow(active_row)
             track_list.itemClicked.connect(
-                lambda li: self.hub.manager.run(MenuCommand("music_select", li.data(Qt.ItemDataRole.UserRole)))
+                lambda li: self.hub.run(MenuCommand("music_select", li.data(Qt.ItemDataRole.UserRole)))
             )
             track_list.itemActivated.connect(
-                lambda li: self.hub.manager.run(MenuCommand("music_select", li.data(Qt.ItemDataRole.UserRole)))
+                lambda li: self.hub.run(MenuCommand("music_select", li.data(Qt.ItemDataRole.UserRole)))
             )
             group.addWidget(track_list)
             if custom_tracks:
@@ -1026,11 +1059,11 @@ class ActionsPage(HubPage):
                 and catalog.definition(action).role is ActionRole.BURST_MOVE
             ):
                 target = catalog.form_for_action(action, self.state.form)
-            self.hub.manager.run(MenuCommand("action", action, target))
+            self.hub.run(MenuCommand("action", action, target))
 
     def sync_direction(self):
         if self.compass:
-            value = self.state.app._fixed_look_degrees
+            value = self.state.instance._fixed_look_degrees
             self.compass.set_direction(value)
             self.direction_label.setText("自由注视" if value is None else f"固定方向　{value:g}°")
             self.free.setEnabled(value is not None)
@@ -1119,7 +1152,7 @@ class BehaviorPage(HubPage):
         self.hook_status.setObjectName("hookStatus")
         self.setting(k, "启用数字键", "鼠标指向灵伴实体时，按数字键触发对应动作。", "hover_digits_enabled",
                      enabled=s.app._settings.hover_digits_enabled,
-                     callback=lambda: hub.manager.run(MenuCommand("toggle", not s.app._settings.hover_digits_enabled,
+                     callback=lambda: hub.run(MenuCommand("toggle", not s.app._settings.hover_digits_enabled,
                                                                   "hover_digits_enabled")))
         k.addWidget(self.hook_status)
         self.sync_hook()
@@ -1182,7 +1215,7 @@ class BehaviorPage(HubPage):
 
         def commit_volume(value):
             percentage.setText(f"{value}%")
-            self.hub.manager.run(MenuCommand("voice_volume", value / 100))
+            self.hub.run(MenuCommand("voice_volume", value / 100))
 
         slider.valueChanged.connect(commit_volume)
         layout.addLayout(controls)
@@ -1196,41 +1229,23 @@ class DisplayPage(HubPage):
     def __init__(self, hub):
         super().__init__(hub, "显示、系统与关于")
         s, cfg = self.state, self.state.settings
-        scales, layout = self.group("桌宠尺寸")
-        layout.addWidget(ScaleControl(
-            cfg.scale_percent,
-            s.scale_label,
-            lambda n: self.hub.manager.run(MenuCommand("scale", n)),
-            on_preview=getattr(s.app, "preview_scale", None),
-            on_cancel=getattr(s.app, "clear_scale_preview", None),
-            presets=SCALES,
-            minimum=SCALE_MIN,
-            maximum=SCALE_MAX,
-        ))
-        layout.addWidget(label(f"{s.catalog.display_name} · {s.form_label} · 支持 50%–300% 滑动或输入数字，300% 推荐使用「母带」包", "caption"))
-        self.body.addWidget(scales)
         pair = row(gap=9)
+        if s.instance is None:
+            self.body.addWidget(label("桌宠尺寸与窗口设置 · 召唤到桌面后可用", "caption"))
+        else:
+            self._add_instance_controls(pair)
         self.body.addLayout(pair)
-        display, d = self.group("动画与窗口")
-        d.addWidget(label("动画速度", "caption"))
-        self.segments(d, "animation_speed", SPEEDS, cfg.animation_speed)
-        if s.catalog.has_optional_effects:
-            d.addWidget(label("特效质量", "caption"))
-            self.segments(d, "effects_quality", (("full", "完整"), ("simplified", "精简")), cfg.effects_quality)
-        self.setting(d, "始终置顶", "显示在其他普通窗口上方。", "always_on_top")
-        d.addWidget(self.button("回到屏幕中央", MenuCommand("center"), name="center", symbol="center"))
-        d.addStretch()
-        pair.addWidget(display, 1)
         system, settings = self.group("系统与界面")
         settings.addWidget(label("界面主题", "caption"))
         self.segments(settings, "ui_theme", THEME_OPTIONS, cfg.ui_theme)
         startup = hub.manager.startup_enabled()
         self.setting(settings, "开机启动", "登录 Windows 后唤醒灵伴。", "startup_enabled", enabled=startup,
-                     callback=lambda: hub.manager.run(MenuCommand("toggle", not startup, "startup_enabled")))
+                     callback=lambda: hub.run(MenuCommand("toggle", not startup, "startup_enabled")))
         self.setting(settings, "参数详解", "默认展开动作与浮窗说明。", "menu_details_enabled")
         settings.addStretch()
         pair.addWidget(system, 1)
 
+        self._add_wallpaper_settings()
         self._add_storage_card()
 
         about = surface()
@@ -1257,6 +1272,83 @@ class DisplayPage(HubPage):
         self.body.addWidget(about)
         self.body.addStretch()
 
+    def _add_instance_controls(self, pair):
+        s, cfg = self.state, self.state.settings
+        scales, layout = self.group("桌宠尺寸")
+        layout.addWidget(ScaleControl(
+            cfg.scale_percent,
+            s.scale_label,
+            lambda n: self.hub.manager.run(MenuCommand("scale", n), instance_id=s.instance_id),
+            on_preview=s.instance.preview_scale,
+            on_cancel=s.instance.clear_scale_preview,
+            instance=s.instance,
+            presets=SCALES,
+            minimum=SCALE_MIN,
+            maximum=SCALE_MAX,
+        ))
+        layout.addWidget(label(f"{s.catalog.display_name} · {s.form_label} · 支持 50%–300% 滑动或输入数字", "caption"))
+        self.body.addWidget(scales)
+        display, d = self.group("动画与窗口")
+        d.addWidget(label("动画速度", "caption"))
+        self.segments(d, "animation_speed", SPEEDS, cfg.animation_speed)
+        if s.catalog.has_optional_effects:
+            d.addWidget(label("特效质量", "caption"))
+            self.segments(d, "effects_quality", (("full", "完整"), ("simplified", "精简")), cfg.effects_quality)
+        self.setting(d, "始终置顶", "显示在其他普通窗口上方。", "always_on_top")
+        d.addWidget(self.button("回到屏幕中央", MenuCommand("center"), name="center", symbol="center"))
+        d.addStretch()
+        pair.addWidget(display, 1)
+
+    def _add_wallpaper_settings(self):
+        app = self.state.app
+        if not hasattr(app, "wallpaper_sync"):
+            return
+        settings = self.state.settings
+        card, layout = self.group("桌面壁纸")
+        for key, title, detail in (
+            ("wallpaper_sync_enabled", "随灵伴/形态联动桌面壁纸（默认关闭）", "首次切换时备份当前静态壁纸，关闭联动时恢复。"),
+            ("wallpaper_restore_on_exit", "退出时恢复原壁纸", ""),
+        ):
+            enabled = getattr(settings, key)
+            self.setting(layout, title, detail, key, enabled=enabled,
+                         callback=lambda k=key, v=enabled: self.hub.run(MenuCommand(k, not v)))
+        owners = QComboBox()
+        owners.setAccessibleName("跟随的灵伴实例")
+        owners.addItem("跟随主灵伴", "")
+        for instance_id, instance in app.instances.items():
+            owners.addItem(f"{instance.catalog.display_name} · {instance_id}", instance_id)
+        owner = settings.wallpaper_owner_instance_id
+        if owner and owners.findData(owner) < 0:
+            owners.addItem(f"已收回 · {owner}", owner)
+        owners.setCurrentIndex(owners.findData(owner))
+        owners.activated.connect(lambda i: self.hub.run(MenuCommand("wallpaper_owner_instance_id", owners.itemData(i))))
+        layout.addWidget(owners)
+        layout.addWidget(self.button("立即恢复原壁纸", MenuCommand("restore_wallpaper"), name="restoreWallpaper"))
+        bindings = (
+            ("pet", self.state.catalog.display_name, self.state.pet_id),
+            ("form", self.state.form_label, f"{self.state.pet_id}:{self.state.form}"),
+        ) if self.state.instance is not None else ()
+        for scope, name, key in bindings:
+            binding = settings.wallpaper_bindings.get(key)
+            controls = row(gap=6)
+            controls.addWidget(self.button(f"绑定本地图片 · {name}", MenuCommand("wallpaper_binding", scope),
+                                           name=f"bindWallpaper_{scope}"))
+            if binding:
+                controls.addWidget(self.button("清除绑定", MenuCommand("wallpaper_binding", scope, "clear")))
+                layout.addWidget(ElidedLabel(binding, "caption"))
+            controls.addStretch()
+            layout.addLayout(controls)
+        self.wallpaper_message = label("", "caption", wrap=True)
+        layout.addWidget(self.wallpaper_message)
+        app.wallpaper_sync.stateChanged.connect(self._sync_wallpaper_message)
+        self._sync_wallpaper_message()
+        self.body.addWidget(card)
+
+    def _sync_wallpaper_message(self):
+        message = self.state.app.wallpaper_sync.message
+        self.wallpaper_message.setText(message)
+        self.wallpaper_message.setVisible(bool(message))
+
     def _add_storage_card(self):
         app = self.state.app
         migration = getattr(app, "storage_migration", None)
@@ -1282,26 +1374,12 @@ class DisplayPage(HubPage):
         path_lbl.setObjectName("storagePathLabel")
         layout.addWidget(path_lbl)
 
-        usage = app.storage_usage()
-        if usage.total_bytes > 0:
-            parts = []
-            if usage.standard_bytes > 0:
-                parts.append(f"轻享 {format_storage_size(usage.standard_bytes)}")
-            if usage.hd_bytes > 0:
-                parts.append(f"原画 {format_storage_size(usage.hd_bytes)}")
-            if usage.uhd_bytes > 0:
-                parts.append(f"母带 {format_storage_size(usage.uhd_bytes)}")
-            if usage.addon_bytes > 0:
-                parts.append(f"横幅大招 {format_storage_size(usage.addon_bytes)}")
-            if usage.music_bytes > 0:
-                parts.append(f"官方音乐 {format_storage_size(usage.music_bytes)}")
-            breakdown = f"（共 {usage.pack_count} 个资源包 · {' · '.join(parts)}）" if parts else ""
-            usage_text = f"当前总占用：{format_storage_size(usage.total_bytes)}{breakdown}"
-        else:
-            usage_text = "当前总占用：0 B（尚未下载云端资源包，配置文件 settings.ini 仍保存在默认目录）"
-        usage_lbl = label(usage_text, "caption", wrap=True)
-        usage_lbl.setObjectName("storageUsageLabel")
-        layout.addWidget(usage_lbl)
+        self.storage_usage_label = label("", "caption", wrap=True)
+        self.storage_usage_label.setObjectName("storageUsageLabel")
+        layout.addWidget(self.storage_usage_label)
+        app.storage_usage_cache.changed.connect(self._sync_storage_usage)
+        self._sync_storage_usage()
+        app.storage_usage_cache.request()
 
         if fallback_reason:
             warn = label(fallback_reason, "warning", wrap=True)
@@ -1346,6 +1424,37 @@ class DisplayPage(HubPage):
         actions.addStretch()
         layout.addLayout(actions)
         self.body.addWidget(card)
+
+    def _sync_storage_usage(self):
+        measurement = self.state.app.storage_usage_cache.measurement
+        if measurement is None:
+            self.storage_usage_label.setText("正在统计资源占用…")
+            return
+        usage = measurement.usage
+        if usage is None:
+            self.storage_usage_label.setText("无法读取资源占用。")
+            return
+        if usage.incomplete:
+            usage_text = f"当前总占用：{format_usage_total(usage, self.state.app.storage_usage_cache.last_complete_usage)}"
+        elif usage.total_bytes > 0:
+            parts = []
+            if usage.standard_bytes > 0:
+                parts.append(f"轻享 {format_storage_size(usage.standard_bytes)}")
+            if usage.hd_bytes > 0:
+                parts.append(f"原画 {format_storage_size(usage.hd_bytes)}")
+            if usage.uhd_bytes > 0:
+                parts.append(f"母带 {format_storage_size(usage.uhd_bytes)}")
+            if usage.addon_bytes > 0:
+                parts.append(f"横幅大招 {format_storage_size(usage.addon_bytes)}")
+            if usage.music_bytes > 0:
+                parts.append(f"官方音乐 {format_storage_size(usage.music_bytes)}")
+            if usage.wallpaper_bytes > 0:
+                parts.append(f"壁纸缓存 {format_storage_size(usage.wallpaper_bytes)}")
+            breakdown = f"（共 {usage.pack_count} 个资源包 · {' · '.join(parts)}）" if parts else ""
+            usage_text = f"当前总占用：{format_storage_size(usage.total_bytes)}{breakdown}"
+        else:
+            usage_text = "当前总占用：0 B（尚未下载云端资源包，配置文件 settings.ini 仍保存在默认目录）"
+        self.storage_usage_label.setText(usage_text)
 
     def _sync_storage_progress(self, mig_state):
         active = mig_state is not None and mig_state.phase in {"copying", "switching", "cleaning"}

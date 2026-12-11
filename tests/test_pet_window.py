@@ -1,10 +1,16 @@
+from pathlib import Path
+import subprocess
+import sys
+
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSizeF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QMouseEvent, QPainter
 
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.behavior import BehaviorMode
 from shiyi_desktop_pet.models import ActionId, RenderedFrame
 from shiyi_desktop_pet.pet_window import PetWindow
+from test_settings_v11_and_multipet_lifecycle import desktop
 
 
 def _body_frame() -> RenderedFrame:
@@ -457,6 +463,71 @@ def test_movement_reaching_platform_threshold_starts_one_drag(qtbot):
     assert events == [("started", None), ("moved", target), ("finished", target)]
 
 
+@pytest.mark.parametrize("cancel", ["hide", "minimize", "ungrab", "no-button"])
+@pytest.mark.parametrize("dragging", [False, True], ids=["pressed", "dragging"])
+def test_capture_cancellation_ends_instance_drag_and_requires_held_left_button(desktop, cancel, dragging):
+    start, _, _ = desktop
+    pet = start().primary_instance
+    window = pet.window
+    window.set_frame(_body_frame(), 100, preserve_anchor=False)
+    point = QPointF(80, 80)
+    moved = point + QPointF(QGuiApplication.styleHints().startDragDistance() + 2, 0)
+    left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+    starts = []
+    window.drag_started.connect(lambda: starts.append(True))
+    window.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, point, point, left, left))
+    assert window._pending_press_offset is not None
+    if dragging:
+        window.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, moved, moved, none, left))
+        assert pet.behavior.mode == BehaviorMode.DRAGGING
+    if cancel == "hide":
+        window.hide()
+        window.show()
+    elif cancel == "minimize":
+        window.showMinimized()
+        window.showNormal()
+    elif cancel == "ungrab":
+        window.event(QEvent(QEvent.Type.UngrabMouse))
+    if cancel != "no-button":
+        assert not window._drag_active and window._pending_press_offset is None
+        assert pet.behavior.mode != BehaviorMode.DRAGGING
+    window.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, moved, moved, none, none))
+    assert starts == ([True] if dragging else [])
+    assert pet.behavior.mode != BehaviorMode.DRAGGING
+    assert not window._drag_active and window._pending_press_offset is None
+
+
+def test_hide_during_drag_start_cleanup_cancels_move_and_behavior(desktop, monkeypatch):
+    start, _, _ = desktop
+    pet = start().primary_instance
+    window = pet.window
+    window.set_frame(_body_frame(), 100, preserve_anchor=False)
+    moves = []
+    window.drag_moved.connect(moves.append)
+    pos = QPointF(80, 80)
+    beyond_threshold = pos + QPointF(QGuiApplication.styleHints().startDragDistance() + 2, 0)
+    left = Qt.MouseButton.LeftButton
+    window.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, pos, pos, left, left))
+    with monkeypatch.context() as patch:
+        patch.setattr(pet, "_hard_cancel_runtime", window.hide)
+        window.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, beyond_threshold, beyond_threshold,
+                                           Qt.MouseButton.NoButton, left))
+    assert window.isHidden() and window.active_drag_press is None
+    assert pet.behavior.mode != BehaviorMode.DRAGGING and not moves
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires Windows native message handling")
+def test_native_windows_mouse_capture(tmp_path):
+    # The Windows QPA plugin needs a mapped HWND to take automatic capture.
+    probe = Path(__file__).with_name("win32_capture_cases.py")
+    result = subprocess.run(
+        [sys.executable, str(probe), str(tmp_path / "native")],
+        capture_output=True, text=True, errors="replace", timeout=60,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_fractional_drag_subtracts_before_rounding(qtbot):
     catalog = AnimationCatalog.load_default()
     window = PetWindow(catalog)
@@ -563,8 +634,11 @@ def test_rehydration_respects_media_blocked_and_atlas_error_handler(qtbot, monke
     assert len(caught) == 1 and caught[0].atlas_id == "main"
 
     # 3. DevicePixelRatioChange event never lets AtlasFrameError escape into Qt's C++ loop.
+    window.show()
+    previous = window._scaled_image
     window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
-    assert len(caught) == 2
+    assert window._scaled_image is previous
+    qtbot.waitUntil(lambda: len(caught) == 2)
 
 
 def _mirror_strip_catalog(tmp_path):
@@ -625,6 +699,7 @@ def test_strip_mirror_survives_dpr_round_trip(qtbot, tmp_path, monkeypatch, comp
     assert catalog.strip_surface_key("burstLeft", 0) == canonical
     assert window._surface_cache.put(canonical, 100, dpr[0], initial)
     window.set_frame(strip_frame, 100, preserve_anchor=False, prescaled=initial)
+    window.show()
     anchor = window.global_anchor()
 
     if composed_fallback:
@@ -633,6 +708,7 @@ def test_strip_mirror_survives_dpr_round_trip(qtbot, tmp_path, monkeypatch, comp
     for current_dpr in (2.0, 1.75):
         dpr[0] = current_dpr
         window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
+        qtbot.waitUntil(lambda: window._scaled_image.devicePixelRatio() == current_dpr)
         assert window.global_anchor() == anchor
         assert window.current_frame is not None
         assert window.current_frame.mirrored == (not composed_fallback)
@@ -734,3 +810,77 @@ def test_render_time_mirroring_flips_paint_hit_test_and_hover_snapshot(qtbot):
         alpha=b"", width=100, height=100, bytes_per_line=0, scale=0.98,
         window_x=0.0, window_y=0.0, visible=False, cursor_x=50.0, cursor_y=99.0, cursor_hit=True,
     ).hit_test() is False
+
+
+def test_size_changing_commit_presents_atomically_before_set_geometry_and_forces_repaint(qtbot, monkeypatch):
+    catalog = AnimationCatalog.load_default()
+    window = PetWindow(catalog, use_window_mask=False)
+    qtbot.addWidget(window)
+
+    idle_img = QImage(384, 496, QImage.Format.Format_ARGB32_Premultiplied)
+    idle_img.fill(QColor(80, 120, 200, 255))
+    wide_img = QImage(1280, 720, QImage.Format.Format_ARGB32_Premultiplied)
+    wide_img.fill(QColor(200, 120, 80, 255))
+
+    idle_frame = RenderedFrame(
+        image=idle_img,
+        body_image=idle_img,
+        body_rect=QRect(0, 0, 384, 496),
+        anchor=QPoint(192, 492),
+        identity=("shiyi", ActionId.IDLE, "full", 0, ()),
+        pixel_ratio=1.0,
+        native_size=(384, 496),
+    )
+    wide_frame = RenderedFrame(
+        image=wide_img,
+        body_image=wide_img,
+        body_rect=QRect(0, 0, 1280, 720),
+        anchor=QPoint(640, 720),
+        identity=("shiyi", "wideSpell", "full", 0, ()),
+        pixel_ratio=1.0,
+        native_size=(1280, 720),
+    )
+
+    window.set_frame(idle_frame, 100, preserve_anchor=False, prescaled=idle_img)
+    window.move(800, 300)
+    window.show()
+
+    trace: list[tuple[object, ...]] = []
+    orig_apply = window._apply_geometry
+    orig_present = window._present_current_frame
+
+    def traced_atomic(rect: QRect) -> bool:
+        trace.append(("atomic", rect.getRect(), window.geometry().getRect()))
+        return True
+
+    def traced_apply(rect: QRect) -> None:
+        if window._tick_geometry is None:
+            trace.append(("setGeometry", rect.getRect()))
+        orig_apply(rect)
+
+    def traced_present() -> None:
+        trace.append(("present", window._force_next_repaint, window.geometry().getRect()))
+        orig_present()
+
+    monkeypatch.setattr(window, "_present_layered_geometry_atomic", traced_atomic)
+    monkeypatch.setattr(window, "_apply_geometry", traced_apply)
+    monkeypatch.setattr(window, "_present_current_frame", traced_present)
+
+    # Wide entry: 384x496 -> 1280x720 must call atomic layered update BEFORE setGeometry
+    with window.presentation_tick():
+        window.set_frame(wide_frame, 100, preserve_anchor=True, prescaled=wide_img)
+    assert trace == [
+        ("atomic", (352, 72, 1280, 720), (800, 300, 384, 496)),
+        ("setGeometry", (352, 72, 1280, 720)),
+        ("present", True, (352, 72, 1280, 720)),
+    ]
+
+    trace.clear()
+    # Wide exit: 1280x720 -> 384x496 must also update atomically BEFORE setGeometry and force repaint
+    with window.presentation_tick():
+        window.set_frame(idle_frame, 100, preserve_anchor=True, prescaled=idle_img)
+    assert trace == [
+        ("atomic", (800, 300, 384, 496), (352, 72, 1280, 720)),
+        ("setGeometry", (800, 300, 384, 496)),
+        ("present", True, (800, 300, 384, 496)),
+    ]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 import hashlib
@@ -23,13 +23,18 @@ from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QSaveFile, Q
 from PySide6.QtGui import QColor, QImageReader
 
 from ._animation_atlas import _QT_DECODE_LOCK
-from ._pack_archive_io import open_http, read_bounded, validate_http_url as _validate_http_url
+from ._catalog_signing import catalog_signature_required, verified_catalog
+from ._pack_archive_io import (
+    catalog_http_url, download_size, open_http, read_bounded, response_http_url,
+    validate_http_url as _validate_http_url,
+)
 from ._pet_pack_files import _MANIFEST_NAME, is_valid_pet_id
 from .hd_pack_service import (
     HdPackController, HdPackEntry, PackFileAccess, PackInstallTransaction, _claim_pack_download, _download_and_install_pet_pack,
     _is_valid_sha256, _release_pack_download, _remove_pet_pack,
-    cleanup_previous_packs, installed_pack_size, pack_has_update, read_installed_pack_sha256,
+    installed_pack_size, pack_has_update, read_installed_pack_sha256,
 )
+from .large_install_gate import ConfirmLargeInstall, InstallRequest, confirm_install_request
 from .product import PRODUCT_VERSION, resolve_server_url
 from .ui.previews import PetPreview, PetPreviewStore
 from .update_service import DownloadCancelledError, format_size
@@ -55,8 +60,9 @@ class CloudPackVariant:
     filename: str = ""
     download_url: str = ""
     sha256: str = ""
-    size_bytes: int = 0
+    size_bytes: int | None = None
     updated_at: str = ""
+    expanded_size_bytes: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +84,7 @@ class PetStoreTaskState:
     phase: str = "idle"
     tier: str = ""
     bytes_downloaded: int = 0
-    bytes_total: int = 0
+    bytes_total: int | None = None
     message: str = ""
     is_update: bool = False
     install_verified: bool = False
@@ -115,7 +121,7 @@ def _catalog_url(base: str, value: object) -> str:
     text = _text(value)
     if text and not text.startswith("//"):
         try:
-            return _validate_http_url(urllib.parse.urljoin(f"{base}/", text), pack_name="云端资源")
+            return catalog_http_url(base, text, pack_name="云端资源")
         except ValueError:
             pass
     return ""
@@ -136,8 +142,9 @@ def _parse_variant(tier: str, data: dict[str, Any], base: str) -> CloudPackVaria
         filename=_text(data.get("filename")),
         download_url=url,
         sha256=_text(data.get("sha256")).lower(),
-        size_bytes=max(0, _integer(data.get("size_bytes"), 0)),
+        size_bytes=download_size(data.get("size_bytes")),
         updated_at=_text(data.get("updated_at")),
+        expanded_size_bytes=download_size(data.get("expanded_size_bytes")),
     )
 
 
@@ -178,27 +185,28 @@ def _request(url: str, accept: str) -> urllib.request.Request:
 
 def fetch_pet_store_catalog(
     server_url: str, *, timeout: float = 10, opener: Callable[..., Any] | None = None,
+    public_keys: Mapping[str, str] | None = None, require_signature: bool | None = None,
 ) -> tuple[CloudPetEntry, ...]:
     base = _validate_http_url(server_url, pack_name="宠物商店").rstrip("/")
     request = _request(f"{base}/api/v1/pet-store", "application/json")
     try:
         with (opener or open_http)(request, timeout=timeout) as response:
+            source = response_http_url(response, request.full_url)
             raw = read_bounded(response, _MAX_CATALOG_BYTES, label="宠物商店目录", error_type=RuntimeError)
     except urllib.error.HTTPError as error:
         raise RuntimeError(f"宠物商店服务器响应异常（HTTP {error.code}）。") from error
     except (TimeoutError, OSError) as error:
         raise RuntimeError("无法连接宠物商店，请检查网络并稍后重试。") from error
 
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as error:
-        raise RuntimeError("服务器返回了无法解析的宠物商店目录。") from error
-    pets = payload.get("pets") if isinstance(payload, dict) else None
+    payload = verified_catalog(
+        raw, "pet-store", public_keys=public_keys, require_signature=catalog_signature_required(require_signature),
+    )
+    pets = payload.get("pets")
     if not isinstance(pets, list):
         raise RuntimeError("服务器返回了无效的宠物商店目录。")
     entries: dict[str, CloudPetEntry] = {}
     for item in pets:
-        entry = _parse_entry(item, base) if isinstance(item, dict) else None
+        entry = _parse_entry(item, source) if isinstance(item, dict) else None
         if entry is not None:
             entries.setdefault(entry.pet_id, entry)
     return tuple(sorted(entries.values(), key=lambda entry: (entry.sort_order, entry.pet_id)))
@@ -209,7 +217,7 @@ def download_and_install_store_pack(
     variant: CloudPackVariant,
     target_root: Path,
     *,
-    progress_cb: Callable[[int, int], None] | None = None,
+    progress_cb: Callable[[int, int | None], None] | None = None,
     phase_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float = 60,
@@ -224,6 +232,7 @@ def download_and_install_store_pack(
         is_bundled=variant.tier in {"hd", "uhd"}, pack_name="宠物资源包",
         progress_cb=progress_cb, phase_cb=phase_cb, cancel_event=cancel_event,
         timeout=timeout, opener=opener, file_access=file_access, defer_commit=defer_commit,
+        expanded_size_bytes=variant.expanded_size_bytes,
     )
 
 
@@ -320,10 +329,9 @@ class PetStoreController(QObject):
         self.file_access: PackFileAccess | None = None
         self.install_verifier: Callable[[str, str, PackInstallTransaction], None] | None = None
         self.storage_switch_in_progress: Callable[[], bool] = lambda: False
+        self.confirm_large_install: ConfirmLargeInstall | None = None
         self.hd_root = Path(hd_root)
         self.uhd_root = Path(uhd_root) if uhd_root is not None else self.hd_root.parent / "uhd-packs"
-        for root in (self.user_pets_root, self.hd_root, self.uhd_root):
-            cleanup_previous_packs(root)
         self.preview_cache_dir = Path(preview_cache_dir) if preview_cache_dir is not None else None
         self._logger = logger or _LOGGER
         self._catalog: tuple[CloudPetEntry, ...] = ()
@@ -396,7 +404,7 @@ class PetStoreController(QObject):
             variant, version=legacy.version, fps=legacy.fps, resolution=legacy.resolution,
             pixel_ratio=legacy.pixel_ratio, description=legacy.description, filename=legacy.filename,
             download_url=legacy.download_url, sha256=legacy.sha256, size_bytes=legacy.size_bytes,
-            updated_at=legacy.updated_at,
+            updated_at=legacy.updated_at, expanded_size_bytes=legacy.expanded_size_bytes,
         )
         return replace(entry, variants={**entry.variants, "hd": hd})
 
@@ -413,6 +421,7 @@ class PetStoreController(QObject):
             fps=variant.fps, resolution=variant.resolution, pixel_ratio=variant.pixel_ratio,
             description=variant.description, filename=variant.filename, download_url=variant.download_url,
             sha256=variant.sha256, size_bytes=variant.size_bytes, updated_at=variant.updated_at,
+            expanded_size_bytes=variant.expanded_size_bytes,
         )
 
     def task_for(self, pet_id: str) -> PetStoreTaskState:
@@ -519,9 +528,6 @@ class PetStoreController(QObject):
         self.user_pets_root = Path(user_pets_root)
         self.hd_root = Path(hd_root) if hd_root is not None else None
         self.uhd_root = Path(uhd_root) if uhd_root is not None else None
-        for root in (self.user_pets_root, self.hd_root, self.uhd_root):
-            if root is not None:
-                cleanup_previous_packs(root)
         self.stateChanged.emit()
 
     def _installed_path(self, pet_id: str, tier: str) -> Path | None:
@@ -570,14 +576,23 @@ class PetStoreController(QObject):
         return installed_pack_size(self._installed_path(pet_id, tier))
 
     def download_variant(self, pet_id: str, tier: str) -> bool:
-        if self._stopped or self.storage_switch_in_progress() or pet_id in self._cancels:
+        def resolve() -> InstallRequest[tuple[str, CloudPackVariant]] | None:
+            if self._stopped or self.storage_switch_in_progress() or pet_id in self._cancels:
+                return None
+            root = self._root_for(tier)
+            entry = self.entry_for(pet_id)
+            if root is None or entry is None or (variant := entry.variants.get(tier)) is None:
+                return None
+            return InstallRequest(
+                root, (entry.display_name, variant), variant.size_bytes, self.is_installed(pet_id, tier),
+            )
+
+        request = confirm_install_request(
+            resolve, self.confirm_large_install, lambda: self.download_variant(pet_id, tier),
+        )
+        if request is None:
             return False
-        root = self._root_for(tier)
-        entry = self.entry_for(pet_id)
-        variant = entry.variants.get(tier) if entry is not None else None
-        if variant is None or root is None:
-            return False
-        is_update = self.is_installed(pet_id, tier)
+        root, (display_name, variant), is_update = request.root, request.entry, request.is_update
         cancel = threading.Event()
         if not _claim_pack_download(root / pet_id, cancel):
             return False
@@ -585,7 +600,7 @@ class PetStoreController(QObject):
         self._cancels[pet_id] = cancel
         self.tasks[pet_id] = PetStoreTaskState(
             phase="downloading", tier=tier, bytes_total=variant.size_bytes,
-            message=f"{operation} {entry.display_name} {variant.label}…", is_update=is_update,
+            message=f"{operation} {display_name} {variant.label}…", is_update=is_update,
         )
         self.stateChanged.emit()
         worker = threading.Thread(target=self._run_download, args=(pet_id, variant, root, cancel),
@@ -601,13 +616,13 @@ class PetStoreController(QObject):
     def _run_download(self, pet_id: str, variant: CloudPackVariant, root: Path, cancel: threading.Event) -> None:
         last_done = 0
         last_update = 0.0
-        progress = (0, 0)
+        progress = (0, variant.size_bytes)
 
-        def on_progress(done: int, total: int) -> None:
+        def on_progress(done: int, total: int | None) -> None:
             nonlocal last_done, last_update, progress
             progress = done, total
             now = time.monotonic()
-            if not self._stopped and (now - last_update >= 0.1 or 0 < total <= done):
+            if not self._stopped and (now - last_update >= 0.1 or (total is not None and 0 < total <= done)):
                 last_done = done
                 last_update = now
                 self._taskProgress.emit(pet_id, done, total)
@@ -643,12 +658,12 @@ class PetStoreController(QObject):
         if not self._stopped:
             self._taskFinished.emit(pet_id, variant.tier, ok, error, cancelled, False)
 
-    def _on_task_progress(self, pet_id: str, done: int, total: int) -> None:
+    def _on_task_progress(self, pet_id: str, done: int, total: int | None) -> None:
         if self._stopped or pet_id not in self._cancels or self.tasks[pet_id].phase != "downloading":
             return
         current = self.tasks[pet_id]
         operation = "正在更新" if current.is_update else "正在下载"
-        progress = f"{format_size(done)} / {format_size(total)}" if total > 0 else format_size(done)
+        progress = f"{format_size(done)} / {format_size(total)}" if total is not None and total > 0 else format_size(done)
         self.tasks[pet_id] = replace(current, bytes_downloaded=done,
                                      bytes_total=total, message=f"{operation}：{progress}")
         # Keep stateChanged compatible with existing observers. The Hub can update just this row.
@@ -714,11 +729,14 @@ class PetStoreController(QObject):
             self.stateChanged.emit()
             return False
         if removed:
-            if not active and task.tier == tier:
-                self.tasks.pop(pet_id, None)
-            self.stateChanged.emit()
-            self.packRemoved.emit(pet_id, tier)
+            self.record_variant_removed(pet_id, tier)
         return removed or active
+
+    def record_variant_removed(self, pet_id: str, tier: str) -> None:
+        if pet_id not in self._cancels and self.task_for(pet_id).tier == tier:
+            self.tasks.pop(pet_id, None)
+        self.stateChanged.emit()
+        self.packRemoved.emit(pet_id, tier)
 
     def remove_pet(self, pet_id: str) -> bool:
         if self.storage_switch_in_progress():

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 import hmac
@@ -14,21 +14,26 @@ import shutil
 import stat
 import threading
 from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin
 from urllib.request import Request
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, Qt, Signal
 
 from ._animation_atlas import _inspect_atlas_headers
+from ._catalog_signing import catalog_signature_required, verified_catalog
 from ._pack_archive_io import (
+    InstallSettingsState,
+    catalog_http_url,
     checked_directory,
     cleanup_pack_staging,
     contained_path,
+    download_size,
     open_http as urlopen,
+    pack_content_digest,
     path_info,
-    previous_pack_path,
     read_bounded,
+    recover_pack_install_journals,
+    response_http_url,
     safe_extract_zip,
     stream_download,
     throttled_download_progress,
@@ -41,12 +46,16 @@ from .hd_pack_service import (
     _PACK_INSTALL_LOCK,
     _RECEIPT_NAME,
     _is_valid_sha256,
+    _pack_swap_busy,
     HdPackTaskState,
     PackFileAccess,
+    PackInstallTransaction,
     installed_pack_size,
     pack_has_update,
+    quarantine_pack_directories,
     read_installed_pack_sha256,
 )
+from .large_install_gate import ConfirmLargeInstall, InstallRequest, confirm_install_request
 from .music_pack import BUILTIN_MUSIC_CATALOG_NAME, load_builtin_music_library
 from .product import PRODUCT_VERSION, resolve_server_url
 from .update_service import DownloadCancelledError, format_size
@@ -57,6 +66,10 @@ _CHUNK_BYTES = 128 * 1024
 _MAX_CATALOG_BYTES = 2 * 1024 * 1024
 _MAX_MODULAR_PACK_BYTES = 2560 * 1024 * 1024
 _MAX_MODULAR_ENTRIES = 1024
+_MAX_ADDON_PACK_BYTES = 8192 * 1024 * 1024
+_MAX_ADDON_ENTRIES = 8192
+_MAX_ADDON_MEMBER_BYTES = 256 * 1024 * 1024
+_ADDON_ARCHIVE_HEADER = "X-DesktopCompanion-Addon-Archive"
 
 
 @dataclass(frozen=True)
@@ -72,9 +85,11 @@ class AddonPackEntry:
     filename: str
     download_url: str
     sha256: str
-    size_bytes: int
+    size_bytes: int | None
     action_count: int = 0
     resolution: str = ""
+    archive_version: int = 1
+    expanded_size_bytes: int | None = None
 
     @property
     def key(self) -> str:
@@ -93,35 +108,48 @@ class MusicPackEntry:
     filename: str
     download_url: str
     sha256: str
-    size_bytes: int
+    size_bytes: int | None
+    expanded_size_bytes: int | None = None
 
 
-def cleanup_modular_pack_staging(addon_root: Path, music_packs_root: Path) -> None:
+def cleanup_modular_pack_staging(
+    addon_root: Path, music_packs_root: Path, *, settings: InstallSettingsState | None = None,
+    remove_temp: bool = True,
+) -> frozenset[Path]:
     """Clean interrupted modular installs while retaining their only rollback copy."""
+    blocked: set[Path] = set()
+
     def cleanup(root: Path, manifest_name: str) -> None:
         def can_retire(backup: Path, target: Path) -> bool:
-            if not read_installed_pack_sha256(target):
-                return False
             for directory in (backup, target):
                 info = path_info(directory / manifest_name)
                 if info is None or not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
                     return False
-            return True
+            if manifest_name == ADDON_MANIFEST_NAME:
+                _validate_addon_candidate(target, root.name, target.name)
+                previous = read_addon_metadata(backup)
+                return previous.get("petId") == root.name and previous.get("addonId") == target.name
+            return bool(load_builtin_music_library(target))
 
-        cleanup_pack_staging(root, can_retire=can_retire, remove_temp=True)
+        unresolved = recover_pack_install_journals(
+            root, settings=settings, can_retire=can_retire, busy=_pack_swap_busy,
+        )
+        blocked.update(unresolved)
+        if remove_temp and not unresolved:
+            cleanup_pack_staging(root, can_retire=lambda _backup, _target: False, remove_temp=True)
 
-    with _PACK_INSTALL_LOCK:
-        cleanup(music_packs_root, BUILTIN_MUSIC_CATALOG_NAME)
-        try:
-            pet_dirs = list(checked_directory(addon_root).iterdir())
-        except FileNotFoundError:
-            return
-        except (OSError, ValueError) as error:
-            _LOGGER.warning("Could not inspect addon staging in %s: %s", addon_root, error)
-            return
-        for pet_dir in pet_dirs:
-            if is_valid_pet_id(pet_dir.name):
-                cleanup(pet_dir, ADDON_MANIFEST_NAME)
+    cleanup(music_packs_root, BUILTIN_MUSIC_CATALOG_NAME)
+    try:
+        pet_dirs = list(checked_directory(addon_root).iterdir())
+    except FileNotFoundError:
+        return frozenset(blocked)
+    except (OSError, ValueError) as error:
+        _LOGGER.warning("Could not inspect addon staging in %s: %s", addon_root, error)
+        return frozenset(blocked | {addon_root})
+    for pet_dir in pet_dirs:
+        if is_valid_pet_id(pet_dir.name):
+            cleanup(pet_dir, ADDON_MANIFEST_NAME)
+    return frozenset(blocked)
 
 
 def _safe_extract_modular_zip(
@@ -132,6 +160,9 @@ def _safe_extract_modular_zip(
     *,
     pack_name: str,
     cancel_event: threading.Event | None = None,
+    large_addon: bool = False,
+    existing_dir: Path | None = None,
+    expanded_size_bytes: int | None = None,
 ) -> Path:
     stage_root = contained_path(dest_dir, expected_root_name)
 
@@ -142,8 +173,11 @@ def _safe_extract_modular_zip(
     safe_extract_zip(
         zip_path,
         stage_root,
-        max_entries=_MAX_MODULAR_ENTRIES,
-        max_bytes=_MAX_MODULAR_PACK_BYTES,
+        max_entries=_MAX_ADDON_ENTRIES if large_addon else _MAX_MODULAR_ENTRIES,
+        max_bytes=_MAX_ADDON_PACK_BYTES if large_addon else _MAX_MODULAR_PACK_BYTES,
+        max_member_bytes=_MAX_ADDON_MEMBER_BYTES if large_addon else None,
+        existing_dir=existing_dir,
+        expected_expanded_size=expanded_size_bytes,
         root_name=expected_root_name,
         flat=True,
         strip_each_root=True,
@@ -160,7 +194,7 @@ def _download_verify_and_swap(
     *,
     download_url: str,
     sha256: str,
-    size_bytes: int,
+    size_bytes: int | None,
     target_dir: Path,
     expected_root_name: str,
     required_manifest: str,
@@ -168,16 +202,26 @@ def _download_verify_and_swap(
     pack_name: str,
     server_url: str | None = None,
     timeout: float = 30.0,
-    progress_cb: Callable[[int, int], None] | None = None,
+    progress_cb: Callable[[int, int | None], None] | None = None,
     phase_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     file_access: PackFileAccess | None = None,
-) -> Path:
+    defer_commit: bool = False,
+    installing_pet: str | None = None,
+    large_addon: bool = False,
+    expanded_size_bytes: int | None = None,
+) -> Path | PackInstallTransaction:
     if not _is_valid_sha256(sha256):
         raise ValueError(f"{pack_name}校验值格式无效。")
     checked_url = _validate_http_url(download_url, pack_name=pack_name)
-    if size_bytes > _MAX_MODULAR_PACK_BYTES:
+    if server_url is not None:
+        checked_url = catalog_http_url(server_url, checked_url, pack_name=pack_name)
+    limit = _MAX_ADDON_PACK_BYTES if large_addon else _MAX_MODULAR_PACK_BYTES
+    size_bytes = download_size(size_bytes)
+    if size_bytes is not None and size_bytes > limit:
         raise ValueError(f"{pack_name}超过下载大小上限。")
+    if expanded_size_bytes is not None and expanded_size_bytes > limit:
+        raise ValueError(f"{pack_name}超过解压大小上限。")
 
     def check_cancelled() -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -190,7 +234,6 @@ def _download_verify_and_swap(
         tmp_dir = checked_directory(parent / ".tmp", create=True)
         token = uuid4().hex[:10]
         staging_dir = contained_path(tmp_dir, f"{expected_root_name}-{token}")
-        backup_dir = previous_pack_path(parent, expected_root_name, token)
         staging_dir.mkdir()
     part_path = staging_dir / "pack.zip.part"
     report_progress = throttled_download_progress(progress_cb)
@@ -206,7 +249,7 @@ def _download_verify_and_swap(
                 resp,
                 out,
                 expected_size=size_bytes,
-                max_bytes=_MAX_MODULAR_PACK_BYTES,
+                max_bytes=limit,
                 progress_cb=report_progress,
                 check_cancelled=check_cancelled,
                 disk_path=staging_dir,
@@ -230,40 +273,34 @@ def _download_verify_and_swap(
             required_manifest,
             pack_name=pack_name,
             cancel_event=cancel_event,
+            large_addon=large_addon,
+            existing_dir=target_dir,
+            expanded_size_bytes=expanded_size_bytes,
         )
         validator(staged_pack)
-        installed_size = sum(p.stat().st_size for p in staged_pack.rglob("*") if p.is_file())
-        with (staged_pack / _RECEIPT_NAME).open("x", encoding="utf-8") as receipt:
-            json.dump(
-                {"sha256": actual_sha, "size_bytes": downloaded, "installed_size_bytes": installed_size},
-                receipt,
-            )
-
+        content_sha256, installed_size = pack_content_digest(staged_pack, check_cancelled)
+        receipt_data: dict[str, str | int] = {
+            "sha256": actual_sha, "size_bytes": downloaded, "installed_size_bytes": installed_size,
+        }
         target_dir = contained_path(parent, expected_root_name)
         access = (
-            file_access.changing(target_dir, cancel_event)
-            if file_access is not None and target_dir.is_dir()
+            file_access.changing(target_dir, cancel_event, installing_pet=installing_pet)
+            if file_access is not None
             else nullcontext()
         )
-        with access, _PACK_INSTALL_LOCK:
+        with access as change, _PACK_INSTALL_LOCK:
             check_cancelled()
             target_dir = contained_path(parent, expected_root_name)
-            checked_directory(staged_pack)
-            had_previous = path_info(target_dir) is not None
-            if had_previous:
-                if not target_dir.is_dir():
-                    raise ValueError(f"{pack_name}安装路径已被文件占用。")
-                if path_info(backup_dir) is not None:
-                    raise ValueError(f"{pack_name}备份路径已被占用。")
-                target_dir.replace(backup_dir)
+            transaction = PackInstallTransaction.swap(
+                target_dir, staged_pack, receipt_data, file_access, change, content_sha256=content_sha256,
+            )
+            if defer_commit:
+                return transaction
             try:
-                staged_pack.replace(target_dir)
+                transaction.commit()
             except BaseException:
-                if had_previous:
-                    checked_directory(backup_dir).replace(contained_path(parent, expected_root_name))
+                transaction.rollback()
                 raise
-            if had_previous:
-                shutil.rmtree(backup_dir, ignore_errors=True)
         return target_dir
     finally:
         with _PACK_INSTALL_LOCK:
@@ -276,37 +313,45 @@ def _download_verify_and_swap(
 
 
 def _fetch_modular_catalog(
-    server_url: str, endpoint: str, pack_name: str, timeout: float
-) -> tuple[str, list[object]]:
+    server_url: str, endpoint: str, pack_name: str, timeout: float, *,
+    public_keys: Mapping[str, str] | None, require_signature: bool,
+) -> tuple[str, list[object], int]:
     base = _validate_http_url(server_url, pack_name=pack_name).rstrip("/")
     url = _validate_http_url(f"{base}/api/v1/{endpoint}", pack_name=pack_name)
-    req = Request(url, headers={"User-Agent": _USER_AGENT})
+    headers = {"User-Agent": _USER_AGENT}
+    if endpoint == "addon-packs":
+        headers[_ADDON_ARCHIVE_HEADER] = "2"
+    req = Request(url, headers=headers)
     try:
         with urlopen(req, timeout=timeout) as resp:
+            source = response_http_url(resp, url)
             data = read_bounded(resp, _MAX_CATALOG_BYTES, label=f"{pack_name}列表", error_type=RuntimeError)
     except HTTPError as err:
-        if err.code == 404:
-            return base, []
+        if err.code == 404 and not require_signature:
+            return url, [], 1
         raise RuntimeError(f"获取{pack_name}列表失败（HTTP {err.code}）。") from err
     except (URLError, TimeoutError, OSError) as err:
         raise RuntimeError(f"无法连接服务器：{err}") from err
-    payload = json.loads(data.decode("utf-8"))
-    if not isinstance(payload, dict) or not isinstance(payload.get("packs"), list):
-        return base, []
-    return base, payload["packs"]
+    payload = verified_catalog(data, endpoint, public_keys=public_keys, require_signature=require_signature)
+    rows = payload.get("packs")
+    version = payload.get("addon_archive_version")
+    archive_version = 2 if endpoint == "addon-packs" and type(version) is int and version == 2 else 1
+    return source, rows if isinstance(rows, list) else [], archive_version
 
 
 def _catalog_download_url(base: str, value: object) -> str:
-    if not isinstance(value, str) or value.strip().startswith("//"):
-        raise ValueError("无效的资源包下载地址。")
-    url = value.strip()
-    if url.startswith("/"):
-        url = urljoin(base + "/", url.lstrip("/"))
-    return _validate_http_url(url, pack_name="资源包")
+    return catalog_http_url(base, value)
 
 
-def fetch_addon_pack_catalog(server_url: str, *, timeout: float = 10.0) -> tuple[AddonPackEntry, ...]:
-    base, rows = _fetch_modular_catalog(server_url, "addon-packs", "扩展资源包", timeout)
+def fetch_addon_pack_catalog(
+    server_url: str, *, timeout: float = 10.0,
+    public_keys: Mapping[str, str] | None = None, require_signature: bool | None = None,
+) -> tuple[AddonPackEntry, ...]:
+    base, rows, archive_version = _fetch_modular_catalog(
+        server_url, "addon-packs", "扩展资源包", timeout,
+        public_keys=public_keys, require_signature=catalog_signature_required(require_signature),
+    )
+    limit = _MAX_ADDON_PACK_BYTES if archive_version == 2 else _MAX_MODULAR_PACK_BYTES
     entries: list[AddonPackEntry] = []
     for raw in rows:
         if not isinstance(raw, dict):
@@ -318,11 +363,12 @@ def fetch_addon_pack_catalog(server_url: str, *, timeout: float = 10.0) -> tuple
             continue
         try:
             dl = _catalog_download_url(base, raw.get("download_url"))
-            size = max(0, int(raw.get("size_bytes") or 0))
+            size = download_size(raw.get("size_bytes"))
+            expanded_size = download_size(raw.get("expanded_size_bytes"))
             action_count = max(0, int(raw.get("action_count") or 0))
         except (TypeError, ValueError, OverflowError):
             continue
-        if size > _MAX_MODULAR_PACK_BYTES:
+        if any(value is not None and value > limit for value in (size, expanded_size)):
             continue
         entries.append(
             AddonPackEntry(
@@ -338,13 +384,21 @@ def fetch_addon_pack_catalog(server_url: str, *, timeout: float = 10.0) -> tuple
                 size_bytes=size,
                 action_count=action_count,
                 resolution=str(raw.get("resolution") or "").strip(),
+                archive_version=archive_version,
+                expanded_size_bytes=expanded_size,
             )
         )
     return tuple(entries)
 
 
-def fetch_music_pack_catalog(server_url: str, *, timeout: float = 10.0) -> tuple[MusicPackEntry, ...]:
-    base, rows = _fetch_modular_catalog(server_url, "music-packs", "音乐资源包", timeout)
+def fetch_music_pack_catalog(
+    server_url: str, *, timeout: float = 10.0,
+    public_keys: Mapping[str, str] | None = None, require_signature: bool | None = None,
+) -> tuple[MusicPackEntry, ...]:
+    base, rows, _ = _fetch_modular_catalog(
+        server_url, "music-packs", "音乐资源包", timeout,
+        public_keys=public_keys, require_signature=catalog_signature_required(require_signature),
+    )
     entries: list[MusicPackEntry] = []
     for raw in rows:
         if not isinstance(raw, dict):
@@ -355,11 +409,12 @@ def fetch_music_pack_catalog(server_url: str, *, timeout: float = 10.0) -> tuple
             continue
         try:
             dl = _catalog_download_url(base, raw.get("download_url"))
-            size = max(0, int(raw.get("size_bytes") or 0))
+            size = download_size(raw.get("size_bytes"))
+            expanded_size = download_size(raw.get("expanded_size_bytes"))
             track_count = max(0, int(raw.get("track_count") or 0))
         except (TypeError, ValueError, OverflowError):
             continue
-        if size > _MAX_MODULAR_PACK_BYTES:
+        if any(value is not None and value > _MAX_MODULAR_PACK_BYTES for value in (size, expanded_size)):
             continue
         entries.append(
             MusicPackEntry(
@@ -372,9 +427,17 @@ def fetch_music_pack_catalog(server_url: str, *, timeout: float = 10.0) -> tuple
                 download_url=dl,
                 sha256=sha,
                 size_bytes=size,
+                expanded_size_bytes=expanded_size,
             )
         )
     return tuple(entries)
+
+
+def _validate_addon_candidate(directory: Path, pet_id: str, addon_id: str) -> None:
+    raw = read_addon_metadata(directory)
+    if raw.get("petId") != pet_id or raw.get("addonId") != addon_id:
+        raise ValueError("扩展包清单与目标角色/ID 不匹配。")
+    _inspect_atlas_headers(_parse_atlases(raw.get("atlases"), directory))
 
 
 def download_and_install_addon_pack(
@@ -382,20 +445,15 @@ def download_and_install_addon_pack(
     addon_root: Path,
     *,
     server_url: str | None = None,
-    progress_cb: Callable[[int, int], None] | None = None,
+    progress_cb: Callable[[int, int | None], None] | None = None,
     phase_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     file_access: PackFileAccess | None = None,
-) -> Path:
+    defer_commit: bool = False,
+) -> Path | PackInstallTransaction:
     if not is_valid_pet_id(entry.pet_id) or not is_valid_addon_id(entry.addon_id):
         raise ValueError("扩展包角色/ID 无效。")
     target = contained_path(addon_root, entry.pet_id, entry.addon_id)
-
-    def _validate(staged: Path) -> None:
-        raw = read_addon_metadata(staged)
-        if raw.get("petId") != entry.pet_id or raw.get("addonId") != entry.addon_id:
-            raise ValueError("扩展包清单与目标角色/ID 不匹配。")
-        _inspect_atlas_headers(_parse_atlases(raw.get("atlases"), staged))
 
     return _download_verify_and_swap(
         download_url=entry.download_url,
@@ -404,13 +462,17 @@ def download_and_install_addon_pack(
         target_dir=target,
         expected_root_name=entry.addon_id,
         required_manifest=ADDON_MANIFEST_NAME,
-        validator=_validate,
+        validator=lambda staged: _validate_addon_candidate(staged, entry.pet_id, entry.addon_id),
         pack_name=f"扩展包「{entry.display_name}」",
         server_url=server_url,
         progress_cb=progress_cb,
         phase_cb=phase_cb,
         cancel_event=cancel_event,
         file_access=file_access,
+        defer_commit=defer_commit,
+        installing_pet=entry.pet_id if defer_commit else None,
+        large_addon=entry.archive_version == 2,
+        expanded_size_bytes=entry.expanded_size_bytes,
     )
 
 
@@ -419,7 +481,7 @@ def download_and_install_music_pack(
     music_packs_root: Path,
     *,
     server_url: str | None = None,
-    progress_cb: Callable[[int, int], None] | None = None,
+    progress_cb: Callable[[int, int | None], None] | None = None,
     phase_cb: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     file_access: PackFileAccess | None = None,
@@ -447,6 +509,7 @@ def download_and_install_music_pack(
         phase_cb=phase_cb,
         cancel_event=cancel_event,
         file_access=file_access,
+        expanded_size_bytes=entry.expanded_size_bytes,
     )
 
 
@@ -478,7 +541,10 @@ class AddonPackController(QObject):
         self._fetch_catalog = catalog_fetcher or fetch_addon_pack_catalog
         self._install_pack = installer or download_and_install_addon_pack
         self.file_access: PackFileAccess | None = None
+        self.install_verifier: Callable[[str, str, PackInstallTransaction], None] | None = None
+        self._verified_installs: set[str] = set()
         self.storage_switch_in_progress: Callable[[], bool] = lambda: False
+        self.confirm_large_install: ConfirmLargeInstall | None = None
         self._logger = logger or _LOGGER
 
         self._catalog: tuple[AddonPackEntry, ...] = ()
@@ -591,7 +657,7 @@ class AddonPackController(QObject):
                         filename=f"{pdir.name}-{adir.name}.zip",
                         download_url="",
                         sha256="",
-                        size_bytes=installed_pack_size(adir),
+                        size_bytes=installed_pack_size(adir) or None,
                         action_count=len(acts) if isinstance(acts, dict) else 0,
                         resolution="",
                     )
@@ -633,16 +699,25 @@ class AddonPackController(QObject):
 
     def start_download(self, pet_id: str, addon_id: str) -> None:
         key = f"{pet_id}/{addon_id}"
-        if self._stopped or key in self._cancels or self.storage_switch_in_progress():
+
+        def resolve() -> InstallRequest[AddonPackEntry] | None:
+            if self._stopped or key in self._cancels or self.storage_switch_in_progress():
+                return None
+            entry = next((e for e in self._catalog if e.key == key), None)
+            if entry is None or not entry.download_url:
+                self._tasks[key] = HdPackTaskState(phase="error", message="云端目录暂未发布该扩展包。")
+                self.stateChanged.emit()
+                return None
+            return InstallRequest(self.addon_root, entry, entry.size_bytes, self.is_installed(pet_id, addon_id))
+
+        request = confirm_install_request(
+            resolve, self.confirm_large_install, lambda: self.start_download(pet_id, addon_id),
+        )
+        if request is None:
             return
-        entry = next((e for e in self._catalog if e.key == key), None)
-        if entry is None or not entry.download_url:
-            self._tasks[key] = HdPackTaskState(phase="error", message="云端目录暂未发布该扩展包。")
-            self.stateChanged.emit()
-            return
+        root, entry, is_update = request.root, request.entry, request.is_update
         cancel_ev = threading.Event()
         self._cancels[key] = cancel_ev
-        is_update = self.is_installed(pet_id, addon_id)
         self._tasks[key] = HdPackTaskState(
             phase="downloading",
             bytes_total=entry.size_bytes,
@@ -664,15 +739,25 @@ class AddonPackController(QObject):
         def worker() -> None:
             ok, error, cancelled = False, "", False
             try:
-                self._install_pack(
+                verify = self.install_verifier
+                access = self.file_access
+                defer = verify is not None and access is not None and self._install_pack is download_and_install_addon_pack
+                result = self._install_pack(
                     entry,
-                    self.addon_root,
+                    root,
                     server_url=self.server_url,
                     progress_cb=report_progress,
                     phase_cb=report_phase,
                     cancel_event=cancel_ev,
-                    file_access=self.file_access,
+                    file_access=access,
+                    **({"defer_commit": True} if defer else {}),
                 )
+                if isinstance(result, PackInstallTransaction):
+                    assert access is not None and verify is not None
+                    access.verify_install(
+                        result, lambda: verify(pet_id, addon_id, result), cancel_ev,
+                        lambda: self._verified_installs.add(key),
+                    )
                 ok = True
             except DownloadCancelledError:
                 cancelled = True
@@ -701,6 +786,8 @@ class AddonPackController(QObject):
             access = self.file_access.changing(target, None) if self.file_access is not None else nullcontext()
             with access, _PACK_INSTALL_LOCK:
                 target = contained_path(self.addon_root, pet_id, addon_id)
+                if _pack_swap_busy(target):
+                    raise OSError("资源包正在验证，请稍后重试。")
                 shutil.rmtree(target)
                 try:
                     target.parent.rmdir()
@@ -710,10 +797,15 @@ class AddonPackController(QObject):
             self._tasks[key] = HdPackTaskState(phase="error", message=f"删除扩展包失败：{err}")
             self.stateChanged.emit()
             return False
-        self._tasks.pop(key, None)
-        self.packRemoved.emit(pet_id, addon_id)
-        self.stateChanged.emit()
+        self.record_pack_removed(pet_id, addon_id)
         return True
+
+    def record_pack_removed(self, pet_id: str, addon_id: str, *, emit_removed: bool = True) -> None:
+        key = f"{pet_id}/{addon_id}"
+        self._tasks.pop(key, None)
+        if emit_removed:
+            self.packRemoved.emit(pet_id, addon_id)
+        self.stateChanged.emit()
 
     def _on_task_progress(self, key: str, downloaded: object, total: object) -> None:
         if self._stopped:
@@ -722,8 +814,8 @@ class AddonPackController(QObject):
         if cur is None or cur.phase != "downloading":
             return
         dl = int(downloaded or 0)
-        tot = int(total or cur.bytes_total)
-        msg = f"正在下载… {format_size(dl)} / {format_size(tot)}" if tot > 0 else f"正在下载… {format_size(dl)}"
+        tot = download_size(total) or cur.bytes_total
+        msg = f"正在下载… {format_size(dl)} / {format_size(tot)}" if tot is not None else f"正在下载… {format_size(dl)}"
         self._tasks[key] = HdPackTaskState(
             phase="downloading",
             bytes_downloaded=dl,
@@ -759,13 +851,19 @@ class AddonPackController(QObject):
         pet_id, _, addon_id = key.partition("/")
         if ok:
             self._tasks.pop(key, None)
-            self.packInstalled.emit(pet_id, addon_id)
+            try:
+                self.packInstalled.emit(pet_id, addon_id)
+            finally:
+                self._verified_installs.discard(key)
         elif cancelled:
             self._tasks.pop(key, None)
         else:
             self._tasks[key] = HdPackTaskState(phase="error", message=error or "下载失败。")
         if not self._stopped:
             self.stateChanged.emit()
+
+    def install_was_verified(self, pet_id: str, addon_id: str) -> bool:
+        return f"{pet_id}/{addon_id}" in self._verified_installs
 
     def stop(self) -> None:
         self._stopped = True
@@ -786,6 +884,7 @@ class MusicPackController(QObject):
     stateChanged = Signal()
     packInstalled = Signal(str)  # pack_id
     packRemoved = Signal(str)
+    _removalFinished = Signal(str, str)
 
     _catalogFinished = Signal(bool, object, str, bool)
     _taskProgress = Signal(str, object, object)
@@ -805,10 +904,12 @@ class MusicPackController(QObject):
         super().__init__(parent)
         self.server_url = resolve_server_url(server_url)
         self.music_packs_root = Path(music_packs_root) if music_packs_root is not None else Path.cwd() / "music-packs"
+        self._removalFinished.connect(self._finish_removal, Qt.ConnectionType.QueuedConnection)
         self._fetch_catalog = catalog_fetcher or fetch_music_pack_catalog
         self._install_pack = installer or download_and_install_music_pack
         self.file_access: PackFileAccess | None = None
         self.storage_switch_in_progress: Callable[[], bool] = lambda: False
+        self.confirm_large_install: ConfirmLargeInstall | None = None
         self._logger = logger or _LOGGER
 
         self._catalog: tuple[MusicPackEntry, ...] = ()
@@ -918,7 +1019,7 @@ class MusicPackController(QObject):
                     filename=f"{pdir.name}.zip",
                     download_url="",
                     sha256="",
-                    size_bytes=installed_pack_size(pdir),
+                    size_bytes=installed_pack_size(pdir) or None,
                 )
         return tuple(by_id.values())
 
@@ -957,16 +1058,22 @@ class MusicPackController(QObject):
         self.stateChanged.emit()
 
     def start_download(self, pack_id: str) -> None:
-        if self._stopped or pack_id in self._cancels or self.storage_switch_in_progress():
+        def resolve() -> InstallRequest[MusicPackEntry] | None:
+            if self._stopped or pack_id in self._cancels or self.storage_switch_in_progress():
+                return None
+            entry = next((e for e in self._catalog if e.pack_id == pack_id), None)
+            if entry is None or not entry.download_url:
+                self._tasks[pack_id] = HdPackTaskState(phase="error", message="云端目录暂未发布该音乐包。")
+                self.stateChanged.emit()
+                return None
+            return InstallRequest(self.music_packs_root, entry, entry.size_bytes, self.is_installed(pack_id))
+
+        request = confirm_install_request(resolve, self.confirm_large_install, lambda: self.start_download(pack_id))
+        if request is None:
             return
-        entry = next((e for e in self._catalog if e.pack_id == pack_id), None)
-        if entry is None or not entry.download_url:
-            self._tasks[pack_id] = HdPackTaskState(phase="error", message="云端目录暂未发布该音乐包。")
-            self.stateChanged.emit()
-            return
+        root, entry, is_update = request.root, request.entry, request.is_update
         cancel_ev = threading.Event()
         self._cancels[pack_id] = cancel_ev
-        is_update = self.is_installed(pack_id)
         self._tasks[pack_id] = HdPackTaskState(
             phase="downloading",
             bytes_total=entry.size_bytes,
@@ -990,7 +1097,7 @@ class MusicPackController(QObject):
             try:
                 self._install_pack(
                     entry,
-                    self.music_packs_root,
+                    root,
                     server_url=self.server_url,
                     progress_cb=report_progress,
                     phase_cb=report_phase,
@@ -1020,12 +1127,43 @@ class MusicPackController(QObject):
             target = contained_path(self.music_packs_root, pack_id)
             if not target.is_dir():
                 return False
-            access = self.file_access.changing(target, None) if self.file_access is not None else nullcontext()
-            with access, _PACK_INSTALL_LOCK:
-                target = contained_path(self.music_packs_root, pack_id)
-                shutil.rmtree(target)
         except (OSError, ValueError) as err:
-            self._tasks[pack_id] = HdPackTaskState(phase="error", message=f"删除音乐包失败：{err}")
+            return self._finish_removal(pack_id, str(err))
+
+        cancel = threading.Event()
+        self._cancels[pack_id] = cancel
+        file_access = self.file_access
+
+        def remove() -> str:
+            access = file_access.changing(target, cancel) if file_access is not None else nullcontext()
+            try:
+                with access as change, _PACK_INSTALL_LOCK:
+                    if cancel.is_set() or _pack_swap_busy(target):
+                        raise OSError("资源包正在更新或已取消删除。")
+                    with quarantine_pack_directories((target,)):
+                        pass
+                    if change is not None:
+                        change.committed = True
+            except (OSError, ValueError, DownloadCancelledError) as error:
+                return str(error) or type(error).__name__
+            return ""
+
+        if file_access is None:
+            return self._finish_removal(pack_id, remove())
+        def worker() -> None:
+            error = remove()
+            if not self._stopped:
+                self._removalFinished.emit(pack_id, error)
+
+        threading.Thread(target=worker, name=f"music-remove-{pack_id}", daemon=True).start()
+        return True
+
+    def _finish_removal(self, pack_id: str, error: str) -> bool:
+        self._cancels.pop(pack_id, None)
+        if self._stopped:
+            return False
+        if error:
+            self._tasks[pack_id] = HdPackTaskState(phase="error", message=f"删除音乐包失败：{error}")
             self.stateChanged.emit()
             return False
         self._tasks.pop(pack_id, None)
@@ -1040,8 +1178,8 @@ class MusicPackController(QObject):
         if cur is None or cur.phase != "downloading":
             return
         dl = int(downloaded or 0)
-        tot = int(total or cur.bytes_total)
-        msg = f"正在下载… {format_size(dl)} / {format_size(tot)}" if tot > 0 else f"正在下载… {format_size(dl)}"
+        tot = download_size(total) or cur.bytes_total
+        msg = f"正在下载… {format_size(dl)} / {format_size(tot)}" if tot is not None else f"正在下载… {format_size(dl)}"
         self._tasks[pack_id] = HdPackTaskState(
             phase="downloading",
             bytes_downloaded=dl,

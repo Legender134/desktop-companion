@@ -46,6 +46,9 @@ class _FakeMediaPlayer:
             def connect(self, fn):
                 self._cbs.append(fn)
 
+            def disconnect(self, fn):
+                self._cbs.remove(fn)
+
         self.mediaStatusChanged = _Sig(self._callbacks)
 
     def setSource(self, url) -> None:
@@ -341,6 +344,7 @@ def test_global_builtin_music_player_and_guzheng_action_guarantee(tmp_path, qapp
         app.dispatch_menu(MenuCommand("music_toggle"))
         assert app.music.paused and not fake_player.playing
         app.trigger_action(target_action)
+        qtbot.waitUntil(lambda: app.timeline.action == target_action)
         assert app.music.playing and fake_player.playing
         assert app.music.current_track is not None
 

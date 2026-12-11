@@ -13,15 +13,18 @@ from .wander import WanderPlanner
 
 if TYPE_CHECKING:
     from .app import DesktopPetApplication
+    from .pet_instance import PetInstance
     from .models import AnimationSpec
+
+    PetRuntime = DesktopPetApplication | PetInstance
 
 
 _MOVEMENT_SPEED = {"slow": 75.0, "normal": 120.0, "fast": 180.0}
 
 
-def movement_speed(app: DesktopPetApplication) -> float:
+def movement_speed(app: PetRuntime) -> float:
     speed = _MOVEMENT_SPEED.get(app._settings.movement_speed, _MOVEMENT_SPEED["normal"])
-    return speed * app._settings.scale_percent / 100.0
+    return speed * getattr(app, "scale_percent", app._settings.scale_percent) / 100.0
 
 
 def interpolate_position(start: Point, target: Point, progress: float) -> Point:
@@ -161,7 +164,7 @@ def _sequence_move_pair(
 
 
 def mirrored_sequence_actions(
-    app: DesktopPetApplication, sequence: PetSequenceDefinition, speed_multiplier: float
+    app: PetRuntime, sequence: PetSequenceDefinition, speed_multiplier: float
 ) -> tuple[ActionKey, ...]:
     """Find a complete mirrored sequence when the opening direction has little room."""
     catalog = app.catalog
@@ -266,7 +269,7 @@ class WanderMotion:
         self._active_screen_area = None
 
     def _cached_screen_area(
-        self, app: DesktopPetApplication, position: Point | None = None
+        self, app: PetRuntime, position: Point | None = None
     ) -> Rect:
         area = self._active_screen_area
         if area is not None:
@@ -282,14 +285,14 @@ class WanderMotion:
         return area
 
     @staticmethod
-    def weight(app: DesktopPetApplication, definition: PetActionDefinition) -> int:
+    def weight(app: PetRuntime, definition: PetActionDefinition) -> int:
         weight = definition.autoplay_weight
         if definition.role is ActionRole.MOVE and app.catalog.allows_wander_for(app._current_form()):
             # Wander-enabled legacy packs supply an ordinary move as a fallback.
             weight = max(1, weight)
         return app._effective_action_weight(definition.action_id, weight)
 
-    def can_wander(self, app: DesktopPetApplication) -> bool:
+    def can_wander(self, app: PetRuntime) -> bool:
         form = next(form for form in app.catalog.forms if form.key == app._current_form())
         return form.allow_wander is not False and any(
             self.weight(app, definition) > 0
@@ -298,13 +301,13 @@ class WanderMotion:
         )
 
     def choose_action(
-        self, app: DesktopPetApplication, direction: int, distance: float,
+        self, app: PetRuntime, direction: int, distance: float,
         last_played_ms: Mapping[ActionKey, int],
     ) -> ActionKey | None:
         return self._choose_action(app, direction, last_played_ms, lambda _: distance)
 
     def _choose_action(
-        self, app: DesktopPetApplication, direction: int, last_played_ms: Mapping[ActionKey, int],
+        self, app: PetRuntime, direction: int, last_played_ms: Mapping[ActionKey, int],
         burst_distance: Callable[[PetActionDefinition], float | None],
     ) -> ActionKey | None:
         now_ms = app._now_ms()
@@ -361,7 +364,7 @@ class WanderMotion:
         raise RuntimeError("could not choose a movement action")
 
     def choose_ratio_plan(
-        self, app: DesktopPetApplication, current: Point, target: Point,
+        self, app: PetRuntime, current: Point, target: Point,
         direction: int, area: Rect, last_played_ms: Mapping[ActionKey, int], *,
         max_distance: float | None = None,
     ) -> tuple[ActionKey, Point, int] | None:
@@ -443,7 +446,7 @@ class WanderMotion:
         planned = clamp_position(endpoint, pet, area)
         return burst.action_id, planned, burst.direction
 
-    def plan(self, app: DesktopPetApplication, distance_ratio: float | None) -> bool:
+    def plan(self, app: PetRuntime, distance_ratio: float | None) -> bool:
         area = app._current_screen_area()
         pet_size = app._pet_size()
         current = clamp_position(app._pet_position(), pet_size, area)
@@ -486,7 +489,7 @@ class WanderMotion:
         self.position = self.start = current
         return True
 
-    def plan_showcase(self, app: DesktopPetApplication, *, burst: bool) -> bool:
+    def plan_showcase(self, app: PetRuntime, *, burst: bool) -> bool:
         area = app._current_screen_area()
         pet = app._pet_size()
         current = clamp_position(app._pet_position(), pet, area)
@@ -511,7 +514,7 @@ class WanderMotion:
         return False
 
     def advance_horizontal_move(
-        self, app: DesktopPetApplication, direction: int, delta_seconds: float, remainder_x: float
+        self, app: PetRuntime, direction: int, delta_seconds: float, remainder_x: float
     ) -> float:
         current = app._pet_position()
         x = current.x + remainder_x + direction * movement_speed(app) * delta_seconds
@@ -522,7 +525,7 @@ class WanderMotion:
         return desired.x - app._pet_position().x
 
     def resolve_manual_burst_action(
-        self, app: DesktopPetApplication, definition: PetActionDefinition
+        self, app: PetRuntime, definition: PetActionDefinition
     ) -> ActionKey:
         area = app._current_screen_area()
         pet = app._pet_size()
@@ -556,13 +559,13 @@ class WanderMotion:
         return definition.action_id
 
     def movement_actions(
-        self, app: DesktopPetApplication, direction: int, *, include_burst: bool = True
+        self, app: PetRuntime, direction: int, *, include_burst: bool = True
     ) -> tuple[PetActionDefinition, ...]:
         return app.catalog.movement_actions_for(
             app._current_form(), direction, include_burst=include_burst
         )
 
-    def prepare_manual_burst(self, app: DesktopPetApplication, definition: PetActionDefinition) -> None:
+    def prepare_manual_burst(self, app: PetRuntime, definition: PetActionDefinition) -> None:
         area = app._current_screen_area()
         self._active_screen_area = area
         pet = app._pet_size()
@@ -576,11 +579,11 @@ class WanderMotion:
 
     @staticmethod
     def _burst_geometry(
-        app: DesktopPetApplication, definition: PetActionDefinition, area_width: float,
+        app: PetRuntime, definition: PetActionDefinition, area_width: float,
         body_width: float,
     ) -> tuple[float, float]:
         """Return desired travel and the minimum forward room, in scaled desktop pixels."""
-        scale = app._settings.scale_percent / 100.0
+        scale = getattr(app, "scale_percent", app._settings.scale_percent) / 100.0
         logical = app.catalog.burst_footprint_width
         footprint = body_width if logical is None else min(body_width, logical * scale)
         if definition.travel_distance_ratio is not None:
@@ -590,7 +593,7 @@ class WanderMotion:
             distance = max(320.0, definition.min_distance) * scale
         return distance, min(distance, max(2.0 * footprint, distance / 4.0))
 
-    def finish_manual_burst(self, app: DesktopPetApplication, *, snap: bool) -> None:
+    def finish_manual_burst(self, app: PetRuntime, *, snap: bool) -> None:
         target = self.manual_burst_target
         cached_area = self._active_screen_area
         self.manual_burst_start = None
@@ -601,7 +604,7 @@ class WanderMotion:
             app._move_window(clamp_position(target, app._pet_size(), area))
 
     def advance_manual_burst(
-        self, app: DesktopPetApplication, elapsed_ms: int, definition: PetActionDefinition
+        self, app: PetRuntime, elapsed_ms: int, definition: PetActionDefinition
     ) -> None:
         start = self.manual_burst_start
         target = self.manual_burst_target
@@ -614,7 +617,7 @@ class WanderMotion:
 
     def travel_position(
         self,
-        app: DesktopPetApplication,
+        app: PetRuntime,
         current: Point,
         target: Point,
         area: Rect,
@@ -634,7 +637,7 @@ class WanderMotion:
 
 
     def burst_progress(
-        self, app: DesktopPetApplication, elapsed_ms: int, definition: PetActionDefinition
+        self, app: PetRuntime, elapsed_ms: int, definition: PetActionDefinition
     ) -> float:
         spec = app.catalog.spec(definition.action_id)
         start_ms, end_ms = self.burst_travel_times(spec, definition)

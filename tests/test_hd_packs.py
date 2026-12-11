@@ -21,6 +21,7 @@ from PySide6.QtWidgets import QAbstractButton
 
 from app_support import FakeHook, FakeStartup, FakeTray, MemorySettingsStore
 from pack_support import dynamic_manifest, write_fixture_atlases, write_manifest
+from shiyi_desktop_pet._pack_archive_io import valid_install_transaction_id
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.app import DesktopPetApplication
 from shiyi_desktop_pet.hd_pack_service import (
@@ -135,7 +136,7 @@ def test_hd_download_rejects_oversize_stream_without_catalog_size(tmp_path, monk
     monkeypatch.setattr(packs, "_DOWNLOAD_CHUNK_BYTES", 4)
     entry = HdPackEntry(
         "songyu", "宋玉", download_url="http://localhost/songyu-hd.zip",
-        sha256=hashlib.sha256(payload).hexdigest(), size_bytes=0,
+        sha256=hashlib.sha256(payload).hexdigest(), size_bytes=None,
     )
     root = tmp_path / "hd-packs"
     progress = []
@@ -144,7 +145,7 @@ def test_hd_download_rejects_oversize_stream_without_catalog_size(tmp_path, monk
             entry, root, opener=lambda *args, **kwargs: io.BytesIO(payload),
             progress_cb=lambda downloaded, total: progress.append((downloaded, total)),
         )
-    assert progress == [(4, 0), (8, 0)]
+    assert progress == [(4, None), (8, None)]
     assert list(root.iterdir()) == []
 
 
@@ -394,7 +395,9 @@ def test_hd_pack_download_live_switch_hidpi_and_delete(qapp, qtbot, local_hd_bac
         qtbot.mouseClick(dl_btn, Qt.MouseButton.LeftButton)
         qtbot.waitUntil(lambda: app.catalog.is_hd_pack is True, timeout=10000)
         receipt = hd_root / "shiyi" / ".pack-receipt.json"
-        assert json.loads(receipt.read_text(encoding="utf-8")) == {
+        receipt_data = json.loads(receipt.read_text(encoding="utf-8"))
+        assert valid_install_transaction_id(receipt_data.pop("transaction_id"))
+        assert receipt_data == {
             "sha256": sha_hex, "size_bytes": size_bytes,
             "installed_size_bytes": sum(f.stat().st_size for f in receipt.parent.iterdir() if f != receipt),
         }
@@ -644,7 +647,7 @@ def test_zip_limits_apply_to_entries_declared_and_streamed_size(tmp_path, monkey
     assert (tmp_path / "stream/tiny/file.dat").stat().st_size == 0
 
 
-def test_cleanup_previous_pack_preserves_only_recovery_copy(tmp_path):
+def test_cleanup_previous_pack_preserves_legacy_copy_without_commit_evidence(tmp_path):
     from shiyi_desktop_pet.hd_pack_service import cleanup_previous_packs
     backup = tmp_path / ".previous-cat-01234567"
     backup.mkdir()
@@ -661,7 +664,7 @@ def test_cleanup_previous_pack_preserves_only_recovery_copy(tmp_path):
     (target / "pet.json").write_text(json.dumps(manifest), encoding="utf-8")
     write_fixture_atlases(target, manifest)
     cleanup_previous_packs(tmp_path)
-    assert target.is_dir() and not backup.exists()
+    assert target.is_dir() and backup.is_dir()  # A validated successor still needs settings commit evidence.
 
 def test_hd_progress_throttles_and_preserves_large_counters(qapp, tmp_path, monkeypatch):
     from shiyi_desktop_pet import hd_pack_service as packs

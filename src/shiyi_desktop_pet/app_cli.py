@@ -15,12 +15,14 @@ from PySide6.QtCore import qVersion
 from PySide6.QtGui import QIcon, QImageReader
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from ._qt_image_workers import verify_native_image_operations
 from .animation_catalog import AnimationCatalog
 from .keyboard_hook import LowLevelKeyboardHook
 from .logging_setup import configure_logging, install_exception_hook
 from .pet_registry import PetRegistry
 from .product import APP_IDENTIFIER, DEFAULT_PET_ID, PRODUCT_NAME, SETTINGS_DIRECTORY
 from .resource_locator import resource_path, resource_root
+from .secret_store import create_default_secret_store
 from .settings import SettingsStore
 from .single_instance import SingleInstanceGuard
 from .startup import StartupManager, WinRegRunKey
@@ -45,7 +47,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def run_self_test(
     catalog_factory: Callable[[], AnimationCatalog] | None = None,
 ) -> dict[str, object]:
-    """Decode and validate packaged resources plus the Qt WebP reader plugin."""
+    """Validate packaged resources, the Qt WebP plugin, and the native image bridge."""
+    native_image_bridge = verify_native_image_operations()
     if catalog_factory is not None:
         catalogs = iter((catalog_factory(),))
     else:
@@ -81,6 +84,7 @@ def run_self_test(
         "qt": qVersion(),
         "atlas": primary_atlas,
         "webp_plugin": b"webp" in formats,
+        "native_qimage_bridge": native_image_bridge,
         "pets": pet_ids,
     }
 
@@ -198,6 +202,7 @@ def run_application(
         guard.close()
         return 0
 
+    secret_store = create_default_secret_store()
     logger = configure_logging(_default_data_root("LOCALAPPDATA") / SETTINGS_DIRECTORY / "logs")
     dialog = critical_error or (
         lambda title, message: QMessageBox.critical(None, title, message)
@@ -223,6 +228,7 @@ def run_application(
             tray_factory=tray_factory,
             logger=logger,
             qa_window=args.qa_window,
+            secret_store=secret_store,
             pet_registry=custom_registry,
             initial_pet_id=args.pet,
         )

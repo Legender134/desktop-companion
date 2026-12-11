@@ -617,7 +617,7 @@ def test_startup_with_temporarily_unreadable_saved_pet_preserves_preference(
 
 
 def test_refresh_keeps_playback_and_ini_while_selected_atlas_is_locked(
-    qapp, tmp_path, exclusive_read_lock
+    qapp, qtbot, tmp_path, exclusive_read_lock
 ):
     bundled = tmp_path / "bundled"
     user = tmp_path / "user"
@@ -633,7 +633,9 @@ def test_refresh_keeps_playback_and_ini_while_selected_atlas_is_locked(
     )
     try:
         controller.start(startup=True)
-        controller.trigger_action(controller.catalog.action_ids[4])
+        action = controller.catalog.action_ids[4]
+        controller.trigger_action(action)
+        qtbot.waitUntil(lambda: controller.timeline.action == action)
         catalog = controller.catalog
         previous_snapshot = registry.snapshot
         frame = controller.window.current_frame

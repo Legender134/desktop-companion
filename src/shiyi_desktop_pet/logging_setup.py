@@ -3,33 +3,54 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import sys
-from collections.abc import Callable
+import threading
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
+from .diagnostic_redaction import RedactingFormatter
 from .product import LOG_FILENAME
+
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+
+def _report_file_error(_record: logging.LogRecord) -> None:
+    # Handler.handleError prints the raw message, arguments and exception to stderr.
+    if logging.raiseExceptions and sys.stderr is not None:
+        try:
+            sys.stderr.write("DesktopCompanion could not write a diagnostic log entry.\n")
+        except (OSError, ValueError):
+            pass
+
+
+def _protect_file_handler(handler: logging.FileHandler) -> None:
+    handler.handleError = _report_file_error
+    if not isinstance(handler.formatter, RedactingFormatter):
+        handler.setFormatter(RedactingFormatter(_LOG_FORMAT))
 
 
 def configure_logging(log_dir: Path) -> logging.Logger:
     """Configure the package logger with a bounded UTF-8 rotating file."""
     directory = Path(log_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    log_path = directory / LOG_FILENAME
+    log_path = (directory / LOG_FILENAME).resolve()
     logger = logging.getLogger("shiyi_desktop_pet")
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
-    for handler in tuple(logger.handlers):
-        if isinstance(handler, RotatingFileHandler):
-            try:
-                if Path(handler.baseFilename) == log_path.resolve():
-                    return logger
-            except (OSError, ValueError):
-                pass
+    handlers = tuple(logger.handlers)
+    for handler in handlers:
+        if isinstance(handler, logging.FileHandler):
+            _protect_file_handler(handler)
+    if any(
+        isinstance(handler, RotatingFileHandler) and Path(handler.baseFilename) == log_path
+        for handler in handlers
+    ):
+        return logger
 
     handler = RotatingFileHandler(
         log_path,
@@ -37,9 +58,7 @@ def configure_logging(log_dir: Path) -> logging.Logger:
         backupCount=3,
         encoding="utf-8",
     )
-    handler.setFormatter(
-        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-    )
+    _protect_file_handler(handler)
     logger.addHandler(handler)
     return logger
 
@@ -76,5 +95,14 @@ def install_exception_hook(
         if QApplication.instance() is not None:
             QTimer.singleShot(0, QApplication.quit)
 
+    def thread_exception_hook(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is not SystemExit:
+            # Qt cleanup belongs to the GUI thread. A failed worker is logged in place.
+            logger.critical(
+                "Unhandled thread exception",
+                exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+            )
+
     sys.excepthook = exception_hook
+    threading.excepthook = thread_exception_hook
     return exception_hook

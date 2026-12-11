@@ -91,7 +91,7 @@ def create_app(qapp):
         app.shutdown()
 
 
-def test_voice_owns_only_the_talking_frames_and_repeats_past_the_authored_end(tmp_path, create_app):
+def test_voice_owns_only_the_talking_frames_and_repeats_past_the_authored_end(tmp_path, create_app, qtbot):
     voice_fixture(tmp_path)
     app, player, _ = create_app(PetRegistry(tmp_path, None), voice_autoplay_enabled=False)
     now = [100]
@@ -106,14 +106,15 @@ def test_voice_owns_only_the_talking_frames_and_repeats_past_the_authored_end(tm
     for elapsed in (0, 140, spec.cycle_ms, 2 * spec.cycle_ms + 140):
         now[0] = 100 + elapsed
         app._animation_tick()
-        assert app.window.current_frame.identity == app.catalog.rendered_frame(
+        expected = app.catalog.frame_request_key(
             "talkPlayful", spec.frame_index_at(elapsed)
-        ).identity
+        )
+        qtbot.waitUntil(lambda: app.window.current_frame.identity == expected)
         assert (app.behavior.mode, app.timeline.action, app.timeline.started_ms) == owner
     player.play.call_args.kwargs["on_finished"](7, True)
     assert not app.voice.busy and app._playback.speaking_action is None
     app._animation_tick()
-    assert app.window.current_frame.identity[1] == "rest"
+    qtbot.waitUntil(lambda: app.window.current_frame.identity[1] == "rest")
     assert not app._audio_player.mock_calls
     reserved = {"talkGentle", "talkAlert", "talkPlayful"}
     for manual in (True, False):
@@ -127,7 +128,9 @@ def test_voice_owns_only_the_talking_frames_and_repeats_past_the_authored_end(tm
     assert reserved.isdisjoint(key for row in tuning.rows for key in row.ids)
 
 
-def test_talking_art_does_not_hijack_active_action_or_movement_and_retires_cleanly(tmp_path, create_app, monkeypatch):
+def test_talking_art_does_not_hijack_active_action_or_movement_and_retires_cleanly(
+    tmp_path, create_app, qtbot, monkeypatch,
+):
     voice_fixture(tmp_path)
     app, player, _ = create_app(PetRegistry(tmp_path, None), voice_autoplay_enabled=True)
     now = [100]
@@ -137,6 +140,7 @@ def test_talking_art_does_not_hijack_active_action_or_movement_and_retires_clean
 
     # 1. Action-bound interaction voice plays audio + subtitle WITHOUT hijacking the action visual.
     app.trigger_action("hello")
+    qtbot.waitUntil(lambda: app.timeline.action == "hello")
     assert app.voice.busy
     assert app._playback.speaking_action is None
     assert app.window.current_frame.identity[1] == "hello"
@@ -144,6 +148,7 @@ def test_talking_art_does_not_hijack_active_action_or_movement_and_retires_clean
     # 2. Speaking during movement keeps movement frames visible instead of sliding a standing pose.
     app.voice.release_media(reset_context=True)
     app.trigger_action("walkRight")
+    qtbot.waitUntil(lambda: app.timeline.action == "walkRight")
     app.dispatch_menu(MenuCommand("speak"))
     now[0] += 32
     app._animation_tick()
@@ -264,6 +269,7 @@ def test_confirmed_click_replaces_speech_during_cooldown_and_keeps_random_action
     assert not app._speak(trigger="interaction", action="spell", autoplay=True)
 
     click_body()
+    qtbot.waitUntil(lambda: app.timeline.action == "spell")
     assert app.timeline.action == "spell" and player.play.call_count == 2
     assert player.play.call_args.args[0].stem == "voice_second"
     prior_finished = player.play.call_args.kwargs["on_finished"]
@@ -399,7 +405,7 @@ def test_voice_settings_at_top_of_both_hub_pages_and_follow_selected_target(tmp_
     assert hub.page.findChild(QAbstractButton, "voice_enabled") is None
 
 
-def test_audio_and_subtitles_leave_untagged_idle_and_underlying_action_alone(tmp_path, create_app):
+def test_audio_and_subtitles_leave_untagged_idle_and_underlying_action_alone(tmp_path, create_app, qtbot):
     voice_fixture(tmp_path, talking=False)
     app, player, _ = create_app(PetRegistry(tmp_path, None))
     before = (app.window.current_frame, app.timeline.action, app.timeline.started_ms)
@@ -408,6 +414,7 @@ def test_audio_and_subtitles_leave_untagged_idle_and_underlying_action_alone(tmp
     assert (app.window.current_frame, app.timeline.action, app.timeline.started_ms) == before
     player.play.call_args.kwargs["on_finished"](7, True)
     app.trigger_action("hello")
+    qtbot.waitUntil(lambda: app.timeline.action == "hello")
     assert player.play.call_count == 1  # Manual speech also starts the pack's autoplay cooldown.
     app.voice.release_media(reset_context=True)
     app.trigger_action("hello")
@@ -418,11 +425,13 @@ def test_audio_and_subtitles_leave_untagged_idle_and_underlying_action_alone(tmp
     assert player.play.call_count == 2
 
 
-def test_failed_pet_switch_keeps_active_voice_and_committed_switch_releases_it(tmp_path, create_app, monkeypatch):
+def test_failed_pet_switch_keeps_active_voice_and_committed_switch_releases_it(tmp_path, create_app, monkeypatch, qtbot):
     voice_fixture(tmp_path)
     voice_fixture(tmp_path, "other")
     app, player, store = create_app(PetRegistry(tmp_path, None))
+    app._now_ms = lambda: 100
     app.dispatch_menu(MenuCommand("speak"))
+    qtbot.waitUntil(lambda: app.window.current_frame.identity[1] == "talkPlayful")
     old_token, old_frame = app.voice.utterance_id, app.window.current_frame
     player.release_media.reset_mock()
     with monkeypatch.context() as change:
@@ -640,7 +649,7 @@ def test_bounded_mouth_animation_and_queued_preload(tmp_path, create_app, monkey
     assert not app._playback.speaking_action
     now[0] += 100
     app.voice._speech_timer.timeout.emit()
-    qtbot.waitUntil(lambda: bool(threads))
+    qtbot.waitUntil(lambda: bool(threads) and app.window.current_frame.identity[1] == "talkPlayful")
     assert set(threads) == {get_ident()} and app.window.current_frame.identity[1] == "talkPlayful"
     assert app.animation_timer.isSingleShot()
     rows = []
@@ -648,7 +657,7 @@ def test_bounded_mouth_animation_and_queued_preload(tmp_path, create_app, monkey
                         lambda action, *args: rows.append(action) or ())
     now[0] += 200
     app._animation_tick()
-    assert {app.catalog.idle_action, "talkPlayful"}.issubset(rows)
+    qtbot.waitUntil(lambda: {app.catalog.idle_action, "talkPlayful"}.issubset(rows))
     now[0] += 200
     app.voice._speech_timer.timeout.emit()
     assert not app._playback._voice_ready and app._playback.speaking_action is None and app.voice.busy
@@ -681,6 +690,7 @@ def test_manual_speak_and_click_coexist_with_action_sfx_while_autoplay_stays_exc
     now = [1_000]
     app._now_ms = lambda: now[0]
     app._audio_player.reset_mock()
+    app._startup_media(lambda: app.catalog.rendered_frame("hello", 0))
 
     # 1. Manual action with SFX executes immediately while voice is playing without deferring.
     app.dispatch_menu(MenuCommand("speak", "line"))

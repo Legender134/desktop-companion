@@ -32,6 +32,7 @@
   },
   "$defs": {
     "voiceId": {"type": "string", "pattern": "^[a-z][A-Za-z0-9_-]{0,63}$(?![\\s\\S])"},
+    "voiceTrigger": {"type": "string", "pattern": "^(?:hit:)?[a-z][A-Za-z0-9_-]{0,63}$(?![\\s\\S])"},
     "formId": {"type": "string", "pattern": "^[a-z][A-Za-z0-9]{0,63}$(?![\\s\\S])"},
     "actionId": {"type": "string", "pattern": "^[a-z][A-Za-z0-9-]{0,63}$(?![\\s\\S])"},
     "volume": {"type": "number", "minimum": 0, "maximum": 1},
@@ -61,7 +62,7 @@
         "weight": {"type": "integer", "minimum": 0, "maximum": 100, "default": 1},
         "forms": {"type": "array", "maxItems": 128, "uniqueItems": true, "items": {"$ref": "#/$defs/formId"}},
         "actions": {"type": "array", "maxItems": 128, "uniqueItems": true, "items": {"$ref": "#/$defs/actionId"}},
-        "triggers": {"type": "array", "maxItems": 128, "uniqueItems": true, "items": {"$ref": "#/$defs/voiceId"}},
+        "triggers": {"type": "array", "maxItems": 128, "uniqueItems": true, "items": {"$ref": "#/$defs/voiceTrigger"}},
         "speakingAction": {"$ref": "#/$defs/actionId"}
       }
     }

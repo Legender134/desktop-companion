@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 
 from PySide6.QtCore import QObject, QPoint
 from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
@@ -41,15 +42,17 @@ class TrayController(QObject):
 
     def __init__(
         self,
-        pet_window: QWidget,
+        pet_window: QWidget | None,
         menu_controller: MenuController,
         icon: QIcon | None = None,
         parent: QObject | None = None,
         *,
         menu: QMenu | None = None,
+        on_activate: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._pet_window = pet_window
+        self._on_activate = on_activate
         self.menu = menu if menu is not None else menu_controller.create_menu()
         self.available = bool(QSystemTrayIcon.isSystemTrayAvailable())
         self.tray_icon: QSystemTrayIcon | None = None
@@ -72,6 +75,7 @@ class TrayController(QObject):
         return True
 
     def hide(self) -> None:
+        self.menu.close()
         if self.tray_icon is not None:
             self.tray_icon.hide()
 
@@ -84,6 +88,10 @@ class TrayController(QObject):
     def set_companion_icon(self, image: QImage, display_name: str) -> bool:
         if self.tray_icon is None:
             return False
+        if image.isNull() and not display_name:
+            self.tray_icon.setIcon(QIcon(str(resource_path("app.ico"))))
+            self.tray_icon.setToolTip(PRODUCT_NAME)
+            return True
         icon = _icon_from_companion_image(image)
         if icon.isNull():
             return False
@@ -94,6 +102,9 @@ class TrayController(QObject):
     def _activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason != QSystemTrayIcon.ActivationReason.DoubleClick:
             return
-        self._pet_window.show()
-        self._pet_window.raise_()
-        self._pet_window.activateWindow()
+        if self._on_activate is not None:
+            self._on_activate()
+        elif self._pet_window is not None:
+            self._pet_window.show()
+            self._pet_window.raise_()
+            self._pet_window.activateWindow()

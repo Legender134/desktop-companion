@@ -54,14 +54,25 @@ def capabilities(pet: PetDefinition) -> tuple[str, ...]:
 @dataclass(frozen=True)
 class UIState:
     app: object
+    instance_id: str | None = None
+
+    @property
+    def instance(self):
+        return self.app.instance_router.resolve_target(self.instance_id)
+
+    def instance_for_pet(self, pet_id):
+        selected = self.instance
+        if selected is not None and selected.pet_id == pet_id:
+            return selected
+        return next(iter(self.app.instance_router.by_pet_id(pet_id)), None)
 
     @property
     def catalog(self):
-        return self.app.catalog
+        return self.instance.catalog
 
     @property
     def settings(self):
-        return self.app.settings
+        return self.instance.settings if self.instance is not None else self.app.settings
 
     @property
     def snapshot(self):
@@ -69,15 +80,15 @@ class UIState:
 
     @property
     def pet_id(self):
-        return self.catalog.pet_id
+        return self.catalog.pet_id if self.instance is not None else ""
 
     @property
     def form(self):
-        return self.app.multiform.current_form
+        return self.instance.multiform.current_form if self.instance is not None else ""
 
     @property
     def form_label(self):
-        return self.label_for_form(self.form)
+        return self.label_for_form(self.form) if self.instance is not None else ""
 
     @property
     def forms(self):
@@ -94,7 +105,7 @@ class UIState:
 
     @property
     def has_music(self) -> bool:
-        return self.app.music.has_music
+        return self.instance is not None and self.app.music.has_music_for(self.instance.instance_id)
 
     @property
     def has_form_music(self) -> bool:
@@ -226,9 +237,10 @@ class UIState:
 
     @property
     def wander_reason(self):
-        if not self.app._motion.can_wander(self.app):
+        instance = self.instance
+        if not instance.motion.can_wander(instance):
             return "此形态暂停"
-        if self.app._fixed_look_degrees is not None:
+        if instance._fixed_look_degrees is not None:
             return "固定注视时暂停"
         if self.gaze_here and self.settings.gaze_enabled and self.settings.gaze_mode == "always":
             return "始终注视时暂停"
@@ -256,7 +268,7 @@ class UIState:
                 if item.command:
                     descriptions[(item.command.kind, item.command.target or item.command.value)] = item.description
                 visit(item.children)
-        visit(self.app.menu_controller.items)
+        visit(self.instance.menu_controller.items)
         return descriptions
 
     def scale_label(self, percent):

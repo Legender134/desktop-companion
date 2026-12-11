@@ -1,6 +1,7 @@
 
 from dataclasses import replace
 from random import Random
+from threading import get_ident
 import wave
 
 import pytest
@@ -347,7 +348,7 @@ def peer_app(qapp, tmp_path, *, enter_loops=1, overlay_loops=None, **settings):
 
 @pytest.mark.parametrize("overlay_loops", (None, 4))
 def test_scripted_overlay_uses_both_render_paths_and_synced_audio(
-    qapp, tmp_path, monkeypatch, overlay_loops
+    qapp, qtbot, tmp_path, monkeypatch, overlay_loops
 ):
     app, audio_path = peer_app(
         qapp, tmp_path, form_switch_mode="transition", overlay_loops=overlay_loops
@@ -360,11 +361,13 @@ def test_scripted_overlay_uses_both_render_paths_and_synced_audio(
     )
     transition_frame = app.catalog.transition_frame
     first_composition = True
+    gui_thread = get_ident()
 
     def compose_with_cold_atlas(*args):
         nonlocal first_composition
         if first_composition:
             first_composition = False
+            assert get_ident() != gui_thread
             clock[0] += 600
         return transition_frame(*args)
 
@@ -376,8 +379,8 @@ def test_scripted_overlay_uses_both_render_paths_and_synced_audio(
         nonlocal cold_target
         if cold_target and action == app.catalog.idle_action_for("fullHuman"):
             cold_target = False
-            assert app.window.current_frame.identity[1] == "formTransitionEffect"
-            assert app.window.current_frame.identity[-2] == 0
+            assert get_ident() != gui_thread
+            assert app.window.current_frame is original_frame
             assert not played_audio
             clock[0] += 400
         return render(action, index, quality)
@@ -387,6 +390,8 @@ def test_scripted_overlay_uses_both_render_paths_and_synced_audio(
     try:
         select(app.multiform, "whiteFox", clock[0])
         app._resume_base_mode()
+        original_frame = app.window.current_frame
+        app.catalog.clear_frame_cache()
         original_position = app._pet_position()
         app.dispatch_menu(MenuCommand("form", "fullHuman"))
         assert app._current_form() == "whiteFox"
@@ -394,18 +399,19 @@ def test_scripted_overlay_uses_both_render_paths_and_synced_audio(
         started = app.timeline.started_ms
         assert not cold_target and started == 1100
         assert played_audio == [(audio_path, started)]
-        source = app.catalog.transition_frame("whiteFox", "fullHuman", 0)
-        assert app.window.current_frame.identity == source.identity
+        overlay = ("whiteFox", "fullHuman")
+        source = app.catalog.frame_request_key("qualitySpell", 0, "full", overlay=overlay)
+        assert app.window.current_frame.identity == source
 
         clock[0] = started + 100
         app._render_current_frame()
-        target = app.catalog.transition_frame("whiteFox", "fullHuman", 1)
-        assert app.window.current_frame.identity == target.identity
+        target = app.catalog.frame_request_key("qualitySpell", 1, "full", overlay=overlay)
+        qtbot.waitUntil(lambda: app.window.current_frame.identity == target)
         assert app._current_form() == "whiteFox"
 
         clock[0] = started + 249
         app._advance_manual(clock[0])
-        assert app.window.current_frame.identity == target.identity
+        assert app.window.current_frame.identity == target
         assert app._current_form() == "whiteFox"
         assert app._pet_position() == original_position
         assert played_audio == [(audio_path, started)]

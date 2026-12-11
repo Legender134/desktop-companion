@@ -22,6 +22,7 @@ class UpdatesFeedbackPage(HubPage):
 
     def __init__(self, hub):
         super().__init__(hub, "更新与反馈")
+        self.add_storage_bar()
         self._updater = getattr(self.state.app, "updater", None)
         self._feedback = getattr(self.state.app, "feedback_client", None)
         self._hd_packs = getattr(self.state.app, "hd_packs", None)
@@ -279,7 +280,6 @@ class UpdatesFeedbackPage(HubPage):
         layout.addWidget(label("联系方式（选填）", "caption"))
         self.contact_edit = QLineEdit()
         self.contact_edit.setObjectName("feedbackContact")
-        self.contact_edit.setMaxLength(200)
         self.contact_edit.setPlaceholderText("QQ / 微信 / 邮箱（选填，方便回访处理进展）")
         layout.addWidget(self.contact_edit)
 
@@ -453,7 +453,7 @@ class UpdatesFeedbackPage(HubPage):
 
         if snap.phase == "downloading":
             self.download_progress.show()
-            if snap.bytes_total > 0:
+            if snap.bytes_total:
                 self.download_progress.setRange(0, 100)
                 self.download_progress.setValue(min(100, int(snap.bytes_downloaded * 100 / snap.bytes_total)))
             else:
@@ -522,7 +522,7 @@ class UpdatesFeedbackPage(HubPage):
                 row_details = (pid, tier, entry, installed, active_tier, update)
                 tier_items.append((*row_details, task, controller))
                 # Download progress already updates the existing widgets directly.
-                sig_task = replace(task, bytes_downloaded=0, bytes_total=0, message="") if task.phase == "downloading" else task
+                sig_task = replace(task, bytes_downloaded=0, bytes_total=None, message="") if task.phase == "downloading" else task
                 signature_rows.append((*row_details, sig_task, controller))
             if tier_items:
                 pet_groups.append((pid, pet, tier_items))
@@ -727,7 +727,7 @@ class UpdatesFeedbackPage(HubPage):
             task = ctrl.task_for(entry.pet_id, entry.addon_id)
             pet_present = entry.pet_id in local_pets
             rows.append((entry, installed, has_update, task, pet_present))
-            t_sig = replace(task, bytes_downloaded=0, bytes_total=0, message="") if task.phase == "downloading" else task
+            t_sig = replace(task, bytes_downloaded=0, bytes_total=None, message="") if task.phase == "downloading" else task
             sig_rows.append((entry, installed, has_update, t_sig, pet_present))
         sig = (self.theme, tuple(sig_rows), ctrl.catalog_loaded, ctrl.catalog_loading)
         if sig == self._addon_signature:
@@ -866,7 +866,7 @@ class UpdatesFeedbackPage(HubPage):
             has_update = ctrl.has_update(entry)
             task = ctrl.task_for(entry.pack_id)
             rows.append((entry, installed, has_update, task))
-            t_sig = replace(task, bytes_downloaded=0, bytes_total=0, message="") if task.phase == "downloading" else task
+            t_sig = replace(task, bytes_downloaded=0, bytes_total=None, message="") if task.phase == "downloading" else task
             sig_rows.append((entry, installed, has_update, t_sig))
         sig = (self.theme, tuple(sig_rows), ctrl.catalog_loaded, ctrl.catalog_loading)
         if sig == self._music_signature:

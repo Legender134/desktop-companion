@@ -5,10 +5,10 @@ from __future__ import annotations
 from math import ceil
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEasingCurve, QEvent, QRect, QRectF, QVariantAnimation, Qt
+from PySide6.QtCore import QEasingCurve, QEvent, QRect, QRectF, QTimer, QVariantAnimation, Qt
 from PySide6.QtGui import (
     QColor, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen,
-    QTextDocument, QTextOption,
+    QTextCursor, QTextDocument, QTextOption,
 )
 from PySide6.QtWidgets import QWidget
 
@@ -26,6 +26,8 @@ _TAIL_HEIGHT = 6
 _GAP = 8
 _RADIUS = 11
 _FADE_MS = 180
+_STREAM_LINES = 4
+_STREAM_PREVIEW_CHARS = 512
 
 
 class SpeechBubbleWindow(QWidget):
@@ -52,6 +54,9 @@ class SpeechBubbleWindow(QWidget):
         option.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self._document.setDefaultTextOption(option)
         self._text = ""
+        self._streaming = False
+        self._stream_preview = False
+        self._preview_top = 0.0
         self._body = QRect()
         self._layout_limit = 0
         self._preferred_width = 0
@@ -64,6 +69,9 @@ class SpeechBubbleWindow(QWidget):
         self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._fade.valueChanged.connect(self._set_opacity)
         self._fade.finished.connect(self._clear)
+        self._hold = QTimer(self)
+        self._hold.setSingleShot(True)
+        self._hold.timeout.connect(self.dismiss)
         self.set_theme(mode)
 
         app = QGuiApplication.instance()
@@ -99,15 +107,45 @@ class SpeechBubbleWindow(QWidget):
         self.update()
 
     def show_text(self, text: str) -> None:
+        self._hold.stop()
+        self._streaming = self._stream_preview = False
+        self._set_text(text)
+
+    def begin_stream(self) -> None:
+        self.dismiss()
+        self._streaming = self._stream_preview = True
+
+    def update_stream(self, text: str) -> None:
+        """Show the latest cumulative assistant text in the desktop preview."""
+        if self._streaming:
+            preview = text[-_STREAM_PREVIEW_CHARS:]
+            if preview != self._text:
+                self._set_text(preview)
+
+    def end_stream(self, text: str | None = None, *, hold_ms: int | None = None) -> None:
+        if not self._streaming:
+            return
+        if text is not None:
+            self.update_stream(text)
+        self._streaming = False
+        if hold_ms is not None and self._text:
+            self._hold.start(max(0, hold_ms))
+
+    def _set_text(self, text: str) -> None:
         self._fade.stop()
         self._opacity = 1.0
         self._text = text
         self._needs_repaint = True
-        self.setAccessibleName(text)
         self._document.setPlainText(text)
-        self._refresh_font()
+        if text:
+            self._refresh_font()
+        else:
+            self.setAccessibleName("")
+            self.hide()
 
     def dismiss(self, *, fade: bool = False) -> None:
+        self._hold.stop()
+        self._streaming = False
         if fade and self.isVisible() and self._text and not reduced_motion():
             self._fade.setStartValue(self._opacity)
             self._fade.setEndValue(0.0)
@@ -122,6 +160,8 @@ class SpeechBubbleWindow(QWidget):
 
     def _clear(self) -> None:
         self._text = ""
+        self._document.setPlainText("")
+        self.setAccessibleName("")
         self.hide()
 
     def _refresh_font(self) -> None:
@@ -192,8 +232,10 @@ class SpeechBubbleWindow(QWidget):
             self._layout_limit = limit
             content_width = max(1, min(self._preferred_width + 1, limit - 2 * _PADDING_X))
             self._document.setTextWidth(content_width)
+            self._update_preview_top()
         width = min(work.width(), ceil(self._document.textWidth()) + 2 * _PADDING_X)
-        height = min(work.height(), ceil(self._document.size().height()) + 2 * _PADDING_Y + _TAIL_HEIGHT)
+        content_height = ceil(self._document.size().height() - self._preview_top)
+        height = min(work.height(), content_height + 2 * _PADDING_Y + _TAIL_HEIGHT)
         x = max(work.left(), min(body.center().x() - width // 2, work.right() - width + 1))
         y = max(work.top(), min(body.top() - _GAP - height, work.bottom() - height + 1))
         new_tail_x = body.center().x() - x
@@ -210,6 +252,30 @@ class SpeechBubbleWindow(QWidget):
         if self._needs_repaint or layout_changed or tail_changed or size_changed or not was_visible:
             self._needs_repaint = False
             self.update()
+
+    def _update_preview_top(self) -> None:
+        self._preview_top = 0.0
+        if not self._stream_preview:
+            self.setAccessibleName(self._text)
+            return
+        # Layout is complete once size() has resolved the wrapping width.
+        self._document.size()
+        lines_remaining = _STREAM_LINES
+        block = self._document.lastBlock()
+        while block.isValid():
+            layout = block.layout()
+            line_count = layout.lineCount()
+            if line_count >= lines_remaining:
+                line = layout.lineAt(line_count - lines_remaining)
+                self._preview_top = layout.position().y() + line.y()
+                cursor = QTextCursor(self._document)
+                cursor.setPosition(block.position() + line.textStart())
+                cursor.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+                self.setAccessibleName(cursor.selectedText().replace("\u2029", "\n"))
+                return
+            lines_remaining -= line_count
+            block = block.previous()
+        self.setAccessibleName(self._text)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -230,7 +296,8 @@ class SpeechBubbleWindow(QWidget):
         painter.setPen(QPen(self._border, 1))
         painter.drawPath(shape)
         painter.translate(_PADDING_X, _PADDING_Y)
-        painter.setClipRect(QRectF(0, 0, self._document.textWidth(), max(0, box_bottom - _PADDING_Y)))
+        painter.setClipRect(QRectF(0, 0, self._document.textWidth(), max(0, box_bottom - 2 * _PADDING_Y + 1)))
+        painter.translate(0, -self._preview_top)
         context = self._document.documentLayout().PaintContext()
         context.palette.setColor(context.palette.ColorRole.Text, self._text_color)
         self._document.documentLayout().draw(painter, context)

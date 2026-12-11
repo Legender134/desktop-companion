@@ -163,4 +163,4 @@ def test_schema_seven_ini_compatibility_and_theme_roundtrip(tmp_path, stored, ex
     for value in ("dark", "light", "system"):
         store.save(AppSettings(ui_theme=value))
         assert store.load().ui_theme == value
-        assert store.load().schema_version == CURRENT_SCHEMA_VERSION == 10
+        assert store.load().schema_version == CURRENT_SCHEMA_VERSION == 11

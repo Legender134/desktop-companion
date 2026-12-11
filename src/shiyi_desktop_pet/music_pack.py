@@ -169,9 +169,13 @@ def load_builtin_music_library(music_dir: Path | None = None) -> tuple[MusicTrac
     return tuple(tracks)
 
 
-def load_installed_music_packs(music_packs_root: Path | None) -> tuple[MusicTrackDefinition, ...]:
+def load_installed_music_packs(
+    music_packs_root: Path | None, *, excluded_directories: frozenset[Path] = frozenset(),
+) -> tuple[MusicTrackDefinition, ...]:
     """Load tracks from all installed modular music packs under ``<root>/music-packs/*/``."""
     if music_packs_root is None:
+        return ()
+    if any(music_packs_root.absolute().is_relative_to(root) for root in excluded_directories):
         return ()
     try:
         if not music_packs_root.is_dir() or music_packs_root.is_symlink():
@@ -187,6 +191,13 @@ def load_installed_music_packs(music_packs_root: Path | None) -> tuple[MusicTrac
         try:
             if not pack_dir.is_dir() or pack_dir.is_symlink():
                 continue
+            if excluded_directories:
+                absolute = pack_dir.absolute()
+                if any(absolute.is_relative_to(root) for root in excluded_directories):
+                    continue
+                resolved = pack_dir.resolve()
+                if any(resolved.is_relative_to(root) for root in excluded_directories):
+                    continue
         except OSError:
             continue
         for item in load_builtin_music_library(pack_dir):
@@ -202,9 +213,12 @@ def load_available_music_library(
     builtin_dir: Path | None = None,
     *,
     include_bundled_fallback: bool = True,
+    excluded_directories: frozenset[Path] = frozenset(),
 ) -> tuple[MusicTrackDefinition, ...]:
     """Load installed cloud music packs first, then optional bundled music catalog."""
-    tracks: list[MusicTrackDefinition] = list(load_installed_music_packs(music_packs_root))
+    tracks: list[MusicTrackDefinition] = list(load_installed_music_packs(
+        music_packs_root, excluded_directories=excluded_directories,
+    ))
     seen_ids = {t.id.casefold() for t in tracks}
     if include_bundled_fallback or builtin_dir is not None:
         for item in load_builtin_music_library(builtin_dir):

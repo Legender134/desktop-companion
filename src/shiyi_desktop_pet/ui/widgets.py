@@ -2,13 +2,14 @@
 
 from math import ceil
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, Signal, QTimer, QVariantAnimation
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, Signal, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractButton, QFrame, QHBoxLayout, QLabel, QLayout, QPushButton, QSizePolicy,
     QScrollArea, QSlider, QSpinBox, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
 )
 
+from ..storage_service import StorageUsageCache, format_storage_size, format_usage_total
 from .icons import glyph, icon
 from .theme import Theme, blend, make_theme, reduced_motion
 
@@ -71,6 +72,53 @@ def surface():
     item = QFrame()
     item.setProperty("role", "surface")
     return item
+
+
+class StorageBar(QFrame):
+    """Compact managed usage summary and storage-directory shortcut."""
+
+    def __init__(self, usage_cache: StorageUsageCache, change_directory, *, theme: Theme):
+        super().__init__()
+        self._usage_cache = usage_cache
+        self.setObjectName("storageBar")
+        self.setProperty("role", "surface")
+
+        details = column(gap=3)
+        self.path = ElidedLabel("", "caption")
+        self.path.setObjectName("storageBarPath")
+        self.summary = label("", "caption", wrap=True)
+        self.summary.setObjectName("storageBarSummary")
+        details.addWidget(self.path)
+        details.addWidget(self.summary)
+        self.change_button = SpiritPillButton(
+            "更改目录", change_directory, name="storageBarChangeDirectory", symbol="folder", theme=theme,
+        )
+        self.change_button.setAccessibleName("更改目录")
+        layout = row(self, 10)
+        layout.setContentsMargins(12, 9, 12, 9)
+        layout.addLayout(details, 1)
+        layout.addWidget(self.change_button)
+        self._usage_cache.changed.connect(self._sync_measurement)
+        self._sync_measurement()
+        self._usage_cache.request()
+
+    def set_migrating(self, migrating: bool) -> None:
+        self.change_button.setEnabled(not migrating)
+
+    def _sync_measurement(self) -> None:
+        path = f"当前目录：{self._usage_cache.root}"
+        self.path.setText(path)
+        self.path.setToolTip(path)
+        self.path.setAccessibleName(path)
+        measurement = self._usage_cache.measurement
+        if measurement is None:
+            self.summary.setText("正在统计资源占用和磁盘剩余空间…")
+            return
+        used = (format_usage_total(measurement.usage, self._usage_cache.last_complete_usage)
+                if measurement.usage is not None else "无法读取")
+        free = (format_storage_size(measurement.free_bytes)
+                if measurement.free_bytes is not None else "无法读取")
+        self.summary.setText(f"受管资源占用 {used} · 所在卷剩余 {free}")
 
 
 def fitted_image(painter, image, box):
@@ -748,6 +796,7 @@ class ScaleControl(QWidget):
         *,
         on_preview=None,
         on_cancel=None,
+        instance=None,
         presets=(100, 150, 200, 300),
         minimum: int = 50,
         maximum: int = 300,
@@ -759,6 +808,9 @@ class ScaleControl(QWidget):
         self._on_commit = on_commit
         self._on_preview = on_preview
         self._on_cancel = on_cancel
+        self._instance = instance
+        self._screen = None
+        self._geometry_connection = None
         self._preview_active = False
         self._cancelled_slider_drag = False
         self._minimum = minimum
@@ -813,6 +865,9 @@ class ScaleControl(QWidget):
         for btn in self.presets.buttons:
             btn.hinted.connect(self.hinted.emit)
         outer.addWidget(self.presets)
+        self.quality_hint = label("当前画质在 4K 屏放大后可能偏软，建议切换 60fps 母带画质", "caption", wrap=True)
+        self.quality_hint.setObjectName("scaleQualityHint")
+        outer.addWidget(self.quality_hint)
 
         self.slider.sliderMoved.connect(self._on_slider_moved)
         self.slider.sliderReleased.connect(self._on_slider_released)
@@ -820,22 +875,44 @@ class ScaleControl(QWidget):
         self.spinbox.valueChanged.connect(self._on_spinbox_changed)
         self.slider.installEventFilter(self)
         self.spinbox.installEventFilter(self)
+        if instance is not None:
+            instance.window.installEventFilter(self)
+            instance.contextCommitted.connect(self._refresh_quality)
         self._update_readout(self._last_committed)
 
     def _tooltip_for(self, value: int) -> str:
         return (
             f"拖动滑块或输入 {self._minimum}%–{self._maximum}% 调整宠物大小"
-            f"（当前 {value}% · {self._scale_label(value)} 像素）\n"
-            "放大至 300% 推荐使用「母带」资源包以保持锐利不糊"
+            f"（当前 {value}% · {self._scale_label(value)} 像素）"
         )
 
+    def _refresh_quality(self):
+        self._update_readout(self.spinbox.value())
+
     def _update_readout(self, value: int) -> None:
+        if self._instance is not None and self._instance.is_closing:
+            return
         tip = self._tooltip_for(value)
         self.slider.setToolTip(tip)
         self.spinbox.setToolTip(tip)
         self.presets.set_current(value)
         if self.pixel_label is not None:
             self.pixel_label.setText(f"{self._scale_label(value)} px")
+        screen = self._instance.window.screen() if self._instance is not None else None
+        if screen is not self._screen:
+            if self._geometry_connection is not None:
+                QObject.disconnect(self._geometry_connection)
+                self._geometry_connection = None
+            self._screen = screen
+            if screen is not None:
+                self._geometry_connection = screen.geometryChanged.connect(self._refresh_quality)
+        is_4k = False
+        if screen is not None:
+            geometry = screen.geometry()
+            dpr = screen.devicePixelRatio()
+            pw, ph = round(geometry.width() * dpr), round(geometry.height() * dpr)
+            is_4k = max(pw, ph) >= 3840 and min(pw, ph) >= 2160
+        self.quality_hint.setVisible(is_4k and value >= 200 and self._instance.catalog.pack_tier != "uhd")
 
     def _on_slider_moved(self, value: int) -> None:
         with QSignalBlocker(self.spinbox):
@@ -897,6 +974,10 @@ class ScaleControl(QWidget):
         super().hideEvent(event)
 
     def eventFilter(self, watched, event):
+        if self._instance is not None and watched is self._instance.window and event.type() in (
+            QEvent.Type.ScreenChangeInternal, QEvent.Type.DevicePixelRatioChange,
+        ):
+            self._refresh_quality()
         if watched is self.slider and self._cancelled_slider_drag:
             if event.type() == QEvent.Type.MouseMove and event.buttons() & Qt.MouseButton.LeftButton:
                 return True

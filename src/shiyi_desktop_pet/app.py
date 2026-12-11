@@ -2,37 +2,34 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import Context, copy_context
+from concurrent.futures import Future
+from dataclasses import replace
 from functools import partial
-from itertools import islice
 import logging
 import os
 from pathlib import Path
 from random import Random
+import shutil
 import subprocess
 import sys
 from threading import Event
-from collections.abc import Callable, Collection, Iterator
+from time import monotonic
+from types import FunctionType
+from uuid import uuid4
 
-from PySide6.QtCore import (
-    QElapsedTimer,
-    QPoint,
-    QPointF,
-    QStandardPaths,
-    QTimer,
-    Qt,
-    QUrl,
-)
+from PySide6.QtCore import QElapsedTimer, QEventLoop, QMetaObject, QObject, QPoint, QPointF, QStandardPaths, QThread, QTimer, Qt, QUrl
 from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication, QImage
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from ._animation_atlas import AtlasFrameError
+from ._pack_archive_io import inspect_pack_recovery_artifacts
+from .addon_pack import discover_pet_addon_dirs, is_valid_addon_id
 from ._pet_pack_files import _MANIFEST_NAME, is_valid_pet_id
+from .ai_conversation import AIConversationService
 from .animation_catalog import AnimationCatalog
-from .animation_player import AnimationTimeline
-from .async_preloader import AsyncAtlasPreloader, PreloadCancelled, window_mask_image
 from .app_cli import (
     _default_data_root,
     _default_preview_cache_dir,
@@ -43,118 +40,128 @@ from .app_cli import (
     run_application,
     run_self_test,
 )
-from .audio_player import ActionAudioPlayer
-from .autoplay import AutoplayBucketScheduler, AutoplayCandidate, AutoplayDefinition
-from .behavior import BehaviorEngine, BehaviorMode
-from .constants import KEY_TO_ACTION
+from .audio_arbitration import MusicOwner, SfxArbitrator, VoiceArbitrator
+from .audio_player import ActionAudioPlayer, path_in_pack
+from .autoplay import AutoplayBucketScheduler
 from .feedback_service import FeedbackController
 from .gaze import cursor_angle
-from .geometry import Point, Rect, Size, clamp_position
-from .hd_pack_service import HdPackController, PackFileAccess, PackFileChange, PackInstallTransaction
+from .hd_pack_service import (
+    HdPackController, PackFileAccess, PackFileChange, PackInstallTransaction, cleanup_previous_packs,
+    quarantine_pack_directories,
+)
+from .hit_zones import BodyHit
+from .instance_pack_reload import (
+    ReloadPlan, ReloadPreparationStale, ReloadUnavailable, commit_reload, prepare_reload, rollback_reload,
+)
+from .instance_router import DigitIntent, InstanceRouter
 from .keyboard_hook import LowLevelKeyboardHook
-from .menu_controller import MenuCommand, MenuController
+from .large_install_gate import DEFAULT_LARGE_INSTALL_BYTES, DeferredInstall, is_c_drive
+from .llm_provider import LLMProvider, OpenAICompatibleProvider
+from .menu_controller import MenuCommand
 from .modular_pack_service import AddonPackController, MusicPackController, cleanup_modular_pack_staging
-from .multiform import MultiformController, RuntimeCommand
 from .music_controller import MusicController
 from .music_pack import UserMusicLibrary, load_available_music_library
-from .models import (
-    ActionId,
-    ActionKey,
-    ActionRole,
-    PetActionDefinition,
-    PetTransformationDefinition,
-    RenderedFrame,
-)
-from .pet_presentation import (
-    BodyAlphaCache,
-    HoverSnapshot,
-    PetPresentation,
-    ScreenPlacement,
-    center_position,
-    rect_from_qrect,
-    restore_window_position,
-)
+from .pet_instance import _PreparedPet, PetInstance, PlaybackTransaction
+from .persona import PetPersonaDefinition, parse_persona, resolve_persona
+from .pet_presentation import HoverSnapshot, ScreenPlacement, restore_window_position
 from .pet_registry import PetDefinition, PetLoadIssue, PetRegistry, PetRegistrySnapshot
 from .pet_store_service import PetStoreController
 from .storage_service import (
     StorageMigrationController,
     StorageResolution,
     StorageUsage,
+    StorageUsageCache,
+    format_storage_size,
     measure_storage_usage,
     resolve_pack_storage,
     validate_target_storage_dir,
 )
 from .wallpaper_service import (
+    VerifiedWallpaper,
+    WallpaperCatalog,
     WallpaperDownloadController,
-    apply_windows_desktop_wallpaper,
-    wallpaper_for_pet,
 )
+from .wallpaper_sync import WallpaperSyncController
+from .windows_wallpaper import DesktopWallpaperBackend
 from .pet_window import PetWindow
-from .playback_coordinator import (
-    PlaybackCoordinator,
-    PlaybackOwner,
-    _WANDER_PROFILES,
-)
-from .product import (
-    APP_IDENTIFIER,
-    DEFAULT_PET_ID,
-    LOG_FILENAME,
-    PRODUCT_NAME,
-    PRODUCT_VERSION,
-    SETTINGS_DIRECTORY,
-)
+from .product import DEFAULT_PET_ID, LOG_FILENAME, PRODUCT_NAME, PRODUCT_VERSION, SETTINGS_DIRECTORY
+from .async_preloader import DecodeBudgetBusy
+from .render_resources import DirectoryReadUnavailable, RenderCapacity, SharedRenderResources, is_render_budget_error
 from .resource_locator import resource_root
-from .settings import (
-    AppSettings,
-    PetOverrides,
-    SettingsStore,
-    VALID_FORM_MUSIC_MODES,
-    VALID_FORM_SWITCH_MODES,
-    VALID_UI_THEMES,
-    clamp_scale_percent,
-)
+from .secret_store import SecretStore, create_default_secret_store
+from .settings import (AppSettings, InstanceSettings, PetOverrides, SettingsStore, VALID_UI_THEMES, clamp_scale_percent,
+                       is_valid_instance_id, validate_ai_settings)
 from .single_instance import SingleInstanceGuard
-from .speech_bubble import SpeechBubbleWindow
 from .startup import StartupManager
 from .tray_controller import TrayController
 from .tuning_controller import AppSettingsController
-from .tuning_catalog import form_weight_defaults, scripted_weight_override
 from .ui.coordinator import CompanionUIManager
 from .ui.previews import PetPreviewStore, _PendingPreview
 from .ui.slim_tray_menu import SlimTrayMenu
 from .update_service import ReleaseManifest, UpdateController, cleanup_update_artifacts
-from .voice_controller import VoiceController
 from .voice_player import VoicePlayer
-from .wander import WanderPlanner
-from .wander_motion import WanderMotion
+from .voice_envelope import release_speech_envelopes
 
 
 _LOGGER = logging.getLogger(__name__)
-_VOICE_TOGGLES = {"voice_enabled", "voice_subtitles_enabled", "voice_autoplay_enabled", "voice_on_click_enabled"}
 
 
-@dataclass(frozen=True, slots=True)
-class _PreparedPet:
-    catalog: AnimationCatalog
-    multiform: MultiformController
-    autoplay: AutoplayBucketScheduler
-    idle_action: ActionKey
-    idle_frame: RenderedFrame
-    icon: QImage
+class _SpawnCapacityError(ValueError):
+    """A valid saved instance may be restored later when resources become available."""
 
 
-@dataclass(frozen=True, slots=True)
-class PlaybackTransaction:
-    token: int
-    catalog: AnimationCatalog
-    owner: PlaybackOwner
-    action: ActionKey
-    overlay: tuple[str, str] | None
-    start: Callable[[], None]
-    opening_identity: object | None
-    target: tuple[int, int, bool, str]
+class _SpawnPreparationInvalidated(ValueError):
+    """The requested instance no longer matches the prepared opening."""
 
 
+class _PrimaryAttribute:
+    """Bind the legacy API (including writable test seams) to the primary pet."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def __get__(self, host, owner=None):
+        if host is None:
+            return getattr(PetInstance, self.name, self)
+        if "instance_router" not in vars(host):
+            # Also support standalone runtime methods on partially constructed facades.
+            if self.name in vars(host):
+                return vars(host)[self.name]
+            method = getattr(PetInstance, self.name)
+            return method.__get__(host, owner)
+        pet = host.primary_instance
+        if pet is None:
+            raise AttributeError(self.name)
+        return getattr(pet, self.name)
+
+    def __set__(self, host, value):
+        if "instance_router" not in vars(host):
+            vars(host)[self.name] = value
+        else:
+            setattr(host.primary_instance, self.name, value)
+
+
+def _forward_primary_runtime(cls):
+    fields = (
+        "instance_id generation window catalog behavior timeline multiform form_autoplay voice gaze_smoother wander_planner "
+        "scale_percent menu_controller animation_timer gaze_timer wander_timer autonomous_timer _audio_warmup "
+        "_audio_player _rng _started _playback _motion _presentation _preloader _playback_token "
+        "_pending_transaction _opening_surface _stream_request _active_strip_action _strip_coverage "
+        "_last_resident_form _animation_deadline _default_idle_frame _paused_idle_frame "
+        "_preview_scale_percent _preview_scale_anchor _pet_icon _body_menu _voice_form _pending_audio "
+        "_sounding_action _runtime_hold_until_ms _runtime_repeat_remaining _runtime_step_hold_ms"
+    ).split()
+    for name, member in vars(PetInstance).items():
+        if not name.startswith("__") and isinstance(member, (FunctionType, staticmethod, property)):
+            fields.append(name)
+    host_owned = {"music", "ui", "_shut_down"}
+    for name in fields:
+        if name not in vars(cls) and name not in host_owned:
+            setattr(cls, name, _PrimaryAttribute(name))
+    return cls
+
+
+@_forward_primary_runtime
 class DesktopPetApplication:
     """Own Qt UI, behavior timers, input hook, persistence, and cleanup."""
 
@@ -185,11 +192,34 @@ class DesktopPetApplication:
         pet_store_controller: PetStoreController | None = None,
         addon_pack_controller: AddonPackController | None = None,
         music_pack_controller: MusicPackController | None = None,
+        wallpaper_backend: DesktopWallpaperBackend | None = None,
+        wallpaper_sync_root: Path | None = None,
         server_url: str | None = None,
         auto_check_updates: bool | None = None,
+        secret_store: SecretStore | None = None,
+        ai_provider_factory: Callable[[str, str], LLMProvider] | None = None,
+        large_install_threshold_bytes: int = DEFAULT_LARGE_INSTALL_BYTES,
     ) -> None:
+        self._host_root = QObject()
+        self._snapshot_cursor: QPoint | None = None
+        self._snapshot_timer = QTimer(self._host_root)
+        self._snapshot_timer.setSingleShot(True)
+        self._snapshot_timer.timeout.connect(self._flush_input_snapshot)
+        self.instance_router = InstanceRouter()
+        self._starting_instances: set[str] = set()
+        self._startup_loops: set[QEventLoop] = set()
+        self._shut_down = False
+        self._shutdown_complete = False
+        self._large_install_threshold_bytes = large_install_threshold_bytes
+        self._large_install_prompt_open = False
+        self._install_after_storage_switch: tuple[Path, Callable[[], object]] | None = None
+        self.render_resources = SharedRenderResources()
+        self._host_started = False
+        self._window_factory = window_factory
+        self._qa_window = qa_window
         self.qapp = qapp
         self.logger = logger or _LOGGER
+        self.secret_store = secret_store if secret_store is not None else create_default_secret_store()
         self.settings_store = settings_store
         self.startup_manager = startup_manager
         self._settings = (settings_store.load(defer_pet_validation=True)
@@ -230,6 +260,20 @@ class DesktopPetApplication:
             if music_pack_controller is not None
             else active_storage_root / "music-packs"
         )
+        standard_profile = getattr(sys, "frozen", False) or (
+            isinstance(settings_store, SettingsStore) and settings_store.path == roaming_data_dir / "settings.ini"
+        )
+        install_settings = settings_store.read_install_state() if isinstance(settings_store, SettingsStore) else None
+
+        def recover_installs() -> frozenset[Path]:
+            blocked = cleanup_modular_pack_staging(
+                addon_root, music_packs_root, settings=install_settings, remove_temp=standard_profile,
+            )
+            for root in dict.fromkeys((hd_root, uhd_root, user_pets_root)):
+                blocked |= cleanup_previous_packs(root, settings=install_settings)
+            return blocked
+
+        self._pack_recovery_pending = self._startup_media(recover_installs)
         if pet_registry is None:
             if (preview_cache_dir is None and isinstance(settings_store, SettingsStore)
                     and settings_store.path == roaming_data_dir / "settings.ini"):
@@ -245,84 +289,55 @@ class DesktopPetApplication:
                 addon_root=addon_root,
             )
         self.pet_registry = pet_registry
-        requested_pet_id = initial_pet_id or self._settings.pet_id
-        self._rng = random or Random()
+        if isinstance(pet_registry, PetRegistry):
+            pet_registry.render_resources = self.render_resources
         self._clock = QElapsedTimer()
         self._clock.start()
-        self._pet_snapshot, selected_pet, prepared = self._prepare_startup_pet(
-            requested_pet_id, catalog_factory
-        )
+        rng = random or Random()
+        primary = None
+        migrate_primary = False
+        if self._settings.active_instances or initial_pet_id:
+            primary_id = self._settings.primary_instance_id or "main"
+            requested = initial_pet_id or self._settings.pet_id
+            placement = self._settings.instances.get(primary_id) or InstanceSettings(primary_id, requested)
+            primary = PetInstance(self, primary_id, requested, rng, placement=placement)
+            self._pet_snapshot, selected_pet, prepared = self._prepare_startup_pet(primary, placement, catalog_factory)
+            if selected_pet is None:
+                primary.deleteLater()
+                primary = None
+        else:
+            self._pet_snapshot, _, _ = self._startup_media(lambda: self._scan_pets(DEFAULT_PET_ID))
+        if primary is not None:
+            self.instance_router.register(primary)
+            if selected_pet.pet_id != requested:
+                if self._scan_missed_pet(self._pet_snapshot, requested):
+                    primary.deferred_pet_id = requested
+                else:
+                    primary.migrated_missing_pet_id = requested
+                    migrate_primary = True
+            saved_pet_id = primary.deferred_pet_id or selected_pet.pet_id
+            primary.requested_pet_id = saved_pet_id
+            if placement.pet_id != saved_pet_id:
+                placement = replace(placement, pet_id=saved_pet_id, form_id="")
+            self._settings = replace(
+                self._settings, instances={**self._settings.instances, primary_id: placement},
+                active_instances=self._settings.active_instances or (primary_id,), primary_instance_id=primary_id,
+            )
+            if self._pet_snapshot.previews.get(selected_pet.pet_id) is None:
+                self._pet_snapshot.previews.capture(selected_pet.pet_id, prepared.icon)
         if isinstance(settings_store, SettingsStore):
             settings_store.pet_snapshot = self._pet_snapshot
-        fallback_selected = selected_pet.pet_id != requested_pet_id
-        self._deferred_pet_id = (
-            self._settings.pet_id
-            if fallback_selected and self._scan_missed_pet(self._pet_snapshot, requested_pet_id)
-            else None
-        )
-        self._migrated_missing_pet_id: str | None = (
-            requested_pet_id
-            if fallback_selected and self._deferred_pet_id is None and requested_pet_id != DEFAULT_PET_ID
-            else None
-        )
-        self._settings = replace(self._settings, pet_id=selected_pet.pet_id)
         self._open_pet_directory = open_pet_directory or (
             lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
         )
-        self.catalog = prepared.catalog
-        if self._pet_snapshot.previews.get(self.catalog.pet_id) is None:
-            self._pet_snapshot.previews.capture(self.catalog.pet_id, prepared.icon)
         self._session_hover_digits_enabled = self._settings.hover_digits_enabled
-        self._preview_scale_percent: int | None = None
-        self._preview_scale_anchor: QPoint | None = None
         self._hook_available = True
         self._hook_notification_shown = False
         self._about_dialog = about_dialog
-        self._playback = PlaybackCoordinator(
-            BehaviorEngine(wander_enabled=self._settings.wander_enabled),
-            AnimationTimeline(on_start=self._on_timeline_action_started),
-        )
-        self.behavior = self._playback.behavior
-        self.timeline = self._playback.timeline
-        self._motion = WanderMotion(WanderPlanner(self._rng))
-        self.wander_planner = self._motion.planner
-        self.gaze_smoother = self._playback.gaze_smoother
-        if window_factory is PetWindow and sys.platform == "win32":
-            self.window = PetWindow(
-                self.catalog, use_window_mask=False, enable_dcomp=os.getenv("DESKTOP_COMPANION_DCOMP") == "1",
-            )
-        else:
-            self.window = window_factory(self.catalog)
-        try:
-            self.window.media_blocked_supplier = lambda: self._pack_media_blocked(self.catalog.manifest_path)
-            self.window.atlas_error_handler = self._pause_failed_playback
-        except AttributeError:
-            pass
-        self._settings_save_timer = QTimer(self.window)
+        self._settings_save_timer = QTimer(self._host_root)
         self._settings_save_timer.setSingleShot(True)
         self._settings_save_timer.setInterval(300)
         self._settings_save_timer.timeout.connect(self._flush_settings)
-        self._preloader = AsyncAtlasPreloader(
-            parent=self.window, surface_cache=self.window._surface_cache,
-            prepare_window_mask=self.window.uses_window_mask,
-        )
-        self._playback_token = 0
-        self._pending_transaction: PlaybackTransaction | None = None
-        self._opening_surface = None
-        self._stream_request: tuple[object, int, int, bool] | None = None
-        self._active_strip_action: tuple[ActionKey, tuple[str, str] | None] | None = None
-        self._strip_coverage: tuple[object, ...] | None = None
-        self._last_resident_form: str | None = None
-        self._preloader.preloadFinished.connect(self._on_preload_finished, Qt.ConnectionType.QueuedConnection)
-        self._preloader.frameReady.connect(self._on_stream_frame_ready, Qt.ConnectionType.QueuedConnection)
-        self._preloader.frameFailed.connect(self._on_stream_frame_failed, Qt.ConnectionType.QueuedConnection)
-        self._audio_player = audio_player or ActionAudioPlayer(
-            self.window,
-            enabled=self._settings.sound_enabled,
-            logger=self.logger,
-        )
-        self._sounding_action: ActionKey | None = None
-        self._audio_player.set_finished_callback(self._on_action_audio_finished)
         music_root = (
             self.settings_store.path.parent / "music"
             if isinstance(self.settings_store, SettingsStore)
@@ -330,9 +345,11 @@ class DesktopPetApplication:
         )
         self.music = MusicController(
             UserMusicLibrary(music_root),
-            self.window,
-            builtin_tracks=load_available_music_library(music_packs_root),
-            rng=self._rng,
+            self._host_root,
+            builtin_tracks=load_available_music_library(
+                music_packs_root, excluded_directories=self._pack_recovery_pending,
+            ),
+            rng=rng,
             logger=self.logger,
         )
         self.music.configure(
@@ -340,87 +357,65 @@ class DesktopPetApplication:
             form_music_mode=self._settings.form_music_mode,
         )
         self.music.set_form_track_continue_predicate(
-            lambda: not self._settings.auto_form_switch_enabled
+            lambda owner: (
+                self._instance_generation_is_current(owner.instance_id, owner.generation)
+                and not self._settings.auto_form_switch_enabled
+            ),
+            owner_aware=True,
         )
-        self.music.formTrackFinished.connect(self._on_form_track_finished)
-        self.voice = VoiceController(
-            self.window, player=voice_player,
-            bubble_factory=lambda: SpeechBubbleWindow(self.window, mode=self._settings.ui_theme),
-            start_speaking=lambda action, token: self._playback.start_speaking(self, action, token),
-            stop_speaking=lambda token: self._playback.stop_speaking(self, token),
-            on_busy_changed=self._on_voice_busy_changed,
-            now_ms=lambda: self._now_ms(),
+        self.music.formTrackFinished.connect(self._form_track_finished)
+        self.music.formTrackFailed.connect(self._form_track_failed)
+        self.music.stateChanged.connect(self._music_state_changed)
+        self.voice_arbitrator = VoiceArbitrator(
+            self._host_root, player=voice_player, now_ms=lambda: self._now_ms(),
+            is_current=self._instance_generation_is_current,
         )
-        self.voice.configure(self._settings)
-        self._voice_files = PackFileAccess(self.window)
+        self.ai_conversation = AIConversationService(
+            self._host_root, settings_supplier=lambda: self._settings,
+            provider_factory=ai_provider_factory or (
+                lambda provider_id, url: OpenAICompatibleProvider(provider_id, url, self.secret_store)
+            ),
+            resolve_persona=self.ai_persona, lookup_instance=self.instance_router.get,
+        )
+        self.sfx_arbitrator = SfxArbitrator(self._host_root, is_current=self._instance_generation_is_current)
+        self.voice_arbitrator.activityChanged.connect(self._sync_music_ducking)
+        self.sfx_arbitrator.activityChanged.connect(self._sync_music_ducking)
+        self._voice_files = PackFileAccess(self._host_root)
         self._pack_changes: set[PackFileChange] = set()
         self._voice_files.releaseRequested.connect(self._release_pack_media)
-        self._voice_files.changeFinished.connect(self._pack_change_finished, Qt.ConnectionType.QueuedConnection)
-        if qa_window:
-            window_flags = self.window.windowFlags()
-            window_flags &= ~Qt.WindowType.WindowType_Mask
-            self.window.setWindowFlags(window_flags | Qt.WindowType.Window)
-            self.window.setWindowTitle(f"{APP_IDENTIFIER} QA")
-        self.window.setWindowFlag(
-            Qt.WindowType.WindowStaysOnTopHint, self._settings.always_on_top
-        )
-        self._presentation = PetPresentation(self.window)
+        self._voice_files.changeFinished.connect(self._pack_change_finished)
+        self._voice_files.recoveryRequired.connect(self._block_unresolved_install, Qt.ConnectionType.QueuedConnection)
         self._screens = ScreenPlacement(qapp, lambda point: QGuiApplication.screenAt(point))
-        self._started = False
-        self._shut_down = False
-        self._shutdown_complete = False
-        self._set_pet_playback(prepared)
-        self.form_autoplay.reset(self._now_ms())
-        self._playback.last_cursor_position = QCursor.pos()
-        self._playback.last_cursor_move_ms = self._now_ms()
-        self._playback.start(prepared.idle_action, self._now_ms())
-
-        self.menu_controller = MenuController(
-            lambda: self.settings,
-            self.startup_manager.is_enabled,
-            self.dispatch_menu,
-            self.logger,
-            pet_choices_supplier=lambda: self.pet_choices,
-            action_items_supplier=self._action_menu_items,
-            look_degrees_supplier=lambda: self.catalog.manual_look_degrees_for(self._current_form()),
-            action_details_supplier=self._action_menu_details,
-            gaze_frame_count_supplier=lambda: len(self.catalog.look_degrees_for(self._current_form())),
-            shortcut_labels_supplier=lambda: self.catalog.digit_shortcut_labels(),
-            transformation_items_supplier=lambda: self.catalog.transformations,
-            effects_quality_available_supplier=lambda: self.catalog.has_optional_effects,
-            sound_available_supplier=lambda: self.catalog.has_audio,
-            voice_available_supplier=lambda: self.catalog.has_voice,
-            base_size_supplier=lambda: self.catalog.base_body_size(self._current_form()),
-        )
-        self._body_menu = None
+        if primary is not None:
+            primary.bind(selected_pet, prepared, window_factory, qa_window=qa_window, audio_player=audio_player)
         self.tuning = AppSettingsController(self)
-        self.tuning.petOverridesChanged.connect(self._on_pet_runtime_overrides_changed)
-        if getattr(sys, "frozen", False) or (
-            isinstance(settings_store, SettingsStore) and settings_store.path == roaming_data_dir / "settings.ini"
-        ):
+        if standard_profile:
+            def cleanup_root(root: Path) -> Path | None:
+                return None if any(directory.is_relative_to(root) for directory in self._pack_recovery_pending) else root
+
             cleanup_update_artifacts(
-                local_data_dir / "updates", hd_packs_dir=hd_root, uhd_packs_dir=uhd_root, user_pets_dir=user_pets_root,
+                local_data_dir / "updates", hd_packs_dir=cleanup_root(hd_root), uhd_packs_dir=cleanup_root(uhd_root),
+                user_pets_dir=cleanup_root(user_pets_root),
             )
-            cleanup_modular_pack_staging(addon_root, music_packs_root)
         self.updater = update_controller or UpdateController(
             server_url=server_url,
             current_version=PRODUCT_VERSION,
             updates_dir=local_data_dir / "updates",
             logger=self.logger,
-            parent=self.window,
+            parent=self._host_root,
         )
         self.feedback_client = feedback_controller or FeedbackController(
             server_url=server_url,
             app_version=PRODUCT_VERSION,
             log_path=local_data_dir / "logs" / LOG_FILENAME,
             logger=self.logger,
-            parent=self.window,
+            parent=self._host_root,
         )
         self.hd_packs = hd_pack_controller or HdPackController(
             server_url=server_url,
             hd_root=hd_root,
             logger=self.logger,
-            parent=self.window,
+            parent=self._host_root,
         )
         self.pet_store = pet_store_controller or PetStoreController(
             server_url=server_url,
@@ -429,43 +424,62 @@ class DesktopPetApplication:
             uhd_root=uhd_root,
             preview_cache_dir=local_data_dir / "cache" / "store-previews",
             logger=self.logger,
-            parent=self.window,
+            parent=self._host_root,
         )
         self.pet_store.bind_hd_controller(self.hd_packs)
         self.addon_packs = addon_pack_controller or AddonPackController(
             server_url=server_url,
             addon_root=addon_root,
             logger=self.logger,
-            parent=self.window,
+            parent=self._host_root,
         )
         self.music_packs = music_pack_controller or MusicPackController(
             server_url=server_url,
             music_packs_root=music_packs_root,
             logger=self.logger,
-            parent=self.window,
+            parent=self._host_root,
         )
+        self.storage_usage_cache = StorageUsageCache(self.active_storage_root(), self._host_root)
+        self.wallpaper_catalog = WallpaperCatalog(self.active_storage_root(), server_url=server_url)
         self.wallpapers = WallpaperDownloadController(
+            catalog=self.wallpaper_catalog,
             server_url=server_url,
             logger=self.logger,
-            parent=self.window,
+            parent=self._host_root,
         )
-        self.wallpapers.completed.connect(self._on_wallpaper_completed)
+        self.wallpapers.exportCompleted.connect(self._on_wallpaper_exported)
+        self.wallpapers.assetCompleted.connect(self._invalidate_storage_usage)
+        self.wallpapers.catalogChanged.connect(self._invalidate_storage_usage)
+        self.wallpaper_sync = WallpaperSyncController(
+            parent=self._host_root, backend=wallpaper_backend, state_root=wallpaper_sync_root,
+            user_wallpaper=self._bound_wallpaper, request_official=self.wallpapers.request_official,
+            context_is_current=self._wallpaper_context_is_current,
+        )
+        self.wallpapers.catalogChanged.connect(self.wallpaper_sync.refresh)
         self.storage_migration = StorageMigrationController(
             commit_callback=self._commit_storage_switch,
+            prepare_callback=self._prepare_storage_switch,
+            rollback_callback=self._rollback_storage_switch,
             file_access=self._voice_files,
             downloads_active=self._storage_downloads_active,
             logger=self.logger,
-            parent=self.window,
+            parent=self._host_root,
         )
         self.storage_migration.migrationCompleted.connect(self._on_storage_migration_completed)
+        self.storage_migration.stateChanged.connect(
+            lambda: self.wallpaper_sync.set_storage_migrating(self.storage_migration.is_busy)
+        )
         self.hd_packs.file_access = self._voice_files
         self.pet_store.file_access = self._voice_files
         self.addon_packs.file_access = self._voice_files
         self.music_packs.file_access = self._voice_files
         for controller in (self.hd_packs, self.pet_store, self.addon_packs, self.music_packs, self.wallpapers):
-            controller.storage_switch_in_progress = lambda: self.storage_migration.is_busy
+            controller.storage_switch_in_progress = lambda: self._shut_down or self.storage_migration.is_busy
+        for controller in (self.hd_packs, self.pet_store, self.addon_packs, self.music_packs):
+            controller.confirm_large_install = self._confirm_large_install
         self.hd_packs.install_verifier = partial(self._verify_pack_install, self.hd_packs)
         self.pet_store.install_verifier = partial(self._verify_pack_install, self.pet_store)
+        self.addon_packs.install_verifier = self._verify_addon_install
         self._auto_check_updates = (
             QGuiApplication.platformName() != "offscreen"
             if auto_check_updates is None
@@ -475,187 +489,676 @@ class DesktopPetApplication:
         self.updater.deltaApplyStarted.connect(self.request_quit)
         self.hd_packs.packInstalled.connect(self._on_hd_pack_installed)
         self.pet_store.packInstalled.connect(self._on_store_pack_installed)
-        self.addon_packs.packInstalled.connect(self._on_addon_pack_changed)
+        self.addon_packs.packInstalled.connect(self._on_addon_pack_installed)
         self.addon_packs.packRemoved.connect(self._on_addon_pack_changed)
         self.music_packs.packInstalled.connect(self._on_music_pack_changed)
         self.music_packs.packRemoved.connect(self._on_music_pack_changed)
+        for controller in (self.hd_packs, self.pet_store, self.addon_packs, self.music_packs):
+            controller.packInstalled.connect(self._invalidate_storage_usage)
+            controller.packRemoved.connect(self._invalidate_storage_usage)
         self.ui = CompanionUIManager(self)
+        self.wallpaper_sync.stateChanged.connect(lambda: self.ui._status(self.wallpaper_sync.message))
         self.tuning.saveFailed.connect(self.ui._status)
+        menu_controller = primary.menu_controller if primary is not None else None
         if tray_factory is TrayController:
-            self.tray = tray_factory(self.window, self.menu_controller, menu=SlimTrayMenu(self.ui, self.window))
+            self.tray = tray_factory(None, menu_controller, menu=SlimTrayMenu(self.ui),
+                                    parent=self._host_root, on_activate=self.activate)
         else:
-            self.tray = tray_factory(self.window, self.menu_controller)
-        self._pet_icon = prepared.icon
-        self.tray.set_companion_icon(self._pet_icon, self.catalog.display_name)
+            self.tray = tray_factory(primary.window if primary else None, menu_controller)
+        if primary is not None:
+            self.tray.set_companion_icon(primary._pet_icon, primary.catalog.display_name)
         self.hook = hook_factory(
             self._hook_hit_test,
             enabled=self._session_hover_digits_enabled,
         )
-
-        self.animation_timer = QTimer(self.window)
-        self._animation_deadline: int | None = None
-        self.animation_timer.setSingleShot(True)
-        self.animation_timer.setInterval(16)
-        self.animation_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self.animation_timer.timeout.connect(self._animation_tick)
-        self.gaze_timer = QTimer(self.window)
-        self.gaze_timer.setInterval(50)
-        self.gaze_timer.timeout.connect(self._gaze_tick)
-        self.wander_timer = QTimer(self.window)
-        self.wander_timer.setSingleShot(True)
-        self.wander_timer.timeout.connect(self.begin_wander)
-        self.autonomous_timer = QTimer(self.window)
-        self.autonomous_timer.setSingleShot(True)
-        self.autonomous_timer.timeout.connect(self._autonomous_timeout)
-        self._audio_warmup = QTimer(self.window)
-        self._audio_warmup.setSingleShot(True)
-        self._audio_warmup.timeout.connect(self._preload_catalog_audio)
-        self._pending_audio: Iterator[Path] = iter(())
-        self._preview_warmup = QTimer(self.window)
+        self._preview_warmup = QTimer(self._host_root)
         self._preview_warmup.setInterval(250)
         self._preview_warmup.timeout.connect(self._warm_next_preview)
-        self._preview_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pet-preview")
         self._preview_job: tuple[PetPreviewStore, _PendingPreview, Future[QImage | None]] | None = None
-        self._update_check_timer = QTimer(self.window)
+        self._update_check_timer = QTimer(self._host_root)
         self._update_check_timer.setSingleShot(True)
         self._update_check_timer.setInterval(4000)
         self._update_check_timer.timeout.connect(self._run_auto_update_check)
 
-        self.window.action_requested.connect(
-            lambda action: self.trigger_action(action, from_single_click=self.window.dispatching_single_click)
-        )
-        self.window.body_pressed.connect(self._on_body_pressed)
-        self.window.menu_requested.connect(self.ui.open_popover)
-        self.window.drag_started.connect(self.ui.close_popover)
-        self.window.drag_started.connect(self._begin_drag)
-        self.window.drag_moved.connect(self._drag_to)
-        self.window.drag_finished.connect(self._finish_drag)
-        self.hook.digit_pressed.connect(self._digit_pressed)
+        if primary is not None:
+            primary.connect_window()
+        if hasattr(self.hook, "set_input_snapshot"):
+            self.hook.digit_intent_pressed.connect(self._digit_intent_pressed)
+        else:
+            self.hook.digit_pressed.connect(self._digit_pressed)
         self.hook.hook_failed.connect(self._hook_failed)
         self.qapp.screenAdded.connect(self._screen_added)
         self.qapp.screenRemoved.connect(self._screen_removed)
         for screen in self.qapp.screens():
             self._connect_screen(screen)
 
-        self._show_frame(prepared.idle_frame)
-        self._restore_position()
-        self._refresh_hover_snapshot()
-        if fallback_selected and self._deferred_pet_id is None:
+        if primary is not None:
+            primary.contextCommitted.connect(self.wallpaper_sync.on_context_committed)
+            primary._show_frame(prepared.idle_frame)
+            primary._restore_position()
+            primary._refresh_hover_snapshot()
+        self.restore_instances()
+        self._configure_wallpaper_sync()
+        if migrate_primary:
             self._save_settings()
         self._publish_pets(self._pet_snapshot)
 
+
     @property
-    def body_menu(self):
-        if self._body_menu is None:
-            self._body_menu = self.menu_controller.create_menu(self.window)
-        return self._body_menu
+    def primary_instance(self) -> PetInstance | None:
+        return self.instance_router.instances.get(self.instance_router.primary_instance_id)
+
+    @property
+    def instances(self) -> dict[str, PetInstance]:
+        return self.instance_router.instances
+
+    @property
+    def _deferred_pet_id(self) -> str | None:
+        return self.primary_instance.deferred_pet_id if self.primary_instance else None
+
+    @_deferred_pet_id.setter
+    def _deferred_pet_id(self, value: str | None) -> None:
+        if self.primary_instance:
+            self.primary_instance.deferred_pet_id = value
+
+    @property
+    def _migrated_missing_pet_id(self) -> str | None:
+        return self.primary_instance.migrated_missing_pet_id if self.primary_instance else None
+
+    @_migrated_missing_pet_id.setter
+    def _migrated_missing_pet_id(self, value: str | None) -> None:
+        if self.primary_instance:
+            self.primary_instance.migrated_missing_pet_id = value
+
+    @property
+    def _settings(self) -> AppSettings:
+        return self._saved_settings
+
+    @_settings.setter
+    def _settings(self, settings: AppSettings) -> None:
+        self._saved_settings = settings
+        pet = self.primary_instance
+        if pet is not None and pet.instance_id == settings.primary_instance_id:
+            pet.scale_percent = settings.scale_percent
+            pet.always_on_top = settings.always_on_top
+            pet.screen_name = settings.screen_name
+            pet.relative_x = settings.relative_x
+            pet.relative_y = settings.relative_y
+
+    def _instance_generation_is_current(self, instance_id: str, generation: int) -> bool:
+        pet = self.instance_router.get(instance_id)
+        return pet is not None and pet.generation == generation and not self._shut_down
+
+    def ai_persona(self, pet_id: str) -> PetPersonaDefinition:
+        definition = self._pet_snapshot.by_id(pet_id)
+        if definition is None:
+            raise ValueError("Unknown chat companion.")
+        return resolve_persona(pet_id, definition.display_name, definition.persona, self._settings.ai_persona_overrides)
+
+    def save_ai_persona(self, pet_id: str, persona: PetPersonaDefinition | None) -> None:
+        definition = self._pet_snapshot.by_id(pet_id)
+        if definition is None or definition.pet_id != pet_id:
+            raise ValueError("Unknown chat companion.")
+        overrides = dict(self._settings.ai_persona_overrides)
+        if persona is None:
+            overrides.pop(pet_id, None)
+        else:
+            overrides[pet_id] = parse_persona(persona.to_dict(), {a.action_id for a in definition.actions})
+        updated = replace(self._settings, ai_persona_overrides=overrides)
+        self._save_settings(updated)
+        self._settings = updated
+
+    def save_ai_settings(self, *, ai_enabled: bool, ai_provider_id: str, ai_base_url: str, ai_model: str) -> None:
+        validate_ai_settings(ai_provider_id, ai_base_url, ai_model)
+        updated = replace(self._settings, ai_enabled=bool(ai_enabled), ai_provider_id=ai_provider_id,
+                          ai_base_url=ai_base_url, ai_model=ai_model)
+        self._save_settings(updated)
+        self._settings = updated
+        self.ai_conversation.configuration_changed()
+
+    def handle_body_click(self, hit: BodyHit) -> None:
+        pet = self.instance_router.get(hit.instance_id)
+        if pet is not None:
+            pet.handle_body_click(hit)
+
+    @staticmethod
+    def _cursor_position():
+        return QCursor.pos()
+
+    @staticmethod
+    def _cursor_angle(*args, **kwargs):
+        return cursor_angle(*args, **kwargs)
+
+    @staticmethod
+    def _autoplay_factory(*args, **kwargs):
+        return AutoplayBucketScheduler(*args, **kwargs)
+
+    def add_instance_for_testing(self, instance_id: str, pet_id: str | None = None) -> PetInstance:
+        return self._create_pet_instance(instance_id, pet_id or self._settings.pet_id)
+
+    def _require_gui_thread(self) -> None:
+        if QThread.currentThread() != self._host_root.thread():
+            raise RuntimeError("Pet lifecycle and settings changes must run on the GUI thread")
+
+    def update_instance_settings(self, instance_id: str, **changes) -> None:
+        if not self._shut_down:
+            self._merge_instance_settings(instance_id, **changes)
+
+    def _merge_instance_settings(self, instance_id: str, **changes) -> None:
+        self._require_gui_thread()
+        record = self._settings.instances[instance_id]
+        if "instance_id" in changes:
+            raise ValueError("An instance ID cannot be changed")
+        if type(changes.get("scale_percent")) is int:
+            changes["scale_percent"] = clamp_scale_percent(changes["scale_percent"])
+        updated = SettingsStore.normalize_instance(replace(record, **changes))
+        if updated != record:
+            self._settings = replace(self._settings, instances={**self._settings.instances, instance_id: updated})
+            instance = self.instances.get(instance_id)
+            if instance is not None:
+                instance.apply_placement(updated)
+            self._schedule_save_settings()
+
+    def spawn_pet(
+        self, pet_id: str, *, instance_id: str | None = None, placement: InstanceSettings | None = None,
+        focus: bool = True,
+    ) -> PetInstance:
+        self._require_gui_thread()
+        if instance_id is None:
+            instance_id = placement.instance_id if placement is not None else f"p_{uuid4().hex}"
+        if not is_valid_instance_id(instance_id) or not is_valid_pet_id(pet_id):
+            raise ValueError("Invalid instance or pet ID")
+        if placement is None:
+            placement = InstanceSettings(instance_id, pet_id)
+        elif placement.instance_id != instance_id or placement.pet_id != pet_id:
+            raise ValueError("Placement must refer to the requested instance and pet")
+        placement = SettingsStore.normalize_instance(placement)
+        if instance_id in self._settings.instances:
+            raise ValueError(f"Instance already configured: {instance_id}")
+        instance = self._create_pet_instance(instance_id, pet_id, placement=placement, activate=focus)
+        updated = replace(
+            self._settings, instances={**self._settings.instances, instance_id: placement},
+            active_instances=(*self._settings.active_instances, instance_id),
+            primary_instance_id=self._settings.primary_instance_id or instance_id,
+        )
+        try:
+            self._save_settings(updated)
+        except Exception:
+            self.close_instance(instance_id, persist=False)
+            raise
+        self._settings = updated
+        if focus:
+            self.instance_router.set_focused(instance_id)
+        self.ui.refresh()
+        return instance
+
+    def _placement_dpr(self, placement: InstanceSettings | None) -> float:
+        screen = next((s for s in self.qapp.screens() if placement and s.name() == placement.screen_name),
+                      self.qapp.primaryScreen())
+        return screen.devicePixelRatio() if screen else 1.0
+
+    def _check_spawn_capacity(
+        self, snapshot: PetRegistrySnapshot, definition: PetDefinition, placement: InstanceSettings | None,
+    ) -> RenderCapacity:
+        dpr = self._placement_dpr(placement)
+        scale = placement.scale_percent if placement else self._settings.scale_percent
+        form = placement.form_id if placement and placement.pet_id == definition.pet_id else ""
+        frame_bytes, decode_bytes = snapshot.opening_memory_bytes(definition, form, scale, dpr)
+        retained = sum(p.window.displayed_image_bytes() for p in self.instances.values())
+        active = len(self.instances)
+        uhd = definition.pack_tier == "uhd" or any(p.definition.pack_tier == "uhd" for p in self.instances.values())
+        required = retained + frame_bytes + decode_bytes
+        capacity = self.render_resources.evaluate_spawn_capacity(
+            active, uhd=uhd, required_bytes=required, decode_bytes=decode_bytes, allow_above_soft=True,
+        )
+        if not capacity.accepted:
+            raise _SpawnCapacityError(f"Cannot create another pet instance: {capacity.reason} "
+                                      f"(hard cap {capacity.hard_limit}, required {required} bytes)")
+        return capacity
+
+    def _prepare_pack_media[T](
+        self, directories: frozenset[Path], work: Callable[[], T], *,
+        excluded_directories: frozenset[Path] = frozenset(),
+        allowed_changes: frozenset[PackFileChange] = frozenset(),
+    ) -> T:
+        try:
+            with self.render_resources.directory_read(
+                directories, excluded_directories=excluded_directories, allowed_changes=allowed_changes,
+            ) as run:
+                return self._startup_media(lambda: run(work))
+        except DirectoryReadUnavailable as error:
+            raise ReloadUnavailable(str(error)) from error
+
+    def _prepare_directory_media[T](
+        self, definition: PetDefinition, work: Callable[[], T], *, snapshot: PetRegistrySnapshot | None = None,
+        allowed_changes: frozenset[PackFileChange] = frozenset(),
+    ) -> T:
+        snapshot = self._pet_snapshot if snapshot is None else snapshot
+        return self._prepare_pack_media(snapshot.preparation_directories(definition), work,
+                                        allowed_changes=allowed_changes)
+
+    def _pet_scan_roots(self) -> frozenset[Path]:
+        registry = self.pet_registry
+        if not isinstance(registry, PetRegistry):
+            return frozenset()
+        return frozenset(path.resolve() for path in (
+            registry.bundled_root, registry.user_root, registry.hd_root, registry.uhd_root, registry.addon_root,
+        ) if path is not None)
+
+    def _create_pet_instance(
+        self, instance_id: str, pet_id: str, *, placement: InstanceSettings | None = None, activate: bool = True,
+    ) -> PetInstance:
+        if self._shut_down or instance_id in self.instances or instance_id in self._starting_instances:
+            raise ValueError(f"Cannot create instance {instance_id!r}")
+        if self.storage_migration.is_busy:
+            raise ValueError("Cannot spawn while switching storage")
+        snapshot = self._pet_snapshot
+        registry = self.pet_registry
+        definition = snapshot.by_id(pet_id)
+        if definition is None:
+            raise ValueError(f"Unknown pet: {pet_id}")
+        if self._definition_blocked(definition):
+            raise ValueError("灵伴资源正在更新，请稍后重试。")
+        self._check_spawn_capacity(snapshot, definition, placement)
+        settings = self._settings
+        record = settings.instances.get(instance_id)
+        overrides = settings.overrides_for(definition.pet_id)
+        opening_dpr = self._placement_dpr(placement)
+        instance = PetInstance(self, instance_id, pet_id, Random(), placement=placement)
+        self._starting_instances.add(instance_id)
+
+        def prepare():
+            catalog = registry.load_inspected_catalog(snapshot, definition) if isinstance(registry, PetRegistry) else None
+            return instance._prepare_pet(
+                definition, catalog=catalog, opening_dpr=opening_dpr, settings_snapshot=settings, overrides=overrides,
+            )
+
+        try:
+            prepared = self._prepare_directory_media(definition, prepare)
+            current = self._settings
+            current_overrides = current.overrides_for(definition.pet_id)
+            if (self._shut_down or self.storage_migration.is_busy or instance_id in self.instances
+                    or record != current.instances.get(instance_id)):
+                raise _SpawnPreparationInvalidated(f"Instance or storage changed while preparing {instance_id!r}")
+            if (snapshot is not self._pet_snapshot or registry is not self.pet_registry
+                    or snapshot.by_id(pet_id) is not definition or self._definition_blocked(definition)
+                    or not self.render_resources.is_valid(prepared.revision)):
+                raise _SpawnPreparationInvalidated(f"Pet resources changed while preparing {instance_id!r}")
+            if (current.effects_quality != settings.effects_quality
+                    or current.auto_form_switch_enabled != settings.auto_form_switch_enabled
+                    or current.form_switch_mode != settings.form_switch_mode
+                    or current_overrides.form_weights != overrides.form_weights
+                    or current_overrides.action_weights != overrides.action_weights
+                    or (placement is None and current.scale_percent != settings.scale_percent)):
+                raise _SpawnPreparationInvalidated(f"Pet playback settings changed while preparing {instance_id!r}")
+            capacity = self._check_spawn_capacity(snapshot, definition, placement)
+            empty_desktop = self.primary_instance is None
+            instance.bind(definition, prepared, self._window_factory, qa_window=self._qa_window)
+            self.instance_router.register(instance)
+            instance.contextCommitted.connect(self.wallpaper_sync.on_context_committed)
+            instance.connect_window()
+            instance._show_frame(prepared.idle_frame)
+            instance._restore_position()
+            if self._host_started:
+                instance.start(startup=not activate)
+        except BaseException:
+            if self.instance_router.get(instance_id) is instance:
+                self.instance_router.unregister(instance_id)
+                self.music.release_instance(instance_id, instance.generation)
+            if hasattr(instance, "voice"):
+                instance.voice.close()
+                instance._stop_action_audio()
+            if hasattr(instance, "_preloader"):
+                instance._preloader.shutdown()
+            if hasattr(instance, "_render_session"):
+                instance._render_session.detach()
+            if hasattr(instance, "window"):
+                instance.window.deleteLater()
+            instance.deleteLater()
+            raise
+        finally:
+            self._starting_instances.discard(instance_id)
+        if empty_desktop:
+            self.tray.set_companion_icon(instance._pet_icon, instance.catalog.display_name)
+        if self._host_started:
+            self._configure_wallpaper_sync()
+        if len(self.instances) > capacity.soft_limit:
+            self.tray.show_message(PRODUCT_NAME, f"已超过建议的 {capacity.soft_limit} 只同屏灵伴，可能影响播放流畅度。")
+        return instance
+
+    def restore_instances(self) -> list[PetInstance]:
+        self._require_gui_thread()
+        if self._shut_down or self.storage_migration.is_busy:
+            return []
+        restored = []
+        for instance_id in self._settings.active_instances:
+            if self._shut_down or self.storage_migration.is_busy:
+                break
+            instance = self.instances.get(instance_id)
+            if instance is None:
+                record = self._settings.instances.get(instance_id)
+                if record is None or instance_id in self._starting_instances:
+                    continue
+                requested = record.pet_id
+                definition = self._pet_snapshot.by_id(requested)
+                if definition is not None and self._definition_blocked(definition):
+                    continue
+                candidates = dict.fromkeys((requested, DEFAULT_PET_ID, *(p.pet_id for p in self._pet_snapshot.pets)))
+                deferred = self._scan_missed_pet(self._pet_snapshot, requested)
+                for candidate in candidates:
+                    if self._pet_snapshot.by_id(candidate) is None:
+                        continue
+                    try:
+                        instance = self._create_pet_instance(instance_id, candidate, placement=record, activate=False)
+                    except (_SpawnCapacityError, _SpawnPreparationInvalidated) as error:
+                        self.logger.warning("Deferred %s: %s", instance_id, error)
+                        break
+                    except (ValueError, OSError, DecodeBudgetBusy) as error:
+                        if is_render_budget_error(error):
+                            self.logger.warning("Deferred %s: %s", instance_id, error)
+                            break
+                        self.logger.warning("Cannot restore %s with %s: %s", instance_id, candidate, error)
+                        if candidate == requested and (isinstance(error, OSError) or isinstance(error.__cause__, OSError)):
+                            deferred = True
+                        continue
+                    if candidate != requested:
+                        if deferred:
+                            instance.requested_pet_id = instance.deferred_pet_id = requested
+                        else:
+                            instance.migrated_missing_pet_id = requested
+                            self.update_instance_settings(instance_id, pet_id=candidate, form_id="")
+                    break
+            if instance is not None:
+                restored.append(instance)
+        restored = [pet for pet in restored if self.instances.get(pet.instance_id) is pet]
+        primary_id = self._settings.primary_instance_id
+        if primary_id in self.instances and self.instance_router.primary_instance_id != primary_id:
+            self.set_primary(primary_id)
+        # The primary can have been bound first for the legacy startup seams.
+        # Promotion after a close follows the persisted desktop order.
+        for instance in restored:
+            self.instances[instance.instance_id] = self.instances.pop(instance.instance_id)
+        return restored
+
+    def set_primary(self, instance_id: str) -> bool:
+        self._require_gui_thread()
+        pet = self.instance_router.get(instance_id)
+        if self._shut_down or pet is None:
+            return False
+        updated = self._settings
+        if instance_id in updated.instances and updated.primary_instance_id != instance_id:
+            updated = replace(updated, primary_instance_id=instance_id)
+            self._save_settings(updated, preserve_deferred=False)
+        elif self.instance_router.primary_instance_id == instance_id:
+            return True
+        self.instance_router.primary_instance_id = instance_id
+        self._settings = updated
+        self._configure_wallpaper_sync()
+        self.tray.set_companion_icon(pet._pet_icon, pet.catalog.display_name)
+        self.ui.refresh()
+        return True
+
+    def show_all_instances(self) -> None:
+        self._require_gui_thread()
+        if not self._shut_down:
+            for pet in self.instances.values():
+                pet.window.show()
+            self._publish_input_snapshot()
+
+    def hide_all_instances(self) -> None:
+        self._require_gui_thread()
+        for pet in self.instances.values():
+            pet.window.hide()
+        self._publish_input_snapshot()
+
+    def _close_pet_instance(self, instance_id: str) -> None:
+        self.close_instance(instance_id)
+
+    def close_instance(self, instance_id: str, *, persist: bool = True) -> bool:
+        self._require_gui_thread()
+        instance = self.instance_router.get(instance_id)
+        if self._shut_down or instance is None:
+            return False
+        if persist and instance_id in self._settings.instances:
+            records = self._settings.instances.copy()
+            del records[instance_id]
+            active = tuple(i for i in self._settings.active_instances if i != instance_id)
+            primary = self._settings.primary_instance_id
+            if primary == instance_id:
+                primary = next((i for i in active if i in self.instances), next(iter(active), ""))
+            updated = replace(self._settings, instances=records, active_instances=active, primary_instance_id=primary)
+            self._save_settings(updated, preserve_deferred=False)
+            self._settings = updated
+        was_primary = self.primary_instance is instance
+        self.wallpaper_sync.on_instance_closed(instance_id)
+        self.ui.instance_removed(instance_id)
+        instance.begin_close()
+        self.instance_router.unregister(instance_id)
+        self._configure_wallpaper_sync()
+        self._publish_input_snapshot()
+        instance.finish_close()
+        instance.window.deleteLater()
+        instance.deleteLater()
+        if was_primary and self.primary_instance is not None:
+            primary = self.primary_instance
+            primary._sync_form_music()
+            self.tray.set_companion_icon(primary._pet_icon, primary.catalog.display_name)
+        elif not self.instances:
+            self.tray.set_companion_icon(QImage(), "")
+        self.ui.refresh()
+        return True
+
+    def dispatch_menu(self, command: MenuCommand) -> None:
+        if self._shut_down:
+            return
+        if command.kind == "quit":
+            self.request_quit()
+            return
+        if command.kind in {"download_wallpaper", "download_wallpaper_asset", "set_wallpaper_asset"}:
+            self._download_wallpaper_command(command)
+            return
+        if command.kind == "restore_wallpaper":
+            self.wallpaper_sync.restore()
+            return
+        target = self.instance_router.resolve_target(command.instance_id)
+        if command.instance_id is not None and target is None:
+            return
+        if command.kind == "ui_theme":
+            if command.value not in VALID_UI_THEMES:
+                raise ValueError(f"unsupported UI theme: {command.value}")
+            updated = replace(self._settings, ui_theme=command.value)
+            self._save_settings(updated)
+            self._settings = updated
+            for pet in self.instances.values():
+                pet.voice.configure(updated)
+            self.tuning.settingsChanged.emit()
+            self.ui.refresh(force=True)
+            return
+        if command.kind == "toggle" and command.target == "startup_enabled":
+            self.startup_manager.set_enabled(bool(command.value))
+            self.ui.refresh(force=True)
+            return
+        if self._dispatch_resource_command(command):
+            self.ui.refresh(force=command.kind.startswith("store_"))
+            return
+        if command.kind == "summon_pet":
+            self.spawn_pet(str(command.value))
+            return
+        if command.kind == "focus_instance" and target is not None:
+            self.activate(target.instance_id)
+            return
+        if command.kind == "close_instance" and target is not None:
+            self.close_instance(target.instance_id)
+            return
+        if command.kind == "instance_visible" and target is not None:
+            target.window.setVisible(bool(command.value))
+            self._publish_input_snapshot()
+            return
+        if command.kind in {"wallpaper_sync_enabled", "wallpaper_restore_on_exit", "wallpaper_owner_instance_id"}:
+            if command.kind == "wallpaper_owner_instance_id":
+                if command.value != "" and not is_valid_instance_id(command.value):
+                    raise ValueError("无效的壁纸联动实例。")
+            elif type(command.value) is not bool:
+                raise ValueError("壁纸联动选项需要布尔值。")
+            self._update_wallpaper_settings(**{command.kind: command.value})
+            return
+        if command.kind == "wallpaper_binding" and target is not None:
+            self._choose_wallpaper_binding(target, command)
+            return
+        if target is not None:
+            target.handle_menu(command)
+        elif command.instance_id is None and not self.instances:
+            if command.kind == "pet":
+                self.spawn_pet(str(command.value))
+            elif command.kind == "toggle" and command.target in {
+                "menu_details_enabled", "auto_update_check_enabled", "sound_enabled", "voice_enabled", "voice_on_click_enabled",
+                "voice_subtitles_enabled",
+            }:
+                updated = replace(self._settings, **{command.target: bool(command.value)})
+                self._save_settings(updated)
+                self._settings = updated
+                if command.target == "sound_enabled":
+                    self.music.configure(sound_enabled=updated.sound_enabled)
+                self.ui.refresh(force=True)
+
+    def _dispatch_resource_command(self, command: MenuCommand) -> bool:
+        kind = command.kind
+        if kind == "refresh_pets":
+            self._refresh_pets(notify=True)
+            return True
+        if kind == "open_pets_directory":
+            self._open_user_pet_directory()
+            return True
+        if kind == "open_storage_directory":
+            self._open_storage_directory()
+            return True
+        if kind == "change_storage_directory":
+            self._prompt_change_storage_directory(command.value)
+            return True
+        if kind == "reset_storage_directory":
+            self._prompt_reset_storage_directory()
+            return True
+        if kind in {"hd_pack_mode", "pack_tier_mode"}:
+            self._set_hd_pack_mode(str(command.target or ""), command.value)
+            return True
+        if kind == "hd_pack_remove":
+            self._remove_hd_pack(str(command.target or ""))
+            return True
+        if kind == "store_remove_variant":
+            self._remove_store_variant(str(command.target or ""), str(command.value))
+            return True
+        if kind == "store_remove_pet":
+            self._remove_store_pet(str(command.target or ""))
+            return True
+        if kind == "store_dismiss_migration":
+            self._migrated_missing_pet_id = None
+            return True
+        if kind == "addon_pack_remove":
+            self._remove_addon_pack(str(command.target or ""), str(command.value or ""))
+            return True
+        if kind == "music_pack_remove":
+            self.music_packs.remove_pack(str(command.target or command.value or ""))
+            return True
+        return False
+
+    def _form_track_finished(self, owner: MusicOwner, token: int) -> None:
+        pet = self.instance_router.get(owner.instance_id)
+        if (pet is not None and pet.generation == owner.generation and pet.stable_form_id == owner.form_id
+                and self.music.is_finished_track(owner, token)):
+            pet._on_form_track_finished()
+
+    def _music_state_changed(self) -> None:
+        owner = self.music.owner
+        for instance in self.instance_router.instances.values():
+            action = instance._music_replaced_action
+            if instance.is_closing or action is None:
+                continue
+            if (self.music.paused or self.music.form_music_mode == "action_audio" or
+                    (owner is not None and (owner.kind != "form" or owner.instance_id != instance.instance_id))):
+                instance._on_timeline_action_started(action)
+        if owner is None or owner.kind != "form":
+            return
+        pet = self.instance_router.get(owner.instance_id)
+        if pet is not None and pet.generation == owner.generation and pet._sounding_action is not None:
+            if self.music.replaces_action_audio(
+                pet._sounding_action, instance_id=pet.instance_id, generation=pet.generation,
+            ):
+                sounding_action = pet._sounding_action
+                pet._stop_action_audio()
+                pet._music_replaced_action = sounding_action
+
+    def _form_track_failed(self, owner: MusicOwner, token: int) -> None:
+        pet = self.instance_router.get(owner.instance_id)
+        if (pet is not None and self.music.is_failed_track(owner, token) and pet.generation == owner.generation
+                and pet.stable_form_id == owner.form_id and pet._music_replaced_action is not None):
+            pet._on_timeline_action_started(pet._music_replaced_action)
+
+    def _sync_music_ducking(self) -> None:
+        self.music.set_ducked(self.voice_arbitrator.active_audio or self.sfx_arbitrator.has_active_sfx())
+
+    def _digit_intent_pressed(self, intent: DigitIntent) -> None:
+        if not self._shut_down:
+            pet = self.instance_router.resolve_digit_intent(intent)
+            if pet is not None:
+                pet._digit_pressed(intent.digit)
+
+    def _digit_pressed(self, digit: int) -> None:
+        pet = self.primary_instance
+        if pet is not None and not self.ui.focus_blocks_digits:
+            pet._digit_pressed(digit)
+
+    def _animation_tick(self, *, surface_arrived: bool = False) -> None:
+        """Tick through the original facade when a legacy caller drives the clock."""
+        pet = self.primary_instance
+        if pet is not None:
+            pet._tick_playback(self, surface_arrived)
+
+    def _window_raised(self, instance_id: str) -> None:
+        self.instance_router.note_raised(instance_id)
+        self._publish_input_snapshot()
+
+    def _window_input_changed(self, instance_id: str) -> None:
+        self._schedule_input_snapshot()
+
+    def _schedule_input_snapshot(self, cursor: QPoint | None = None) -> None:
+        if self._shut_down or "hook" not in vars(self):
+            return
+        self._snapshot_cursor = cursor
+        if not self._snapshot_timer.isActive():
+            self._snapshot_timer.start(0)
+
+    def _flush_input_snapshot(self) -> None:
+        self._publish_input_snapshot(self._snapshot_cursor)
+
+    def _publish_input_snapshot(self, cursor: QPoint | None = None) -> None:
+        self._snapshot_timer.stop()
+        self._snapshot_cursor = None
+        hook = vars(self).get("hook")
+        if hook is not None and hasattr(hook, "set_input_snapshot"):
+            point = cursor if cursor is not None else self._cursor_position()
+            hook.set_input_snapshot(self.instance_router.publish_snapshot(
+                QPointF(point), panel_blocks_digits=self.ui.focus_blocks_digits
+            ))
 
     @property
     def settings(self) -> AppSettings:
+        projected = self._settings
+        primary = self.primary_instance
+        if (primary is not None and primary.instance_id in projected.active_instances
+                and projected.primary_instance_id != primary.instance_id):
+            projected = replace(projected, primary_instance_id=primary.instance_id)
         effective_hover = (
             self._settings.hover_digits_enabled
             and self._session_hover_digits_enabled
             and self._hook_available
         )
         if effective_hover == self._settings.hover_digits_enabled:
-            return self._settings
-        return replace(self._settings, hover_digits_enabled=effective_hover)
-
-    @property
-    def hover_snapshot(self) -> HoverSnapshot:
-        return self._presentation.hover_snapshot
+            return projected
+        return replace(projected, hover_digits_enabled=effective_hover)
 
     @property
     def pet_choices(self) -> tuple[tuple[str, str], ...]:
         return self._pet_snapshot.choices
-
-    @property
-    def wander_target(self) -> Point | None:
-        return self._motion.target
-
-    @property
-    def _wander_target(self) -> Point | None:
-        return self._motion.target
-
-    @_wander_target.setter
-    def _wander_target(self, value: Point | None) -> None:
-        self._motion.target = value
-
-    @property
-    def _wander_direction(self) -> int:
-        return self._motion.direction
-
-    @_wander_direction.setter
-    def _wander_direction(self, value: int) -> None:
-        self._motion.direction = value
-
-    @property
-    def _wander_area(self) -> Rect | None:
-        return self._motion.area
-
-    @_wander_area.setter
-    def _wander_area(self, value: Rect | None) -> None:
-        self._motion.area = value
-
-    @property
-    def _wander_action(self) -> ActionKey | None:
-        return self._motion.action
-
-    @_wander_action.setter
-    def _wander_action(self, value: ActionKey | None) -> None:
-        self._motion.action = value
-
-    @property
-    def _wander_phase(self) -> str | None:
-        return self._motion.phase
-
-    @_wander_phase.setter
-    def _wander_phase(self, value: str | None) -> None:
-        self._motion.phase = value
-
-    @property
-    def _wander_start(self) -> Point | None:
-        return self._motion.start
-
-    @_wander_start.setter
-    def _wander_start(self, value: Point | None) -> None:
-        self._motion.start = value
-
-    @property
-    def _manual_burst_start(self) -> Point | None:
-        return self._motion.manual_burst_start
-
-    @_manual_burst_start.setter
-    def _manual_burst_start(self, value: Point | None) -> None:
-        self._motion.manual_burst_start = value
-
-    @property
-    def _manual_burst_target(self) -> Point | None:
-        return self._motion.manual_burst_target
-
-    @_manual_burst_target.setter
-    def _manual_burst_target(self, value: Point | None) -> None:
-        self._motion.manual_burst_target = value
-
-    @property
-    def current_action(self) -> ActionKey:
-        if self.behavior.current_action is not None:
-            if self.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE:
-                return self.timeline.action
-            return self.behavior.current_action
-        if self._motion.target is not None and self._motion.action is not None:
-            return self._motion.action
-        return self.catalog.idle_action_for(self._current_form())
-
-    def _set_pet_playback(self, prepared: _PreparedPet) -> None:
-        self._runtime_repeat_remaining = 0
-        self._runtime_step_hold_ms = 0
-        self._runtime_hold_until_ms: int | None = None
-        self._default_idle_frame = prepared.idle_frame
-        self._paused_idle_frame: RenderedFrame | None = None
-        self.multiform = prepared.multiform
-        self._voice_form = self.multiform.current_form
-        self.form_autoplay = prepared.autoplay
 
     def _scan_pets(
         self,
@@ -664,6 +1167,7 @@ class DesktopPetApplication:
         validate_all: bool = False,
         hd_enabled: frozenset[str] | None = None,
         uhd_enabled: frozenset[str] | None = None,
+        excluded_directories: frozenset[Path] = frozenset(),
     ) -> tuple[PetRegistrySnapshot, PetDefinition | None, AnimationCatalog | None]:
         scan = getattr(self.pet_registry, "refresh_with_selected", None)
         if scan is None:
@@ -675,11 +1179,27 @@ class DesktopPetApplication:
                 validate_all=validate_all,
                 hd_enabled=hd_enabled,
                 uhd_enabled=uhd_enabled,
+                excluded_directories=excluded_directories | self._pack_recovery_pending,
             )
         elif hasattr(self.pet_registry, "publish_snapshot"):
             snapshot, validated = scan((pet_id, DEFAULT_PET_ID), publish=False)
         else:
             snapshot, validated = scan((pet_id, DEFAULT_PET_ID))
+        if self._pack_recovery_pending and isinstance(self.pet_registry, PetRegistry):
+            tier_roots = {root.absolute() for root in (
+                self.pet_registry.user_root, self.pet_registry.hd_root, self.pet_registry.uhd_root,
+            ) if root is not None}
+            unavailable = {path.name for path in self._pack_recovery_pending if path.parent in tier_roots}
+            unresolved = tuple(path for path in self._pack_recovery_pending
+                               if path in tier_roots or path.parent in tier_roots)
+            snapshot = replace(
+                snapshot,
+                scan_complete=snapshot.scan_complete and tier_roots.isdisjoint(self._pack_recovery_pending),
+                unavailable_pet_ids=snapshot.unavailable_pet_ids | unavailable,
+                issues=(*snapshot.issues, *(PetLoadIssue(path, "资源包安装需要恢复。") for path in unresolved)),
+            )
+        if self._storage_resolution.fallback_reason:
+            snapshot = replace(snapshot, scan_complete=False)
         selected = snapshot.by_id(pet_id) or snapshot.by_id(DEFAULT_PET_ID)
         if selected is None and snapshot.pets:
             selected = snapshot.pets[0]
@@ -687,36 +1207,85 @@ class DesktopPetApplication:
             validated
             if isinstance(validated, AnimationCatalog)
             and selected is not None
-            and validated.pet_id == selected.pet_id
+            and validated.manifest_path == selected.manifest_path
             else None
         )
         return snapshot, selected, catalog
 
+    def _startup_media[T](self, work: Callable[[], T]) -> T:
+        """Deliver the exact startup result while Qt continues dispatching GUI events."""
+        if self._shut_down:
+            raise _SpawnPreparationInvalidated("Application closed during startup")
+        loop = QEventLoop(self._host_root)
+        result: list[T] = []
+        errors: list[BaseException] = []
+        preparation_context = copy_context()
+
+        def load() -> None:
+            try:
+                result.append(preparation_context.run(work))
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                try:
+                    QMetaObject.invokeMethod(loop, "quit", Qt.ConnectionType.QueuedConnection)
+                except RuntimeError:
+                    pass  # Shutdown can retire the event loop before active work ends.
+
+        self._startup_loops.add(loop)
+        try:
+            self.render_resources.schedule(loop, load, strip=False, priority=0)
+            # GUI events dispatched while we wait must not enter a provisional reload batch.
+            Context().run(loop.exec)
+        finally:
+            self._startup_loops.discard(loop)
+            loop.deleteLater()
+        if self._shut_down or not (result or errors):
+            raise _SpawnPreparationInvalidated("Application closed during startup")
+        if errors:
+            raise errors[0]
+        return result[0]
+
     def _prepare_startup_pet(
         self,
-        requested_pet_id: str,
+        primary: PetInstance,
+        placement: InstanceSettings,
         catalog_factory: Callable[[], AnimationCatalog] | None,
-    ) -> tuple[PetRegistrySnapshot, PetDefinition, _PreparedPet]:
-        snapshot, selected, scanned_catalog = self._scan_pets(requested_pet_id)
-        if self._storage_resolution.fallback_reason:
-            snapshot = replace(snapshot, scan_complete=False)
+    ) -> tuple[PetRegistrySnapshot, PetDefinition | None, _PreparedPet | None]:
+        snapshot, selected, scanned_catalog = self._startup_media(lambda: self._scan_pets(primary.requested_pet_id))
+        opening_dpr = self._placement_dpr(placement)
         candidates = (selected, snapshot.by_id(DEFAULT_PET_ID), *snapshot.pets)
         tried: set[str] = set()
         for candidate in candidates:
             if candidate is None or candidate.pet_id in tried:
                 continue
             tried.add(candidate.pet_id)
+            try:
+                self._check_spawn_capacity(snapshot, candidate, placement)
+            except _SpawnCapacityError as error:
+                self.logger.warning("Deferred %s: %s", primary.instance_id, error)
+                return snapshot, None, None
             catalog = scanned_catalog if candidate is selected else None
             if candidate is selected and catalog_factory is not None:
-                catalog = catalog_factory()
-            overrides = self._settings.validated_overrides(snapshot)
-            try:
-                if catalog is None and isinstance(self.pet_registry, PetRegistry):
-                    catalog = self.pet_registry.load_inspected_catalog(snapshot, candidate)
-                prepared = self._prepare_pet(
-                    candidate, catalog=catalog, overrides=overrides.get(candidate.pet_id, PetOverrides())
+                catalog = self._startup_media(catalog_factory)
+            settings = self._settings
+            overrides = settings.validated_overrides(snapshot)
+
+            def prepare():
+                opening_catalog = catalog
+                if opening_catalog is None and isinstance(self.pet_registry, PetRegistry):
+                    opening_catalog = self.pet_registry.load_inspected_catalog(snapshot, candidate)
+                return primary._prepare_pet(
+                    candidate, catalog=opening_catalog, overrides=overrides.get(candidate.pet_id, PetOverrides()),
+                    opening_dpr=opening_dpr, settings_snapshot=settings,
                 )
-            except (OSError, ValueError) as error:
+
+            try:
+                prepared = self._startup_media(prepare)
+            except (OSError, ValueError, DecodeBudgetBusy) as error:
+                if is_render_budget_error(error):
+                    self.logger.warning("Deferred %s: %s", primary.instance_id, error)
+                    return snapshot, None, None
                 self.logger.warning("Could not start pet %s: %s", candidate.pet_id, error)
                 unavailable = snapshot.unavailable_pet_ids
                 if isinstance(error, OSError) or isinstance(error.__cause__, OSError):
@@ -755,17 +1324,33 @@ class DesktopPetApplication:
         self, settings: AppSettings | None = None, *, snapshot: PetRegistrySnapshot | None = None,
         preserve_deferred: bool = True,
     ) -> None:
+        self._require_gui_thread()
         if settings is None:
             settings = self._settings
-        if preserve_deferred and self._deferred_pet_id is not None:
-            settings = replace(settings, pet_id=self._deferred_pet_id)
+        if preserve_deferred:
+            deferred = {}
+            for instance in self.instances.values():
+                record = settings.instances.get(instance.instance_id)
+                if record and instance.deferred_pet_id and instance.deferred_pet_id != record.pet_id:
+                    deferred[instance.instance_id] = replace(record, pet_id=instance.deferred_pet_id)
+            if deferred:
+                settings = replace(settings, instances=settings.instances | deferred)
         store = self.settings_store
         scope = (store.using_pet_snapshot(snapshot)
                  if snapshot is not None and isinstance(store, SettingsStore) else nullcontext())
+        previous_save = store.save_generation if isinstance(store, SettingsStore) else None
         with scope:
-            store.save(settings)
-        self._settings_save_timer.stop()
-        self.tuning.settings_saved()
+            try:
+                store.save(settings)
+            except Exception:
+                if previous_save is None or store.save_generation == previous_save:
+                    raise
+                self.logger.exception("Settings were saved before a post-commit operation failed")
+        try:
+            self._settings_save_timer.stop()
+            self.tuning.settings_saved()
+        except Exception:
+            self.logger.exception("Could not refresh the saved settings status")
 
     def _schedule_save_settings(self) -> None:
         if not self._shut_down:
@@ -780,264 +1365,221 @@ class DesktopPetApplication:
             if not self._shut_down:
                 self.ui._status(f"设置尚未保存 · {error}")
 
-    def _prepare_pet(
-        self,
-        definition: PetDefinition,
-        *,
-        catalog: AnimationCatalog | None = None,
-        overrides: PetOverrides | None = None,
-    ) -> _PreparedPet:
-        if catalog is None:
-            catalog = self._catalog_loader(definition)
-        idle = catalog.idle_action_for(catalog.default_form)
-        frame = catalog.rendered_frame(idle, 0, self._effects_quality())
-        icon = catalog.icon_image()
-        if frame.image.isNull() or icon.isNull():
-            raise ValueError(f"{catalog.pet_id} 的首帧或预览无法解码。")
-        multiform = MultiformController(
-            default_form=catalog.default_form,
-            forms=catalog.forms,
-            transformations=catalog.transformations,
-            sequences=catalog.sequences,
-            speaking_actions=definition.speaking_action_ids,
-            rng=self._rng,
-            form_transition_effect=catalog.form_transition_effect,
-            form_rotation_mode=catalog.form_rotation_mode,
-            hold_form=not self._settings.auto_form_switch_enabled,
-            now_ms=self._now_ms(),
-        )
-        self._apply_runtime_tuning(catalog, multiform, overrides=overrides)
-        autoplay = self._build_autoplay(catalog, multiform, overrides=overrides)
-        return _PreparedPet(catalog, multiform, autoplay, idle, frame, icon)
-
-    def _apply_runtime_tuning(
-        self, catalog: AnimationCatalog, multiform: MultiformController,
-        *, overrides: PetOverrides | None = None,
-    ) -> None:
-        if overrides is None:
-            overrides = self._settings.overrides_for(catalog.pet_id)
-        form_weights = {}
-        if len(catalog.forms) > 1 and overrides.form_weights:
-            form_weights = form_weight_defaults(catalog.forms, catalog.default_form)
-            form_weights.update(
-                (form, weight) for form, weight in overrides.form_weights.items() if form in form_weights
+    def _pets_using_pack(self, directory: Path) -> tuple[PetInstance, ...]:
+        directory = directory.resolve()
+        return tuple(
+            pet for pet in self.instance_router.instances.values()
+            if not pet.is_closing and (
+                pet.catalog.manifest_path.resolve().is_relative_to(directory)
+                or directory.is_relative_to((self.addon_packs.addon_root / pet.pet_id).resolve())
+                or (pet.pack_revision is not None and any(
+                    path.is_relative_to(directory) for path in pet.pack_revision.asset_directories
+                ))
             )
-        multiform.set_tuning(form_weights, overrides.action_weights, self._now_ms())
-        multiform.set_automatic_switch_mode(self._settings.form_switch_mode)
-
-    def _build_autoplay(
-        self, catalog: AnimationCatalog, multiform: MultiformController,
-        *, overrides: PetOverrides | None = None,
-    ) -> AutoplayBucketScheduler:
-        if overrides is None:
-            overrides = self._settings.overrides_for(catalog.pet_id)
-        return AutoplayBucketScheduler(
-            tuple(
-                change for change in catalog.transformations
-                if not multiform.peer_rotation and not (
-                    multiform.uses_weighted_rotation
-                    and change.autoplay is not None and change.autoplay.bucket == "form"
-                )
-            ),
-            catalog.cooldown_groups,
-            rng=self._rng,
-            effective_weight=lambda definition, form: scripted_weight_override(
-                definition, form, overrides.action_weights, multiform.automatic_form_allowed
-            ),
         )
-
-    def _autoplay_weight(self, definition: AutoplayDefinition) -> int | None:
-        return scripted_weight_override(
-            definition, self._current_form(), self.settings.overrides_for(self.catalog.pet_id).action_weights,
-            self.multiform.automatic_form_allowed,
-        )
-
-    def _on_pet_runtime_overrides_changed(self, pet_id: str) -> None:
-        if pet_id != self.catalog.pet_id or self._shut_down:
-            return
-        overrides = self._settings.overrides_for(pet_id)
-        if self._sounding_action in overrides.muted_actions:
-            self._stop_action_audio()
-        self._apply_runtime_tuning(self.catalog, self.multiform, overrides=overrides)
-        updated = self._build_autoplay(self.catalog, self.multiform, overrides=overrides)
-        if updated.candidates != self.form_autoplay.candidates:
-            updated.preserve_schedule(self.form_autoplay, self._now_ms())
-            self.form_autoplay = updated
-        if self.wander_target is None and not self.wander_timer.isActive():
-            self._schedule_wander()
-        elif self.wander_target is None and not self._motion.can_wander(self):
-            self.wander_timer.stop()
-        self._schedule_autonomous()
-
-    def _current_form(self) -> str:
-        return self.multiform.current_form
 
     def _release_pack_media(self, change: PackFileChange) -> None:
-        self._pack_changes = {prior for prior in self._pack_changes if prior.blocks_playback}
         self._pack_changes.add(change)
-        active_pet_dir = self.catalog.manifest_path.parent.resolve()
-        addon_ctrl = getattr(self, "addon_packs", None)
-        is_current_pet_addon = (
-            addon_ctrl is not None
-            and change.directory.parent.resolve() == (addon_ctrl.addon_root / self.catalog.pet_id).resolve()
-        )
-        music_ctrl = getattr(self, "music_packs", None)
-        affects_active_pet = active_pet_dir == change.directory or is_current_pet_addon
+        change.release_barriers += self.render_resources.close_directory(change, change.directory)
+        change.release_barriers += release_speech_envelopes(change.directory)
+        affected = self._pets_using_pack(change.directory)
         if self._preview_job is not None:
             _, pending, future = self._preview_job
-            if any(path.is_relative_to(change.directory) for path in (pending.source.manifest, pending.source.atlas)):
+            if self._preview_in_directory(pending, change.directory) and not future.cancel() and not future.done():
                 preview_drained = Event()
                 future.add_done_callback(lambda _: preview_drained.set())
                 change.release_barriers += (preview_drained,)
-        is_music_pack = (music_ctrl is not None
-                         and change.directory.parent.resolve() == music_ctrl.music_packs_root.resolve())
-        release_music = getattr(getattr(self, "music", None), "release_pack_media", None)
-        if (affects_active_pet or is_music_pack) and release_music is not None:
-            release_music(change.directory)
-        if affects_active_pet:
-            self.animation_timer.stop()
-            self._animation_deadline = None
-            pending = self._pending_transaction
-            self._pending_transaction = None
-            self._playback_token += 1
-            drained = self._preloader.detach()
-            if drained is not None:
-                change.release_barriers += (drained,)
-            if pending is not None:
-                self._playback.abort_pending_playback(self, pending.owner, settle=False)
-            self.window._clear_surface_cache()
-            self.catalog.clear_frame_cache()
-            self._audio_warmup.stop()
-            self._pending_audio = iter(())
-            self._audio_player.clear_cache()
-            self._on_action_audio_finished()
-            self.voice.release_media()
+        self.music.suspend_pack_media(change.directory, self._pack_audio_blocked)
+        for pet in self.instance_router.instances.values():
+            pet.release_pack_media(change, suspend_rendering=pet in affected)
+        change.release_barriers += self.render_resources.invalidate_directory(change.directory)
 
     def _pack_change_finished(self, change: PackFileChange) -> None:
-        if change.rolled_back and change in self._pack_changes:
-            self._pack_changes.discard(change)
-            self._motion.finish_manual_burst(self, snap=False)
-            self._sync_animation_timer_pacing()
+        if change not in self._pack_changes:
+            return
+        if change.rolled_back:
+            self._restore_pack_changes({change})
+        elif change.committed:
+            # A standalone install already committed its new files. Old
+            # grants cannot reopen those paths while the refresh is pending.
+            self.sfx_arbitrator.retire_pack_media(change.directory)
+            for pet in self.instance_router.instances.values():
+                pet.voice.retire_pack_media(change.directory)
+
+    def _block_unresolved_install(self, directory: Path) -> None:
+        if self._shut_down:
+            return
+        self._pack_recovery_pending |= {directory}
+        self._release_pack_media(PackFileChange(directory))
+        message = "已保留资源包备份。当前资源包无法验证，已暂停使用。"
+        self.tray.show_message(PRODUCT_NAME, message)
+        self.ui._status(message)
+
+    def _unblock_pack_changes(self, changes: set[PackFileChange]) -> None:
+        self.render_resources.reopen_directories(changes)
+        self._pack_changes.difference_update(changes)
+
+    def _restore_pack_changes(self, changes: set[PackFileChange]) -> None:
+        affected = {pet for change in changes for pet in self._pets_using_pack(change.directory)}
+        self._unblock_pack_changes(changes)
+        self.music.resume_pack_media()
+        for pet in self.instance_router.instances.values():
+            pet.resume_pack_media(
+                resume_rendering=pet in affected and not self._pack_media_blocked(pet.catalog.manifest_path),
+            )
+
+    def _pack_audio_blocked(self, path: Path) -> bool:
+        return any(path_in_pack(path, change.directory) for change in self._pack_changes)
+
+    def _pack_change_affects_pet(self, directory: Path, pet_id: str) -> bool:
+        registry = self.pet_registry
+        # A tier and its add-ons share a catalog. The add-on leaf is an add-on
+        # ID, and standalone music packs do not have a pet owner.
+        addon_owners = {
+            root.resolve() / pet_id
+            for root in (self.addon_packs.addon_root, getattr(registry, "addon_root", None))
+            if root is not None
+        }
+        if directory in addon_owners or directory.parent in addon_owners:
+            return True
+        return any(
+            directory == root.resolve() / pet_id
+            for root in (
+                self.pet_store.user_pets_root, self.pet_store.hd_root, self.pet_store.uhd_root, self.hd_packs.hd_root,
+                getattr(registry, "bundled_root", None), getattr(registry, "user_root", None),
+                getattr(registry, "hd_root", None), getattr(registry, "uhd_root", None),
+            )
+            if root is not None
+        )
 
     def _pack_media_blocked(self, path: Path) -> bool:
         if not self._pack_changes:
             return False
         directory = path.parent.resolve()
-        return any(change.blocks_playback and directory.is_relative_to(change.directory) for change in self._pack_changes)
+        for change in self._pack_changes:
+            if directory.is_relative_to(change.directory):
+                return True
+            if any(directory.is_relative_to(pet.catalog.manifest_path.parent.resolve())
+                   for pet in self._pets_using_pack(change.directory)):
+                return True
+        return False
 
-    def _action_has_dedicated_audio(self, action: ActionKey | None) -> bool:
-        if action is None or action not in self.catalog.action_ids or not self._settings.sound_enabled:
+    def _definition_blocked(self, definition: PetDefinition) -> bool:
+        if not self._pack_changes:
             return False
-        definition = self.catalog.definition(action)
-        if definition.audio_path is None:
-            return False
-        if self._settings.form_music_mode == "music_library":
-            form_cfg = self.music.form_config
-            key = str(action)
-            if (
-                form_cfg is not None
-                and (key in form_cfg.trigger_actions or key.startswith("guzheng"))
-                and (self.music.playing or bool(self.music.tracks))
-            ):
-                return False
-        overrides = self._settings.overrides_for(self.catalog.pet_id)
-        if action in overrides.muted_actions:
-            return False
-        return not self._pack_media_blocked(definition.audio_path)
-
-    def _dedicated_audio_action_active(self) -> bool:
-        if self._sounding_action is not None:
-            return True
-        return (
-            self._pending_playback is not None
-            and self._action_has_dedicated_audio(self._pending_action)
+        addon_root = (self.addon_packs.addon_root / definition.pet_id).resolve()
+        return self._pack_media_blocked(definition.manifest_path) or any(
+            change.directory.parent == addon_root for change in self._pack_changes
         )
 
-    def _on_action_audio_finished(self) -> None:
-        self._sounding_action = None
-        self._sync_music_ducking()
+    def _bound_wallpaper(self, pet_id: str, form_id: str | None) -> Path | None:
+        key = f"{pet_id}:{form_id}" if form_id else pet_id
+        value = self._settings.wallpaper_bindings.get(key)
+        return Path(value) if value else None
 
-    def _stop_action_audio(self) -> None:
-        self._audio_player.stop()
-        self._on_action_audio_finished()
+    def _configure_wallpaper_sync(self) -> None:
+        settings = self._settings
+        owner = settings.wallpaper_owner_instance_id or self.instance_router.primary_instance_id
+        self.wallpaper_sync.set_options(settings.wallpaper_sync_enabled, owner if owner in self.instances else None,
+                                        settings.wallpaper_restore_on_exit)
 
-    def _interrupt_voice(self) -> None:
-        if self.voice.busy:
-            self.voice.release_media()
+    def _wallpaper_context_is_current(self, instance_id: str, pet_id: str, form_id: str | None, generation: int) -> bool:
+        pet = self.instances.get(instance_id)
+        return (not self._shut_down and not self.storage_migration.is_busy and pet is not None
+                and not pet.is_stale(generation) and pet.committed_context == (pet_id, form_id or "", generation))
 
-    def _sync_music_ducking(self) -> None:
-        self.music.set_ducked(self.voice.busy or self._sounding_action is not None)
+    def _update_wallpaper_settings(self, **changes) -> None:
+        settings = replace(self._settings, **changes)
+        self._save_settings(settings)
+        self._settings = settings
+        self._configure_wallpaper_sync()
+        if "wallpaper_bindings" in changes:
+            self.wallpaper_sync.refresh()
+        self.ui.refresh(force=True)
 
-    def _on_voice_busy_changed(self, busy: bool) -> None:
-        self._sync_music_ducking()
-
-    def _speak(
-        self, *, clip_id: str | None = None, category: str | None = None,
-        trigger: str | None = None, action: ActionKey | None = None, autoplay: bool = False,
-        allow_speaking_action: bool = True,
-    ) -> bool:
-        pack = self.catalog.voice_pack
-        if (
-            pack is None or self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}
-            or self._paused_idle_frame is not None
-        ):
-            return False
-        if autoplay and self._dedicated_audio_action_active():
-            return False
-        if self._pack_media_blocked(pack.manifest_path):
-            return False
-        form = self._current_form()
-        return self.voice.speak(
-            pack, form_id=form, form_speaking_action=self.catalog.speaking_action_for(form),
-            action_id=action if autoplay or trigger == "click" else (action or self.current_action), clip_id=clip_id,
-            category=category, trigger=trigger, autoplay=autoplay,
-            allow_speaking_action=allow_speaking_action,
+    def _choose_wallpaper_binding(self, pet: PetInstance, command: MenuCommand) -> None:
+        pet_id = pet.pet_id
+        form_id = pet.stable_form_id if command.value == "form" else None
+        key = f"{pet_id}:{form_id}" if form_id else pet_id
+        if command.target == "clear":
+            self.wallpaper_sync.cancel_binding_validation()
+            bindings = dict(self._settings.wallpaper_bindings)
+            bindings.pop(key, None)
+            self._update_wallpaper_settings(wallpaper_bindings=bindings)
+            return
+        generation = pet.generation
+        value, _ = QFileDialog.getOpenFileName(
+            self.ui.hub or pet.window, "选择本地壁纸", "", "图片 (*.png *.jpg *.jpeg *.webp)",
         )
+        if not value or self._shut_down or pet.is_stale(generation):
+            return
+
+        def save_binding() -> None:
+            if self._shut_down or pet.is_stale(generation):
+                return
+            bindings = dict(self._settings.wallpaper_bindings)
+            bindings[key] = value
+            try:
+                self._update_wallpaper_settings(wallpaper_bindings=bindings)
+            except (OSError, ValueError):
+                self.ui._status("无法保存壁纸绑定。")
+
+        self.wallpaper_sync.validate_binding(Path(value), save_binding)
 
     def _download_wallpaper_command(self, command: MenuCommand) -> None:
-        if self._shut_down:
+        pet = self.instance_router.resolve_target(command.instance_id)
+        key = str(command.value or (pet.pet_id if pet else ""))
+        legacy = command.kind == "download_wallpaper"
+        asset = self.wallpaper_catalog.default_for(key) if legacy else self.wallpaper_catalog.by_id(key)
+        if asset is None or self.wallpapers.download_busy or self.storage_migration.is_busy:
             return
-        pet_id = str(command.value or self.catalog.pet_id)
-        asset = wallpaper_for_pet(pet_id)
-        if asset is None or self.wallpapers.busy or self.storage_migration.is_busy:
+        if command.kind == "set_wallpaper_asset":
+            self.wallpapers.start_asset_download(asset, done=self._apply_manual_wallpaper)
             return
         if command.target:
-            destination = Path(str(command.target))
+            destination = Path(command.target)
         else:
-            parent = self.ui.hub or self.ui.popover or self.window
-            default_dir = (
-                QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
-                or QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
-                or str(Path.home())
-            )
-            default_path = str(Path(default_dir) / asset.default_save_name)
+            suffix = asset.extension
+            default_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
             selected, _ = QFileDialog.getSaveFileName(
-                parent,
-                f"保存 {asset.title}（{asset.resolution} 无损原画）",
-                default_path,
-                "PNG 无损原画 (*.png)",
+                self.ui.hub or self.ui.popover or (pet.window if pet else None),
+                f"保存 {asset.title}（{asset.resolution}）", str(Path(default_dir) / asset.default_save_name),
+                f"{asset.mime_type.split('/')[-1].upper()} 原图 (*{suffix})",
             )
             if not selected or self._shut_down:
                 return
             destination = Path(selected)
-            if destination.suffix.lower() != ".png":
-                destination = destination.with_suffix(".png")
-        self.wallpapers.start_download(pet_id, destination)
+            if destination.suffix.lower() not in {suffix, Path(asset.filename).suffix.lower()}:
+                destination = destination.with_suffix(suffix)
+                if destination.exists() and QMessageBox.question(
+                    self.ui.hub, "替换已有壁纸？", f"覆盖已有文件 {destination}？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+                ) != QMessageBox.StandardButton.Yes:
+                    return
+        if legacy:
+            self.wallpapers.start_download(key, destination)
+        else:
+            self.wallpapers.start_asset_download(asset, destination)
 
-    def _on_wallpaper_completed(self, pet_id: str, saved_path: str) -> None:
+    def _apply_manual_wallpaper(self, wallpaper: VerifiedWallpaper | None) -> None:
+        if wallpaper is not None and not self._shut_down:
+            self.wallpaper_sync.set_manual_wallpaper(wallpaper.path, wallpaper.sha256)
+
+    def _on_wallpaper_exported(self, asset_id: str, request_id: str, saved_path: str) -> None:
         if self._shut_down or os.environ.get("QT_QPA_PLATFORM", "").lower() in {"offscreen", "minimal"}:
             return
-        asset = wallpaper_for_pet(pet_id)
+        asset = self.wallpaper_catalog.by_id(asset_id)
         title = asset.title if asset else "4K 原画壁纸"
         resolution = asset.resolution if asset else "3840×2160"
-        parent = self.ui.hub or self.window
+        pet = self.instance_router.resolve_target()
+        parent = self.ui.hub or (pet.window if pet is not None else None)
         box = QMessageBox(parent)
         box.setIcon(QMessageBox.Icon.Information)
         box.setWindowTitle(f"{title} 下载完成")
-        box.setText(f"{title}（{resolution} 无损原图）已保存至：\n{saved_path}")
+        box.setText(f"{title}（{resolution}）已保存至：\n{saved_path}")
         set_btn = (
             box.addButton("设为桌面壁纸", QMessageBox.ButtonRole.AcceptRole)
-            if sys.platform == "win32"
+            if sys.platform == "win32" and asset is not None
             else None
         )
         open_btn = box.addButton("打开所在目录", QMessageBox.ButtonRole.ActionRole)
@@ -1047,295 +1589,18 @@ class DesktopPetApplication:
             return
         clicked = box.clickedButton()
         if set_btn is not None and clicked is set_btn:
-            if apply_windows_desktop_wallpaper(Path(saved_path)):
-                if self.ui.hub is not None:
-                    self.ui.hub.set_status(f"已将「{title}」设为 Windows 桌面壁纸。")
-            elif self.ui.hub is not None:
-                self.ui.hub.set_status("未能自动设置壁纸，请在图片上右键选择「设置为桌面背景」。")
+            self._apply_manual_wallpaper(VerifiedWallpaper(Path(saved_path), asset.sha256))
         elif clicked is open_btn:
             if sys.platform == "win32":
                 subprocess.Popen(["explorer", "/select,", str(Path(saved_path).resolve())])
             else:
                 QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(saved_path).parent)))
 
-    def _speak_command(self, command: MenuCommand) -> None:
-        value = command.value
-        if isinstance(value, dict):
-            self._speak(clip_id=value.get("clip_id"), category=value.get("category"))
-        elif command.target == "category":
-            self._speak(category=value)
-        else:
-            self._speak(clip_id=value)
-
-    def _dispatch_music_command(self, command: MenuCommand) -> None:
-        kind = command.kind
-        if kind == "music_next":
-            self.music.next_track()
-        elif kind == "music_toggle":
-            self.music.toggle_paused()
-        elif kind == "music_select" and command.value:
-            self.music.play_track(str(command.value))
-        elif kind == "music_remove" and command.value:
-            self.music.remove_custom_track(str(command.value))
-        elif kind == "music_import":
-            paths: list[Path]
-            if command.value:
-                raw = command.value if isinstance(command.value, (list, tuple)) else [command.value]
-                paths = [Path(p) for p in raw if p]
-            else:
-                parent = self.ui.hub or self.ui.popover or self.window
-                selected, _ = QFileDialog.getOpenFileNames(
-                    parent,
-                    "导入本地音乐曲目",
-                    "",
-                    "音频文件 (*.mp3 *.wav *.ogg *.flac *.m4a);;所有文件 (*.*)",
-                )
-                paths = [Path(p) for p in selected if p]
-            if paths:
-                self.music.import_tracks(paths)
-
-    def _sync_form_music(self) -> None:
-        self.music.sync_context(
-            self.catalog.pet_id, self._current_form(), self.catalog.music_pack
-        )
-
-    def _on_form_track_finished(self) -> None:
-        """Exit a music-bound form cleanly once its full track finishes playing."""
-        if (
-            self._shut_down
-            or self._paused_idle_frame is not None
-            or not self._settings.auto_form_switch_enabled
-            or self._settings.form_music_mode != "music_library"
-            or self._playback.showcase_active
-            or self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}
-        ):
-            return
-        if self._current_form() == self.catalog.default_form:
-            return
-        if self.music.form_config is None:
-            return
-        now_ms = self._now_ms()
-        command = self.multiform.request_restore(now_ms, manual=False)
-        if command is not None:
-            with self._recover_atlas_errors():
-                self._execute_runtime_command(command)
-                self.form_autoplay.reset(now_ms)
-        self._schedule_autonomous()
-
-    def _sync_voice_form(self, *, autoplay: bool = False, click_voice_token: int | None = None) -> None:
-        self._sync_form_music()
-        if not self.catalog.has_voice:
-            return
-        form = self._current_form()
-        if self._voice_form != form:
-            self._voice_form = form
-            if click_voice_token is not None and self.voice.continue_in_form(click_voice_token, form):
-                return
-            self._interrupt_voice()
-            if autoplay and self._started and not self.window.dispatching_single_click:
-                self._speak(trigger="form_change", autoplay=True)
-
-    def _autoplay_candidate(self, kind: str, key: str) -> AutoplayCandidate | None:
-        return next(
-            (
-                candidate
-                for candidate in self.form_autoplay.candidates
-                if candidate.kind == kind and candidate.key == key and candidate.form == self._current_form()
-            ),
-            None,
-        )
-
-    def trigger_transformation(
-        self, key: str, manual: bool = True, *, switch_mode: str | None = None
-    ) -> bool:
-        if self._paused_idle_frame is not None or (
-            not manual and (not self._settings.auto_form_switch_enabled or self.voice.busy)
-        ):
-            return False
-        if manual:
-            self._interrupt_voice()
-            self._cancel_showcase()
-        if manual and switch_mode is None and self.multiform.direct_form_switches:
-            switch_mode = self._settings.form_switch_mode
-        current = self.multiform.current_transformation
-        if not manual:
-            change = next((change for change in self.catalog.transformations if change.key == key), None)
-            if change is not None and self._autoplay_weight(change) == 0:
-                return False
-        if (
-            manual and current is not None and current.key == key
-            and current.ramp_duration_ms is not None
-        ):
-            self._restore_form()
-            return True
-        command = self.multiform.request_transformation(
-            key,
-            manual=manual,
-            now_ms=self._now_ms(),
-            hold_form=not self._settings.auto_form_switch_enabled,
-            switch_mode=switch_mode,
-        )
-        if switch_mode is not None:
-            return self._play_form_request(command, instant=switch_mode == "instant")
-        if command is None:
-            return False
-        with self._recover_atlas_errors():
-            self._execute_runtime_command(command)
-            self._defer_autonomous()
-            return True
-        return False
-
-    def trigger_sequence(
-        self, key: str, manual: bool = True, *, switch_mode: str | None = None
-    ) -> bool:
-        if self._paused_idle_frame is not None or not manual:
-            return False
-        self._interrupt_voice()
-        self._cancel_showcase()
-        sequence = self.multiform.sequence(key)
-        if manual and sequence.current_form_action in ("burstRight", "burstLeft"):
-            # This menu item is an alias for the current form's manual burst, including interruption.
-            action = sequence.steps_for(self._current_form())[0].action_id
-            with self._recover_atlas_errors():
-                self._trigger_action(self.catalog.resolve_action(action), manual=True, target_form=None)
-                return True
-            return False
-        # A sequence can replace queued choreography at its already pending boundary.
-        if manual and switch_mode is None and not self.multiform.has_queued_choreography:
-            switch_mode = self._settings.form_switch_mode
-        command = self.multiform.request_sequence(
-            key, manual=manual, now_ms=self._now_ms(), switch_mode=switch_mode
-        )
-        if switch_mode is not None:
-            return self._play_form_request(command, instant=switch_mode == "instant")
-        if command is None:
-            return False
-        with self._recover_atlas_errors():
-            self._execute_runtime_command(command)
-            self._defer_autonomous()
-            return True
-        return False
-
-    def _request_form(self, form: str, action: ActionKey | None = None) -> None:
-        if self._paused_idle_frame is not None:
-            return
-        self._interrupt_voice()
-        cancelled = self._cancel_showcase()
-        instant = self._settings.form_switch_mode == "instant" or (
-            action is not None
-            and form == self._current_form()
-            and not self.multiform.playing_sequence
-            and not self.multiform.playing_form_switch
-        )
-        command = self.multiform.request_form(
-            form,
-            action=action,
-            now_ms=self._now_ms(),
-            hold_form=not self._settings.auto_form_switch_enabled,
-            switch_mode="instant" if instant else "transition",
-        )
-        self._play_form_request(command, instant=instant)
-        if cancelled and command is None:
-            self._playback.resume_base(self)
-
-    def _play_form_request(self, command: RuntimeCommand | None, *, instant: bool) -> bool:
-        if command is None:
-            self.ui.runtime_changed()
-            return False
-        self._playback.fixed_look_degrees = None
-        self._playback.live_gaze_active = False
-        self._playback.last_cursor_position = QCursor.pos()
-        self._playback.last_cursor_move_ms = self._now_ms()
-        self.gaze_smoother.reset()
-        self.behavior.request_gaze(None)
-        self._defer_autonomous()
-        if instant:
-            self._finish_scripted_playback()
-            self._stop_action_audio()
-            if command.form == self.catalog.default_form and command.action is None:
-                self.form_autoplay.reset(self._now_ms())
-        with self._recover_atlas_errors():
-            if command.action is None:
-                self._interrupt_wander(reschedule=False)
-            self._execute_runtime_command(command)
-            if command.action is not None:
-                self._render_current_frame()
-            return True
-        return False
-
-    def _manual_transformation_switch_mode(self) -> str | None:
-        if self.multiform.direct_form_switches:
-            return self._settings.form_switch_mode
-        if self.multiform.playing_sequence and self._settings.form_switch_mode == "transition":
-            return "transition"
-        if self._current_form() == self.catalog.default_form:
-            return None
-        current = self.multiform.current_transformation
-        if (
-            not self._settings.auto_form_switch_enabled
-            and self.multiform.playing_resident
-            and current is not None
-            and current.ramp_duration_ms is not None
-        ):
-            # An explicitly started, locked resident performance exits at a clip boundary.
-            return None
-        return self._settings.form_switch_mode
-
-    def _execute_runtime_command(self, command: RuntimeCommand) -> None:
-        self._playback.execute_runtime_command(self, command)
-
-    def _finish_scripted_playback(self) -> None:
-        self._runtime_repeat_remaining = 0
-        self._runtime_step_hold_ms = 0
-        self._runtime_hold_until_ms = None
-        playback = getattr(self, "_playback", None)
-        if playback is None:
-            self.behavior.scripted_finished()
-        else:
-            playback.clear_runtime_motion(self)
-
-    def _record_runtime_started(self, command: RuntimeCommand) -> None:
-        if (
-            command.started_kind is None
-            or command.started_key is None
-            or command.started_manual is None
-        ):
-            return
-        candidate = self._autoplay_candidate(command.started_kind, command.started_key)
-        if candidate is not None:
-            self.form_autoplay.record_started(
-                candidate,
-                self._now_ms(),
-                automatic=not command.started_manual,
-            )
-
-    def _show_cleanup_frame(self) -> None:
-        presentation = getattr(self, "_presentation", None)
-        if presentation is not None:
-            presentation.displayed_frame = None
-        frame = getattr(self, "_paused_idle_frame", None)
-        if frame is None:
-            frame = PetPresentation.cleanup_frame(self.catalog, self._current_form())
-        self._show_frame(frame)
-
-    def _hard_cancel_runtime(self, *, show_cleanup: bool = True) -> bool:
-        if not self.multiform.engaged:
-            return False
-        timed_rotation = self.multiform.peer_rotation or self.multiform.uses_weighted_rotation
-        self.multiform.hard_cancel(self._now_ms() if timed_rotation else 0)
-        if hasattr(self, "voice"):
-            self._sync_voice_form()
-        self._finish_scripted_playback()
-        if hasattr(self, "ui"):
-            self.ui.runtime_changed()
-        if show_cleanup:
-            self._show_cleanup_frame()
-        return True
-
     def start(self, *, startup: bool = False) -> None:
-        if self._started or self._shut_down:
+        if self._host_started or self._shut_down:
             return
-        self._started = True
+        self._host_started = True
+        self._refresh_wallpaper_catalog()
         self.tray.show()
         if self._storage_resolution.fallback_reason:
             self.tray.show_message(PRODUCT_NAME, self._storage_resolution.fallback_reason)
@@ -1344,34 +1609,10 @@ class DesktopPetApplication:
                 PRODUCT_NAME,
                 f"已忽略 {len(self._pet_snapshot.issues)} 个无效宠物包。",
             )
-        if startup:
-            attribute = Qt.WidgetAttribute.WA_ShowWithoutActivating
-            previous = self.window.testAttribute(attribute)
-            self.window.setAttribute(attribute, True)
-            try:
-                self.window.show()
-            finally:
-                self.window.setAttribute(attribute, previous)
-        else:
-            self.window.show()
-            self.window.raise_()
-        self._refresh_hover_snapshot()
-        opening = self.timeline.action
-        if opening == self.catalog.idle_action_for(self._current_form()):
-            self._warm_idle_opening(opening)
-        self._show_action_frame(opening, 0, overlay=self.multiform.transition_overlay, synchronous=True)
-        self._sync_form_music()
-        self.window.flush_opening_pose()
-        self.timeline.start(opening, self._now_ms())
-        if self.catalog.has_audio and self._settings.sound_enabled:
-            self._pending_audio = iter(dict.fromkeys(self._catalog_audio_paths(self.catalog)))
-            self._audio_warmup.start(1500)
+        for instance in self.instance_router.instances.values():
+            instance.start(startup=startup)
         if self._pet_snapshot.previews.has_pending:
             self._preview_warmup.start()
-        self._sync_animation_timer_pacing()
-        self._sync_gaze_timer()
-        self._schedule_wander()
-        self._schedule_autonomous()
         if self._auto_check_updates and self._settings.auto_update_check_enabled:
             self._update_check_timer.start()
         try:
@@ -1380,85 +1621,62 @@ class DesktopPetApplication:
             self.logger.exception("Keyboard hook startup failed")
             self._disable_hook_for_session(error)
 
-    def _warm_idle_opening(self, idle: ActionKey) -> None:
-        catalog = self.catalog
-        quality = self._effects_quality()
-        key = catalog.strip_surface_key(idle, 0, quality)
-        if key is None:
-            return
-        _, _, atlas, row, col, _ = key
-        scale = self._settings.scale_percent
-        dpr = max(1.0, self.window.devicePixelRatioF())
-        cap = self._cap_to_native()
-        resident = catalog.prefers_resident_surfaces(
-            idle, scale, dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=cap,
-        )
-        for identity, frame, surface in catalog.decode_strip_batch(
-            idle, atlas, row, scale, dpr, quality, start_col=col, cap_to_native=cap, use_canonical_mirror=True,
-        ):
-            mask = window_mask_image(frame, surface, scale, dpr) if self.window.uses_window_mask else None
-            self._preloader.surface_cache.put(
-                identity, scale, dpr, surface, frame=frame, mask=mask, resident=resident,
-                priority=catalog.resident_priority(idle), tag=(self._current_form(), quality, idle), cap_to_native=cap,
-            )
-
     def _hide_for_shutdown(self, close_ui: Callable[[], None]) -> None:
-        self.clear_scale_preview()
         self._shut_down = True
-        self._cancel_showcase()
+        for loop in tuple(self._startup_loops):
+            loop.quit()
         self._settings_save_timer.stop()
-        self.behavior.begin_shutdown()
-        if self._pending_transaction is not None:
-            self._cancel_playback_preload(resume_pacing=False)
-        self.voice.release_media()
+        for pet in self.instance_router.instances.values():
+            pet.begin_close()
         self.music.release_media()
-        try:
-            self._save_window_position()
-        except Exception:
-            self.logger.exception("Could not capture window position")
-        self.animation_timer.stop()
-        self.gaze_timer.stop()
-        self.wander_timer.stop()
-        self.autonomous_timer.stop()
-        self._audio_warmup.stop()
-        self._pending_audio = iter(())
         self._preview_warmup.stop()
         self._update_check_timer.stop()
-        self.window.hide()
         close_ui()
+        if self.ui.hub is not None:
+            self.ui.hub.hide()
         try:
             self.tray.hide()
         except Exception:
             self.logger.exception("Could not hide tray icon")
-        self._stop_action_audio()
-        self._presentation.release_render_buffers()
 
     def shutdown(self) -> None:
         if self._shutdown_complete:
             return
         self._shutdown_complete = True
+        drain_deadline = monotonic() + 1.0
+        self.ai_conversation.shutdown()
+        self.wallpaper_sync.shutdown()
         if self._shut_down:
             self.ui.shutdown()
         else:
             self._hide_for_shutdown(self.ui.shutdown)
         self._flush_settings()
-        self._hard_cancel_runtime(show_cleanup=False)
-        self._preloader.shutdown()
-        self._preview_worker.shutdown(wait=False, cancel_futures=True)
+        for pet in self.instance_router.instances.values():
+            pet.finish_close(deadline=drain_deadline)
+        if self._preview_job is not None:
+            self._preview_job[2].cancel()
+        # Signal every download before joining a potentially blocked decoder
+        # or socket. Their workers can drain concurrently with hook teardown.
+        self.render_resources.shutdown()
         self.updater.shutdown()
         self.feedback_client.shutdown()
         self.hd_packs.shutdown()
         self.pet_store.shutdown()
-        self.wallpapers.shutdown()
+        self.wallpapers.cancel_download()
         self.addon_packs.shutdown()
         self.music_packs.shutdown()
         self.storage_migration.stop()
+        self.storage_usage_cache.stop()
+        if isinstance(self.tray, TrayController):
+            self.tray.menu.deleteLater()
         try:
             self.hook.stop()
         except Exception:
             self.logger.exception("Could not stop keyboard hook")
-        self._audio_player.clear_cache()
-        self.catalog.clear_frame_cache()
+        self.wallpapers.shutdown()
+        if not self.render_resources.wait_for_workers(drain_deadline):
+            self.logger.warning("Render workers did not drain before shutdown")
+        self.wallpaper_sync.wait_for_shutdown(max(0.0, drain_deadline - monotonic()))
 
     def handle_ipc_command(self, command: str) -> None:
         if command == "activate":
@@ -1466,14 +1684,21 @@ class DesktopPetApplication:
         elif command == "quit":
             self.request_quit()
 
-    def activate(self) -> None:
+    def activate(self, instance_id: str | None = None) -> None:
         if self._shut_down:
             return
-        self.window.show()
-        self.window.raise_()
-        self.window.activateWindow()
-        self._refresh_hover_snapshot()
-        self._speak(trigger="greeting", autoplay=True)
+        pet = self.instance_router.resolve_target(instance_id)
+        if pet is None:
+            self.ui.open_hub("gallery")
+        else:
+            if pet.window.isMinimized():
+                pet.window.showNormal()
+            else:
+                pet.window.show()
+            self.instance_router.set_focused(pet.instance_id)
+            pet.window.activateWindow()
+            pet._refresh_hover_snapshot()
+            pet._speak(trigger="greeting", autoplay=True)
 
     def request_quit(self) -> None:
         if self._shut_down:
@@ -1481,731 +1706,211 @@ class DesktopPetApplication:
         self._hide_for_shutdown(self.ui.close_popover)
         self.qapp.quit()
 
-    def trigger_action(
-        self, action: ActionKey, *, manual: bool = True, target_form: str | None = None,
-        from_single_click: bool = False,
-    ) -> None:
-        if self._paused_idle_frame is None:
-            with self._recover_atlas_errors():
-                cancelled = manual and self._cancel_showcase()
-                resolved = (
-                    self._playback.choose_random_action(self, manual=manual)
-                    if action is ActionId.RANDOM else self.catalog.resolve_action(action)
-                )
-                transition = None
-                if resolved is not None:
-                    transition = self._trigger_action(
-                        resolved, manual=manual, target_form=target_form, interaction_voice=not from_single_click,
-                    )
-                elif cancelled:
-                    self._playback.resume_base(self)
-                if from_single_click and self.catalog.has_voice:
-                    token = None
-                    idle_action = self.catalog.idle_action_for(self._current_form())
-                    allow_speaking = resolved is None or resolved == idle_action
-                    if self._settings.voice_on_click_enabled and self._speak(
-                        trigger="click", action=resolved, allow_speaking_action=allow_speaking,
-                    ):
-                        token = self.voice.utterance_id
-                    if transition is not None and self._current_form() != transition.to_form:
-                        self._playback.click_transition = (transition, token)
-
-    def _trigger_action(
-        self, resolved: ActionKey, *, manual: bool, target_form: str | None, interaction_voice: bool = True,
-    ) -> PetTransformationDefinition | None:
-        if not manual and self._effective_action_weight(resolved, 1) <= 0:
-            return
-        if target_form is not None and target_form not in self.catalog.forms_for_action(resolved):
-            raise ValueError(f"action {resolved} does not belong to form {target_form}")
-        if manual and self.catalog.has_form_bursts and target_form is None:
-            requested = self.catalog.definition(resolved)
-            if requested.role is ActionRole.BURST_MOVE:
-                burst = self.catalog.bound_burst_for(self._current_form(), requested.direction)
-                if burst is None:
-                    return
-                resolved = burst
-        transformation = self.catalog.transformation_for_enter_action(resolved)
-        if transformation is not None and target_form not in (None, transformation.from_form):
-            transformation = None
-        if not manual and self.voice.busy:
-            return None
-        if (
-            manual
-            and transformation is not None
-            and transformation == self.multiform.current_transformation
-        ):
-            self._restore_form()
-            return
-        if transformation is not None:
-            switch_mode = self._manual_transformation_switch_mode() if manual else None
-            if (
-                self.multiform.busy
-                and self._current_form() == self.catalog.default_form
-                and switch_mode != "transition"
-            ):
-                self._hard_cancel_runtime()
-            if self.trigger_transformation(
-                transformation.key, manual=manual, switch_mode=switch_mode
-            ):
-                return transformation
-            return
-        if manual:
-            current_form = self._current_form()
-            owner = target_form or self.catalog.form_for_action(resolved, current_form) or current_form
-            replaces_local_clip = self.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE and (
-                current_form != self.catalog.default_form
-                or not self.multiform.busy
-                or self.multiform.playing_form_switch
-                or (self.multiform.playing_sequence and self._settings.form_switch_mode == "transition")
-            )
-            if owner != current_form or replaces_local_clip:
-                self._request_form(owner, resolved)
-                return
-        if self.multiform.busy:
-            self._hard_cancel_runtime()
-        self._playback.play_action(self, resolved, defer_autonomous=True, interaction_voice=interaction_voice)
-
-    @property
-    def _fixed_look_degrees(self) -> float | None:
-        return self._playback.fixed_look_degrees
-
-    @_fixed_look_degrees.setter
-    def _fixed_look_degrees(self, value: float | None) -> None:
-        self._playback.fixed_look_degrees = value
-
-    @property
-    def _live_gaze_active(self) -> bool:
-        return self._playback.live_gaze_active
-
-    @_live_gaze_active.setter
-    def _live_gaze_active(self, value: bool) -> None:
-        self._playback.live_gaze_active = value
-
-    @property
-    def _last_cursor_position(self) -> QPoint:
-        return self._playback.last_cursor_position
-
-    @_last_cursor_position.setter
-    def _last_cursor_position(self, value: QPoint) -> None:
-        self._playback.last_cursor_position = value
-
-    @property
-    def _last_cursor_move_ms(self) -> int:
-        return self._playback.last_cursor_move_ms
-
-    @_last_cursor_move_ms.setter
-    def _last_cursor_move_ms(self, value: int) -> None:
-        self._playback.last_cursor_move_ms = value
-
-    @property
-    def _last_random_group(self) -> str | None:
-        return self._playback.last_random_group
-
-    @_last_random_group.setter
-    def _last_random_group(self, value: str | None) -> None:
-        self._playback.last_random_group = value
-
-    @property
-    def _last_action_played_ms(self) -> dict[ActionKey, int]:
-        return self._playback.last_action_played_ms
-
-    @property
-    def _showcase_active(self) -> bool:
-        return self._playback.showcase_active
-
-    @property
-    def _autonomous_not_before_ms(self) -> int:
-        return self._playback.autonomous_not_before_ms
-
-    @_autonomous_not_before_ms.setter
-    def _autonomous_not_before_ms(self, value: int) -> None:
-        self._playback.autonomous_not_before_ms = value
-
-    def _action_menu_items(self) -> tuple[tuple[str, ActionKey], ...]:
-        items = self.catalog.action_menu_items(self._current_form())
-        transformation = self.multiform.current_transformation
-        if transformation is None:
-            return items
-        replacement = (
-            f"正在结束{transformation.label}"
-            if self.multiform.exit_requested
-            else f"结束{transformation.label}"
-        )
-        return tuple(
-            (replacement if action == transformation.enter_action else label, action)
-            for label, action in items
-        )
-
-    def _action_menu_details(self) -> dict[ActionKey, str]:
-        details = self.catalog.action_menu_details(self._current_form())
-        transformation = self.multiform.current_transformation
-        if transformation is not None and transformation.enter_action in details:
-            label = transformation.label
-            if self.multiform.exit_requested:
-                description = (
-                    f"“{label}”已收到结束请求。当前动作播放完毕后会接上退出动画，恢复默认形态。"
-                )
-            else:
-                description = (
-                    f"结束“{label}”。当前动作自然收尾后会播放退出动画，恢复默认形态。"
-                )
-            details[transformation.enter_action] = description
-        return details
-
-    def _restore_form(self) -> None:
-        if self._paused_idle_frame is not None:
-            return
-        self._interrupt_voice()
-        cancelled = self._cancel_showcase()
-        command = self.multiform.request_restore(self._now_ms())
-        if command is not None:
-            with self._recover_atlas_errors():
-                self._execute_runtime_command(command)
-        elif cancelled:
-            self._playback.resume_base(self)
-        self._defer_autonomous()
-
-    def _choose_wander_action(self, direction: int, distance: float) -> ActionKey | None:
-        return self._motion.choose_action(
-            self, direction, distance, self._playback.last_action_played_ms
-        )
-
-    def _choose_ratio_wander_plan(
-        self, current: Point, target: Point, direction: int, area: Rect, *,
-        max_distance: float | None = None,
-    ) -> tuple[ActionKey, Point, int] | None:
-        return self._motion.choose_ratio_plan(
-            self, current, target, direction, area, self._playback.last_action_played_ms,
-            max_distance=max_distance,
-        )
-
-    def start_showcase(self) -> None:
-        if (not self._shut_down and self._paused_idle_frame is None
-                and self.behavior.mode is not BehaviorMode.DRAGGING
-                and not self._pack_media_blocked(self.catalog.manifest_path)):
-            with self._recover_atlas_errors():
-                self._playback.start_showcase(self)
-
-    def _cancel_showcase(self) -> bool:
-        return self._playback.cancel_showcase(self)
-
-    def _on_body_pressed(self) -> None:
-        with self._recover_atlas_errors():
-            if self._cancel_showcase():
-                self._playback.resume_base(self)
-
-    def begin_wander(self) -> None:
-        if self._paused_idle_frame is None:
-            with self._recover_atlas_errors():
-                self._playback.begin_wander(self)
-
-    def dispatch_menu(self, command: MenuCommand) -> None:
-        if self._shut_down:
-            return
-        self.window.cancel_pending_click()
-        if command.kind == "quit":
-            self.request_quit()
-            return
-        previous = self._settings
-        try:
-            if command.kind in {"pet", "refresh_pets"}:
-                # A staged candidate can fail while the active pet remains healthy.
-                self._dispatch_menu(command)
-            else:
-                with self._recover_atlas_errors():
-                    self._dispatch_menu(command)
-        finally:
-            if self._settings is not previous:
-                self.tuning.settingsChanged.emit()
-
-    def _dispatch_menu(self, command: MenuCommand) -> None:
-        if command.kind == "download_wallpaper":
-            self._download_wallpaper_command(command)
-            return
-        if command.kind == "speak":
-            self._speak_command(command)
-            return
-        if command.kind in {"music_next", "music_toggle", "music_select", "music_import", "music_remove"}:
-            self._dispatch_music_command(command)
-            self.ui.refresh(force=True)
-            return
-        if command.kind == "voice_volume" or (command.kind == "toggle" and command.target in _VOICE_TOGGLES):
-            if command.kind == "voice_volume":
-                volume = float(command.value)
-                if not 0.0 <= volume <= 1.0:
-                    raise ValueError("voice_volume must be between 0 and 1")
-                updated = replace(self._settings, voice_volume=volume)
-                self._schedule_save_settings()
-            else:
-                updated = replace(self._settings, **{command.target: bool(command.value)})
-                self._save_settings(updated)
-            self._settings = updated
-            self.voice.configure(updated)
-            self.ui.refresh()
-            return
-        if command.kind in {
-            "pet", "refresh_pets", "about", "ui_theme", "form", "form_switch_mode", "form_music_mode",
-            "open_pets_directory", "open_storage_directory", "change_storage_directory",
-            "reset_storage_directory", "hd_pack_mode", "pack_tier_mode", "hd_pack_remove",
-            "store_remove_variant", "store_remove_pet", "store_dismiss_migration",
-            "addon_pack_remove", "music_pack_remove",
-        } or (
-            command.kind == "toggle"
-            and command.target in {"menu_details_enabled", "startup_enabled", "auto_update_check_enabled"}
-        ):
-            try:
-                self._dispatch_menu_command(command)
-            finally:
-                self.ui.refresh(force=command.target == "startup_enabled" or command.kind.startswith("store_"))
-            return
-        if command.kind in {"action", "preview_action", "sequence", "transformation", "restore_form",
-                            "look", "free_look", "center"} and not self._showcase_active:
-            self._interrupt_wander(reschedule=False)
-        try:
-            self._dispatch_menu_command(command)
-        finally:
-            self._schedule_wander()
-            self._schedule_autonomous()
-            self.ui.refresh()
-
-    def _dispatch_menu_command(self, command: MenuCommand) -> None:
-        kind = command.kind
-        if kind == "preview_action":
-            if self._paused_idle_frame is None:
-                action = self.catalog.resolve_action(command.value)
-                self._interrupt_voice()
-                self._cancel_showcase()
-                if self.multiform.busy:
-                    self._hard_cancel_runtime()
-                self._playback.play_action(self, action, defer_autonomous=True, preview=True)
-            return
-        if kind == "action":
-            if command.target is None:
-                self.trigger_action(command.value)
-            else:
-                self.trigger_action(command.value, target_form=command.target)
-            return
-        if kind == "form":
-            self._request_form(str(command.value))
-            return
-        if kind == "transformation":
-            mode = self._manual_transformation_switch_mode()
-            if mode is None:
-                self.trigger_transformation(str(command.value), manual=True)
-            else:
-                self.trigger_transformation(str(command.value), manual=True, switch_mode=mode)
-            return
-        if kind == "sequence":
-            if self.multiform.engaged:
-                self.trigger_sequence(
-                    str(command.value), manual=True, switch_mode=self._settings.form_switch_mode
-                )
-            else:
-                self.trigger_sequence(str(command.value), manual=True)
-            return
-        if kind == "restore_form":
-            self._restore_form()
-            return
-        if kind == "look":
-            if self._paused_idle_frame is None and (
-                self.catalog.supports_gaze or self.catalog.supports_gaze_for(self._current_form())
-            ):
-                self._interrupt_voice()
-                self._playback.request_fixed_look(self, float(command.value))
-            return
-        if kind == "showcase":
-            self.start_showcase()
-            return
-        if kind == "free_look":
-            self._playback.fixed_look_degrees = None
-            self._playback.live_gaze_active = False
-            self.gaze_smoother.reset()
-            self.behavior.request_gaze(None)
-            self._render_current_frame()
-            return
-        if kind == "ui_theme":
-            if command.value not in VALID_UI_THEMES:
-                raise ValueError(f"unsupported UI theme: {command.value}")
-            updated = replace(self._settings, ui_theme=command.value)
-            self._save_settings(updated)
-            self._settings = updated
-            self.voice.configure(updated)
-            return
-        if kind == "form_switch_mode":
-            if command.value not in VALID_FORM_SWITCH_MODES:
-                raise ValueError(f"unsupported form switch mode: {command.value}")
-            updated = replace(self._settings, form_switch_mode=command.value)
-            self._save_settings(updated)
-            self._settings = updated
-            return
-        if kind == "form_music_mode":
-            mode = str(command.value or "").strip().lower()
-            if mode not in VALID_FORM_MUSIC_MODES:
-                raise ValueError(f"unsupported form music mode: {command.value}")
-            updated = replace(self._settings, form_music_mode=mode)
-            self._save_settings(updated)
-            self._settings = updated
-            self.music.configure(
-                sound_enabled=updated.sound_enabled,
-                form_music_mode=mode,
-            )
-            if mode == "music_library" and self.music.playing and self._sounding_action is not None:
-                self._stop_action_audio()
-            self._schedule_autonomous()
-            return
-        if kind == "toggle":
-            self._dispatch_toggle(command.target, bool(command.value))
-            return
-        if kind == "scale":
-            self._preview_scale_percent = None
-            anchor, self._preview_scale_anchor = self._preview_scale_anchor, None
-            clamped = clamp_scale_percent(int(command.value))
-            self._settings = replace(self._settings, scale_percent=clamped)
-            dpr = max(1.0, float(self.window.devicePixelRatioF()))
-            self._preloader.retarget(clamped, dpr, cap_to_native=self._cap_to_native())
-            self._rescale_current_frame(async_rehydrate=self._started)
-            if anchor is not None:
-                self.window.move_anchor(anchor)
-                self._refresh_hover_snapshot()
-            self._recover_window_visibility()
-            self._save_window_position()
-            self._schedule_save_settings()
-            return
-        if kind == "pet":
-            self._switch_pet(str(command.value))
-            return
-        if kind == "refresh_pets":
-            self._refresh_pets(notify=True)
-            return
-        if kind == "open_pets_directory":
-            self._open_user_pet_directory()
-            return
-        if kind == "open_storage_directory":
-            self._open_storage_directory()
-            return
-        if kind == "change_storage_directory":
-            self._prompt_change_storage_directory(command.value)
-            return
-        if kind == "reset_storage_directory":
-            self._prompt_reset_storage_directory()
-            return
-        if kind in {"hd_pack_mode", "pack_tier_mode"}:
-            self._set_hd_pack_mode(str(command.target or ""), command.value)
-            return
-        if kind == "hd_pack_remove":
-            self._remove_hd_pack(str(command.target or ""))
-            return
-        if kind == "store_remove_variant":
-            self._remove_store_variant(str(command.target or ""), str(command.value))
-            return
-        if kind == "store_remove_pet":
-            self._remove_store_pet(str(command.target or ""))
-            return
-        if kind == "store_dismiss_migration":
-            self._migrated_missing_pet_id = None
-            return
-        if kind == "addon_pack_remove":
-            self.addon_packs.remove_pack(str(command.target or ""), str(command.value or ""))
-            return
-        if kind == "music_pack_remove":
-            self.music_packs.remove_pack(str(command.target or command.value or ""))
-            return
-        if kind == "animation_speed":
-            self._settings = replace(self._settings, animation_speed=str(command.value))
-            self._schedule_save_settings()
-            return
-        if kind == "effects_quality":
-            value = str(command.value)
-            if value not in {"full", "simplified"}:
-                raise ValueError(f"unsupported effects quality: {value}")
-            if value == self._settings.effects_quality:
-                return
-            self._settings = replace(self._settings, effects_quality=value)
-            self._preloader.demote_resident_except(
-                tag_predicate=lambda tag: isinstance(tag, tuple) and len(tag) >= 2 and tag[1] == value
-            )
-            self._alpha_cache.clear()
-            self._presentation.displayed_frame = None
-            self._render_current_frame()
-            self._save_settings()
-            return
-        if kind == "movement_speed":
-            self._settings = replace(self._settings, movement_speed=str(command.value))
-            self._schedule_save_settings()
-            return
-        if kind == "wander_intensity":
-            value = str(command.value)
-            if value not in _WANDER_PROFILES:
-                raise ValueError(f"unsupported wander intensity: {value}")
-            self._settings = replace(self._settings, wander_intensity=value)
-            self._schedule_save_settings()
-            return
-        if kind == "gaze_mode":
-            value = str(command.value)
-            if value not in {"active", "always"}:
-                raise ValueError(f"unsupported gaze mode: {value}")
-            self._settings = replace(self._settings, gaze_mode=value)
-            self._schedule_save_settings()
-            self._playback.last_cursor_position = QCursor.pos()
-            self._playback.last_cursor_move_ms = self._now_ms()
-            self._playback.live_gaze_active = False
-            self.gaze_smoother.reset()
-            return
-        if kind == "center":
-            self.center_on_cursor_screen()
-            return
-        if kind == "about":
-            if self._about_dialog is QMessageBox.about:
-                self.ui.open_hub("about")
-                return
-            names = "、".join(display_name for _, display_name in self.pet_choices)
-            self._about_dialog(
-                self.window,
-                f"关于{PRODUCT_NAME}",
-                f"{PRODUCT_NAME} {PRODUCT_VERSION}\n"
-                f"可用宠物：{len(self.pet_choices)}（{names}）",
-            )
-            return
-        raise ValueError(f"unsupported menu command: {kind}")
-
-    def _switch_pet(self, pet_id: str, *, force: bool = False) -> None:
-        definition = self._pet_snapshot.by_id(pet_id)
-        if definition is None:
-            raise ValueError(f"unknown pet: {pet_id}")
-        if (
-            not force
-            and self._paused_idle_frame is None
-            and self._deferred_pet_id is None
-            and pet_id == self._settings.pet_id
-            and self.catalog.pet_id == pet_id
-        ):
-            if self._migrated_missing_pet_id is not None:
-                self._migrated_missing_pet_id = None
-                self.ui.refresh(force=True)
-            return
-        catalog = (
-            self.pet_registry.load_inspected_catalog(self._pet_snapshot, definition)
-            if isinstance(self.pet_registry, PetRegistry)
-            else None
-        )
-        prepared = self._prepare_pet(definition, catalog=catalog)
-        self._commit_pet(prepared, replace(self._settings, pet_id=pet_id))
-        self._migrated_missing_pet_id = None
-        self._pet_snapshot.previews.capture(pet_id, prepared.icon)
-        self.ui.reanchor_popover()
-
-    def _commit_pet(
-        self, prepared: _PreparedPet, settings: AppSettings, *, snapshot: PetRegistrySnapshot | None = None,
-        completed_changes: Collection[PackFileChange] = (),
-    ) -> None:
-        self.clear_scale_preview()
-        rng_state = self._rng.getstate()
-        try:
-            prepared.autoplay.reset(self._now_ms())
-            presentation = self._stage_pet_window(prepared, settings, snapshot=snapshot)
-        except BaseException:
-            self._rng.setstate(rng_state)
-            self._motion.finish_manual_burst(self, snap=False)
-            raise
-
-        self.animation_timer.stop()
-        self.voice.release_media(reset_context=True)
-        pack_music_dir = (
-            self.catalog.music_pack.manifest_path.parent
-            if self.catalog.music_pack is not None
-            else None
-        )
-        self.music.release_pack_media(pack_music_dir)
-        self._cancel_showcase()
-        self._cancel_playback_preload(resume_pacing=False)
-        self._hard_cancel_runtime(show_cleanup=False)
-        self.wander_timer.stop()
-        self.autonomous_timer.stop()
-        self._motion.reset()
-        self._motion.finish_manual_burst(self, snap=False)
-        was_paused = self._paused_idle_frame is not None
-        if self.catalog is not prepared.catalog:
-            self.catalog.clear_frame_cache()
-        self.catalog = prepared.catalog
-        self._set_pet_playback(prepared)
-        self._presentation = presentation
-        self._pet_icon = prepared.icon
-        self._settings = settings
-        self._deferred_pet_id = None
-        self._playback.fixed_look_degrees = None
-        self._playback.live_gaze_active = False
-        self.gaze_smoother.reset()
-        self.behavior.request_gaze(None)
-        if self.behavior.current_action is not None:
-            self.behavior.manual_finished()
-        self._playback.last_random_action = None
-        self._playback.last_random_group = None
-        self._playback.last_action_played_ms.clear()
-        self._audio_warmup.stop()
-        self._pending_audio = iter(())
-        self._audio_player.clear_cache()
-        self._on_action_audio_finished()
-        if self._started and self._settings.sound_enabled:
-            self._pending_audio = iter(dict.fromkeys(self._catalog_audio_paths(prepared.catalog)))
-            self._audio_warmup.start(1500)
-        self._pack_changes.difference_update(completed_changes)
-        self._playback.start(prepared.idle_action, self._now_ms())
-        self._sync_form_music()
-        self._sync_animation_timer_pacing()
-        if was_paused:
-            self._sync_gaze_timer()
-        self._schedule_wander()
-        self._schedule_autonomous()
-
-    def _stage_pet_window(
-        self, prepared: _PreparedPet, settings: AppSettings, *, snapshot: PetRegistrySnapshot | None = None
-    ) -> PetPresentation:
-        # Keep the old timeline, audio and published hover snapshot live until
-        # reversible window updates and the atomic settings write have succeeded.
-        old_frame = self.window.current_frame
-        old_position = self.window.pos()
-        old_scale = self.window.scale_percent
-        old_catalog = self.catalog
-        undo: list[Callable[[], object]] = []
-        presentation = PetPresentation(self.window)
-
-        def restore_frame() -> None:
-            try:
-                if old_frame is not None:
-                    self.window.set_frame(old_frame, old_scale, preserve_anchor=False)
-            finally:
-                self.window.move(old_position)
-
-        def restore_window() -> None:
-            self.window.set_catalog(old_catalog)
-            restore_frame()
-
-        try:
-            undo.append(lambda: self.window.set_catalog(old_catalog))
-            self.window.set_catalog(prepared.catalog)
-            undo[-1] = restore_window
-            presentation.show_frame(prepared.idle_frame, settings.scale_percent)
-            try:
-                area = self._current_screen_area()
-            except RuntimeError:
-                pass
-            else:
-                position = clamp_position(self._pet_position(), self._pet_size(), area)
-                self.window.move_pet(QPointF(position.x, position.y))
-            undo.append(
-                lambda: self.tray.set_companion_icon(self._pet_icon, old_catalog.display_name)
-            )
-            self.tray.set_companion_icon(prepared.icon, prepared.catalog.display_name)
-            presentation.refresh_hover_snapshot(QCursor.pos())
-            self._save_settings(settings, snapshot=snapshot, preserve_deferred=False)
-        except BaseException:
-            for restore in reversed(undo):
-                try:
-                    restore()
-                except Exception:
-                    self.logger.exception("Could not restore the previous pet window")
-            raise
-        return presentation
-
-    @PackFileAccess.reading()
     def _refresh_pets(
         self, *, notify: bool, tier_change: tuple[str, bool | str] | None = None, validate_all: bool = True,
         changed_pet: str | None = None, installed_pack: Path | None = None, force_settings_save: bool = False,
+        settings: AppSettings | None = None,
+        before_save: Callable[[ReloadPlan], AbstractContextManager[None]] | None = None,
+        pack_changes: frozenset[PackFileChange] | None = None,
+        installed_addon: str | None = None,
     ) -> bool:
-        # Only a catalog scanned after the swap may reopen media at the same paths.
-        completed_changes = {change for change in self._pack_changes if change.finished.is_set()}
-        requested_pet_id = self._deferred_pet_id or self._settings.pet_id
-        settings = self._settings
-        target_tier: str | None = None
-        if tier_change is not None:
-            pet_id, raw_tier = tier_change
-            target_tier = self._normalize_pack_tier(raw_tier)
-            hd_enabled = settings.hd_pack_pets
-            uhd_enabled = settings.uhd_pack_pets
-            if target_tier == "uhd":
-                settings = replace(
-                    settings,
-                    hd_pack_pets=hd_enabled - {pet_id},
-                    uhd_pack_pets=uhd_enabled | {pet_id},
-                )
-            elif target_tier == "hd":
-                settings = replace(
-                    settings,
-                    hd_pack_pets=hd_enabled | {pet_id},
-                    uhd_pack_pets=uhd_enabled - {pet_id},
-                )
-            else:
-                settings = replace(
-                    settings,
-                    hd_pack_pets=hd_enabled - {pet_id},
-                    uhd_pack_pets=uhd_enabled - {pet_id},
-                )
-        snapshot, selected, scanned_catalog = self._scan_pets(
-            requested_pet_id,
-            validate_all=validate_all,
-            hd_enabled=settings.hd_pack_pets,
-            uhd_enabled=settings.uhd_pack_pets,
-        )
-        if self._scan_missed_pet(snapshot, requested_pet_id):
-            if changed_pet == requested_pet_id or installed_pack is not None:
-                raise ValueError("无法重新载入当前灵伴资源。")
-            if notify:
-                message = (
-                    "当前宠物资源暂时无法读取，继续使用当前宠物。"
-                    if snapshot.scan_complete
-                    else "无法扫描全部宠物目录，继续使用当前宠物。"
-                )
-                self.tray.show_message(PRODUCT_NAME, message)
+        if self._shut_down:
             return False
-        if selected is None:
-            if installed_pack is not None:
-                raise ValueError("无法重新载入新安装的灵伴资源。")
-            if notify:
-                self.tray.show_message(PRODUCT_NAME, "没有发现可用宠物，继续使用当前宠物。")
-            return False
-        if tier_change is not None:
-            target = snapshot.by_id(pet_id)
-            if target is None or target.pack_tier != target_tier:
-                raise ValueError("无法载入所选资源版本。")
-        settings = replace(settings, pet_id=selected.pet_id, pet_overrides=settings.validated_overrides(snapshot))
+        if notify:
+            self._retry_pack_recovery_inventory()
+            restored = self._try_restore_configured_storage()
+            if restored is not None:
+                return restored
         affected = changed_pet or (tier_change[0] if tier_change else None)
-        if installed_pack is not None and selected.manifest_path.parent.resolve() != installed_pack:
-            # An installed tier can be valid while a different tier or pet remains active.
-            target = snapshot.by_id(changed_pet) if changed_pet is not None else None
-            if target is None or target.manifest_path.parent.resolve() != installed_pack:
-                target = PetRegistry._load_definition(installed_pack, is_bundled=False)
-            if target.pet_id != changed_pet:
-                raise ValueError("新安装的资源包与所选灵伴不匹配。")
-            self._prepare_pet(target, overrides=settings.overrides_for(target.pet_id))
-        if affected is None or affected == self._settings.pet_id or selected.pet_id != self._settings.pet_id:
-            prepared = self._prepare_pet(
-                selected, catalog=scanned_catalog, overrides=settings.overrides_for(selected.pet_id)
+        changes = {
+            change for change in (self._pack_changes if pack_changes is None else pack_changes)
+            if affected is None or change.directory == installed_pack
+            or self._pack_change_affects_pet(change.directory, affected)
+        }
+        if any(not change.finished.is_set() for change in changes):
+            if notify:
+                self.tray.show_message(PRODUCT_NAME, "灵伴资源正在更新，请稍后刷新。")
+            return False
+        settings = self._settings if settings is None else settings
+        if tier_change is not None:
+            settings = self._settings_for_pack_tier(settings, *tier_change)
+        instance_ids = tuple(
+            pet.instance_id for pet in self.instance_router.instances.values()
+            if not pet.is_closing and (
+                affected is None or affected in (pet.pet_id, pet.requested_pet_id)
+                or any(pet in self._pets_using_pack(change.directory) for change in changes)
             )
-            self._commit_pet(prepared, settings, snapshot=snapshot, completed_changes=completed_changes)
-            if snapshot.previews.get(selected.pet_id) is None:
-                snapshot.previews.capture(selected.pet_id, prepared.icon)
-        else:
-            if self._settings != settings or installed_pack is not None or force_settings_save:
-                self._save_settings(settings, snapshot=snapshot)
-                self._settings = settings
-            self._pack_changes.difference_update(
-                c for c in completed_changes if c.directory.name == affected or c.directory.parent.name == affected
-            )
-        self._publish_pets(snapshot)
-        self._pet_snapshot = snapshot
-        if self._started and snapshot.previews.has_pending:
-            self._preview_warmup.start()
-        if self._migrated_missing_pet_id is not None and snapshot.by_id(self._migrated_missing_pet_id):
-            self._migrated_missing_pet_id = None
+        )
+        requested = affected or (self.primary_instance.requested_pet_id if self.primary_instance else settings.pet_id)
+        previous_snapshot, previous_settings = self._pet_snapshot, self._settings
+        previous_changes = frozenset(self._pack_changes)
+        previous_instances = self._pack_selection_instances()
+
+        pending_directories = PackFileAccess.pending_install_directories()
+        if pending_directories and installed_pack is None:
+            if notify:
+                self.tray.show_message(PRODUCT_NAME, "灵伴资源正在更新，请稍后刷新。")
+            return False
+        pending = pending_directories - {installed_pack}
+        if installed_pack is not None:
+            # Other handoffs stay excluded while they await their own activation
+            # or while a downloader has closed admission ahead of a swap.
+            pending |= frozenset(change.directory for change in previous_changes if change not in changes)
+        allowed_changes = frozenset(changes)
+        scan = partial(self._scan_pets, requested, validate_all=validate_all,
+                       hd_enabled=settings.hd_pack_pets, uhd_enabled=settings.uhd_pack_pets,
+                       excluded_directories=pending)
+
+        def selection_changed() -> bool:
+            return (previous_snapshot is not self._pet_snapshot or previous_settings != self._settings
+                    or previous_changes != self._pack_changes
+                    or previous_instances != self._pack_selection_instances()
+                    or pending_directories != PackFileAccess.pending_install_directories())
+
+        with self.render_resources.reloading(affected) as publish_revisions:
+            try:
+                scanned = self._prepare_pack_media(
+                    self._pet_scan_roots(), scan, excluded_directories=pending | self._pack_recovery_pending,
+                    allowed_changes=allowed_changes,
+                )
+            except ReloadUnavailable as error:
+                if installed_pack is not None and selection_changed():
+                    raise ReloadPreparationStale("灵伴状态在准备期间发生变化。") from error
+                if installed_pack is not None or affected is not None:
+                    raise
+                if notify:
+                    self.tray.show_message(PRODUCT_NAME, "灵伴资源正在更新，请稍后刷新。")
+                return False
+            if selection_changed():
+                if installed_pack is not None:
+                    raise ReloadPreparationStale("灵伴状态在准备期间发生变化。")
+                if notify:
+                    self.tray.show_message(PRODUCT_NAME, "灵伴资源正在更新，请稍后刷新。")
+                return False
+            snapshot, selected, scanned_catalog = scanned
+            if pending:
+                # Another verifier owns those paths. Keep their committed gallery
+                # entries while no reader is allowed to use the pending bytes.
+                held = tuple(pet for pet in self._pet_snapshot.pets if (
+                    pet.manifest_path.parent.resolve() in pending or any(
+                        (self.addon_packs.addon_root / pet.pet_id / addon_id).resolve() in pending
+                        for addon_id in pet.installed_addons
+                    )
+                ))
+                held_ids = {pet.pet_id for pet in held}
+                snapshot = replace(snapshot, pets=(*held, *(pet for pet in snapshot.pets if pet.pet_id not in held_ids)))
+                for pet_id in held_ids:
+                    preview = self._pet_snapshot.previews.get(pet_id)
+                    snapshot.previews.discard(pet_id)
+                    if preview is not None:
+                        snapshot.previews.capture(pet_id, preview.figure)
+                instance_ids = tuple(instance_id for instance_id in instance_ids
+                                     if self.instance_router.get(instance_id).pet_id not in held_ids)
+                changes = {change for change in changes if change.directory not in pending}
+            if selected is None or self._scan_missed_pet(snapshot, requested):
+                if installed_pack is not None or affected is not None:
+                    raise ReloadUnavailable("无法重新载入当前灵伴资源。")
+                if notify:
+                    message = ("当前宠物资源暂时无法读取，继续使用当前宠物。" if snapshot.scan_complete
+                               else "无法扫描全部宠物目录，继续使用当前宠物。")
+                    self.tray.show_message(PRODUCT_NAME, message)
+                return False
+            if tier_change is not None:
+                pet_id, tier = tier_change
+                target = snapshot.by_id(pet_id)
+                if target is None or target.pack_tier != self._normalize_pack_tier(tier):
+                    raise ValueError("无法载入所选资源版本。")
+            try:
+                plan = prepare_reload(
+                    snapshot, instance_ids, host=self, settings=settings, scanned_catalog=scanned_catalog,
+                    require_selected=affected is not None, publish_resources=lambda: publish_revisions(snapshot),
+                    pending_directories=pending_directories, allowed_changes=allowed_changes,
+                    validate=(lambda plan: self._prepare_pack_media(frozenset({installed_pack}), partial(
+                        self._validate_installed_pack, plan, installed_pack, changed_pet, installed_addon,
+                    ), allowed_changes=allowed_changes)) if installed_pack is not None else None,
+                )
+            except ReloadUnavailable:
+                if installed_pack is not None or affected is not None:
+                    raise
+                if notify:
+                    self.tray.show_message(PRODUCT_NAME, "当前宠物资源暂时无法读取，继续使用当前宠物。")
+                return False
+            try:
+                commit_reload(
+                    plan,
+                    save=bool(plan.targets) or plan.settings != self._settings or installed_pack is not None or force_settings_save,
+                    before_save=before_save, unblock=lambda: self._unblock_pack_changes(changes),
+                )
+                self.music.resume_pack_media()
+            finally:
+                rollback_reload(plan)
+        self._after_pet_reload(snapshot, notify=notify)
+        return True
+
+    def _pack_selection_instances(self) -> tuple[tuple[PetInstance, int, object, int], ...]:
+        return tuple((pet, pet.generation, pet.pack_revision, pet._selection_token)
+                     for pet in self.instance_router.instances.values() if not pet.is_closing)
+
+    def _retry_pack_recovery_inventory(self) -> None:
+        if not self._pack_recovery_pending:
+            return
+        addon_root = self.addon_packs.addon_root.absolute()
+        music_root = self.music_packs.music_packs_root.absolute()
+        pack_roots = {root.absolute() for root in (
+            self.pet_store.user_pets_root, self.hd_packs.hd_root,
+            self.pet_store.hd_root, self.pet_store.uhd_root, music_root, addon_root,
+        ) if root is not None}
+        coarse = {path for path in self._pack_recovery_pending if path in pack_roots or path.parent == addon_root}
+        if not coarse:
+            return
+        remaining = self._pack_recovery_pending - coarse
+        with PackFileAccess.reading():
+            for root in coarse:
+                nested = is_valid_pet_id if root == addon_root else None
+                remaining |= inspect_pack_recovery_artifacts(root, child_namespace=nested)
+            self._pack_recovery_pending = remaining
+        if music_root in coarse and music_root not in remaining:
+            self.music.set_builtin_tracks(load_available_music_library(
+                music_root, excluded_directories=remaining,
+            ))
+
+    def _validate_installed_pack(
+        self, plan: ReloadPlan, directory: Path, pet_id: str | None, addon_id: str | None = None,
+    ) -> None:
+        if addon_id is not None:
+            definition = plan.snapshot.by_id(pet_id) if pet_id is not None else None
+            if definition is None or addon_id not in definition.installed_addons:
+                raise ValueError("无法载入新安装的灵伴扩展资源。")
+            return
+        if any(target.definition.manifest_path.parent.resolve() == directory for target in plan.targets):
+            return
+        # Validate the installed bytes even when another tier is currently selected.
+        definition = PetRegistry._load_definition(directory, is_bundled=False)
+        if definition.pet_id != pet_id:
+            raise ValueError("新安装的资源包与所选灵伴不匹配。")
+        catalog = self._catalog_loader(definition)
+        idle = catalog.idle_action_for(catalog.default_form)
+        frame = catalog.rendered_frame(idle, 0, plan.settings.effects_quality)
+        if frame.image.isNull() or catalog.icon_image().isNull():
+            raise ValueError(f"{pet_id} 的首帧或预览无法解码。")
+
+    def _after_pet_reload(self, snapshot: PetRegistrySnapshot, *, notify: bool) -> None:
+        for pet in self.instance_router.instances.values():
+            if pet.migrated_missing_pet_id is not None and snapshot.by_id(pet.migrated_missing_pet_id):
+                pet.migrated_missing_pet_id = None
         if isinstance(self.settings_store, SettingsStore):
             self.settings_store.pet_snapshot = snapshot
-        self.ui.reanchor_popover()
-        if notify:
-            message = f"已发现 {len(snapshot.pets)} 只可用宠物。"
-            if snapshot.issues:
-                message += f" 已忽略 {len(snapshot.issues)} 个无效宠物包。"
-            self.tray.show_message(PRODUCT_NAME, message)
-        return True
+        try:
+            if self._host_started and snapshot.previews.has_pending:
+                self._preview_warmup.start()
+            self.ui.reanchor_popover()
+            if notify:
+                message = f"已发现 {len(snapshot.pets)} 只可用宠物。"
+                if snapshot.issues:
+                    message += f" 已忽略 {len(snapshot.issues)} 个无效宠物包。"
+                self.tray.show_message(PRODUCT_NAME, message)
+        except Exception:
+            self.logger.exception("Could not refresh pack selection UI after commit")
 
     def _open_user_pet_directory(self) -> None:
         root = self.pet_registry.user_root
@@ -2239,14 +1944,126 @@ class DesktopPetApplication:
     def storage_usage(self) -> StorageUsage:
         return measure_storage_usage(self.active_storage_root())
 
+    def _invalidate_storage_usage(self, *_args) -> None:
+        if self.storage_migration.state.phase != "switching":
+            self.storage_usage_cache.invalidate(self.active_storage_root())
+
     def _open_storage_directory(self) -> None:
         root = self.active_storage_root()
         root.mkdir(parents=True, exist_ok=True)
         if self._open_pet_directory(root) is False:
             self.tray.show_message(PRODUCT_NAME, "无法打开资源存储目录。")
 
-    def _prompt_change_storage_directory(self, explicit_target: object = None) -> None:
-        parent = self.ui.hub or self.window
+    def _confirm_large_install(self, destination: Path, download_bytes: int | None, is_update: bool) -> bool | DeferredInstall:
+        if self._shut_down or self.storage_migration.is_busy or self._large_install_prompt_open:
+            return False
+        if download_bytes is not None and download_bytes < self._large_install_threshold_bytes:
+            return True
+        try:
+            root = self.active_storage_root().resolve()
+            default_root = self._default_storage_root.resolve()
+            target = destination.resolve()
+        except (OSError, RuntimeError) as error:
+            self.ui._status(f"无法确认资源存储目录：{error}")
+            return False
+        if root != default_root or not target.is_relative_to(root) or not is_c_drive(target):
+            return True
+        root_key = os.path.normcase(str(root))
+        if root_key in self._settings.confirmed_large_install_roots:
+            return True
+
+        try:
+            existing = next((path for path in (target, *target.parents) if path.is_dir()), root)
+            free = format_storage_size(shutil.disk_usage(existing).free)
+        except OSError:
+            free = "无法读取"
+        primary = self.primary_instance
+        parent = self.ui.hub or (primary.window if primary is not None else None)
+        box = QMessageBox(parent)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("确认下载大型资源包")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        operation = "更新" if is_update else "下载"
+        size = "未知" if download_bytes is None else format_storage_size(download_bytes)
+        box.setText(f"此{operation}将使用 C 盘的默认资源目录。")
+        box.setInformativeText(
+            f"资源目录：{root}\n"
+            f"压缩下载大小：{size}\n"
+            f"所在磁盘可用空间：{free}\n\n"
+            "安装时还需要解压空间。继续下载后，此目录将记住您的选择。"
+        )
+        proceed = box.addButton("继续下载", QMessageBox.ButtonRole.AcceptRole)
+        change = box.addButton("先改到其他盘", QMessageBox.ButtonRole.ActionRole)
+        cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+
+        self._large_install_prompt_open = True
+        try:
+            box.exec()
+            if self._shut_down or self.storage_migration.is_busy:
+                return False
+            chosen = box.clickedButton()
+            if chosen is proceed:
+                try:
+                    if self.active_storage_root().resolve() != root or destination.resolve() != target:
+                        # Re-resolve the install request before recording approval for a destination.
+                        return True
+                except (OSError, RuntimeError):
+                    return False
+                settings = replace(
+                    self._settings,
+                    confirmed_large_install_roots=self._settings.confirmed_large_install_roots | {root_key},
+                )
+                try:
+                    self._save_settings(settings)
+                except OSError:
+                    self.logger.warning("Could not save large install confirmation", exc_info=True)
+                else:
+                    self._settings = settings
+                return True
+            if chosen is change:
+                return DeferredInstall(self._change_storage_for_install)
+            return False
+        finally:
+            self._large_install_prompt_open = False
+
+    def _change_storage_for_install(self, retry: Callable[[], object]) -> None:
+        self._large_install_prompt_open = True
+        try:
+            switched = self._prompt_change_storage_directory()
+        except (OSError, RuntimeError, ValueError) as error:
+            self.ui._status(str(error))
+            return
+        finally:
+            self._large_install_prompt_open = False
+        if not switched:
+            return
+        state = self.storage_migration.state
+        if state.target_root is None:
+            return
+        if self.storage_migration.is_busy:
+            self._install_after_storage_switch = (state.target_root, retry)
+        elif state.phase == "done":
+            self._retry_install_after_storage_switch(state.target_root, retry)
+
+    def _retry_install_after_storage_switch(self, target: Path, retry: Callable[[], object]) -> None:
+        def retry_current() -> None:
+            if self._shut_down or self.storage_migration.is_busy:
+                return
+            try:
+                root = self.active_storage_root().resolve()
+            except (OSError, RuntimeError) as error:
+                self.ui._status(f"无法确认资源存储目录：{error}")
+                return
+            if root == target:
+                retry()
+
+        QTimer.singleShot(0, self._host_root, retry_current)
+
+    def _prompt_change_storage_directory(self, explicit_target: object = None) -> bool:
+        primary = self.primary_instance
+        parent = self.ui.hub or (primary.window if primary is not None else None)
         self._check_storage_switch_available()
         if explicit_target:
             selected = str(explicit_target)
@@ -2257,15 +2074,15 @@ class DesktopPetApplication:
                 str(self.active_storage_root()),
             )
         if not selected:
-            return
+            return False
         usage = self.storage_usage()
         migrate_existing = False
-        if usage.pack_count > 0:
+        if usage.pack_count or usage.wallpaper_bytes:
             answer = QMessageBox.question(
                 parent,
-                "迁移已有灵宠资源包",
-                f"当前目录共有 {usage.pack_count} 个已下载的灵宠资源包。\n\n"
-                "是否自动将已有资源包迁移到新目录？\n"
+                "迁移已下载的资源",
+                f"当前目录含 {usage.pack_count} 个资源包，壁纸缓存占用 {format_storage_size(usage.wallpaper_bytes)}。\n\n"
+                "是否将这些资源迁移到新目录？\n"
                 "· 选择「是」：后台复制到新目录并清理旧目录（失败自动回滚）\n"
                 "· 选择「否」：仅切换存储路径，保留旧目录中的文件",
                 QMessageBox.StandardButton.Yes
@@ -2274,25 +2091,26 @@ class DesktopPetApplication:
                 QMessageBox.StandardButton.Yes,
             )
             if answer == QMessageBox.StandardButton.Cancel:
-                return
+                return False
             migrate_existing = answer == QMessageBox.StandardButton.Yes
-        self.switch_pack_storage(Path(selected), migrate_existing=migrate_existing)
+        return self.switch_pack_storage(Path(selected), migrate_existing=migrate_existing)
 
     def _prompt_reset_storage_directory(self) -> None:
         if not self.is_custom_storage:
             return
-        parent = self.ui.hub or self.window
+        primary = self.primary_instance
+        parent = self.ui.hub or (primary.window if primary is not None else None)
         self._check_storage_switch_available()
         if self.active_storage_root().resolve() == self._default_storage_root.resolve():
             self.switch_pack_storage(None, migrate_existing=False)
             return
         usage = self.storage_usage()
         migrate_existing = False
-        if usage.pack_count > 0:
+        if usage.pack_count or usage.wallpaper_bytes:
             answer = QMessageBox.question(
                 parent,
                 "恢复默认存储路径",
-                f"是否将当前自定义目录中的 {usage.pack_count} 个灵宠资源包自动迁回默认目录？\n"
+                f"是否将 {usage.pack_count} 个资源包和 {format_storage_size(usage.wallpaper_bytes)} 壁纸缓存迁回默认目录？\n"
                 f"默认目录：{self._default_storage_root}",
                 QMessageBox.StandardButton.Yes
                 | QMessageBox.StandardButton.No
@@ -2306,31 +2124,64 @@ class DesktopPetApplication:
 
     def _storage_downloads_active(self) -> bool:
         return (self.pet_store.is_busy or self.hd_packs.is_busy or self.addon_packs.is_busy
-                or self.music_packs.is_busy or self.wallpapers.busy)
+                or self.music_packs.is_busy or self.wallpapers.busy
+                or bool(PackFileAccess.retiring_install_directories()))
 
     def _check_storage_switch_available(self) -> None:
+        if self._shut_down:
+            raise ValueError("应用正在退出。")
         if self.storage_migration.is_busy:
             raise ValueError("正在迁移灵宠资源包，请稍候完成。")
         if self._storage_downloads_active():
             raise ValueError("当前有资源正在下载中，请等待下载完成或取消后再更改存储路径。")
+        if any(not change.finished.is_set() for change in self._pack_changes):
+            raise ValueError("正在更新灵宠资源包，请稍候完成。")
+
+    def _try_restore_configured_storage(self) -> bool | None:
+        if (not self.storage_fallback_reason or self.storage_migration.is_busy
+                or self._storage_downloads_active()):
+            return None
+        resolution = resolve_pack_storage(
+            self._settings.pack_storage_dir, self._default_storage_root,
+            forbidden_roots=self._forbidden_storage_roots(),
+        )
+        if resolution.fallback_reason or not resolution.is_custom:
+            return None
+        if resolution.active_root == self.active_storage_root().resolve():
+            self._storage_resolution = resolution
+            return None
+        try:
+            return self.switch_pack_storage(resolution.active_root, migrate_existing=False)
+        except (OSError, ValueError):
+            self.logger.warning("Could not restore the configured pack storage path", exc_info=True)
+            return None
 
     def switch_pack_storage(self, target_root: Path | None, *, migrate_existing: bool) -> bool:
+        self._require_gui_thread()
         self._check_storage_switch_available()
 
         current_root = self.active_storage_root().resolve()
         dest = self._default_storage_root.resolve() if target_root is None else Path(target_root)
+        protected_roots = (current_root, dest.resolve()) if migrate_existing else (dest.resolve(),)
+        if any(path.is_relative_to(root) or root.is_relative_to(path)
+               for path in self._pack_recovery_pending for root in protected_roots):
+            raise ValueError("资源目录中有尚待恢复的安装，已保留原目录和备份。")
 
         if target_root is None and current_root == dest:
             updated = replace(self._settings, pack_storage_dir="")
-            self._save_settings(updated)
-            self._settings = updated
+            previous_resolution = self._storage_resolution
             self._storage_resolution = StorageResolution(
                 configured_dir="",
                 active_root=dest,
                 default_root=dest,
                 is_custom=False,
             )
-            self._refresh_pets(notify=False, validate_all=True)
+            try:
+                if not self._refresh_pets(notify=False, validate_all=True, force_settings_save=True, settings=updated):
+                    raise ValueError("无法从默认存储路径载入灵伴。")
+            except BaseException:
+                self._storage_resolution = previous_resolution
+                raise
             self.ui.refresh(force=True)
             self.ui._status("已恢复默认资源存储路径。")
             return True
@@ -2348,6 +2199,80 @@ class DesktopPetApplication:
             migrate_existing=migrate_existing,
         )
 
+    def _prepare_storage_switch(self, source: Path, target: Path) -> tuple[PackFileChange, ...]:
+        from .storage_service import STORAGE_SUBDIRS
+
+        if any(not change.finished.is_set() for change in self._pack_changes):
+            raise ValueError("正在更新灵宠资源包，请稍候完成。")
+        directories = tuple(root / subdir for root in (source, target) for subdir in STORAGE_SUBDIRS)
+        addon_root = self.addon_packs.addon_root
+        if addon_root in directories:
+            # Voice or music overlays can leave the base atlas revision unchanged.
+            directories += tuple(dict.fromkeys(
+                directory for pet in self.instances.values()
+                if (directory := addon_root / pet.pet_id).is_dir()
+            ))
+        changes = tuple(PackFileChange(directory) for directory in directories)
+        previous_resolution = self._storage_resolution
+        previous_tracks = self.music.builtin_tracks
+        previous_track, previous_owner = self.music.current_track, self.music.owner
+        previous_paused = self.music.paused
+        preview_was_active = self._preview_warmup.isActive()
+        registry_addon_root = self.pet_registry.addon_root
+        restore_roots = (
+            partial(self.pet_registry.set_storage_roots, self.pet_registry.user_root, self.pet_registry.hd_root,
+                    self.pet_registry.uhd_root, registry_addon_root),
+            partial(self.hd_packs.set_hd_root, self.hd_packs.hd_root),
+            partial(self.pet_store.set_storage_roots, self.pet_store.user_pets_root,
+                    self.pet_store.hd_root, self.pet_store.uhd_root),
+            partial(self.addon_packs.set_addon_root, self.addon_packs.addon_root),
+            partial(self.music_packs.set_music_packs_root, self.music_packs.music_packs_root),
+            partial(self.wallpapers.set_storage_root, self.active_storage_root()),
+        )
+
+        def rollback() -> None:
+            try:
+                if self._storage_resolution is not previous_resolution:
+                    for restore_root in restore_roots:
+                        restore_root()
+                    if registry_addon_root is None and isinstance(self.pet_registry, PetRegistry):
+                        self.pet_registry.addon_root = None
+                    self._storage_resolution = previous_resolution
+                self.music.set_builtin_tracks(previous_tracks)
+            finally:
+                for change in changes:
+                    change.rolled_back = True
+                    change.finished.set()
+                if self._shut_down:
+                    self._unblock_pack_changes(changes)
+                else:
+                    self._restore_pack_changes(set(changes))
+                    if preview_was_active:
+                        self._preview_warmup.start()
+            if (not self._shut_down and previous_track is not None and previous_owner is not None
+                    and previous_owner.kind == "manual" and self.music.current_track is None):
+                if self.music.play_track(previous_track.id) and previous_paused:
+                    self.music.toggle_paused()
+
+        self._storage_switch_rollback = rollback
+        self._storage_switch_changes = frozenset(changes)
+        self._preview_warmup.stop()
+        for change in changes:
+            self._release_pack_media(change)
+        # Prevent the picker from reopening a track from either changing root.
+        self.music.set_builtin_tracks(
+            track for track in previous_tracks
+            if not any(track.file.is_relative_to(directory) for directory in directories)
+        )
+        return changes
+
+    def _rollback_storage_switch(self) -> None:
+        rollback = getattr(self, "_storage_switch_rollback", None)
+        self._storage_switch_rollback = None
+        self._storage_switch_changes = frozenset()
+        if rollback is not None:
+            rollback()
+
     def _commit_storage_switch(
         self,
         source: Path,
@@ -2356,196 +2281,52 @@ class DesktopPetApplication:
         packs: list[tuple[str, str, Path]],
         staging: Path | None,
     ) -> None:
-        del source, migrate_existing, staging
-        old_pack_dirs = [pack_dir for _, _, pack_dir in packs]
-        if self.catalog.manifest_path.parent.resolve() not in {p.resolve() for p in old_pack_dirs}:
-            old_pack_dirs.append(self.catalog.manifest_path.parent)
-        changes = [PackFileChange(path.resolve()) for path in old_pack_dirs]
-        for change in changes:
-            self._release_pack_media(change)
-        pack_music_dir = (
-            self.catalog.music_pack.manifest_path.parent
-            if self.catalog.music_pack is not None
-            else None
+        del source, migrate_existing, packs, staging
+        default_root = self._default_storage_root.resolve()
+        is_custom = target != default_root
+        resolution = StorageResolution(str(target) if is_custom else "", target, default_root, is_custom)
+        settings = replace(self._settings, pack_storage_dir=resolution.configured_dir)
+        self._storage_resolution = resolution
+        self.pet_registry.set_storage_roots(
+            resolution.user_pets_root, resolution.hd_root, resolution.uhd_root, resolution.addon_root,
         )
-        self.music.release_pack_media(pack_music_dir)
-        self.music.release_media()
-        self.voice.release_media(reset_context=True)
-        self._audio_player.clear_cache()
-        self.catalog.clear_frame_cache()
+        self.hd_packs.set_hd_root(resolution.hd_root)
+        self.pet_store.set_storage_roots(resolution.user_pets_root, resolution.hd_root, resolution.uhd_root)
+        self.addon_packs.set_addon_root(resolution.addon_root)
+        self.music_packs.set_music_packs_root(resolution.music_packs_root)
+        self.wallpapers.set_storage_root(resolution.active_root)
+        self.music.set_builtin_tracks(load_available_music_library(
+            resolution.music_packs_root, excluded_directories=self._pack_recovery_pending,
+        ))
 
-        prev_user = self.pet_registry.user_root
-        prev_hd = self.pet_registry.hd_root
-        prev_uhd = self.pet_registry.uhd_root
-        prev_addon = self.pet_registry.addon_root
-        prev_music = self.music_packs.music_packs_root
-        prev_settings = self._settings
-        prev_catalog = self.catalog
-        prev_deferred = self._deferred_pet_id
-        prev_resolution = self._storage_resolution
-
-        new_user = target / "pets"
-        new_hd = target / "hd-packs"
-        new_uhd = target / "uhd-packs"
-        new_addon = target / "addon-packs"
-        new_music = target / "music-packs"
-        is_default = target.resolve() == self._default_storage_root.resolve()
-        new_configured = "" if is_default else str(target.resolve())
-
-        try:
-            self.pet_registry.set_storage_roots(new_user, new_hd, new_uhd, new_addon)
-            self.hd_packs.set_hd_root(new_hd)
-            self.pet_store.set_storage_roots(new_user, new_hd, new_uhd)
-            self.addon_packs.set_addon_root(new_addon)
-            self.music_packs.set_music_packs_root(new_music)
-            self.music.set_builtin_tracks(load_available_music_library(new_music))
-            self._storage_resolution = StorageResolution(
-                configured_dir=new_configured,
-                active_root=target.resolve(),
-                default_root=self._default_storage_root.resolve(),
-                is_custom=not is_default,
-            )
-            self._settings = replace(self._settings, pack_storage_dir=new_configured)
-            for change in changes:
-                change.finished.set()
-            if not self._refresh_pets(notify=False, validate_all=True):
-                raise ValueError("无法从新存储路径载入灵伴。")
-        except BaseException:
-            reload_previous = self.catalog is not prev_catalog
-            if reload_previous:
-                release = PackFileChange(self.catalog.manifest_path.parent.resolve())
-                changes.append(release)
-                self._release_pack_media(release)
-            self.pet_registry.set_storage_roots(prev_user, prev_hd, prev_uhd, prev_addon)
-            if prev_hd is not None:
-                self.hd_packs.set_hd_root(prev_hd)
-            if prev_user is not None:
-                self.pet_store.set_storage_roots(prev_user, prev_hd, prev_uhd)
-            if prev_addon is not None:
-                self.addon_packs.set_addon_root(prev_addon)
-            self.music_packs.set_music_packs_root(prev_music)
-            self.music.set_builtin_tracks(load_available_music_library(prev_music))
-            self._storage_resolution = prev_resolution
-            self._settings = prev_settings
-            self._deferred_pet_id = prev_deferred
-            for change in changes:
-                change.rolled_back = True
-                change.finished.set()
-                self._pack_changes.discard(change)
-            if reload_previous:
-                try:
-                    self._refresh_pets(notify=False, validate_all=False)
-                except Exception:
-                    self.logger.exception("Could not reload pets after restoring the previous storage path")
-            self._sync_animation_timer_pacing()
-            raise
+        changes = self._storage_switch_changes
+        for change in changes:
+            change.finished.set()
+        if not self._refresh_pets(
+            notify=False, validate_all=True, force_settings_save=True, settings=settings, pack_changes=changes,
+        ):
+            raise ValueError("无法从新存储路径载入灵伴。")
+        self._storage_switch_rollback = None
+        self._storage_switch_changes = frozenset()
 
     def _on_storage_migration_completed(self, ok: bool, message: str) -> None:
+        pending_install = self._install_after_storage_switch
+        self._install_after_storage_switch = None
         if self._shut_down:
             return
+        if ok:
+            self._invalidate_storage_usage()
+            self._refresh_wallpaper_catalog()
         self.ui.refresh(force=True)
         self.ui._status(message)
         if not ok:
             self.tray.show_message(PRODUCT_NAME, message)
+        elif pending_install is not None:
+            self._retry_install_after_storage_switch(*pending_install)
 
-    def center_on_cursor_screen(self) -> None:
-        try:
-            area = self._screens.area_at(QCursor.pos())
-        except RuntimeError:
-            return
-        self._motion.finish_manual_burst(self, snap=False)
-        self._move_window(center_position(area, self._pet_size()))
-        self.ui.reanchor_popover()
-        self._save_window_position()
-        self._schedule_save_settings()
-
-    def _dispatch_toggle(self, target: str | None, enabled: bool) -> None:
-        if target == "startup_enabled":
-            self.startup_manager.set_enabled(enabled)
-            return
-        if target not in {
-            "wander_enabled",
-            "gaze_enabled",
-            "autonomous_actions_enabled",
-            "auto_form_switch_enabled",
-            "hover_digits_enabled",
-            "always_on_top",
-            "sound_enabled",
-            "menu_details_enabled",
-            "auto_update_check_enabled",
-        }:
-            raise ValueError(f"unsupported setting toggle: {target}")
-        updated = replace(self._settings, **{target: enabled})
-        if target in {
-            "menu_details_enabled",
-            "auto_update_check_enabled",
-            "sound_enabled",
-            "auto_form_switch_enabled",
-        }:
-            self._save_settings(updated)
-        else:
-            self._schedule_save_settings()
-        if target in {"menu_details_enabled", "auto_update_check_enabled"}:
-            self._settings = updated
-            return
-        self._settings = updated
-        if target == "wander_enabled":
-            if not enabled:
-                if self._cancel_showcase():
-                    self._playback.resume_base(self)
-                self._interrupt_wander(reschedule=False)
-            self.behavior.set_wander_enabled(enabled)
-            self._motion.reset()
-            if enabled:
-                self._schedule_wander()
-            else:
-                self.wander_timer.stop()
-        elif target == "gaze_enabled":
-            self._playback.last_cursor_position = QCursor.pos()
-            self._playback.last_cursor_move_ms = self._now_ms()
-            self._playback.live_gaze_active = False
-            self.gaze_smoother.reset()
-            if not enabled:
-                self.behavior.request_gaze(None)
-        elif target == "autonomous_actions_enabled" and not enabled:
-            if not self._form_switch_eligible():
-                self.autonomous_timer.stop()
-        elif target == "auto_form_switch_enabled":
-            self.multiform.set_hold_form(not enabled, self._now_ms())
-        elif target == "sound_enabled":
-            self._audio_player.set_enabled(enabled)
-            self.music.configure(sound_enabled=enabled)
-            if not enabled:
-                self._on_action_audio_finished()
-        elif target == "hover_digits_enabled":
-            effective = enabled and self._hook_available
-            self._session_hover_digits_enabled = effective
-            self.hook.set_enabled(effective)
-        elif target == "always_on_top":
-            visible = self.window.isVisible()
-            attribute = Qt.WidgetAttribute.WA_ShowWithoutActivating
-            previous = self.window.testAttribute(attribute)
-            self.window.setAttribute(attribute, True)
-            try:
-                self.window.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
-                if visible:
-                    self.window.show()
-                    self.ui.pet_flags_changed()
-            finally:
-                self.window.setAttribute(attribute, previous)
-        self._sync_gaze_timer()
-        self._render_current_frame()
-        self._schedule_autonomous()
-
-    def _digit_pressed(self, digit: int) -> None:
-        if self.ui.focus_blocks_digits:
-            return
-        if digit not in KEY_TO_ACTION:
-            raise ValueError(f"unsupported digit: {digit}")
-        action = self.catalog.hotkey_action(digit)
-        if action is not None:
-            self.window.cancel_pending_click()
-            self.trigger_action(action)
+    def _refresh_wallpaper_catalog(self) -> None:
+        if QGuiApplication.platformName() not in {"offscreen", "minimal"} or self._settings.wallpaper_sync_enabled:
+            self.wallpapers.refresh_catalog()
 
     def _hook_failed(self, message: str) -> None:
         error = getattr(self.hook, "last_error", None) or message
@@ -2556,7 +2337,8 @@ class DesktopPetApplication:
         del error
         self._hook_available = False
         self._session_hover_digits_enabled = False
-        self._sync_gaze_timer()
+        for pet in self.instance_router.instances.values():
+            pet._sync_gaze_timer()
         self.ui.refresh()
         try:
             self.hook.set_enabled(False)
@@ -2574,870 +2356,26 @@ class DesktopPetApplication:
 
     def _hook_hit_test(self) -> bool:
         """Run on the hook thread; deliberately touches no Qt or QWidget state."""
-        return not self.ui.focus_blocks_digits and self.hover_snapshot.hit_test()
-
-    @property
-    def _alpha_cache(self) -> BodyAlphaCache:
-        return self._presentation.alpha_cache
-
-    def _refresh_hover_snapshot(self, cursor: QPoint | None = None) -> None:
-        self._presentation.refresh_hover_snapshot(cursor or QCursor.pos())
-
-    def _alpha_bytes(self, frame: RenderedFrame) -> tuple[bytes, int]:
-        return self._presentation.alpha_bytes(frame)
-
-    @contextmanager
-    def _recover_atlas_errors(self) -> Iterator[None]:
-        try:
-            yield
-        except AtlasFrameError as error:
-            self._pause_failed_playback(error)
-
-    def _pause_failed_playback(self, error: AtlasFrameError) -> None:
-        self.animation_timer.stop()
-        self._cancel_playback_preload(resume_pacing=False)
-        self.voice.release_media()
-        now_ms = self._now_ms()
-        self.logger.warning("Cannot play pet %s, atlas %s: %s", self.catalog.pet_id, error.atlas_id, error)
-        self.gaze_timer.stop()
-        self.wander_timer.stop()
-        self.autonomous_timer.stop()
-        self._cancel_showcase()
-        self._motion.reset()
-        self._motion.finish_manual_burst(self, snap=False)
-        self._playback.fixed_look_degrees = None
-        self._playback.live_gaze_active = False
-        self.gaze_smoother.reset()
-        self.behavior.request_gaze(None)
-        self._hard_cancel_runtime(show_cleanup=False)
-        self.behavior.manual_finished()
-
-        form = self._current_form()
-        frame = self._default_idle_frame
-        if form != self.catalog.default_form:
-            idle = self.catalog.idle_action_for(form)
-            try:
-                frame = self.catalog.rendered_frame(idle, 0, self._effects_quality())
-            except AtlasFrameError:
-                self.multiform.request_form(
-                    self.catalog.default_form,
-                    now_ms=now_ms,
-                    hold_form=not self._settings.auto_form_switch_enabled,
-                    switch_mode="instant",
-                )
-        self._paused_idle_frame = frame
-        self._playback.start(self.catalog.idle_action_for(self._current_form()), now_ms)
-        self._stop_action_audio()
-        self._presentation.displayed_frame = None
-        self._show_frame(frame)
-        self.tray.show_message(
-            PRODUCT_NAME,
-            f"无法读取「{self.catalog.display_name}」的图集 {error.atlas_id}。"
-            "已暂停播放，修复后可重新扫描宠物。",
-        )
-
-    def _animation_tick(self, *, surface_arrived: bool = False) -> None:
-        if (not self._shut_down and self._paused_idle_frame is None
-                and not self._pack_media_blocked(self.catalog.manifest_path)):
-            now = self._now_ms()
-            deadline = self._animation_deadline
-            if not surface_arrived and deadline is not None and 0 < deadline - now <= 3:
-                now = deadline
-            with self._recover_atlas_errors(), self.window.presentation_tick():
-                self._playback.tick(self, now)
-            self._sync_animation_timer_pacing(now)
-
-    def _sync_gaze_timer(self) -> None:
-        if self._started and (self._settings.gaze_enabled or self.settings.hover_digits_enabled):
-            if not self.gaze_timer.isActive():
-                self.gaze_timer.start()
-        else:
-            self.gaze_timer.stop()
-
-    def _sync_animation_timer_pacing(self, presented_at: int | None = None) -> None:
-        if (not self._started or self._shut_down or self._paused_idle_frame is not None
-                or self.window.presentation_active
-                or self._pack_media_blocked(self.catalog.manifest_path)
-                or (self._pending_playback is not None and self._playback._visible_speech is None)):
-            return
-        now = self._now_ms()
-        if presented_at is None:
-            reference = now
-        else:
-            deadline = self._animation_deadline
-            if deadline is not None and 0 < presented_at - deadline <= 4:
-                reference = deadline
-            else:
-                reference = presented_at
-            reference = max(reference, self.timeline.started_ms)
-        delay = self._playback.next_frame_delay_ms(self, reference)
-        self._animation_deadline = reference + delay
-        minimum_delay = 4 if self._playback._visible_speech is not None else 1
-        self.animation_timer.start(max(minimum_delay, self._animation_deadline - now))
-
-    def _cap_to_native(self) -> bool:
-        return bool(getattr(self.window, "hardware_accelerated", False))
-
-    def _resident_budget_bytes(self) -> int:
-        return self._preloader.surface_cache.resident_budget_bytes
-
-    def _sync_resident_form(self, form_key: str) -> None:
-        if self._last_resident_form is not None and self._last_resident_form != form_key:
-            self._preloader.demote_resident_except(
-                tag_predicate=lambda tag: isinstance(tag, tuple) and len(tag) >= 1 and tag[0] == form_key
-            )
-        self._last_resident_form = form_key
-
-    @property
-    def _pending_playback(self) -> PlaybackOwner | None:
-        pending = self._pending_transaction
-        return pending.owner if pending is not None else None
-
-    @property
-    def _pending_action(self) -> ActionKey | None:
-        pending = self._pending_transaction
-        return pending.action if pending is not None else None
-
-    def _cancel_playback_preload(self, *, resume_pacing: bool = True, superseded: bool = False) -> None:
-        pending, self._pending_transaction = self._pending_transaction, None
-        self._playback_token += 1
-        self._stream_request = None
-        self._active_strip_action = None
-        self._strip_coverage = None
-        self._preloader.cancel()
-        if pending is not None and not superseded:
-            self._playback.abort_pending_playback(self, pending.owner, settle=False)
-        if resume_pacing:
-            self._sync_animation_timer_pacing()
-
-    def _strip_action_context(
-        self, visual_action: ActionKey, overlay: tuple[str, str] | None,
-    ) -> tuple[ActionKey, tuple[str, str] | None]:
-        effect = self.catalog.form_transition_effect
-        if effect is not None and overlay is not None:
-            visual_action = effect.action
-        elif effect is not None and visual_action == effect.action and self._playback._preview_clip:
-            overlay = (self._current_form(), self._current_form())
-        definition = self.catalog.definition(visual_action)
-        return definition.mirror_of or visual_action, overlay
-
-    def _set_strip_context(self, visual_action: ActionKey, overlay: tuple[str, str] | None) -> None:
-        context = self._strip_action_context(visual_action, overlay)
-        if context != self._active_strip_action:
-            if self._active_strip_action is not None:
-                self._preloader.cancel_strip_work()
-            self._active_strip_action = context
-            self._strip_coverage = None
-
-    def _ready_surface(
-        self, identity: object, scale: int, dpr: float, cap: bool, *, resident: bool = False,
-        action: ActionKey | None = None,
-    ) -> tuple[RenderedFrame, QImage, QImage | None] | None:
-        target = (identity, scale, round(dpr * 1000), cap)
-        if self._opening_surface is not None and self._opening_surface[0] == target:
-            return self._opening_surface[1]
-        return self._preloader.ready_frame(
-            identity, scale, dpr, cap_to_native=cap, resident=resident,
-            priority=self.catalog.resident_priority(action) if resident else 0,
-            tag=(self._current_form(), self._effects_quality(), action) if resident else None,
-        )
-
-    def _present_opening(self, transaction: PlaybackTransaction, ready) -> None:
-        # Hold the exact pixels across the callback, even if lookahead evicts their cache entry.
-        previous = self._opening_surface
-        if ready is not None:
-            key = (transaction.opening_identity, *transaction.target[:3])
-            self._opening_surface = key, ready
-        try:
-            with self.window.presentation_tick():
-                self._playback.last_tick_ms = self._now_ms()
-                transaction.start()
-        finally:
-            self._opening_surface = previous
-        self._sync_animation_timer_pacing()
-
-    def _start_when_ready(
-        self, action: ActionKey, owner: PlaybackOwner, start: Callable[[], None],
-        *, overlay: tuple[str, str] | None = None,
-    ) -> None:
-        """Reserve one playback owner until its exact opening pose is available."""
-        catalog = self.catalog
-        if self._shut_down or self._paused_idle_frame is not None or self._pack_media_blocked(catalog.manifest_path):
-            self._playback.abort_pending_playback(self, owner, settle=False)
-            return
-        previous = self._pending_transaction
-        self._playback_token += 1
-        self._pending_transaction = None
-        if self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}:
-            self._playback.abort_pending_playback(self, owner, settle=False)
-            return
-        quality = self._effects_quality()
-        form = self._current_form()
-        self._sync_resident_form(form)
-        if overlay is None and self._playback._preview_clip and catalog.form_transition_effect is not None:
-            if action == catalog.form_transition_effect.action:
-                overlay = (form, form)
-        if overlay is None:
-            visual = action
-            decode = partial(catalog.preload_action_atlases, action, quality)
-            needs_decode = catalog.needs_async_preload(action, quality)
-        else:
-            visual = catalog.form_transition_effect.action
-            decode = partial(catalog.preload_transition_atlases, *overlay, quality)
-            needs_decode = catalog.needs_async_transition_preload(*overlay, quality)
-        self._set_strip_context(visual, overlay)
-        scale = self._settings.scale_percent
-        dpr = max(1.0, float(self.window.devicePixelRatioF()))
-        cap = self._cap_to_native()
-        streaming = self._started and self._preview_scale_percent is None and catalog.streams_action(visual)
-        resident = streaming and overlay is None and catalog.prefers_resident_surfaces(
-            visual, scale, dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=cap,
-        )
-        cell = catalog.strip_surface_key(visual, 0, quality) if streaming else None
-        opening_identity = None
-        ready = None
-        if streaming:
-            self._preloader.retarget(scale, dpr, cap_to_native=cap)
-            opening_identity = (cell if cell is not None and overlay is None else
-                                catalog.frame_request_key(visual, 0, quality, overlay=overlay))
-            ready = self._ready_surface(opening_identity, scale, dpr, cap, resident=resident, action=visual)
-        transaction = PlaybackTransaction(
-            self._playback_token, catalog, owner, action, overlay, start, opening_identity,
-            (scale, round(dpr * 1000), cap, quality),
-        )
-        if ready is not None or (not streaming and not needs_decode):
-            if previous is not None:
-                self._preloader.cancel_opening()
-            self._present_opening(transaction, ready)
-            return
-        self._pending_transaction = transaction
-        self.animation_timer.stop()
-        self._animation_deadline = None
-        self._stop_action_audio()
-        if not streaming:
-            self._preloader.request(decode, transaction)
-            return
-        if cell is not None and (overlay is None or catalog.can_batch_transition(quality)):
-            _, _, atlas, row, col, _ = cell
-            self._request_strip_row(visual, atlas, row, col, scale, dpr, quality, resident=resident,
-                                    overlay=overlay, opening=transaction)
-            if overlay is None:
-                self._queue_strip_batches(visual, 0, scale, dpr, quality, resident=resident)
-            else:
-                self._queue_transition_batches(*overlay, 0, scale, dpr, quality)
-        else:
-            render = partial(catalog.preload_frame, visual, 0, quality, overlay=overlay,
-                             scale_percent=scale, screen_dpr=dpr, cap_to_native=cap)
-            self._preloader.request(
-                decode, transaction, prescale=(opening_identity, render, scale, dpr),
-                resident=resident, priority=catalog.resident_priority(visual) if resident else 0,
-                tag=(form, quality, visual), cap_to_native=cap,
-            )
-            self._queue_action_rows(visual, 0, quality)
-
-    def _watch_stream_frame(self, key: object, scale: int, dpr: float, cap: bool) -> None:
-        self._stream_request = (key, scale, round(dpr * 1000), cap)
-        self._preloader.watch_frame(key, scale, dpr, cap_to_native=cap)
-
-    def _on_stream_frame_ready(self, generation: int, key: object) -> None:
-        if (key == self._stream_request and generation == self._preloader.generation
-                and self._pending_transaction is None and not self.window.presentation_active):
-            # A late row can still paint its current pose before the following source deadline.
-            self._animation_tick(surface_arrived=True)
-
-    def _on_stream_frame_failed(self, generation: int, key: object, error: object) -> None:
-        if (not self._shut_down and generation == self._preloader.generation
-                and key == self._stream_request and isinstance(error, AtlasFrameError)):
-            self._pause_failed_playback(error)
-
-    def _on_preload_finished(
-        self, generation: int, payload: object, error: object
-    ) -> None:
-        pending = self._pending_transaction
-        if (pending is None or payload is not pending or pending.token != self._playback_token
-                or pending.catalog is not self.catalog or self._shut_down or self._paused_idle_frame is not None):
-            return
-        self._pending_transaction = None
-        if self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}:
-            self._playback.abort_pending_playback(self, pending.owner, settle=False)
-            return
-        with self._recover_atlas_errors():
-            if isinstance(error, AtlasFrameError):
-                raise error
-            scale = self._settings.scale_percent
-            dpr = max(1.0, float(self.window.devicePixelRatioF()))
-            cap = self._cap_to_native()
-            current_target = (scale, round(dpr * 1000), cap, self._effects_quality())
-            if (pending.opening_identity is not None and pending.target != current_target
-                    and self._preview_scale_percent is None
-                    and (error is None or isinstance(error, PreloadCancelled))):
-                self._start_when_ready(pending.action, pending.owner, pending.start, overlay=pending.overlay)
-                return
-            ready = None
-            if error is None and generation == self._preloader.generation:
-                if pending.opening_identity is not None and self._preview_scale_percent is None:
-                    ready = self._ready_surface(pending.opening_identity, scale, dpr, cap)
-                if pending.opening_identity is None or ready is not None:
-                    self._present_opening(pending, ready)
-                    return
-            if error is not None and not isinstance(error, PreloadCancelled):
-                self.logger.warning("Could not prepare opening frame for %s: %s", pending.action, error)
-            self._playback.abort_pending_playback(self, pending.owner)
-            self._sync_animation_timer_pacing()
-
-    def _advance_manual(self, now_ms: int) -> None:
-        self._playback.advance_manual(self, now_ms)
-
-    def _adjusted_animation_time(self, now_ms: int) -> int:
-        return self._playback.adjusted_time(self, now_ms)
-
-    def _resolve_manual_burst_action(
-        self, definition: PetActionDefinition
-    ) -> ActionKey:
-        return self._motion.resolve_manual_burst_action(self, definition)
-
-    def _prepare_manual_burst(self, definition: PetActionDefinition) -> None:
-        self._motion.prepare_manual_burst(self, definition)
-
-    def _advance_manual_burst(
-        self, adjusted_now: int, definition: PetActionDefinition
-    ) -> None:
-        elapsed_ms = max(0, adjusted_now - self.timeline.started_ms)
-        self._motion.advance_manual_burst(self, elapsed_ms, definition)
-
-    def _advance_wander(self, now_ms: int, delta_seconds: float) -> None:
-        self._playback.advance_wander(self, now_ms, delta_seconds)
-
-    def _gaze_tick(self) -> None:
-        if self._paused_idle_frame is None and not self._pack_media_blocked(self.catalog.manifest_path):
-            with self._recover_atlas_errors():
-                self._playback.gaze_tick(self, QCursor.pos(), cursor_angle)
-
-    def _render_base(self, now_ms: int) -> None:
-        self._playback.render_base(self, now_ms)
-
-    def _render_current_frame(self) -> None:
-        if self._pack_media_blocked(self.catalog.manifest_path):
-            return
-        if self._paused_idle_frame is not None:
-            self._show_frame(self._paused_idle_frame)
-        else:
-            self._playback.render_current_frame(self)
-
-    def _resume_base_mode(self) -> None:
-        self._playback.resume_base(self)
-
-    def _effects_quality(self) -> str:
-        return getattr(self._settings, "effects_quality", "full")
-
-    def _effective_scale_percent(self) -> int:
-        if self._preview_scale_percent is not None:
-            return self._preview_scale_percent
-        return self._settings.scale_percent
-
-    def preview_scale(self, percent: int) -> None:
-        """Live-preview a pet scale while dragging a slider without rebuilding UI or saving."""
-        clamped = clamp_scale_percent(int(percent))
-        if self._shut_down or self._preview_scale_percent == clamped:
-            return
-        if self._preview_scale_percent is None:
-            self._preview_scale_anchor = self.window.global_anchor()
-        self._preview_scale_percent = clamped
-        self._rescale_current_frame()
-        try:
-            area = self._current_screen_area()
-            position = clamp_position(self._pet_position(), self._pet_size(), area)
-            self._move_window(position)
-        except RuntimeError:
-            pass
-
-    def clear_scale_preview(self) -> None:
-        if self._preview_scale_percent is None:
-            return
-        self._preview_scale_percent = None
-        anchor, self._preview_scale_anchor = self._preview_scale_anchor, None
-        dpr = max(1.0, float(self.window.devicePixelRatioF()))
-        self._preloader.retarget(self._settings.scale_percent, dpr, cap_to_native=self._cap_to_native())
-        self._rescale_current_frame(async_rehydrate=self._started)
-        if anchor is not None:
-            self.window.move_anchor(anchor)
-            self._refresh_hover_snapshot()
-            self.ui.reanchor_popover()
-
-    def _rescale_current_frame(self, *, async_rehydrate: bool = False) -> None:
-        frame = self.window.current_frame
-        if frame is None or self._pack_media_blocked(self.catalog.manifest_path):
-            return
-        with self._recover_atlas_errors():
-            self._presentation.displayed_frame = None
-            if (
-                async_rehydrate
-                and self._preview_scale_percent is None
-                and frame.native_size is not None
-                and (frame.image.width(), frame.image.height()) != frame.native_size
-                and len(frame.identity) >= 4
-                and frame.identity[0] == self.catalog.pet_id
-            ):
-                # Resize immediately from the displayed surface (0 ms disk I/O), then
-                # let the active streaming worker refresh the crisp surface asynchronously.
-                self._presentation.show_frame(frame, self._effective_scale_percent(), preview=True)
-                self._refresh_hover_snapshot()
-                self._render_current_frame()
-                return
-            self._show_frame(frame)
-
-    def _show_frame(
-        self, frame: RenderedFrame, *, prescaled: QImage | None = None, prescaled_mask: QImage | None = None,
-    ) -> None:
-        previous = self._presentation.displayed_frame
-        self._presentation.show_frame(
-            frame, self._effective_scale_percent(),
-            preview=self._preview_scale_percent is not None, prescaled=prescaled, prescaled_mask=prescaled_mask,
-        )
-        if previous == self._presentation.displayed_frame:
-            return
-        self._refresh_hover_snapshot()
-        self._schedule_row_lookahead(frame)
-
-    def _show_action_frame(
-        self, action: ActionKey, index: int, *, overlay: tuple[str, str] | None = None,
-        loop: bool | None = None, synchronous: bool = False,
-    ) -> bool:
-        """Return whether the requested pose is on screen, including a held source frame."""
-        catalog = self.catalog
-        quality = self._effects_quality()
-        visual_action = catalog.form_transition_effect.action if overlay is not None else action
-        self._stream_request = None
-        if self._started and catalog.streams_action(visual_action):
-            if self._preview_scale_percent is None:
-                scale = self._settings.scale_percent
-                dpr = max(1.0, float(self.window.devicePixelRatioF()))
-                cap = self._cap_to_native()
-                current_form = self._current_form()
-                self._sync_resident_form(current_form)
-                self._preloader.retarget(scale, dpr, cap_to_native=cap)
-                self._set_strip_context(visual_action, overlay)
-                dpr_key = round(dpr * 1000)
-                cell = catalog.strip_surface_key(visual_action, index, quality)
-                simple_strip = overlay is None and cell is not None
-                batch_transition = overlay is not None and cell is not None and catalog.can_batch_transition(quality)
-                resident = (
-                    overlay is None
-                    and catalog.prefers_resident_surfaces(
-                        visual_action, scale, dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=cap
-                    )
-                )
-                if simple_strip or batch_transition:
-                    display_key = catalog.frame_request_key(visual_action, index, quality, overlay=overlay)
-                    key = cell if simple_strip else display_key
-                    displayed = self._presentation.displayed_frame == (display_key, scale, dpr_key)
-                    ready = self._ready_surface(key, scale, dpr, cap, resident=resident, action=visual_action)
-                    coverage = (self._active_strip_action, quality, cell[2:4], scale, dpr_key, cap, loop, resident)
-                    if coverage != self._strip_coverage or ready is None:
-                        self._strip_coverage = coverage
-                        if simple_strip:
-                            self._queue_strip_batches(visual_action, index, scale, dpr, quality, loop=loop,
-                                                      resident=resident)
-                        else:
-                            self._queue_transition_batches(*overlay, index, scale, dpr, quality)
-                    if displayed:
-                        return True
-                    if ready is not None:
-                        frame, scaled, mask = ready
-                        if simple_strip:
-                            frame = catalog.make_strip_rendered_frame(visual_action, index, quality, scaled)
-                            if mask is not None and frame.mirrored:
-                                mask = mask.flipped(Qt.Orientation.Horizontal)
-                        self._show_frame(frame, prescaled=scaled, prescaled_mask=mask)
-                        return True
-                    if not synchronous:
-                        self._watch_stream_frame(key, scale, dpr, cap)
-                        return False
-                else:
-                    key = catalog.frame_request_key(visual_action, index, quality, overlay=overlay)
-                    ready = self._ready_surface(key, scale, dpr, cap, resident=resident, action=visual_action)
-                    target = (key, scale, dpr_key)
-                    displayed = self._presentation.displayed_frame == target
-                    priority = catalog.resident_priority(visual_action) if resident else 0
-                    tag = (current_form, quality, visual_action)
-                    upcoming_indices = catalog.upcoming_frame_indices(
-                        visual_action, index, loop=loop, lookahead_frames=16,
-                    )
-                    window_keys = [key]
-                    upcoming_keys: list[tuple[int, tuple[object, ...]]] = []
-                    for upcoming in upcoming_indices:
-                        next_key = catalog.frame_request_key(visual_action, upcoming, quality, overlay=overlay)
-                        window_keys.append(next_key)
-                        upcoming_keys.append((upcoming, next_key))
-                    self._preloader.prune_frames(window_keys, scale, dpr, cap_to_native=cap)
-                    need_strips = ready is None
-                    for offset, (upcoming, next_key) in enumerate(upcoming_keys):
-                        if self._preloader.is_frame_cached(next_key, scale, dpr, cap_to_native=cap):
-                            continue
-                        need_strips = True
-                        self._preloader.request_frame(
-                            next_key,
-                            partial(
-                                catalog.preload_frame,
-                                visual_action, upcoming, quality, overlay=overlay,
-                                scale_percent=scale, screen_dpr=dpr, cap_to_native=cap,
-                            ),
-                            scale, dpr,
-                            urgent=(ready is not None and offset == 0),
-                            resident=resident,
-                            priority=priority,
-                            tag=tag,
-                            cap_to_native=cap,
-                        )
-                    if ready is not None:
-                        if need_strips:
-                            self._queue_action_rows(visual_action, index, quality, loop=loop)
-                        frame, scaled, mask = ready
-                        self._show_frame(frame, prescaled=scaled, prescaled_mask=mask)
-                        return True
-                    if displayed:
-                        if need_strips:
-                            self._queue_action_rows(visual_action, index, quality, loop=loop)
-                        return True
-                    if not synchronous:
-                        self._watch_stream_frame(key, scale, dpr, cap)
-                        self._preloader.request_frame(
-                            key,
-                            partial(
-                                catalog.preload_frame,
-                                visual_action, index, quality, overlay=overlay,
-                                scale_percent=scale, screen_dpr=dpr, cap_to_native=cap,
-                            ),
-                            scale, dpr,
-                            urgent=True,
-                            resident=resident,
-                            priority=priority,
-                            tag=tag,
-                            cap_to_native=cap,
-                        )
-                        self._queue_action_rows(visual_action, index, quality, loop=loop)
-            if not synchronous:
-                return False
-        frame = (catalog.transition_frame(*overlay, index, quality) if overlay is not None
-                 else catalog.rendered_frame(action, index, quality))
-        self._show_frame(frame)
-        return True
-
-    def _schedule_row_lookahead(self, frame: RenderedFrame) -> None:
-        if self._shut_down or self._paused_idle_frame is not None:
-            return
-        ident = frame.identity
-        if not isinstance(ident, tuple) or len(ident) < 4 or ident[0] != self.catalog.pet_id:
-            return
-        action = ident[1]
-        if action == "formTransitionEffect" and len(ident) >= 7:
-            action = ident[4]
-            frame_index = ident[5]
-            quality = ident[6]
-        else:
-            quality = ident[2]
-            frame_index = ident[3]
-        if not isinstance(frame_index, int) or not isinstance(quality, str):
-            return
-        if self.catalog.streams_action(action):
-            return
-        self._queue_action_rows(action, frame_index, quality)
-
-    def _strip_job_key(self, action, overlay, atlas, row, scale, dpr, quality, cap):
-        context = self._strip_action_context(action, overlay)
-        return id(self.catalog), context, quality, atlas, row, scale, round(dpr * 1000), cap
-
-    def _request_strip_row(
-        self, action: ActionKey, atlas: str, row: int, col: int, scale: int, dpr: float, quality: str,
-        *, resident: bool, overlay: tuple[str, str] | None = None, opening: PlaybackTransaction | None = None,
-        pinned: bool = False, urgent: bool = False,
-    ) -> None:
-        catalog = self.catalog
-        cap = self._cap_to_native()
-        key = self._strip_job_key(action, overlay, atlas, row, scale, dpr, quality, cap)
-        if overlay is None:
-            decoder = partial(catalog.decode_strip_batch, action, use_canonical_mirror=True)
-        else:
-            decoder = partial(catalog.decode_transition_strip_batch, *overlay)
-
-        def decode(is_current, on_frame, on_decoded):
-            return decoder(atlas, row, scale, dpr, quality, start_col=col, cap_to_native=cap,
-                           is_current=is_current, on_frame=on_frame, on_decoded=on_decoded)
-
-        options = dict(
-            resident=resident, priority=catalog.resident_priority(action) if resident else 0,
-            tag=(self._current_form(), quality, action), decode_bytes=catalog.strip_decode_bytes(atlas),
-            surface_bytes=catalog.strip_surface_bytes(action, scale, dpr, quality, cap_to_native=cap),
-            frame_identities=catalog.row_frame_identities(action, atlas, row, quality, canonical=True, overlay=overlay),
-            cap_to_native=cap, stagger_decode=True,
-        )
-        if opening is None:
-            self._preloader.request_strip_batch(key, decode, scale, dpr, stream_publish=True, pinned=pinned,
-                                                urgent=urgent, **options)
-        else:
-            self._preloader.request_opening_strip_batch(
-                key, decode, opening, scale, dpr, opening_identity=opening.opening_identity, **options,
-            )
-
-    def _queue_strip_batches(
-        self, action: ActionKey, frame_index: int, scale: int, dpr: float, quality: str,
-        *, loop: bool | None = None, resident: bool = False,
-    ) -> None:
-        self._queue_strip_horizon(action, frame_index, scale, dpr, quality, loop=loop, resident=resident)
-
-    def _queue_transition_batches(
-        self, from_form: str, to_form: str, frame_index: int, scale: int, dpr: float, quality: str,
-    ) -> None:
-        effect = self.catalog.form_transition_effect
-        if effect is not None:
-            self._queue_strip_horizon(effect.action, frame_index, scale, dpr, quality, overlay=(from_form, to_form))
-
-    def _queue_strip_horizon(
-        self, action: ActionKey, frame_index: int, scale: int, dpr: float, quality: str,
-        *, overlay: tuple[str, str] | None = None, loop: bool | None = None, resident: bool = False,
-    ) -> None:
-        catalog = self.catalog
-        cap = self._cap_to_native()
-        cache = self._preloader.surface_cache
-        horizon: list[tuple[str, int]] = []
-        args = dict(
-            is_cached=lambda identity: self._preloader.is_frame_cached(identity, scale, dpr, cap_to_native=cap),
-            available_stream_bytes=cache.max_bytes if resident else max(1, cache.available_stream_bytes()),
-            cap_to_native=cap, horizon_out=horizon,
-        )
-        if overlay is None:
-            plans = catalog.upcoming_strip_batch_plans(
-                action, frame_index, scale, dpr, quality, loop=loop, use_canonical_key=True, **args,
-            )
-        else:
-            plans = catalog.upcoming_transition_batch_plans(*overlay, frame_index, scale, dpr, quality, **args)
-        if horizon:
-            self._preloader.prune_strip_batches(
-                self._strip_job_key(action, overlay, atlas, row, scale, dpr, quality, cap) for atlas, row in horizon
-            )
-        cell = catalog.strip_surface_key(action, frame_index, quality)
-        for atlas, row, col in plans:
-            row_resident = resident or (
-                overlay is None and self._is_idle_opening_row(action, atlas, row, quality)
-            )
-            self._request_strip_row(
-                action, atlas, row, col, scale, dpr, quality, resident=row_resident, overlay=overlay,
-                urgent=cell is not None and cell[2:5] == (atlas, row, col),
-            )
-
-    def _is_idle_opening_row(self, action: ActionKey, atlas: str, row: int, quality: str) -> bool:
-        if action != self.catalog.idle_action_for(self._current_form()):
-            return False
-        rows = self.catalog._row_frame_map(action, quality)
-        return (atlas, row) in islice(rows.keys(), 2)
-
-    def _prefetch_action_opening(
-        self, action: ActionKey | None, *, row_count: int = 2, pin_resident: bool = False
-    ) -> None:
-        """Protect opening physical rows across takeoff and action-end -> idle handoffs."""
-        catalog = self.catalog
-        if (action is None or not self._started or self._shut_down or self._paused_idle_frame is not None
-                or self._preview_scale_percent is not None or self._pack_media_blocked(catalog.manifest_path)
-                or action not in catalog.action_ids):
-            return
-        quality = self._effects_quality()
-        if not catalog.streams_action(action) or catalog._simple_strip_layer(action, quality) is None:
-            self._queue_action_rows(action, 0, quality)
-            return
-        scale = self._settings.scale_percent
-        dpr = max(1.0, float(self.window.devicePixelRatioF()))
-        cap = self._cap_to_native()
-        resident = pin_resident or catalog.prefers_resident_surfaces(
-            action, scale, dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=cap,
-        )
-        rows = catalog._row_frame_map(action, quality)
-        for idx, ((atlas, row), entries) in enumerate(islice(rows.items(), max(1, row_count))):
-            identities = catalog.row_frame_identities(action, atlas, row, quality, canonical=True)
-            if all(self._preloader.is_frame_cached(key, scale, dpr, cap_to_native=cap) for key in identities):
-                continue
-            self._request_strip_row(
-                action, atlas, row, entries[0][2], scale, dpr, quality,
-                resident=(resident if idx < 2 else (resident and not pin_resident)),
-                pinned=True,
-            )
-
-    def _queue_action_rows(
-        self, action: ActionKey, frame_index: int, quality: str, *, loop: bool | None = None
-    ) -> None:
-        catalog = self.catalog
-        rows = (
-            catalog.upcoming_rows_for_action(action, frame_index, quality)
-            if loop is None
-            else catalog.upcoming_rows_for_action(action, frame_index, quality, loop=loop)
-        )
-        for aid, row in rows:
-            self._preloader.request_lookahead((id(catalog), aid, row), partial(catalog.preload_row, aid, row))
-
-    def _nearest_rendered_look_frame(self, degrees: float) -> RenderedFrame:
-        nearest = self._presentation.nearest_look_degrees(
-            self.catalog.look_degrees_for(self._current_form()), degrees
-        )
-        return self._rendered_look_frame_for(nearest)
-
-    def _rendered_look_frame_for(self, degrees: float) -> RenderedFrame:
-        return self.catalog.look_frame_for(
-            self._current_form(), degrees, self._effects_quality()
-        )
-
-    def _schedule_wander(self) -> None:
-        if self._paused_idle_frame is None:
-            self._playback.schedule_wander(self)
-
-    def _autonomous_eligible(self) -> bool:
-        return self._playback.autonomous_eligible(self)
-
-    def _form_switch_eligible(self) -> bool:
-        return self._playback.form_switch_eligible(self)
-
-    def _try_due_form_switch(self, now_ms: int) -> bool:
-        return self._playback.try_due_form_switch(self, now_ms) is True
-
-    def _schedule_autonomous(self) -> None:
-        if self._paused_idle_frame is None:
-            self._playback.schedule_autonomous(self)
-
-    def _autonomous_timeout(self) -> None:
-        if self._paused_idle_frame is None:
-            with self._recover_atlas_errors():
-                self._playback.autonomous_timeout(self)
-
-    def _defer_autonomous(self) -> None:
-        self._playback.defer_autonomous(self)
-
-    def _choose_random_action(self) -> ActionKey | None:
-        return self._playback.choose_random_action(self, manual=True)
-
-    def _interrupt_wander(self, *, reschedule: bool) -> bool:
-        return self._playback.interrupt_wander(self, reschedule=reschedule)
-
-    def _begin_drag(self) -> None:
-        self.window.cancel_pending_click()
-        self.clear_scale_preview()
-        was_speaking = self._playback.speaking_action is not None
-        self.voice.release_media()
-        if was_speaking:
-            with self._recover_atlas_errors():
-                self._render_current_frame()
-        self._cancel_playback_preload(resume_pacing=False)
-        self._stop_action_audio()
-        self._cancel_showcase()
-        self._interrupt_wander(reschedule=False)
-        self.autonomous_timer.stop()
-        self._hard_cancel_runtime()
-        if self.behavior.current_action is not None:
-            self.behavior.manual_finished()
-            self._playback.start(
-                self.catalog.idle_action_for(self._current_form()), self._now_ms()
-            )
-        self._motion.finish_manual_burst(self, snap=False)
-        self.behavior.begin_drag()
-        self._sync_animation_timer_pacing()
-
-    def _drag_to(self, target: QPoint) -> None:
-        self.window.move_pet(QPointF(target))
-        self._refresh_hover_snapshot()
-        self._save_window_position()
-        self._schedule_save_settings()
-
-    def _finish_drag(self, target: QPoint) -> None:
-        self.window.move_pet(QPointF(target))
-        area = self._current_screen_area()
-        clamped = clamp_position(
-            self._pet_position(),
-            self._pet_size(),
-            area,
-        )
-        self._move_window(clamped)
-        self._save_window_position()
-        self._schedule_save_settings()
-        self.behavior.end_drag()
-        self._schedule_wander()
-        self._defer_autonomous()
-        self._schedule_autonomous()
-        self._sync_animation_timer_pacing()
-
-    def _restore_position(self) -> None:
-        screens, primary_name = self._screen_rectangles()
-        _, position = restore_window_position(
-            self._settings, screens, primary_name, self._pet_size()
-        )
-        self._move_window(position)
-
-    def _save_window_position(self) -> None:
-        self._settings = self._screens.save_position(
-            self.window.body_global_rect(), self._settings
-        )
-
-    def _screen_rectangles(self) -> tuple[dict[str, Rect], str]:
-        return self._screens.rectangles()
-
-    def _name_for_screen(self, target: object) -> str:
-        return self._screens.name_for_screen(target)
-
-    _rect_from_qrect = staticmethod(rect_from_qrect)
-
-    def _current_screen_area(self) -> Rect:
-        return self._screens.area_at(self.window.body_global_rect().center().toPoint())
+        primary = self.primary_instance
+        return bool(primary and not primary.is_closing
+                    and not self.ui.focus_blocks_digits and primary.hover_snapshot.hit_test())
 
     def _screen_added(self, screen: object) -> None:
         self._connect_screen(screen)
-        self._recover_window_visibility()
+        self._screen_geometry_changed()
 
     def _screen_removed(self, screen: object) -> None:
         del screen
         self.ui.close_popover()
-        QTimer.singleShot(0, self._recover_window_visibility)
+        QTimer.singleShot(0, self._screen_geometry_changed)
 
     def _connect_screen(self, screen: object) -> None:
-        screen.availableGeometryChanged.connect(self._recover_window_visibility)
+        screen.availableGeometryChanged.connect(self._screen_geometry_changed)
 
-    def _recover_window_visibility(self, *args: object) -> None:
-        del args
-        self._motion.finish_manual_burst(self, snap=False)
-        cancelled = self._cancel_showcase()
-        self._interrupt_wander(reschedule=False)
-        try:
-            area = self._current_screen_area()
-        except RuntimeError:
-            return
-        position = clamp_position(
-            self._pet_position(),
-            self._pet_size(),
-            area,
-        )
-        self._move_window(position)
-        self.ui.reanchor_popover()
-        if cancelled:
-            self._playback.resume_base(self)
-        else:
-            self._schedule_wander()
-
-    def _move_window(self, position: Point) -> None:
-        previous = self.window.pet_position()
-        self.window.move_pet(QPointF(position.x, position.y))
-        if self.window.pet_position() != previous:
-            self._refresh_hover_snapshot()
-
-    def _pet_size(self) -> Size:
-        size = self.window.pet_size()
-        return Size(size.width(), size.height())
-
-    def _pet_position(self) -> Point:
-        position = self.window.pet_position()
-        return Point(position.x(), position.y())
-
-    def _preload_catalog_audio(self) -> None:
-        path = next(self._pending_audio, None)
-        if path is None:
-            self._audio_warmup.stop()
-        else:
-            self._audio_player.preload(path)
-            self._audio_warmup.start(100)
+    def _screen_geometry_changed(self, *args) -> None:
+        for pet in self.instance_router.instances.values():
+            if not pet.is_closing:
+                pet._recover_window_visibility()
 
     def _warm_next_preview(self) -> None:
         if self._shut_down:
@@ -3448,7 +2386,7 @@ class DesktopPetApplication:
             if not result.done():
                 return
             self._preview_job = None
-            if store is previews and not self._preview_blocked(pending):
+            if store is previews and not result.cancelled() and not self._preview_blocked(pending):
                 try:
                     image = result.result()
                 except Exception:
@@ -3460,44 +2398,24 @@ class DesktopPetApplication:
         if pending is None:
             self._preview_warmup.stop()
         elif not self._preview_blocked(pending):
-            self._preview_job = previews, pending, self._preview_worker.submit(pending.load_icon)
+            result = Future()
+            self._preview_job = previews, pending, result
 
-    def _preview_blocked(self, pending: _PendingPreview) -> bool:
-        return self._pack_media_blocked(pending.source.manifest) or self._pack_media_blocked(pending.source.atlas)
+            def load_preview() -> None:
+                if result.set_running_or_notify_cancel():
+                    try:
+                        result.set_result(pending.load_icon())
+                    except Exception as error:
+                        result.set_exception(error)
+
+            self.render_resources.schedule(result, load_preview, strip=False, priority=3)
 
     @staticmethod
-    def _catalog_audio_paths(catalog: AnimationCatalog) -> Iterator[Path]:
-        for action_id in catalog.action_ids:
-            definition = catalog.definition(action_id)
-            if definition.audio_path is not None:
-                yield definition.audio_path
+    def _preview_in_directory(pending: _PendingPreview, directory: Path) -> bool:
+        return any(path_in_pack(path, directory) for path in (pending.source.manifest, pending.source.atlas))
 
-    def _on_timeline_action_started(self, action: ActionKey) -> None:
-        if hasattr(self, "ui"):
-            self.ui.runtime_changed()
-        if (not self._started or self._shut_down or self._paused_idle_frame is not None
-                or self._pack_media_blocked(self.catalog.manifest_path)):
-            return
-        if self._pending_playback is None and action in self.catalog.action_ids:
-            self._set_strip_context(action, self.multiform.transition_overlay)
-        try:
-            if self._action_has_dedicated_audio(action):
-                definition = self.catalog.definition(action)
-                sounded = self._audio_player.play(
-                    definition.audio_path, volume=definition.audio_volume, loop=definition.audio_loop,
-                )
-                self._sounding_action = action if sounded is not False else None
-                self._sync_music_ducking()
-            else:
-                self._stop_action_audio()
-        except Exception:
-            self._on_action_audio_finished()
-            self.logger.exception("Could not update audio for action %s", action)
-
-    def _effective_action_weight(self, action: ActionKey, default_weight: int) -> int:
-        return self._settings.overrides_for(self.catalog.pet_id).action_weights.get(
-            action, default_weight
-        )
+    def _preview_blocked(self, pending: _PendingPreview) -> bool:
+        return any(self._preview_in_directory(pending, change.directory) for change in self._pack_changes)
 
     @staticmethod
     def _normalize_pack_tier(value: object) -> str:
@@ -3516,6 +2434,8 @@ class DesktopPetApplication:
     def _set_pack_tier(self, pet_id: str, tier: str) -> None:
         if not is_valid_pet_id(pet_id):
             raise ValueError("invalid pet_id")
+        if self.storage_migration.is_busy:
+            return
         target_tier = self._normalize_pack_tier(tier)
         if target_tier == "uhd" and not self._has_uhd_pack(pet_id):
             raise ValueError("尚未下载该灵伴的超清资源包。")
@@ -3525,23 +2445,19 @@ class DesktopPetApplication:
             return
         self._refresh_pets(notify=False, tier_change=(pet_id, target_tier))
 
+    def _settings_for_pack_tier(self, settings: AppSettings, pet_id: str, tier: bool | str) -> AppSettings:
+        target = self._normalize_pack_tier(tier)
+        hd = settings.hd_pack_pets - {pet_id}
+        uhd = settings.uhd_pack_pets - {pet_id}
+        if target == "hd":
+            hd |= {pet_id}
+        elif target == "uhd":
+            uhd |= {pet_id}
+        return replace(settings, hd_pack_pets=hd, uhd_pack_pets=uhd)
+
     def _save_tier_preference(self, pet_id: str, tier: str) -> None:
-        target_tier = self._normalize_pack_tier(tier)
-        hd_current = self._settings.hd_pack_pets
-        uhd_current = self._settings.uhd_pack_pets
-        if target_tier == "uhd":
-            hd_selected = hd_current - {pet_id}
-            uhd_selected = uhd_current | {pet_id}
-        elif target_tier == "hd":
-            hd_selected = hd_current | {pet_id}
-            uhd_selected = uhd_current - {pet_id}
-        else:
-            hd_selected = hd_current - {pet_id}
-            uhd_selected = uhd_current - {pet_id}
-        if hd_selected != hd_current or uhd_selected != uhd_current:
-            updated = replace(
-                self._settings, hd_pack_pets=hd_selected, uhd_pack_pets=uhd_selected
-            )
+        updated = self._settings_for_pack_tier(self._settings, pet_id, tier)
+        if updated != self._settings:
             self._save_settings(updated)
             self._settings = updated
 
@@ -3580,67 +2496,193 @@ class DesktopPetApplication:
         }
         return tuple(candidate for candidate in order if checks[candidate](pet_id))
 
-    def _release_pack_variant(self, pet_id: str, tier: str) -> bool:
-        if tier == "hd":
-            self.hd_packs.cancel_download(pet_id)
-        if self.pet_store.task_for(pet_id).tier == tier:
-            self.pet_store.cancel_download(pet_id)
-        candidates = self._fallback_order_without(pet_id, tier)
-        fallback = next(iter(candidates), None)
-        if self.catalog.pet_id == pet_id and self.catalog.pack_tier == tier:
-            for candidate in candidates:
-                try:
-                    self._set_pack_tier(pet_id, candidate)
-                except (OSError, RuntimeError, ValueError) as error:
-                    self.logger.warning("Could not activate %s pack for %s: %s", candidate, pet_id, error)
-                    continue
-                if self.catalog.pack_tier == candidate:
-                    fallback = candidate
-                    break
-            if self.catalog.pet_id == pet_id and self.catalog.pack_tier == tier:
-                if pet_id == DEFAULT_PET_ID:
-                    return False
-                self._switch_pet(DEFAULT_PET_ID)
-        if tier == "uhd" and pet_id in self._settings.uhd_pack_pets:
-            self._save_tier_preference(pet_id, "hd" if fallback == "hd" else "standard")
-        elif tier == "hd" and pet_id in self._settings.hd_pack_pets:
-            self._save_tier_preference(pet_id, "uhd" if fallback == "uhd" else "standard")
-        return True
+    def _remove_pack_selection(
+        self, pet_id: str, directories: tuple[Path, ...], tier: str | None, on_removed: Callable[[], None],
+        *, addon_only: bool = False,
+    ) -> None:
+        if not directories:
+            return
+        excluded = frozenset(directory.resolve() for directory in directories)
+        if any(not change.finished.is_set() and (
+            change.directory in excluded or self._pack_change_affects_pet(change.directory, pet_id)
+        ) for change in self._pack_changes):
+            return
+        changes = {PackFileChange(directory) for directory in excluded}
 
-    def _release_hd_pack(self, pet_id: str) -> bool:
-        return self._release_pack_variant(pet_id, "hd")
+        def complete_when_drained() -> None:
+            if self._shut_down:
+                self._unblock_pack_changes(changes)
+                return
+            if any(not barrier.is_set() for change in changes for barrier in change.release_barriers):
+                QTimer.singleShot(10, complete_when_drained)
+                return
+            try:
+                committed = self._commit_pack_removal(pet_id, directories, tier, excluded, changes, addon_only=addon_only)
+            except (OSError, RuntimeError, ValueError) as error:
+                self._restore_pack_changes(changes)
+                self.logger.warning("Could not remove pack for %s: %s", pet_id, error)
+                self.ui._status(f"删除资源包失败：{error}")
+                return
+            if committed:
+                self._invalidate_storage_usage()
+                on_removed()
+            else:
+                self._restore_pack_changes(changes)
+
+        try:
+            for change in changes:
+                self._release_pack_media(change)
+        except Exception:
+            self._restore_pack_changes(changes)
+            raise
+        complete_when_drained()
+
+    def _commit_pack_removal(
+        self, pet_id: str, directories: tuple[Path, ...], tier: str | None,
+        excluded: frozenset[Path], changes: set[PackFileChange], *, addon_only: bool,
+    ) -> bool:
+        affected = {pet.instance_id for directory in excluded for pet in self._pets_using_pack(directory)}
+        if tier is None and not addon_only:
+            affected.update(pet.instance_id for pet in self.instance_router.instances.values()
+                            if pet.requested_pet_id == pet_id)
+        instance_ids = tuple(instance_id for instance_id in self.instance_router.instances if instance_id in affected)
+        selected_tier = ("uhd" if pet_id in self._settings.uhd_pack_pets else
+                         "hd" if pet_id in self._settings.hd_pack_pets else "standard")
+        if addon_only or (tier is not None and tier != selected_tier and not instance_ids):
+            choices = ((pet_id, None),)
+        else:
+            alternatives = self._fallback_order_without(pet_id, tier) if tier is not None else ()
+            if tier == "standard" and (self._bundled_pet_directory(pet_id) / _MANIFEST_NAME).is_file():
+                alternatives = ("standard", *alternatives)
+            choices = tuple((pet_id, candidate) for candidate in alternatives)
+            if pet_id != DEFAULT_PET_ID:
+                choices = (*choices, (DEFAULT_PET_ID, "standard"))
+
+        def remove(_: ReloadPlan) -> AbstractContextManager[None]:
+            store = self.settings_store
+            return quarantine_pack_directories(directories, settings_store=store if isinstance(store, SettingsStore) else None)
+
+        with self.render_resources.reloading(None if tier is None else pet_id) as publish_revisions:
+            for replacement, fallback in choices:
+                previous_snapshot, previous_settings = self._pet_snapshot, self._settings
+                previous_changes = frozenset(self._pack_changes)
+                previous_instances = self._pack_selection_instances()
+                settings = self._settings if fallback is None else self._settings_for_pack_tier(
+                    self._settings, pet_id, fallback,
+                )
+
+                def scan_fallback():
+                    snapshot, _, scanned = self._scan_pets(
+                        replacement, hd_enabled=settings.hd_pack_pets, uhd_enabled=settings.uhd_pack_pets,
+                        excluded_directories=excluded,
+                    )
+                    definition = snapshot.by_id(replacement)
+                    if not snapshot.scan_complete or (fallback is not None and definition is None):
+                        return None
+                    if replacement == pet_id and fallback is not None and definition.pack_tier != fallback:
+                        return None
+                    if not instance_ids and fallback is not None and definition is not None:
+                        catalog = scanned or self._catalog_loader(definition)
+                        idle = catalog.idle_action_for(catalog.default_form)
+                        if catalog.rendered_frame(idle, 0, settings.effects_quality).image.isNull():
+                            raise ValueError("无法读取备用灵伴的首帧。")
+                    return snapshot, scanned
+
+                if PackFileAccess.pending_install_directories():
+                    return False
+                try:
+                    result = self._prepare_pack_media(
+                        self._pet_scan_roots(), scan_fallback,
+                        excluded_directories=excluded | self._pack_recovery_pending,
+                    )
+                except (OSError, ValueError) as error:
+                    self.logger.warning("Could not validate uninstall fallback for %s: %s", pet_id, error)
+                    continue
+                if (previous_snapshot is not self._pet_snapshot or previous_settings != self._settings
+                        or previous_changes != self._pack_changes
+                        or previous_instances != self._pack_selection_instances()
+                        or PackFileAccess.pending_install_directories()):
+                    return False
+                if result is None:
+                    continue
+                snapshot, scanned = result
+                try:
+                    plan = prepare_reload(
+                        snapshot, instance_ids, host=self, settings=settings, scanned_catalog=scanned,
+                        replacement_id=replacement, require_selected=True, publish_resources=lambda: publish_revisions(snapshot),
+                    )
+                except ReloadUnavailable as error:
+                    self.logger.warning("Could not load uninstall fallback for %s: %s", pet_id, error)
+                    continue
+                try:
+                    commit_reload(
+                        plan, before_save=remove,
+                        unblock=lambda: self._unblock_pack_changes(changes),
+                    )
+                    self.music.resume_pack_media()
+                finally:
+                    rollback_reload(plan)
+                self._after_pet_reload(snapshot, notify=False)
+                return True
+        return False
 
     def _remove_hd_pack(self, pet_id: str) -> None:
-        if self.storage_migration.is_busy:
+        if self.storage_migration.is_busy or not is_valid_pet_id(pet_id):
             return
-        if is_valid_pet_id(pet_id) and self._release_hd_pack(pet_id):
-            self.hd_packs.remove_pack(pet_id)
-            self._refresh_pets(notify=False, changed_pet=pet_id)
+        self.hd_packs.cancel_download(pet_id)
+        directory = self.hd_packs.hd_root / pet_id
+        if directory.is_dir():
+            self._remove_pack_selection(pet_id, (directory,), "hd", partial(self.hd_packs.record_pack_removed, pet_id))
 
     def _remove_store_variant(self, pet_id: str, tier: str) -> None:
         if self.storage_migration.is_busy or not is_valid_pet_id(pet_id) or tier not in {"standard", "hd", "uhd"}:
             return
-        if tier in {"hd", "uhd"}:
-            if not self._release_pack_variant(pet_id, tier):
-                return
-        elif not (self._bundled_pet_directory(pet_id) / _MANIFEST_NAME).is_file():
-            if not self._release_pack_variant(pet_id, "standard"):
-                return
-        self.pet_store.remove_variant(pet_id, tier)
-        self._refresh_pets(notify=False, changed_pet=pet_id)
+        self.pet_store.cancel_download(pet_id, tier)
+        if tier == "hd":
+            self.hd_packs.cancel_download(pet_id)
+        if not self.pet_store.is_installed(pet_id, tier):
+            return
+        directory = self.pet_store._root_for(tier) / pet_id
+        def record_removed() -> None:
+            self.pet_store.record_variant_removed(pet_id, tier)
+            if tier == "hd" and directory == self.hd_packs.hd_root / pet_id:
+                self.hd_packs.record_pack_removed(pet_id)
+
+        self._remove_pack_selection(pet_id, (directory,), tier, record_removed)
 
     def _remove_store_pet(self, pet_id: str) -> None:
         if self.storage_migration.is_busy or not is_valid_pet_id(pet_id) or self._bundled_pet_directory(pet_id).exists():
             return
         self.hd_packs.cancel_download(pet_id)
-        if self.catalog.pet_id == pet_id:
-            self._switch_pet(DEFAULT_PET_ID)
-        self._save_tier_preference(pet_id, "standard")
-        self.pet_store.remove_pet(pet_id)
-        for entry in self.addon_packs.entries_for_pet(pet_id):
-            if self.addon_packs.is_installed(pet_id, entry.addon_id):
-                self.addon_packs.remove_pack(pet_id, entry.addon_id)
-        self._refresh_pets(notify=False, changed_pet=pet_id)
+        self.pet_store.cancel_download(pet_id)
+        tiers = tuple(tier for tier in ("standard", "hd", "uhd") if self.pet_store.is_installed(pet_id, tier))
+        addon_dirs = discover_pet_addon_dirs(self.addon_packs.addon_root, pet_id)
+        if any(self.addon_packs.task_for(pet_id, directory.name).phase == "downloading" for directory in addon_dirs):
+            return
+        directories = tuple(self.pet_store._root_for(tier) / pet_id for tier in tiers)
+        legacy_hd = self.hd_packs.hd_root / pet_id
+        if legacy_hd not in directories and legacy_hd.is_dir():
+            directories = (*directories, legacy_hd)
+        def record_removed() -> None:
+            for tier in tiers:
+                self.pet_store.record_variant_removed(pet_id, tier)
+            if legacy_hd in directories:
+                self.hd_packs.record_pack_removed(pet_id)
+            for directory in addon_dirs:
+                self.addon_packs.record_pack_removed(pet_id, directory.name, emit_removed=False)
+
+        self._remove_pack_selection(pet_id, (*directories, *addon_dirs), None, record_removed)
+
+    def _remove_addon_pack(self, pet_id: str, addon_id: str) -> None:
+        if self.storage_migration.is_busy or not is_valid_pet_id(pet_id) or not is_valid_addon_id(addon_id):
+            return
+        if not self.addon_packs.is_installed(pet_id, addon_id) or self.addon_packs.task_for(pet_id, addon_id).phase in {
+            "downloading", "extracting",
+        }:
+            return
+        directory = self.addon_packs.addon_root / pet_id / addon_id
+        on_removed = partial(self.addon_packs.record_pack_removed, pet_id, addon_id, emit_removed=False)
+        self._remove_pack_selection(pet_id, (directory,), None, on_removed, addon_only=True)
 
     def _on_store_pack_installed(self, pet_id: str, tier: str) -> None:
         if self._shut_down:
@@ -3660,45 +2702,106 @@ class DesktopPetApplication:
         self, controller: HdPackController | PetStoreController, pet_id: str,
         tier: str, transaction: PackInstallTransaction,
     ) -> None:
+        is_update = controller.task_for(pet_id).is_update
+        tier_change = (pet_id, tier) if tier in {"hd", "uhd"} and not is_update else None
+        self._activate_pack_transaction(pet_id, transaction, tier_change=tier_change)
+
+    def _verify_addon_install(self, pet_id: str, addon_id: str, transaction: PackInstallTransaction) -> None:
+        self._activate_pack_transaction(pet_id, transaction, addon_id=addon_id)
+
+    def _activate_pack_transaction(
+        self, pet_id: str, transaction: PackInstallTransaction, *,
+        tier_change: tuple[str, str] | None = None, addon_id: str | None = None,
+    ) -> None:
         if self._shut_down:
             raise RuntimeError("应用正在退出，已中止安装。")
         previous = self._settings
-        previous_deferred = self._deferred_pet_id
-        is_update = controller.task_for(pet_id).is_update
-        tier_change = (pet_id, tier) if tier in {"hd", "uhd"} and not is_update else None
+        directory = transaction.directory.resolve()
+
+        @contextmanager
+        def receipt(plan: ReloadPlan) -> Iterator[None]:
+            if isinstance(transaction, PackInstallTransaction):
+                if isinstance(self.settings_store, SettingsStore):
+                    with self.settings_store.committing_install(transaction.transaction_id, transaction.prepare_commit):
+                        yield
+                    transaction.commit(settings_transaction_id=transaction.transaction_id)
+                else:
+                    transaction.prepare_commit()
+                    yield
+                    transaction.commit()
+            else:
+                # Injected transaction implementations can inspect the staged selection.
+                previous_catalogs = {target.pet: target.pet.catalog for target in plan.targets}
+                try:
+                    for target in plan.targets:
+                        target.pet.catalog = target.prepared.catalog
+                    transaction.commit()
+                finally:
+                    for pet, catalog in previous_catalogs.items():
+                        pet.catalog = catalog
+                yield
+
         try:
-            self._refresh_pets(notify=False, tier_change=tier_change, validate_all=False,
-                               changed_pet=pet_id, installed_pack=transaction.directory.resolve())
-            transaction.commit()
+            while True:
+                try:
+                    refreshed = self._refresh_pets(
+                        notify=False, tier_change=tier_change, validate_all=False, changed_pet=pet_id,
+                        installed_pack=directory, before_save=receipt, installed_addon=addon_id,
+                    )
+                except ReloadPreparationStale:
+                    # Retry with current settings and instances using the same
+                    # pending directory and install receipt.
+                    continue
+                if not refreshed:
+                    raise RuntimeError("无法启用正在更新的灵伴资源。")
+                break
         except Exception:
-            self.logger.exception("Could not activate newly installed %s pack for %s", tier, pet_id)
-            release = PackFileChange(transaction.directory.resolve())
-            self._release_pack_media(release)
-            try:
-                release.wait_for_release()
-                transaction.rollback()
-            finally:
-                release.rolled_back = True
-                release.finished.set()
-                self._pack_changes.discard(release)
-            settings_changed = self._settings != previous
-            self._settings = previous
-            self._deferred_pet_id = previous_deferred
-            try:
-                self._refresh_pets(notify=False, validate_all=False, changed_pet=pet_id,
-                                   force_settings_save=settings_changed)
-            except Exception:
-                self.logger.exception("Could not reload %s after rolling back its pack", pet_id)
-                self._pack_changes.difference_update(
-                    change for change in tuple(self._pack_changes)
-                    if change.directory == release.directory and change.finished.is_set()
-                )
-                self._sync_form_music()
-                self._sync_animation_timer_pacing()
+            if isinstance(transaction, PackInstallTransaction) and transaction.committed:
+                self.logger.exception("Could not refresh UI after committing the pack for %s", pet_id)
+                return
+            self.logger.exception("Could not activate newly installed pack for %s", pet_id)
+            self._rollback_pack_install(transaction, directory)
             raise
         if self._settings != previous:
             self.tuning.settingsChanged.emit()
         self.ui.refresh(force=True)
+
+    def _rollback_pack_install(self, transaction: PackInstallTransaction, directory: Path) -> None:
+        """Keep the failed candidate blocked until its final reader exits."""
+        guard = PackFileChange(directory)
+        self._pack_changes.add(guard)
+        barriers = self.render_resources.close_directory(guard, directory)
+        barriers += self.render_resources.invalidate_directory(directory)
+        if isinstance(transaction, PackInstallTransaction):
+            transaction.defer_rollback(barriers)
+
+        def finish() -> None:
+            if self._shut_down:
+                return  # The persisted transaction will be recovered on startup.
+            if any(not barrier.is_set() for barrier in barriers):
+                QTimer.singleShot(10, finish)
+                return
+            try:
+                if isinstance(transaction, PackInstallTransaction):
+                    store = self.settings_store
+                    settings = store.read_install_state() if isinstance(store, SettingsStore) else None
+                    if not transaction.rollback(settings=settings):
+                        self.logger.warning("Preserving unresolved install for %s", directory)
+                        return
+                else:
+                    transaction.rollback()
+            except (OSError, ValueError):
+                self.logger.exception("Could not restore the previous pack at %s", directory)
+                return
+            guard.finished.set()
+            self._restore_pack_changes({change for change in self._pack_changes
+                                        if change.directory == directory and change.finished.is_set()})
+
+        finish()
+
+    def _on_addon_pack_installed(self, pet_id: str, addon_id: str) -> None:
+        if not self.addon_packs.install_was_verified(pet_id, addon_id):
+            self._on_addon_pack_changed(pet_id, addon_id)
 
     def _on_addon_pack_changed(self, pet_id: str, addon_id: str) -> None:
         del addon_id
@@ -3715,17 +2818,21 @@ class DesktopPetApplication:
             self.ui.refresh(force=True)
 
     def _on_music_pack_changed(self, pack_id: str) -> None:
-        del pack_id
         if self._shut_down:
             return
+        directory = self.music_packs.pack_dir(pack_id).resolve()
         finished = {
             change
             for change in self._pack_changes
             if change.finished.is_set()
-            and change.directory.parent.resolve() == self.music_packs.music_packs_root.resolve()
+            and change.directory == directory
         }
-        self._pack_changes.difference_update(finished)
-        self.music.set_builtin_tracks(load_available_music_library(self.music_packs.music_packs_root))
+        self._unblock_pack_changes(finished)
+        self.music.set_builtin_tracks(load_available_music_library(
+            self.music_packs.music_packs_root,
+            excluded_directories=self._pack_recovery_pending | {change.directory for change in self._pack_changes},
+        ))
+        self.music.resume_pack_media()
         self.ui.refresh(force=True)
 
     def _reload_installed_pack(self, pet_id: str, tier: str, *, is_update: bool) -> None:
@@ -3743,10 +2850,15 @@ class DesktopPetApplication:
             message = f"无法载入 {pet_id} {tier} 资源包：{error}"
             self.tray.show_message(PRODUCT_NAME, message)
             self.ui._status(message)
-            if pet_id == self._settings.pet_id and self._pack_media_blocked(self.catalog.manifest_path):
-                finished = {change for change in self._pack_changes if change.finished.is_set() and change.directory.name == pet_id}
-                self._pack_changes.difference_update(finished)
-                self._pause_failed_playback(AtlasFrameError(tier, ValueError(message)))
+            blocked_pets = [pet for pet in self.instance_router.by_pet_id(pet_id)
+                            if self._pack_media_blocked(pet.catalog.manifest_path)]
+            roots = (self.pet_store._root_for(tier), self.hd_packs.hd_root if tier == "hd" else None)
+            directories = {root.resolve() / pet_id for root in roots if root is not None}
+            finished = {change for change in self._pack_changes
+                        if change.finished.is_set() and change.directory in directories}
+            self._unblock_pack_changes(finished)
+            for pet in blocked_pets:
+                pet._pause_failed_playback(AtlasFrameError(tier, ValueError(message)))
 
         finally:
             if self._settings != previous:

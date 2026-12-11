@@ -29,7 +29,7 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, Qt, Signal
 
 from ._delta_apply import APPLY_SCRIPT, INSTALLER_SCRIPT
-from ._pack_archive_io import open_http, read_bounded, stream_download, validate_http_url
+from ._pack_archive_io import catalog_http_url, download_size, open_http, read_bounded, response_http_url, stream_download, validate_http_url
 from ._release_signing import verify_release_manifest
 from .product import APP_IDENTIFIER, PRODUCT_VERSION, RELEASE_SIGNING_PUBLIC_KEYS, resolve_server_url
 
@@ -83,8 +83,8 @@ def _validate_http_url(url: str) -> str:
     return validate_http_url(url, pack_name="更新")
 
 
-def format_size(num_bytes: int) -> str:
-    if num_bytes <= 0:
+def format_size(num_bytes: int | None) -> str:
+    if num_bytes is None or num_bytes <= 0:
         return ""
     if num_bytes < 1024 * 1024:
         return f"{num_bytes / 1024:.1f} KB"
@@ -125,9 +125,7 @@ class ReleaseManifest:
 
         def endpoint(key: str) -> str:
             value = str(data.get(key, "") or "").strip()
-            if value.startswith("/") and not value.startswith("//") and server_url:
-                return f"{server_url.rstrip('/')}{value}"
-            return value
+            return catalog_http_url(server_url, value, pack_name="更新") if server_url and value else value
 
         def optional_text(key: str) -> str:
             value = data.get(key)
@@ -175,7 +173,7 @@ class UpdateSnapshot:
     release: ReleaseManifest | None = None
     downloaded_path: Path | None = None
     bytes_downloaded: int = 0
-    bytes_total: int = 0
+    bytes_total: int | None = None
     message: str = ""
     checked_at: str = ""
     silent_error: bool = False
@@ -709,6 +707,7 @@ def fetch_latest_release(
     open_fn = opener or open_http
     try:
         with open_fn(request, timeout=timeout) as response:
+            source = response_http_url(response, url)
             raw = read_bounded(response, 256 * 1024, label="更新清单")
     except urllib.error.HTTPError as error:
         raise RuntimeError(f"更新服务器响应异常（HTTP {error.code}）。") from error
@@ -726,7 +725,7 @@ def fetch_latest_release(
     if not isinstance(data, dict):
         raise RuntimeError("更新清单格式无效。")
     _check_release_signature(data, public_keys, require_signature)
-    return ReleaseManifest.from_dict(data, server_url=base)
+    return ReleaseManifest.from_dict(data, server_url=source)
 
 
 fetch_latest_manifest = fetch_latest_release
@@ -736,7 +735,7 @@ def download_and_verify_installer(
     release: ReleaseManifest,
     target_dir: Path,
     *,
-    progress_cb: Callable[[int, int], None] | None = None,
+    progress_cb: Callable[[int, int | None], None] | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float = 30.0,
     opener: Callable[..., Any] | None = None,
@@ -972,7 +971,7 @@ class UpdateController(QObject):
                     release=manifest,
                     downloaded_path=cached,
                     bytes_downloaded=cached_size,
-                    bytes_total=delta.download_bytes if delta else manifest.size_bytes,
+                    bytes_total=delta.download_bytes if delta else download_size(manifest.size_bytes),
                     message=message,
                     checked_at=checked_at,
                     update_mode="delta" if delta else "full",
@@ -1038,7 +1037,7 @@ class UpdateController(QObject):
                 self._snapshot,
                 phase="downloading",
                 bytes_downloaded=0,
-                bytes_total=plan.download_bytes if plan else release.size_bytes,
+                bytes_total=plan.download_bytes if plan else download_size(release.size_bytes),
                 message=f"正在准备 v{release.version} 增量更新…" if plan else f"正在下载 v{release.version} 安装包…",
             )
         )
@@ -1054,7 +1053,7 @@ class UpdateController(QObject):
     def _run_download(self, release: ReleaseManifest, plan: DeltaUpdatePlan | None, cancel_event: threading.Event) -> None:
         last_emitted = [-1]
 
-        def on_progress(done: int, total: int) -> None:
+        def on_progress(done: int, total: int | None) -> None:
             if self._stopped:
                 return
             if last_emitted[0] < 0 or done - last_emitted[0] >= 128 * 1024 or done == total:
@@ -1112,16 +1111,16 @@ class UpdateController(QObject):
         self._delta_plan = None
         self._set_snapshot(replace(
             self._snapshot, release=release, update_mode="full", bytes_downloaded=0,
-            bytes_total=release.size_bytes,
+            bytes_total=download_size(release.size_bytes),
             delta_download_bytes=0, delta_changed_count=0, delta_deleted_count=0,
             message="增量更新不可用，正在下载完整安装包…",
         ))
 
-    def _on_download_progress(self, downloaded: int, total: int) -> None:
+    def _on_download_progress(self, downloaded: int, total: int | None) -> None:
         if self._stopped or not self._downloading:
             return
         kind = "增量补丁" if self._snapshot.update_mode == "delta" else "安装包"
-        if total > 0:
+        if total is not None and total > 0:
             pct = min(100, int(downloaded * 100 / total))
             msg = f"正在下载{kind}：{pct}%（{format_size(downloaded)} / {format_size(total)}）"
         else:
@@ -1149,7 +1148,7 @@ class UpdateController(QObject):
                     self._snapshot,
                     phase="ready",
                     downloaded_path=path,
-                    bytes_downloaded=size,
+                    bytes_downloaded=size if size is not None else self._snapshot.bytes_downloaded,
                     bytes_total=size,
                     message=("增量文件已校验，可以应用更新并重启。" if delta else
                              f"v{release.version if release else ''} 下载并校验通过，可以立即安装。"),

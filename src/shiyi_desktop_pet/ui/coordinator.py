@@ -13,17 +13,17 @@ from .theme import platform_hints, prepare_surface_fonts
 
 class CompanionUIManager(QObject):
     def __init__(self, app):
-        super().__init__(app.window)
+        super().__init__(app._host_root)
         self.app = app
         self.state = UIState(app)
         self.popover = None
         self.hub = None
+        self.chat_input = None
         self.active_tray = None
         self._refocus_after_pin = None
         self.in_command = False
         self.focus_blocks_digits = False
-        self._signature = None
-        self._direction = None
+        self._revisions = {}
         self._pending = False
         self._stopped = False
         hints = platform_hints()
@@ -37,30 +37,54 @@ class CompanionUIManager(QObject):
             app.music.stateChanged.connect(self.runtime_changed),
         ]
 
-    def open_popover(self, point):
+    def state_for(self, instance_id):
+        return UIState(self.app, instance_id)
+
+    def open_popover(self, instance_id=None, point=None):
         from .quick_popover import PetQuickPopover
         if self._stopped:
             return
-        self.refresh()
+        if point is None:
+            point, instance_id = instance_id, None
+        instance = self.app.instance_router.resolve_target(instance_id)
+        if instance is None:
+            return
+        instance_id = instance.instance_id
+        if self.popover is not None and self.popover.state.instance_id != instance_id:
+            previous = self.popover.state.instance
+            if previous is not None:
+                previous.clear_scale_preview()
+            self.close_popover()
         if self.popover is None:
             prepare_surface_fonts()
-            self.popover = PetQuickPopover(self, tuning=self.app.tuning)
+            self.popover = PetQuickPopover(self, self.state_for(instance_id), tuning=self.app.tuning)
             self.popover.dismissed.connect(self._popover_closed)
-        self.popover.open_at(self.app.window.body_global_rect().toAlignedRect(), point)
-        self._remember()
+        self._remember(self.popover)
+        self.popover.open_at(instance.window.body_global_rect().toAlignedRect(), point)
 
-    def open_hub(self, page=None):
+    def open_hub(self, page=None, *, instance_id=None):
         from .hub_window import CompanionHubWindow
         if self._stopped:
             return
+        instance = self.app.instance_router.resolve_target(instance_id)
+        if instance is None and instance_id is not None:
+            return
+        instance_id = instance.instance_id if instance is not None else None
+        if instance is None and page not in {"chat", "full_settings", "actions", "updates_feedback", "display", "about"}:
+            page = "gallery"
         self.refresh()
         self.close_popover()
+        self.close_chat_input()
+        if self.hub is not None and self.hub.state.instance_id != instance_id:
+            self.hub.select_instance(instance_id)
         if self.hub is None:
             prepare_surface_fonts()
-            self.hub = CompanionHubWindow(self, tuning=self.app.tuning)
+            self.hub = CompanionHubWindow(self, self.state_for(instance_id), tuning=self.app.tuning)
             self.hub.dismissed.connect(self._hub_closed)
         if isinstance(page, str):
             self.hub.show_page("display" if page == "about" else page)
+            if page == "chat" and instance is not None:
+                self.hub.page.select_pet(instance.pet_id)
         if self.hub.isMinimized():
             self.hub.showNormal()
         self.hub.show()
@@ -68,35 +92,87 @@ class CompanionUIManager(QObject):
         self.hub.activateWindow()
         if page == "about":
             self.hub.scroll.ensureWidgetVisible(self.hub.page.about_card)
-        self._remember()
+        self._remember(self.hub)
         return self.hub
 
+    def open_chat_input(self, instance_id):
+        from .chat_input import PetChatInput
+        if self._stopped:
+            return None
+        instance = self.app.instance_router.get(instance_id)
+        if instance is None or not instance.window.isVisible() or instance.window.isMinimized():
+            return None
+        if not self.app.settings.ai_enabled:
+            self.open_hub("chat", instance_id=instance_id)
+            return None
+        self.close_popover()
+        if self.chat_input is not None and self.chat_input.state.instance_id != instance_id:
+            self.close_chat_input()
+        if self.chat_input is None:
+            prepare_surface_fonts()
+            self.chat_input = PetChatInput(self, self.state_for(instance_id))
+            self.chat_input.dismissed.connect(self._chat_input_closed)
+        self._remember(self.chat_input)
+        self.chat_input.open()
+        return self.chat_input
+
+    def _chat_input_closed(self):
+        self._revisions.pop(self.chat_input, None)
+        if self._refocus_after_pin is self.chat_input:
+            self._refocus_after_pin = None
+        self.chat_input = None
+        self._window_focus(self.app.qapp.focusWindow())
+
+    def close_chat_input(self, *, instance_id=None):
+        if self.chat_input is not None and (
+            instance_id is None or self.chat_input.state.instance_id == instance_id
+        ):
+            self.chat_input.close()
+
     def _popover_closed(self):
+        self._revisions.pop(self.popover, None)
         if self._refocus_after_pin is self.popover:
             self._refocus_after_pin = None
         self.popover = None
         self._window_focus(self.app.qapp.focusWindow())
 
     def _hub_closed(self):
+        self._revisions.pop(self.hub, None)
         if self._refocus_after_pin is self.hub:
             self._refocus_after_pin = None
         self.hub = None
         self._window_focus(self.app.qapp.focusWindow())
 
-    def close_popover(self, *_):
-        if self.popover is not None:
+    def close_popover(self, *_, instance_id=None):
+        if self.popover is not None and (
+            instance_id is None or self.popover.state.instance_id == instance_id
+        ):
             self.popover.close()
+
+    def instance_removed(self, instance_id):
+        self.close_popover(instance_id=instance_id)
+        self.close_chat_input(instance_id=instance_id)
+        if self.hub is not None and self.hub.state.instance_id == instance_id:
+            if self.hub.page_key == "chat" or self.in_command:
+                self.hub.state = self.hub.page.state = self.state_for(None)
+                self._queue_refresh()
+            else:
+                self.hub.close()
+        if self.active_tray is not None:
+            # The host unregisters the instance after dismissing its surfaces.
+            self._queue_refresh()
 
     def _focus_changed(self, old, new):
         if new is not None:
-            self._set_focus(any(new.window() is w for w in (self.hub, self.popover)))
+            self._set_focus(any(new.window() is w for w in (self.hub, self.popover, self.chat_input)))
         else:
             self._window_focus(self.app.qapp.focusWindow())
 
     def _window_focus(self, handle):
         owner = self._refocus_after_pin
         if owner is not None and handle is not None:
-            if handle is self.app.window.windowHandle():
+            instance = owner.state.instance
+            if instance is not None and handle is instance.window.windowHandle():
                 owner.activateWindow()
                 self._set_focus(True)
                 return
@@ -105,19 +181,24 @@ class CompanionUIManager(QObject):
             else:
                 self._refocus_after_pin = None
         self._set_focus(handle is not None and any(
-            w is not None and w.windowHandle() is handle for w in (self.hub, self.popover)
+            w is not None and w.windowHandle() is handle for w in (self.hub, self.popover, self.chat_input)
         ))
 
-    def pet_flags_changed(self):
+    def pet_flags_changed(self, instance_id=None):
         # Re-showing a reflagged pet can enqueue a native activation even with
         # WA_ShowWithoutActivating. Return that one focus transfer to its owner.
-        owner = self.popover or self.hub
-        if owner and (owner is self.popover or owner.isActiveWindow()):
-            self._refocus_after_pin = owner
-            owner.activateWindow()
+        for owner in (self.popover, self.hub, self.chat_input):
+            if owner is None or (instance_id is not None and owner.state.instance_id != instance_id):
+                continue
+            if owner is self.popover or owner.isActiveWindow():
+                self._refocus_after_pin = owner
+                owner.activateWindow()
+                break
 
     def is_pin_focus_transfer(self, panel):
-        return self._refocus_after_pin is panel and self.app.qapp.activeWindow() is self.app.window
+        instance = panel.state.instance
+        return (self._refocus_after_pin is panel and instance is not None
+                and self.app.qapp.activeWindow() is instance.window)
 
     @Slot()
     def _finish_pin_focus(self):
@@ -136,6 +217,7 @@ class CompanionUIManager(QObject):
     def _set_focus(self, owned):
         if self.focus_blocks_digits != owned:
             self.focus_blocks_digits = owned
+            self.app._publish_input_snapshot()
             if self.hub:
                 self.hub.sync_hook()
 
@@ -144,7 +226,7 @@ class CompanionUIManager(QObject):
             return "监听不可用 · 本次会话已停用"
         if not self.app.settings.hover_digits_enabled:
             return "监听已关闭"
-        if not self.app._started:
+        if not self.app._host_started:
             return "等待启动监听"
         return "面板输入中 · 数字键放行" if self.focus_blocks_digits else "监听中 · 悬停时响应"
 
@@ -155,31 +237,56 @@ class CompanionUIManager(QObject):
             self.app.logger.warning("Cannot read startup preference: %s", error)
             return False
 
-    def _revision(self):
-        s = self.state
+    def _revision(self, state):
+        instance = state.instance
+        if instance is None:
+            if state.instance_id is not None:
+                return None, None
+            return (id(state.snapshot), self.app.settings.ui_theme), None
         # Fine-grained override signals preserve editors, focus and scroll during a drag.
-        settings = s.settings
+        settings = state.settings
         globals_only = replace(settings, pet_overrides={}) if settings.pet_overrides else settings
-        music = s.app.music
+        music = self.app.music
         music_sig = (
-            music.has_music,
+            state.has_music,
             music.has_form_music,
             music.current_track.id if music.current_track else None,
             music.paused,
             music.playing,
             len(music.tracks),
         )
-        return (id(s.catalog), id(s.snapshot), globals_only, s.form, s.app.multiform.engaged,
-                s.app.multiform.exit_requested, self.app._hook_available, self.app._started, music_sig)
+        revision = (
+            instance.instance_id, id(state.catalog), id(state.snapshot), globals_only, state.form,
+            instance.multiform.engaged, instance.multiform.exit_requested,
+            self.app._hook_available, self.app._started, music_sig,
+            tuple((pet.instance_id, pet.pet_id) for pet in self.app.instances.values()),
+        )
+        return revision, instance._fixed_look_degrees
 
-    def _remember(self):
-        self._signature = self._revision()
-        self._direction = self.app._fixed_look_degrees
+    def _remember(self, surface):
+        self._revisions[surface] = self._revision(surface.state)
 
-    def runtime_changed(self):
+    def tray_opened(self, tray):
+        self.active_tray = tray
+        self._remember(tray)
+
+    def tray_closed(self, tray):
+        self.active_tray = None
+        self._revisions.pop(tray, None)
+
+    def _surfaces(self):
+        return tuple(surface for surface in (self.active_tray, self.popover, self.hub, self.chat_input)
+                     if surface is not None)
+
+    def runtime_changed(self, _instance_id=None):
         # Timeline notifications can occur halfway through a switch or form transition.
-        if ((self.hub or self.popover or self.active_tray) and not self._pending
-                and (self._signature != self._revision() or self._direction != self.app._fixed_look_degrees)):
+        if not self._stopped and not self._pending and any(
+            self._revisions.get(surface) != self._revision(surface.state) for surface in self._surfaces()
+        ):
+            self._queue_refresh()
+
+    def _queue_refresh(self):
+        if not self._pending:
             self._pending = True
             QMetaObject.invokeMethod(self, "_drain", Qt.ConnectionType.QueuedConnection)
 
@@ -191,25 +298,32 @@ class CompanionUIManager(QObject):
     def _appearance_changed(self, *_):
         self.refresh(force=True)
 
-    def reanchor_popover(self):
-        if self.popover:
-            self.popover.reanchor(self.app.window.body_global_rect().toAlignedRect())
+    def reanchor_popover(self, instance_id=None):
+        if self.popover is not None and (instance_id is None or self.popover.state.instance_id == instance_id):
+            instance = self.popover.state.instance
+            if instance is not None:
+                self.popover.reanchor(instance.window.body_global_rect().toAlignedRect())
 
     def refresh(self, *, force=False):
-        if self._stopped or not (self.hub or self.popover or self.active_tray):
+        if self._stopped:
             return
-        changed = force or self._signature != self._revision()
-        direction_changed = self._direction != self.app._fixed_look_degrees
-        self._remember()
-        if changed and self.active_tray:
-            self.active_tray.refresh()
-        if self.popover and (changed or direction_changed):
-            self.popover.refresh()
-        if self.hub:
-            if changed or (direction_changed and self.hub.page_key == "behavior"):
-                self.hub.refresh()
-            elif direction_changed:
-                self.hub.sync_direction()
+        for surface in self._surfaces():
+            if surface not in self._surfaces():
+                continue
+            revision, direction = self._revision(surface.state)
+            previous, previous_direction = self._revisions.get(surface, (None, None))
+            self._revisions[surface] = revision, direction
+            if revision is None and surface is not self.active_tray:
+                surface.close()
+                continue
+            changed = force or revision != previous
+            direction_changed = direction != previous_direction
+            if changed or (direction_changed and (
+                surface is self.popover or (surface is self.hub and surface.page_key == "behavior")
+            )):
+                surface.refresh()
+            elif direction_changed and surface is self.hub:
+                surface.sync_direction()
 
     def _status(self, message):
         if self.hub:
@@ -217,15 +331,24 @@ class CompanionUIManager(QObject):
         if self.popover:
             self.popover.set_status(message)
 
-    def run(self, command):
-        if self.in_command:
+    def run(self, command, *, instance_id=None):
+        if self._stopped or self.in_command:
             return
+        router = self.app.instance_router
+        target_id = command.instance_id if command.instance_id is not None else instance_id
+        instance = router.resolve_target(target_id)
+        if target_id is not None and instance is None and command.kind != "quit":
+            return
+        # Keep legacy command payloads for the original single-instance session.
+        if (command.instance_id is None and target_id is not None and command.kind != "quit"
+                and (target_id != "main" or len(router.instances) > 1)):
+            command = replace(command, instance_id=target_id)
         self._refocus_after_pin = None
         self.in_command = True
         try:
             self._status("")
             if command.kind in {"pet", "pack_tier_mode", "hd_pack_mode"}:
-                if command.kind == "pet" and command.value == self.state.pet_id:
+                if command.kind == "pet" and instance is not None and command.value == instance.catalog.pet_id:
                     return
                 self._status("正在切换灵伴…" if command.kind == "pet" else "正在切换资源画质…")
                 if self.popover:
@@ -251,10 +374,12 @@ class CompanionUIManager(QObject):
         self._stopped = True
         self.active_tray = None
         self.close_popover()
+        self.close_chat_input()
         if self.hub:
             self.hub.close()
         self.app.tuning.flush()
         for connection in self._connections:
             QObject.disconnect(connection)
         self._connections.clear()
+        self._revisions.clear()
         self.focus_blocks_digits = False

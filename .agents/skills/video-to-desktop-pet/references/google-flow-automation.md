@@ -22,11 +22,11 @@ Battle-tested browser automation procedure using `chrome-devtools` MCP.
 
 > **User Policy — Credits Are Abundant, Always Prioritize Maximum Quality**: Never skimp on Google Flow credits. Always pick the highest-quality video generation tier available for frame-locked mode, generate multiple takes on tricky choreography to cherry-pick the best one, re-roll immediately on any visual defect, and **ALWAYS** download `4K 已高清重塑` for every final clip.
 
-1. Switch prompt mode to **Frames to Video** (`首尾帧` / `帧到视频`), aspect ratio **9:16 (Portrait)** for standard pet actions (or **16:9 Landscape** ONLY for 1-on-1 user-aligned wide-canvas `addon-packs` actions), and select the highest-quality model/quality setting available.
-2. Set outputs to **2–4** per run for complex/hero actions (flight, 遁光, multi-prop interactions, form transitions) so Primary Brain can visually cherry-pick the sharpest, cleanest take (1–2 outputs is fine for simple `idle` breathing loops).
-3. Assign the uploaded `<pet_id>-master-9x16.png` (or `Pose A → Pose B` / `Pose F → Pose F` / approved 16:9 wide keyframe pair) to **BOTH** Start Frame (`首帧`) and End Frame (`尾帧`).
+1. Switch prompt mode to **Frames to Video** (`首尾帧` / `帧到视频`), aspect ratio **9:16 (Portrait)** for standard pet actions AND for the **FG character track** of wide-canvas spells, or **16:9 (Landscape)** ONLY for the **pure-black (`#000000`, zero-character) BG VFX track** of 1-on-1 user-aligned wide-canvas `addon-packs` actions (see [wide-canvas-dual-track-pipeline.md](./wide-canvas-dual-track-pipeline.md)). Select the highest-quality model/quality setting available.
+2. Set outputs to **2–4** per run for complex/hero actions (flight, 遁光, multi-prop interactions, form transitions, wide-spell segments) so Primary Brain can visually cherry-pick the sharpest, cleanest take (1–2 outputs is fine for simple `idle` breathing loops).
+3. Assign the uploaded `<pet_id>-master-9x16.png` (or `Pose A → Pose B`, `Pose F → Pose F`, `Pose A → FG1 → FG2 → Pose A`, or `BG0_black → BG1 → BG2 → BG0_black`) to **BOTH** Start Frame (`首帧`) and End Frame (`尾帧`).
 4. Paste the prompt from `prompt-templates.md` and click Generate (`开始生成`).
-5. Use `schedule` (one-shot timer, ~75–95s) rather than polling loops to wait for video generation. **BEFORE spending 50 credits on `4K 已高清重塑`**, inspect the base take's **1:1 face crops** + hand/prop stability + motion cleanliness — if ANY face drift, blur, hand glitch, prop morphing, or weak wind cloth motion appears, **re-roll immediately** without hesitating over credits.
+5. Use `schedule` (one-shot timer, ~75–95s) rather than polling loops to wait for video generation. **BEFORE spending 50 credits on `4K 已高清重塑`**, inspect the base take's **1:1 face crops** + hand/prop stability + motion cleanliness — and for multi-segment wide spells, **trim seam static frames and get user sign-off on the rough-composite MP4 first**, recording final winning `project_id` + clip `uuid`s in `upscale_4k_plan.json` before triggering sequential 4K upscales!
 
 ## 3. Mandatory `4K 已高清重塑` Sequential Download (No 1080p Compromise)
 

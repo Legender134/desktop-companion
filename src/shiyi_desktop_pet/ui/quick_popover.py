@@ -1,6 +1,6 @@
 """The persistent, body-anchored quick controls opened by a right press."""
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, Signal, QTimer
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QGridLayout, QScrollArea, QScroller, QSizePolicy, QWidget,
@@ -51,11 +51,11 @@ class PetQuickPopover(GlassPanel):
     dismissed = Signal()
     preferred_width = 338
 
-    def __init__(self, manager, *, tuning=None):
+    def __init__(self, manager, state, *, tuning=None):
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.WindowStaysOnTopHint)
         self.manager = manager
-        self.state = manager.state
+        self.state = state
         self.tuning = tuning
         self._audio_pills = []
         self._burst_audio = None
@@ -65,9 +65,12 @@ class PetQuickPopover(GlassPanel):
         self._sound_flash.setSingleShot(True)
         self._sound_flash.setInterval(180)
         self._sound_flash.timeout.connect(self._clear_sound_flash)
+        self._tuning_connections = []
         if tuning is not None:
-            tuning.petOverridesChanged.connect(self._overrides_changed)
-            tuning.settingsChanged.connect(self._sync_audio)
+            self._tuning_connections = [
+                tuning.petOverridesChanged.connect(self._overrides_changed),
+                tuning.settingsChanged.connect(self._sync_audio),
+            ]
         self.setObjectName("quickPopover")
         self.setWindowTitle("灵犀浮窗")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -112,7 +115,7 @@ class PetQuickPopover(GlassPanel):
 
     def _button(self, text, command=None, *, callback=None, **kwargs):
         if callback is None:
-            callback = lambda: self.manager.run(command)
+            callback = lambda: self.run(command)
         if command is not None:
             key = command.value if command.kind == "action" else command.target or command.value
             full = self._descriptions.get((command.kind, key))
@@ -124,6 +127,12 @@ class PetQuickPopover(GlassPanel):
             callback()
 
         return SpiritPillButton(text, activate, theme=self.theme, **kwargs)
+
+    def run(self, command):
+        self.manager.run(command, instance_id=self.state.instance_id)
+
+    def open_hub(self, page=None):
+        self.manager.open_hub(page, instance_id=self.state.instance_id)
 
     def _toggle(self, text, key, **kwargs):
         enabled = getattr(self.state.settings, key)
@@ -173,7 +182,7 @@ class PetQuickPopover(GlassPanel):
             self.whisper.deleteLater()
         self.whisper = WhisperBar(theme, state.settings.menu_details_enabled,
                                   self._toggle_details, pet_name=state.catalog.display_name,
-                                  quit_app=lambda: self.manager.run(MenuCommand("quit")))
+                                  quit_app=lambda: self.run(MenuCommand("quit")))
         self.whisper.quit_button.hinted.connect(self._hint)
         self.whisper.set_hint(*self._last_hint)
         if self.whisper.expanded:
@@ -197,7 +206,7 @@ class PetQuickPopover(GlassPanel):
 
     def _toggle_details(self):
         self._disarm_quit()
-        self.manager.run(self.state.toggle_command("menu_details_enabled"))
+        self.run(self.state.toggle_command("menu_details_enabled"))
 
     def _disarm_quit(self):
         if self.whisper is not None:
@@ -255,15 +264,25 @@ class PetQuickPopover(GlassPanel):
                          hint="切换始终置顶", detail="让灵伴显示在普通窗口上方。"),
             self._button("", MenuCommand("center"), name="center", role="quiet", symbol="center",
                          hint="回到屏幕中央", detail="将灵伴移到鼠标所在显示器的工作区中央。"),
-            self._button("主控台", callback=self.manager.open_hub, name="hub", role="quiet", symbol="hub",
+            self._button("主控台", callback=self.open_hub, name="hub", role="quiet", symbol="hub",
                          hint="打开灵伴主控台", detail="浏览灵伴、选择动作和调整行为。"),
         ))
         for b in tools:
             b.setFixedSize(62 if b.objectName() == "hub" else 23, 27)
             b.setAccessibleName(b.hint)
             top.addWidget(b)
-        if s.has_multiple_forms and s.app.multiform.exit_requested:
+        if s.has_multiple_forms and s.instance.multiform.exit_requested:
             layout.addWidget(label("正在退出当前形态…", "caption"))
+        if s.settings.wallpaper_sync_enabled:
+            owner = s.settings.wallpaper_owner_instance_id or s.app.instance_router.primary_instance_id
+            owns_wallpaper = owner == s.instance_id
+            control = self._button(
+                "壁纸正在跟随此灵伴" if owns_wallpaper else "让壁纸跟随此灵伴",
+                MenuCommand("wallpaper_owner_instance_id", s.instance_id),
+                name="wallpaperOwner", checked=owns_wallpaper,
+            )
+            control.setEnabled(not owns_wallpaper)
+            layout.addWidget(control)
         layout.addWidget(rule())
 
     def _forms(self, layout):
@@ -355,7 +374,7 @@ class PetQuickPopover(GlassPanel):
             ))
         if len(s.form_music_tracks) > 6:
             flow.addWidget(self._button(
-                "选曲", callback=lambda: self.manager.open_hub("actions"),
+                "选曲", callback=lambda: self.open_hub("actions"),
                 name="music_browse", role="subtle",
                 hint="在主控台浏览全部曲库并点播",
                 detail="查看主题曲、原声配乐与本地导入列表。",
@@ -383,6 +402,8 @@ class PetQuickPopover(GlassPanel):
             voice.addWidget(self._toggle("语音字幕", "voice_subtitles_enabled",
                                          name="voice_subtitles_enabled"), 1)
             layout.addLayout(voice)
+        primary.addWidget(self._button("聊天", callback=lambda: self.manager.open_chat_input(s.instance_id),
+                                       name="chat", hint="与当前灵伴聊天"), 1)
 
     def _actions(self, layout):
         s = self.state
@@ -532,9 +553,10 @@ class PetQuickPopover(GlassPanel):
         scale_control = ScaleControl(
             s.settings.scale_percent,
             s.scale_label,
-            lambda n: self.manager.run(MenuCommand("scale", n)),
-            on_preview=getattr(s.app, "preview_scale", None),
-            on_cancel=getattr(s.app, "clear_scale_preview", None),
+            lambda n: self.run(MenuCommand("scale", n)),
+            on_preview=s.instance.preview_scale,
+            on_cancel=s.instance.clear_scale_preview,
+            instance=s.instance,
             presets=SCALES,
             minimum=SCALE_MIN,
             maximum=SCALE_MAX,
@@ -553,13 +575,18 @@ class PetQuickPopover(GlassPanel):
             pets[-1] = current
         for pet in pets:
             b = PetChoiceButton(pet, s.preview(pet.pet_id), self.theme, pet.pet_id == s.pet_id,
-                                lambda key=pet.pet_id: self.manager.run(MenuCommand("pet", key)), compact=True)
+                                lambda key=pet.pet_id: self.run(MenuCommand("pet", key)), compact=True)
             strip.addWidget(b, 1)
         layout.addLayout(strip)
+        desktop = row(gap=4)
+        desktop.addWidget(self._button("召唤更多", callback=lambda: self.open_hub("gallery"), name="openGallery"), 1)
+        desktop.addWidget(self._button("收回桌面", MenuCommand("close_instance"), name="dismissPet"), 1)
+        layout.addLayout(desktop)
 
     def _visible_tuning_hub(self):
         hub = self.manager.hub
-        if hub is not None and hub.page_key == "full_settings" and hub.isVisible() and not hub.isMinimized():
+        if (hub is not None and hub.state.instance_id == self.state.instance_id
+                and hub.page_key == "full_settings" and hub.isVisible() and not hub.isMinimized()):
             return hub
         return None
 
@@ -603,6 +630,9 @@ class PetQuickPopover(GlassPanel):
 
     def closeEvent(self, event):
         self._disarm_quit()
+        for connection in self._tuning_connections:
+            QObject.disconnect(connection)
+        self._tuning_connections.clear()
         QApplication.instance().removeEventFilter(self)
         self.dismissed.emit()
         super().closeEvent(event)

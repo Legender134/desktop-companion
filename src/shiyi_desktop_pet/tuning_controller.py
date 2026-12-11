@@ -19,10 +19,15 @@ class AppSettingsController(QObject):
     saveFailed = Signal(str)
 
     def __init__(self, app: "DesktopPetApplication"):
-        super().__init__(app.window)
+        super().__init__(app._host_root)
         self._app = app
         self._catalogs: dict[str, TuningCatalog] = {}
         self._dirty = False
+        self.petOverridesChanged.connect(self._broadcast_overrides)
+
+    def _broadcast_overrides(self, pet_id: str) -> None:
+        for instance in self._app.instance_router.by_pet_id(pet_id):
+            instance._on_pet_runtime_overrides_changed(pet_id)
 
     @property
     def settings(self) -> AppSettings:
@@ -75,6 +80,8 @@ class AppSettingsController(QObject):
         self._apply(pet_id, PetOverrides(), False)
 
     def _apply(self, pet_id: str, updated: PetOverrides, defer: bool) -> None:
+        if self._app._shut_down:
+            return
         if updated != self.overrides(pet_id):
             all_pets = self._app._settings.pet_overrides.copy()
             if updated.count:
@@ -84,14 +91,14 @@ class AppSettingsController(QObject):
             self._app._settings = replace(self._app._settings, pet_overrides=all_pets)
             self._dirty = True
             self.petOverridesChanged.emit(pet_id)
-        if self._dirty:
+        if self._dirty and not self._app._shut_down:
             if defer:
                 self._app._schedule_save_settings()
             else:
                 self.flush()
 
     def flush(self) -> None:
-        if self._dirty:
+        if self._dirty and not self._app._shut_down:
             try:
                 self._app._save_settings()
             except OSError as error:

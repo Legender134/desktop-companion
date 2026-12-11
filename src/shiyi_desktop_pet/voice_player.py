@@ -108,6 +108,14 @@ class VoicePlayer(QObject):
             self._backend = (self._backend_factory or _create_backend)(self)
         return self._backend[0] if self._backend is not None else None
 
+    def can_play(self, path: Path) -> bool:
+        """Check whether a request can be attempted without replacing current playback."""
+        try:
+            return path.is_file() and self._player_for(path) is not None
+        except Exception:
+            self._logger.exception("Could not initialize voice playback")
+            return False
+
     def play(
         self,
         path: Path,

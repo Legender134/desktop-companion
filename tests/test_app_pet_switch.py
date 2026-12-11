@@ -1,5 +1,9 @@
+from dataclasses import replace
 import shutil
 import threading
+
+import pytest
+from PySide6.QtCore import QTimer
 
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet import _animation_atlas, app as app_module
@@ -67,12 +71,14 @@ def test_default_startup_warms_missing_previews_only_after_show(qapp, qtbot, mon
         )
         try:
             previews = app._pet_snapshot.previews
-            assert decoded == [("second", gui_thread)]
+            assert [pet_id for pet_id, _ in decoded] == ["second"]
+            assert decoded[0][1] != gui_thread
+            startup_decodes = decoded.copy()
             assert (previews.get("first") is None) == cold
             assert not app._preview_warmup.isActive()
             app._preview_warmup.setInterval(1)
             app.start(startup=True)
-            assert app.window.isVisible() and decoded == [("second", gui_thread)]
+            assert app.window.isVisible() and decoded == startup_decodes
             qtbot.waitUntil(lambda: not app._preview_warmup.isActive())
             assert previews.get("first") is not None
             assert [pet_id for pet_id, _ in decoded] == (["second", "first"] if cold else ["second"])
@@ -80,6 +86,174 @@ def test_default_startup_warms_missing_previews_only_after_show(qapp, qtbot, mon
                 assert decoded[-1][1] != gui_thread
         finally:
             app.shutdown()
+
+
+@pytest.fixture
+def live_summon_app(qapp, tmp_path):
+    root = tmp_path / "pets"
+    atlas = dynamic_atlas()
+    for pet_id in ("openingPet", "summonedPet"):
+        pack = write_manifest(root, dynamic_manifest(pet_id))
+        assert atlas.save(str(pack / "spritesheet.webp"), "WEBP")
+    app, *_ = _controller(qapp, settings=AppSettings(pet_id="openingPet", sound_enabled=False),
+                          pet_registry=PetRegistry(root, None))
+    try:
+        app.start()
+        app._preview_warmup.stop()
+        app.primary_instance.animation_timer.stop()
+        yield app
+    finally:
+        app.shutdown()
+
+
+def test_summon_menu_prepares_cold_pet_on_worker_and_presents_exact_opening(
+    live_summon_app, monkeypatch,
+):
+    app = live_summon_app
+    started, release = threading.Event(), threading.Event()
+    decoded = []
+    gui = threading.get_ident()
+    decode = _animation_atlas._decode_atlas_image
+    responsiveness = []
+
+    def cold_decode(atlas, dimensions):
+        if atlas.path.parent.name == "summonedPet":
+            decoded.append(threading.get_ident())
+            started.set()
+            assert release.wait(2), "GUI event did not run during pet preparation"
+        return decode(atlas, dimensions)
+
+    def on_gui():
+        if release.is_set():
+            return
+        if not started.is_set():
+            QTimer.singleShot(1, app._host_root, on_gui)
+            return
+        responsiveness.append(threading.get_ident())
+        # An unrelated preference can change before the spawn is committed.
+        app._settings = replace(app._settings, voice_on_click_enabled=not app._settings.voice_on_click_enabled)
+        release.set()
+
+    monkeypatch.setattr(_animation_atlas, "_decode_atlas_image", cold_decode)
+    QTimer.singleShot(0, app._host_root, on_gui)
+    try:
+        app.dispatch_menu(MenuCommand("summon_pet", "summonedPet"))
+    finally:
+        release.set()
+    pet, = [pet for pet in app.instances.values() if pet.pet_id == "summonedPet"]
+    assert decoded and all(thread != gui for thread in decoded)
+    assert responsiveness == [gui]
+    assert pet.window.isVisible()
+    assert pet.window.current_frame.identity == pet.catalog.frame_request_key("rest", 0)
+    assert pet.instance_id in app.settings.active_instances
+
+
+@pytest.mark.parametrize("keep_sibling", [True, False])
+def test_switch_back_reuses_the_still_published_pack_revision(live_summon_app, keep_sibling):
+    app = live_summon_app
+    primary = app.primary_instance
+    original = primary.pack_revision
+    sibling = app.spawn_pet("openingPet", instance_id="p_a2") if keep_sibling else None
+    if sibling is not None:
+        sibling.animation_timer.stop()
+        assert sibling.pack_revision == original
+
+    app.dispatch_menu(MenuCommand("pet", "summonedPet", instance_id=primary.instance_id))
+    assert primary.pet_id == "summonedPet"
+    assert app.render_resources.is_valid(original)
+    app.dispatch_menu(MenuCommand("pet", "openingPet", instance_id=primary.instance_id))
+
+    assert primary.pet_id == "openingPet"
+    assert primary.pack_revision == original
+    assert primary.window.current_frame.identity == primary.catalog.frame_request_key("rest", 0)
+    if sibling is not None:
+        assert sibling.pack_revision == original
+        with sibling._render_session.processing():
+            assert sibling.catalog.rendered_frame("rest", 0).identity == sibling.window.current_frame.identity
+
+
+@pytest.mark.parametrize("invalidation", ["snapshot", "revision"])
+def test_summon_revalidates_after_nested_events_and_owns_its_pending_id(
+    live_summon_app, monkeypatch, invalidation,
+):
+    app = live_summon_app
+    release = threading.Event()
+    prepared = []
+    nested_errors = []
+    prepare = app_module.PetInstance._prepare_pet
+    previous_snapshot = app._pet_snapshot
+    instance_id = "p_a7"
+
+    def finish_preparing(instance, *args, **kwargs):
+        result = prepare(instance, *args, **kwargs)
+        prepared.append(result.revision)
+        assert release.wait(2), "GUI event did not revalidate the pending pet"
+        return result
+
+    def invalidate_on_gui():
+        if release.is_set():
+            return
+        if not prepared:
+            QTimer.singleShot(1, app._host_root, invalidate_on_gui)
+            return
+        try:
+            with pytest.raises(ValueError, match="Cannot create instance") as error:
+                app.spawn_pet("summonedPet", instance_id=instance_id)
+            nested_errors.append(error.value)
+            if invalidation == "snapshot":
+                app._pet_snapshot = replace(previous_snapshot)
+            else:
+                app.render_resources.invalidate_revision(prepared[0])
+        finally:
+            release.set()
+
+    monkeypatch.setattr(app_module.PetInstance, "_prepare_pet", finish_preparing)
+    QTimer.singleShot(0, app._host_root, invalidate_on_gui)
+    try:
+        with pytest.raises(ValueError, match="Pet resources changed"):
+            app.spawn_pet("summonedPet", instance_id=instance_id)
+    finally:
+        release.set()
+    assert len(nested_errors) == 1
+    assert instance_id not in app.instances and instance_id not in app.settings.instances
+    assert instance_id not in app._starting_instances
+    app._pet_snapshot = previous_snapshot
+    pet = app.spawn_pet("summonedPet", instance_id=instance_id)
+    assert app.instance_router.get(instance_id) is pet
+
+
+def test_shutdown_releases_summon_wait_when_queued_startup_work_is_dropped(live_summon_app, monkeypatch):
+    app = live_summon_app
+    entered, release = threading.Event(), threading.Event()
+    decode_shutdown = app.render_resources.shutdown
+    prepare = app_module.PetInstance._prepare_pet
+    queued_preparations = []
+
+    def occupy_media_worker():
+        entered.set()
+        release.wait(4)
+
+    def close_decode_lane():
+        decode_shutdown()
+        release.set()
+
+    def prepare_after_shutdown(*args, **kwargs):
+        queued_preparations.append(True)
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(app.render_resources, "shutdown", close_decode_lane)
+    monkeypatch.setattr(app_module.PetInstance, "_prepare_pet", prepare_after_shutdown)
+    app.render_resources.schedule(object(), occupy_media_worker, strip=False, priority=0)
+    try:
+        assert entered.wait(2)
+        QTimer.singleShot(0, app._host_root, app.shutdown)
+        with pytest.raises(ValueError, match="Application closed during startup"):
+            app.spawn_pet("summonedPet", instance_id="p_e0")
+    finally:
+        release.set()
+    assert queued_preparations == []
+    assert "p_e0" not in app.instances
+    assert not app._startup_loops and not app._starting_instances
 
 
 def test_pet_switch_is_immediate_and_persisted(qapp):

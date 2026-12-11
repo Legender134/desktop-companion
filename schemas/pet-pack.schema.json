@@ -30,6 +30,7 @@
     "atlases": {"$ref": "#/$defs/atlases"},
     "cooldownGroups": {"$ref": "#/$defs/cooldownGroups"},
     "actions": {"$ref": "#/$defs/actions", "maxProperties": 128},
+    "hitZones": {"$ref": "#/$defs/hitZones"},
     "forms": {"$ref": "#/$defs/forms", "maxProperties": 16},
     "transformations": {"$ref": "#/$defs/transformations", "maxProperties": 32},
     "sequences": {"$ref": "#/$defs/sequences", "maxProperties": 16}
@@ -97,6 +98,14 @@
         "travelStartFrame": {"type": "integer", "minimum": 0, "maximum": 2399}, "travelEndFrame": {"type": "integer", "minimum": 1, "maximum": 2399},
         "takeoffAction": {"$ref": "#/$defs/actionId"}, "landAction": {"$ref": "#/$defs/actionId"},
         "layers": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"$ref": "#/$defs/layer"}},
+        "interactionRect": {
+          "description": "Actor bounds [x, y, width, height] on the unmirrored action canvas in logical pixels at 100% scale.",
+          "type": "array", "minItems": 4, "maxItems": 4,
+          "prefixItems": [
+            {"type": "number", "minimum": 0, "maximum": 16383}, {"type": "number", "minimum": 0, "maximum": 16383},
+            {"type": "number", "exclusiveMinimum": 0, "maximum": 16383}, {"type": "number", "exclusiveMinimum": 0, "maximum": 16383}
+          ]
+        },
         "audio": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:wav|ogg|mp3)$"},
         "audioVolume": {"type": "number", "minimum": 0, "maximum": 1},
         "audioLoop": {"type": "boolean"}
@@ -108,6 +117,45 @@
     "actions": {
       "type": "object", "minProperties": 1, "maxProperties": 128,
       "patternProperties": {"^[a-z][A-Za-z0-9-]{0,63}$(?![\\s\\S])": {"$ref": "#/$defs/action"}}, "additionalProperties": false
+    },
+    "hitZones": {
+      "type": "array", "maxItems": 32, "uniqueItems": true,
+      "items": {"$ref": "#/$defs/hitZone"},
+      "$comment": "Zone IDs must be distinct. The runtime validates geometry and action references."
+    },
+    "hitZoneCoordinate": {"type": "number", "minimum": 0, "maximum": 1},
+    "hitZone": {
+      "type": "object", "required": ["id", "actions"], "additionalProperties": false,
+      "oneOf": [{"required": ["rect"]}, {"required": ["polygon"]}],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z][A-Za-z0-9_-]{0,63}$(?![\\s\\S])"},
+        "rect": {
+          "type": "array", "minItems": 4, "items": false,
+          "prefixItems": [
+            {"$ref": "#/$defs/hitZoneCoordinate"},
+            {"$ref": "#/$defs/hitZoneCoordinate"},
+            {"$ref": "#/$defs/hitZoneCoordinate", "exclusiveMinimum": 0},
+            {"$ref": "#/$defs/hitZoneCoordinate", "exclusiveMinimum": 0}
+          ]
+        },
+        "polygon": {
+          "type": "array", "minItems": 3, "maxItems": 16, "uniqueItems": true,
+          "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"$ref": "#/$defs/hitZoneCoordinate"}}
+        },
+        "priority": {"type": "integer", "default": 0},
+        "actions": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "required": ["action", "weight"], "additionalProperties": false,
+            "properties": {
+              "action": {"$ref": "#/$defs/actionId"},
+              "weight": {"type": "integer", "minimum": 1}
+            }
+          }
+        },
+        "cooldownMs": {"type": "integer", "minimum": 0, "default": 0},
+        "voiceTrigger": {"type": "string", "pattern": "^(?:hit:)?[a-z][A-Za-z0-9_-]{0,63}$(?![\\s\\S])", "$comment": "Defaults to hit:<id>."}
+      }
     },
     "form": {
       "type": "object", "required": ["label", "idleAction", "representativeAction", "interactionActions"], "additionalProperties": false,
@@ -129,6 +177,7 @@
         "extraMoveRightActions": {"type": "array", "default": [], "uniqueItems": true, "items": {"$ref": "#/$defs/actionId"}, "$comment": "Runtime validates defined move actions with direction right and excludes moveRightAction."},
         "extraMoveLeftActions": {"type": "array", "default": [], "uniqueItems": true, "items": {"$ref": "#/$defs/actionId"}, "$comment": "Runtime validates defined move actions with direction left and excludes moveLeftAction."},
         "interactionActions": {"type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true, "items": {"$ref": "#/$defs/actionId"}},
+        "hitZones": {"$ref": "#/$defs/hitZones", "$comment": "Replaces root hitZones for this form. An empty array disables zones."},
         "speakingAction": {"$ref": "#/$defs/actionId"},
         "burstRightAction": {"$ref": "#/$defs/actionId"}, "burstLeftAction": {"$ref": "#/$defs/actionId"},
         "minDurationMs": {"type": "integer", "minimum": 0, "maximum": 1200000},

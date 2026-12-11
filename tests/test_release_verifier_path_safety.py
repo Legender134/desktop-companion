@@ -12,6 +12,14 @@ VERIFIER = REPO_ROOT / "scripts" / "verify_release.ps1"
 WORK_ROOT = REPO_ROOT / "work"
 
 
+@pytest.fixture(autouse=True)
+def isolated_profile_data(tmp_path, monkeypatch):
+    for name in ("APPDATA", "LOCALAPPDATA"):
+        directory = tmp_path / name
+        directory.mkdir()
+        monkeypatch.setenv(name, str(directory))
+
+
 def _powershell() -> str:
     bundled = REPO_ROOT / "work" / "tools" / "pwsh-7.5.5" / "pwsh.exe"
     if bundled.is_file():

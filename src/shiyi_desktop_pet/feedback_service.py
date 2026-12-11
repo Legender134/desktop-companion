@@ -8,15 +8,20 @@ import logging
 import os
 from pathlib import Path
 import platform
-import re
 import threading
 from typing import Any, Callable
 import urllib.error
-import urllib.parse
 import urllib.request
 
 from PySide6.QtCore import QObject, Qt, Signal
 
+from ._pack_archive_io import open_http, validate_http_url
+from .diagnostic_redaction import (
+    redact_sensitive_text,
+    registered_secrets_snapshot,
+    log_redaction_ready,
+    sanitize_feedback_payload,
+)
 from .product import PRODUCT_VERSION, resolve_server_url
 
 
@@ -29,7 +34,7 @@ FEEDBACK_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("other", "其他反馈"),
 )
 MAX_FEEDBACK_CHARS = 4000
-_WINDOWS_USER_RE = re.compile(r"([A-Za-z]:\\Users\\)([^\\/\s]+)", re.IGNORECASE)
+_LOG_TAIL_MARGIN_BYTES = 64 * 1024
 
 
 def collect_os_info() -> str:
@@ -41,31 +46,37 @@ def collect_os_info() -> str:
 
 
 def sanitize_log_text(text: str) -> str:
-    """Redact local Windows username segments from diagnostic paths."""
-    sanitized = _WINDOWS_USER_RE.sub(r"\1<user>", text)
-    username = os.environ.get("USERNAME", "").strip()
-    if username and len(username) >= 2:
-        sanitized = sanitized.replace(f"\\{username}\\", "\\<user>\\")
-    return sanitized
+    return redact_sensitive_text(text)
 
 
 def collect_sanitized_log_tail(
     log_path: Path | None, *, max_lines: int = 40, max_chars: int = 6000
 ) -> str:
-    if log_path is None:
+    if log_path is None or max_lines <= 0 or max_chars <= 0 or not log_redaction_ready():
         return ""
-    path = Path(log_path)
-    if not path.is_file():
-        return ""
+    read_budget = max_chars * 4 + _LOG_TAIL_MARGIN_BYTES
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        with Path(log_path).open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            start = max(0, size - read_budget)
+            stream.seek(start)
+            raw = stream.read(min(size, read_budget)).decode("utf-8", errors="replace")
     except OSError:
         return ""
-    lines = raw.splitlines()[-max_lines:]
-    text = sanitize_log_text("\n".join(lines).strip())
-    if len(text) > max_chars:
-        text = text[-max_chars:]
-    return text
+    secrets = registered_secrets_snapshot()
+    lines = redact_sensitive_text(raw, extra_secrets=secrets).splitlines()
+    if start:
+        # The first line can begin inside an arbitrarily long credential. A
+        # registered multiline secret can also have continuation lines here.
+        discard = max((len(secret.splitlines()) for secret in secrets), default=1)
+        # A key just outside the window can introduce a quoted JSON value on
+        # the next nonblank line, or an indented header continuation.
+        while discard < len(lines) and (
+            not lines[discard] or lines[discard].startswith((" ", "\t", '"', "'"))
+        ):
+            discard += 1
+        lines = lines[discard:]
+    return "\n".join(lines[-max_lines:]).strip()[-max_chars:]
 
 
 def submit_feedback(
@@ -75,11 +86,9 @@ def submit_feedback(
     timeout: float = 12.0,
     opener: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    parsed = urllib.parse.urlparse((server_url or "").strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("无效的反馈服务器地址。")
-    url = f"{parsed.geturl().rstrip('/')}/api/v1/feedback"
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    base = validate_http_url(server_url, pack_name="反馈服务器")
+    url = f"{base.rstrip('/')}/api/v1/feedback"
+    body = json.dumps(sanitize_feedback_payload(payload), ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         url,
         data=body,
@@ -90,9 +99,10 @@ def submit_feedback(
         },
         method="POST",
     )
-    open_fn = opener or urllib.request.urlopen
     try:
-        with open_fn(request, timeout=timeout) as response:
+        response = (open_http(request, timeout=timeout, same_origin=True) if opener is None
+                    else opener(request, timeout=timeout))
+        with response:
             raw = response.read(64 * 1024)
     except urllib.error.HTTPError as error:
         detail = ""
@@ -102,20 +112,21 @@ def submit_feedback(
                 detail = str(err_json["error"])
         except Exception:
             detail = ""
-        raise RuntimeError(detail or f"服务器拒绝了请求（HTTP {error.code}）。") from error
-    except urllib.error.URLError as error:
-        raise RuntimeError("无法连接到反馈服务器，请检查网络连接后重试。") from error
-    except TimeoutError as error:
-        raise RuntimeError("提交反馈超时，请稍后重试。") from error
+        raise RuntimeError(sanitize_log_text(detail) or f"服务器拒绝了请求（HTTP {error.code}）。") from None
+    except urllib.error.URLError:
+        raise RuntimeError("无法连接到反馈服务器，请检查网络连接后重试。") from None
+    except TimeoutError:
+        raise RuntimeError("提交反馈超时，请稍后重试。") from None
     except OSError as error:
-        raise RuntimeError(f"发送反馈失败：{error}") from error
+        raise RuntimeError(f"发送反馈失败：{sanitize_log_text(str(error))}") from None
 
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as error:
-        raise RuntimeError("服务器返回了无效的响应格式。") from error
+    except (UnicodeDecodeError, ValueError):
+        raise RuntimeError("服务器返回了无效的响应格式。") from None
     if not isinstance(data, dict) or not data.get("ok"):
-        raise RuntimeError(str(data.get("error") if isinstance(data, dict) else "") or "提交失败。")
+        detail = data.get("error") if isinstance(data, dict) else ""
+        raise RuntimeError(sanitize_log_text(str(detail or "提交失败。")))
     return data
 
 
@@ -192,17 +203,27 @@ class FeedbackController(QObject):
         valid_keys = {key for key, _ in FEEDBACK_CATEGORIES}
         normalized_category = category if category in valid_keys else "other"
 
-        payload: dict[str, Any] = {
+        # Capture a sanitized copy while the draft's credentials are still
+        # registered. They may rotate before the worker serializes the request.
+        payload = sanitize_feedback_payload({
             "category": normalized_category,
-            "content": cleaned,
-            "contact": (contact or "").strip()[:200],
+            "content": content,
+            "contact": contact or "",
             "app_version": self.app_version,
-            "pet_id": (pet_id or "").strip()[:64] if include_diagnostics else "",
+            "pet_id": (pet_id or "") if include_diagnostics else "",
             "os_info": collect_os_info() if include_diagnostics else "",
             "extra_info": (
                 collect_sanitized_log_tail(self.log_path) if include_diagnostics else ""
             ),
-        }
+        })
+        payload["content"] = payload["content"].strip()
+        if len(payload["content"]) > MAX_FEEDBACK_CHARS:
+            self._set_snapshot(
+                FeedbackSnapshot(last_error=f"脱敏后的反馈内容不能超过 {MAX_FEEDBACK_CHARS} 字。")
+            )
+            return False
+        payload["contact"] = payload["contact"].strip()[:200]
+        payload["pet_id"] = payload["pet_id"].strip()[:64]
 
         self._set_snapshot(
             FeedbackSnapshot(submitting=True, last_message="正在提交反馈到杭州服务器…")
@@ -221,7 +242,7 @@ class FeedbackController(QObject):
             result = self._submitter(self.server_url, payload)
         except Exception as error:
             if not self._stopped:
-                self._submitFinished.emit(False, None, str(error))
+                self._submitFinished.emit(False, None, sanitize_log_text(str(error)))
             return
         if not self._stopped:
             self._submitFinished.emit(True, result, "")
@@ -230,6 +251,7 @@ class FeedbackController(QObject):
         if self._stopped:
             return
         if not ok or not isinstance(result, dict):
+            error = sanitize_log_text(error)
             self._logger.warning("Feedback submission failed: %s", error)
             self._set_snapshot(
                 FeedbackSnapshot(

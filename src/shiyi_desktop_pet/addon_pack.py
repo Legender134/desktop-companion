@@ -161,10 +161,11 @@ def apply_addon_pack(base_def: PetDefinition, addon_dir: Path) -> PetDefinition:
         raise ValueError(f"merged atlases exceed limit of {_MAX_ATLASES}")
 
     addon_actions = _parse_actions(raw.get("actions"), addon_dir)
-    if addon_pixel_ratio != base_def.pixel_ratio:
-        addon_actions = tuple(
-            replace(action, pixel_ratio=float(addon_pixel_ratio)) for action in addon_actions
-        )
+    wide_canvas = raw.get("category", addon_id) == "wide-spells"
+    addon_actions = tuple(
+        replace(action, pixel_ratio=float(addon_pixel_ratio), wide_canvas=wide_canvas)
+        for action in addon_actions
+    )
     base_action_keys = {a.key for a in base_def.actions}
     dup_actions = base_action_keys & {a.key for a in addon_actions}
     if dup_actions:
@@ -241,6 +242,7 @@ def apply_addon_pack(base_def: PetDefinition, addon_dir: Path) -> PetDefinition:
         merged_atlases, merged_actions, merged_forms, base_def.default_form,
         merged_transforms, base_def.cooldown_groups, merged_sequences,
         base_def.icon_atlas or merged_atlases[0].key, base_def.form_transition_effect,
+        pixel_ratio=base_def.pixel_ratio,
     )
 
     merged_voice = _merge_voice_bindings(

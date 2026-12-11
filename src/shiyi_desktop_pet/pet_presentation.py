@@ -11,7 +11,6 @@ from PySide6.QtCore import QPoint, QRect, QRectF
 from PySide6.QtGui import QImage, QScreen
 from PySide6.QtWidgets import QApplication
 
-from .animation_catalog import AnimationCatalog
 from .geometry import Point, Rect, Size, clamp_position
 from .models import RenderedFrame
 from .pet_window import PetWindow
@@ -178,11 +177,6 @@ class PetPresentation:
         step = 360.0 / len(look_degrees)
         return look_degrees[round(degrees / step) % len(look_degrees)]
 
-    @staticmethod
-    def cleanup_frame(catalog: AnimationCatalog, form: str | None = None) -> RenderedFrame:
-        idle = catalog.idle_action_for(form if form is not None else catalog.default_form)
-        return catalog.rendered_frame(idle, 0, "simplified").body_only()
-
     def release_render_buffers(self) -> None:
         self.window.release_render_buffers()
         self.hover_snapshot = _EMPTY_HOVER_SNAPSHOT
@@ -196,18 +190,10 @@ class PetPresentation:
             return
         body_global = self.window.body_global_rect()
         body_w = body_global.width()
-        body_h = body_global.height()
         img_w = frame.body_image.width()
         img_h = frame.body_image.height()
         scale = body_w / img_w if img_w > 0 else 0.0
-        x, y = cursor.x() - body_global.x(), cursor.y() - body_global.y()
-        hit = False
-        if body_w > 0 and body_h > 0 and 0 <= x < body_w and 0 <= y < body_h:
-            sx, sy = int(x * img_w / body_w), int(y * img_h / body_h)
-            if 0 <= sx < img_w and 0 <= sy < img_h:
-                if getattr(frame, "mirrored", False):
-                    sx = img_w - 1 - sx
-                hit = frame.body_image.pixelColor(sx, sy).alpha() > 0
+        hit = self.window.body_hit_test(self.window.mapFromGlobal(cursor))
         visible = self.window.isVisible()
         cx, cy = float(cursor.x()), float(cursor.y())
         self.hover_snapshot = HoverSnapshot(

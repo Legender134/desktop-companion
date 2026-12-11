@@ -2,11 +2,12 @@
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QScrollArea, QWidget
+from PySide6.QtWidgets import QComboBox, QScrollArea, QWidget
 
 from ..menu_controller import MenuCommand
 from ..product import PRODUCT_NAME
 from ..resource_locator import resource_path
+from .chat_page import AIChatPage
 from .full_settings_page import FullSettingsPage
 from .hub_pages import ActionsPage, BehaviorPage, DisplayPage, GalleryPage
 from .theme import apply_native_frame, stylesheet
@@ -18,6 +19,7 @@ PAGES = (
     ("gallery", "灵伴馆", "gallery", GalleryPage),
     ("actions", "动作与罗盘", "compass", ActionsPage),
     ("behavior", "行为与声音", "behavior", BehaviorPage),
+    ("chat", "AI 对话", "feedback", AIChatPage),
     ("display", "显示与系统", "display", DisplayPage),
     ("full_settings", "完全设置", "sliders", FullSettingsPage),
     ("updates_feedback", "更新与反馈", "update", UpdatesFeedbackPage),
@@ -27,10 +29,10 @@ PAGES = (
 class CompanionHubWindow(QWidget):
     dismissed = Signal()
 
-    def __init__(self, manager, *, tuning=None):
+    def __init__(self, manager, state, *, tuning=None):
         super().__init__(None, Qt.WindowType.Window)
         self.manager = manager
-        self.state = manager.state
+        self.state = state
         self.tuning = tuning
         self.updater = getattr(self.state.app, "updater", None)
         self.feedback_client = getattr(self.state.app, "feedback_client", None)
@@ -50,7 +52,7 @@ class CompanionHubWindow(QWidget):
         self.setMinimumSize(700, 480)
         self.resize(860, 580)
         self.page_key = "gallery"
-        self.browsing = self.state.pet_id
+        self.browsing_pet_id = self.state.pet_id
         self._action_pet = self.state.pet_id
         self.all_forms = False
         self.category = "interact"
@@ -59,6 +61,7 @@ class CompanionHubWindow(QWidget):
         self.show_issues = False
         self.feedback_category = "bug"
         self.feedback_include_diagnostics = True
+        self.chat_pet_id = self.state.pet_id
         self.rail = None
         self._rail_signature = None
         self.nav = {}
@@ -120,6 +123,10 @@ class CompanionHubWindow(QWidget):
             self.storage_migration.stateChanged.connect(self._storage_changed)
 
     def refresh(self):
+        if self.state.instance_id is None and self.state.instance is not None:
+            self.state = self.manager.state_for(self.state.instance.instance_id)
+        if self.page is not None:
+            self.page.state = self.state
         if self._action_pet != self.state.pet_id:
             if self.tuning_target == self._action_pet:
                 self.tuning_target = self.state.pet_id
@@ -128,7 +135,7 @@ class CompanionHubWindow(QWidget):
             self.category = "interact"
             self.selected_action = None
         if self.state.snapshot.by_id(self.tuning_target) is None:
-            self.tuning_target = self.state.pet_id
+            self.tuning_target = self.state.pet_id or next((p.pet_id for p in self.state.snapshot.pets), "")
         theme = self.state.theme()
         if theme != self.theme:
             self.theme = theme
@@ -140,16 +147,18 @@ class CompanionHubWindow(QWidget):
                 QListWidget::item:selected {{ background: {theme.tint}; color: {theme.accent}; }}
             """)
             apply_native_frame(self, theme)
-        signature = (self.theme, self.state.pet_id, self.state.form_label, id(self.state.snapshot))
+        instance_choices = tuple((i.instance_id, i.catalog.display_name) for i in self.state.app.instances.values())
+        signature = (self.theme, self.state.instance_id, self.state.pet_id, self.state.form_label,
+                     id(self.state.snapshot), instance_choices)
         if signature != self._rail_signature:
             self._rail_signature = signature
-            self._build_rail()
+            self._build_rail(instance_choices)
         else:
             self.update_tuning_badge()
             self.update_update_badge()
         self.show_page(self.page_key, keep_scroll=True)
 
-    def _build_rail(self):
+    def _build_rail(self, instance_choices):
         if self.rail is not None:
             self.outer.removeWidget(self.rail)
             self.rail.hide()
@@ -174,6 +183,7 @@ class CompanionHubWindow(QWidget):
             b = SpiritPillButton(title, lambda k=key: self.show_page(k), name=f"nav_{key}",
                                  symbol=symbol, theme=self.theme, checked=self.page_key == key, role="nav")
             b.setAccessibleName(title)
+            b.setEnabled(self.state.instance is not None or key != "behavior")
             b.setIconSize(QSize(19, 19))
             self.nav[key] = b
             rail.addWidget(b)
@@ -197,25 +207,42 @@ class CompanionHubWindow(QWidget):
         self.update_update_badge()
         rail.addStretch()
         rail.addWidget(rule())
-        rail.addWidget(label("桌面使用中", "accent"))
-        current = row(gap=6)
-        current.addWidget(Portrait(self.state.preview(self.state.pet_id), self.state.catalog.display_name,
-                                   self.theme, 34))
-        identity = column(gap=1)
-        identity.addWidget(ElidedLabel(self.state.catalog.display_name, "heading"))
-        identity.addWidget(ElidedLabel(self.state.form_label, "caption"))
-        current.addLayout(identity, 1)
-        rail.addLayout(current)
+        if len(instance_choices) > 1:
+            picker = QComboBox()
+            picker.setObjectName("hubInstancePicker")
+            picker.setAccessibleName("当前控制的桌面灵伴")
+            for n, (key, title) in enumerate(instance_choices, 1):
+                picker.addItem(f"{n} · {title}", key)
+            picker.setCurrentIndex(picker.findData(self.state.instance_id))
+            picker.activated.connect(lambda index: self.select_instance(picker.itemData(index)))
+            rail.addWidget(picker)
+        if self.state.instance is not None:
+            rail.addWidget(label("桌面使用中", "accent"))
+            current = row(gap=6)
+            current.addWidget(Portrait(self.state.preview(self.state.pet_id), self.state.catalog.display_name,
+                                       self.theme, 34))
+            identity = column(gap=1)
+            identity.addWidget(ElidedLabel(self.state.catalog.display_name, "heading"))
+            identity.addWidget(ElidedLabel(self.state.form_label, "caption"))
+            current.addLayout(identity, 1)
+            rail.addLayout(current)
         rail.addSpacing(5)
-        quit_button = SpiritPillButton("退出桌面灵伴", lambda: self.manager.run(MenuCommand("quit")),
+        quit_button = SpiritPillButton("退出桌面灵伴", lambda: self.run(MenuCommand("quit")),
                                       name="quit", role="quiet", symbol="exit", theme=self.theme)
         quit_button.setAccessibleName("退出桌面灵伴")
         rail.addWidget(quit_button)
         self.outer.insertWidget(0, self.rail)
 
+    def run(self, command):
+        self.manager.run(command, instance_id=self.state.instance_id)
+        if command.kind == "focus_instance":
+            self.select_instance(command.instance_id)
+
     def show_page(self, key, *, keep_scroll=False):
         if key == "tuning":
             key = "full_settings"
+        if key == "behavior" and self.state.instance is None:
+            key = "gallery"
         page_type = next(page for page_key, _, _, page in PAGES if page_key == key)
         self.page_key = key
         for name, button in self.nav.items():
@@ -224,6 +251,9 @@ class CompanionHubWindow(QWidget):
             self.page.sync()
             return
         if page_type is UpdatesFeedbackPage and isinstance(self.page, UpdatesFeedbackPage):
+            self.page.sync()
+            return
+        if page_type is AIChatPage and isinstance(self.page, AIChatPage):
             self.page.sync()
             return
         position = self.scroll.verticalScrollBar().value() if keep_scroll else 0
@@ -301,8 +331,8 @@ class CompanionHubWindow(QWidget):
         if wallpapers.message:
             self.set_status(wallpapers.message)
         if isinstance(self.page, (GalleryPage, ActionsPage)):
-            if (pet_id := wallpapers.progress_pet_id) is not None:
-                self.page.update_wallpaper_progress(wallpapers, pet_id)
+            if (asset_id := wallpapers.progress_asset_id) is not None:
+                self.page.update_wallpaper_progress(wallpapers, asset_id)
             else:
                 self.show_page(self.page_key, keep_scroll=True)
 
@@ -310,6 +340,11 @@ class CompanionHubWindow(QWidget):
         if self.storage_migration is None:
             return
         state = self.storage_migration.state
+        storage_bar = getattr(self.page, "storage_bar", None)
+        if storage_bar is not None:
+            storage_bar.set_migrating(self.storage_migration.is_busy)
+            if self.storage_migration.is_busy:
+                self.set_status(state.message)
         if isinstance(self.page, DisplayPage):
             if state.phase in {"copying", "switching", "cleaning"}:
                 self.page.sync_storage()
@@ -322,8 +357,23 @@ class CompanionHubWindow(QWidget):
             if isinstance(self.page, FullSettingsPage):
                 self.page.sync()
 
+    @property
+    def browsing(self):
+        return self.browsing_pet_id
+
+    def select_instance(self, instance_id):
+        instance = self.state.app.instance_router.get(instance_id)
+        if instance is None:
+            return
+        self.state = self.manager.state_for(instance_id)
+        self.tuning_target = self.chat_pet_id = instance.pet_id
+        self.refresh()
+        if isinstance(self.page, AIChatPage):
+            self.page.select_pet(instance.pet_id)
+        self.manager._remember(self)
+
     def browse(self, pet_id, *, keep_scroll=True):
-        self.browsing = pet_id
+        self.browsing_pet_id = pet_id
         self.show_page("gallery", keep_scroll=keep_scroll)
 
     def browse_store(self, pet_id):

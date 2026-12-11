@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import random
+from types import SimpleNamespace
 
 from jsonschema import Draft202012Validator, ValidationError
 from PIL import Image
@@ -268,7 +269,8 @@ def test_real_application_cleanup_strips_wide_effect_without_a_qt_event_loop():
     application._runtime_repeat_remaining = 9
     application._runtime_step_hold_ms = 875
     application._runtime_hold_until_ms = 1_234
-    application._displayed_frame = ("wide-effect",)
+    application._presentation = SimpleNamespace(displayed_frame=("wide-effect",))
+    catalog.rendered_frame(catalog.idle_action_for(catalog.default_form), 0, "simplified")
     shown_frames = []
     application._show_frame = shown_frames.append
 

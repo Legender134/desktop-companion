@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -14,7 +15,9 @@ from .addon_pack import apply_addon_pack, discover_pet_addon_dirs
 from ._animation_atlas import _inspect_atlases
 from ._pet_manifest import _load_manifest
 from ._pet_pack_files import _MANIFEST_NAME, _read_manifest, is_valid_pet_id
+from .async_preloader import DecodeBudgetBusy
 from .models import PetDefinition
+from .render_resources import is_render_budget_error
 from .ui.previews import PetPreviewStore, _PreviewSource, _file_stamp
 
 if TYPE_CHECKING:
@@ -22,9 +25,10 @@ if TYPE_CHECKING:
 
     from ._animation_atlas import _AtlasInspection
     from .animation_catalog import AnimationCatalog
+    from .render_resources import PackRevision, SharedRenderResources
 
 
-_PACK_ERRORS = (OSError, TypeError, ValueError)
+_PACK_ERRORS = (OSError, TypeError, ValueError, DecodeBudgetBusy)
 _ADDON_ERRORS = (*_PACK_ERRORS, OverflowError, RecursionError)
 
 
@@ -46,6 +50,44 @@ class PetRegistrySnapshot:
     @property
     def choices(self) -> tuple[tuple[str, str], ...]:
         return tuple((pet.pet_id, pet.display_name) for pet in self.pets)
+
+    def preparation_directories(self, pet: PetDefinition) -> frozenset[Path]:
+        """Paths that catalog inspection and opening-frame preparation may read."""
+        inspection = self._inspections.get(pet.manifest_path)
+        if inspection is not None:
+            return frozenset(inspection.revision.asset_directories)
+        directories = {pet.manifest_path.parent}
+        for atlas in pet.atlases:
+            directories.add(atlas.path.parent)
+            directories.update(path.parent for path in atlas.row_strips)
+        return frozenset(directory.resolve() for directory in directories)
+
+    @property
+    def inspected_revisions(self) -> tuple[PackRevision, ...]:
+        return tuple(self._inspections[pet.manifest_path].revision for pet in self.pets
+                     if pet.manifest_path in self._inspections)
+
+    def opening_memory_bytes(self, pet: PetDefinition, form_id: str, scale: int, dpr: float) -> tuple[int, int]:
+        """Estimate the displayed opening and the source images needed to decode it."""
+        form = next((item for item in pet.forms if item.key == form_id), None)
+        if form is None:
+            form = next(item for item in pet.forms if item.key == pet.default_form)
+        action = next(item for item in pet.actions if item.action_id == form.idle_action)
+        sources = {layer.atlas_id for layer in action.layers}
+        sources.add(pet.icon_atlas or pet.atlases[0].key)
+        inspection = self._inspections.get(pet.manifest_path)
+        dimensions = inspection[0] if inspection is not None else {}
+        scratch = 0
+        cell = 0
+        for atlas in pet.atlases:
+            if atlas.key in sources:
+                width, height = dimensions.get(atlas.key, (atlas.cell_width, atlas.cell_height))
+                encoded = getattr(inspection, "encoded_bytes", {})
+                path = atlas.row_strips[0] if atlas.row_strips else atlas.path
+                scratch += width * (atlas.cell_height if atlas.row_strips else height) * 4 + encoded.get(path, 0)
+                cell = max(cell, atlas.cell_width * atlas.cell_height * 4)
+        ratio = action.pixel_ratio or pet.pixel_ratio
+        return int(cell * (scale / 100 * dpr / ratio) ** 2), scratch
 
     def by_id(self, pet_id: str) -> PetDefinition | None:
         requested = str(pet_id)
@@ -90,6 +132,7 @@ class PetRegistry:
         self._validator = validator
         self._logger = logger or logging.getLogger(__name__)
         self._preview_cache_dir = preview_cache_dir
+        self.render_resources: SharedRenderResources | None = None
         self._snapshot = PetRegistrySnapshot((), ())
 
     @property
@@ -118,6 +161,7 @@ class PetRegistry:
         self, preferred_ids: tuple[str, ...], *, publish: bool = True, validate_all: bool = False,
         hd_enabled: frozenset[str] | None = None,
         uhd_enabled: frozenset[str] | None = None,
+        excluded_directories: frozenset[Path] = frozenset(),
     ) -> tuple[PetRegistrySnapshot, object | None]:
         """Return the snapshot and the selected pack's validator result.
 
@@ -130,7 +174,7 @@ class PetRegistry:
         """
         snapshot, result = self._scan(tuple(str(pet_id) for pet_id in preferred_ids),
                                       validate_all=validate_all, enabled_hd=hd_enabled,
-                                      enabled_uhd=uhd_enabled)
+                                      enabled_uhd=uhd_enabled, excluded_directories=excluded_directories)
         if publish:
             self.publish_snapshot(snapshot)
         return snapshot, result
@@ -143,6 +187,7 @@ class PetRegistry:
         self, preferred_ids: tuple[str, ...] | None, *, validate_all: bool = False,
         enabled_hd: frozenset[str] | None = None,
         enabled_uhd: frozenset[str] | None = None,
+        excluded_directories: frozenset[Path] = frozenset(),
     ) -> tuple[PetRegistrySnapshot, object | None]:
         pets: list[PetDefinition] = []
         issues: list[PetLoadIssue] = []
@@ -163,8 +208,17 @@ class PetRegistry:
         release_previous_frames: Callable[[], None] | None = None
         scan_complete = True
         unavailable_pet_ids: set[str] = set()
+
+        def excluded(directory: Path) -> bool:
+            if not excluded_directories:
+                return False
+            if any(directory.absolute().is_relative_to(root) for root in excluded_directories):
+                return True
+            resolved = directory.resolve()
+            return any(resolved.is_relative_to(root) for root in excluded_directories)
+
         sources: list[tuple[Path, bool, str]] = [(self.bundled_root, True, "standard")]
-        if self.user_root is not None:
+        if self.user_root is not None and not excluded(self.user_root):
             try:
                 self.user_root.mkdir(parents=True, exist_ok=True)
             except OSError as error:
@@ -196,6 +250,8 @@ class PetRegistry:
             )
 
         for root, is_bundled, source_tier in sources:
+            if excluded(root):
+                continue
             standalone_overlay = source_tier != "standard"
             try:
                 if not root.is_dir():
@@ -211,6 +267,8 @@ class PetRegistry:
                 continue
             for directory in directories:
                 if directory.name.startswith(".") or (standalone_overlay and directory.name in seen):
+                    continue
+                if excluded(directory):
                     continue
                 try:
                     if not directory.is_dir():
@@ -244,6 +302,8 @@ class PetRegistry:
 
                 already_loaded = False
                 for effective_dir, effective_tier in candidates:
+                    if excluded(effective_dir):
+                        continue
                     manifest_file = effective_dir / _MANIFEST_NAME
                     if manifest_file in seen_manifests:
                         # Both standard roots can select the same installed overlay.
@@ -289,14 +349,22 @@ class PetRegistry:
                                 release_previous_frames()
                                 release_previous_frames = None
                             if self._validator is not None:
-                                result = self._validator(definition)
-                        for addon_dir in discover_pet_addon_dirs(self.addon_root, definition.pet_id):
+                                result = self._validate_definition(definition, inspection)
+                        addon_namespace_blocked = (
+                            self.addon_root is not None and excluded(self.addon_root / definition.pet_id)
+                        )
+                        addon_dirs = () if addon_namespace_blocked else discover_pet_addon_dirs(
+                            self.addon_root, definition.pet_id,
+                        )
+                        for addon_dir in addon_dirs:
+                            if excluded(addon_dir):
+                                continue
                             try:
                                 candidate = apply_addon_pack(definition, addon_dir)
                                 if candidate is definition:
                                     continue
                                 candidate_inspection = _inspect_atlases(candidate, icon_atlas)
-                                candidate_result = self._validator(candidate) if self._validator is not None else None
+                                candidate_result = self._validate_definition(candidate, candidate_inspection)
                             except _ADDON_ERRORS as error:
                                 issues.append(PetLoadIssue(addon_dir, str(error)))
                                 self._logger.warning(
@@ -305,8 +373,13 @@ class PetRegistry:
                                 continue
                             definition, inspection, result = candidate, candidate_inspection, candidate_result
                         if validate_preview and source is not None:
-                            result = self._load_catalog(definition, inspection)
                             previews.prepare(source, partial(self._load_preview_icon, definition, inspection))
+                            try:
+                                result = self._load_catalog(definition, inspection)
+                            except _PACK_ERRORS as error:
+                                if not is_render_budget_error(error):
+                                    raise
+                                result = None
                     except _PACK_ERRORS as error:
                         if effective_dir != directory:
                             self._logger.warning(
@@ -402,6 +475,8 @@ class PetRegistry:
                 prepare_preview(definition, inspection)
                 selected = self._load_catalog(definition, inspection)
             except _PACK_ERRORS as error:
+                if is_render_budget_error(error):
+                    continue
                 self._record_issue(definition.manifest_path.parent, error, issues, unavailable_pet_ids)
                 pets.remove(definition)
                 previews.discard(pet_id)
@@ -439,17 +514,37 @@ class PetRegistry:
         inspection = snapshot._inspections.get(definition.manifest_path)
         if inspection is None:
             return None
+        if not inspection.revision.sources_match():
+            inspection = _inspect_atlases(definition, definition.icon_atlas or definition.atlases[0].key)
         return self._load_catalog(definition, inspection)
 
-    @staticmethod
-    def _load_catalog(definition: PetDefinition, inspection: _AtlasInspection) -> AnimationCatalog:
+    def _validate_definition(self, definition: PetDefinition, inspection: _AtlasInspection):
         from .animation_catalog import AnimationCatalog
 
-        return AnimationCatalog.load_definition(definition, inspected_atlases=inspection)
+        try:
+            if self._validator == AnimationCatalog.load_definition:
+                return self._load_catalog(definition, inspection)
+            return self._validator(definition) if self._validator is not None else None
+        except _PACK_ERRORS as error:
+            if not is_render_budget_error(error):
+                raise
+            # Keep the inspected pack available for later startup or restore.
+            return None
+
+    def _load_catalog(self, definition: PetDefinition, inspection: _AtlasInspection) -> AnimationCatalog:
+        from .animation_catalog import AnimationCatalog
+
+        return AnimationCatalog.load_definition(
+            definition, inspected_atlases=inspection, render_resources=self.render_resources,
+        )
 
     def _load_preview_icon(self, definition: PetDefinition, inspection: _AtlasInspection) -> QImage | None:
         try:
-            return self._load_catalog(definition, inspection).icon_image()
+            # A queued preview can outlive its scan. Keep its reads within the
+            # shared budget without publishing the captured fingerprint again.
+            resources = self.render_resources
+            with resources.reloading(definition.pet_id) if resources is not None else nullcontext():
+                return self._load_catalog(definition, inspection).icon_image()
         except _PACK_ERRORS as error:
             self._logger.warning("Cannot load the preview for pet %s: %s", definition.pet_id, error)
             return None

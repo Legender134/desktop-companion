@@ -1,17 +1,20 @@
 ---
 name: video-to-desktop-pet
 description: >-
-  End-to-end automated production pipeline for DesktopCompanion pets (v3.8.0+
+  End-to-end automated production pipeline for DesktopCompanion pets (v3.8.2+
   decoupled 3-tier architecture, spriteVersionNumber 4 + pet-pack.schema.json)
   from exhaustive official character/voice research and 4K references using
-  GPT-Image 2.6, Google Flow (Omni 1.2 Flash locked 4K upscale), full-cloud
-  Colab GPU+CPU 3-tier packing (RealESRGAN_x2plus + GIMM-VFI-R-P 60fps +
-  BiRefNet_HR-matting 2048x1152 FP16 -> Standard/24fps HD/60fps UHD rowStrips),
-  blind subagent Ear-QA voice packs, strict 1-on-1 alignment for wide-canvas
-  addon-packs, direct SSH Hangzhou publishing with hd_packs hardlink dedup, and
-  Ed25519-signed immutable CAS releases (general LLMs follow runtime quota). Use
-  whenever creating pets, upgrading matting/60fps UHD/voices, designing
-  wide-canvas actions, or publishing packs and releases.
+  GPT-Image 2.6 + Gemini dual-model keyframe competition, Google Flow (Omni 1.2
+  Flash locked 4K upscale), dual-track 9:16 FG + 16:9 pure-black BG wide-canvas
+  3-segment synthesis with seam-only static trim and Flow Music / official CV
+  sidechain-ducked audio, full-cloud Colab GPU+CPU 3-tier packing
+  (RealESRGAN_x2plus + per-segment GIMM-VFI-R-P 60fps + BiRefNet_HR-matting
+  FP16 -> Standard/24fps HD/60fps UHD rowStrips), blind subagent Ear-QA voice
+  packs, 60fps pacing benchmark gating, direct SSH Hangzhou publishing with
+  hd_packs hardlink dedup, and Ed25519-signed immutable CAS releases (general
+  LLMs follow runtime quota). Use whenever creating pets, upgrading
+  matting/60fps UHD/voices, designing wide-canvas actions, or publishing packs
+  and releases.
 ---
 
 # Video-Driven DesktopCompanion Pet Production & Release Pipeline (v3.8.0+ SOP)
@@ -31,8 +34,9 @@ Produce studio-grade, zero-jitter, audio- and voice-synced, multi-form DesktopCo
     1. **轻享 (`standard`, `pixelRatio: 1.0`)**: ~11–12 FPS lightweight WebP (`296×382` or `384×496`, `~23–130 MiB`), derivable directly from verified 24fps HD via `tools/build_standard_from_hd.py`.
     2. **原画 (`hd`, `pixelRatio: 1.5–2.0`, 24 FPS `rowStrips`)**: `576×744` or `592×764`, `42 ms` cadence, per-row WebP strips (`~163–246 MiB`, cold-switch first-frame decode `< 40 ms`).
     3. **母带 (`uhd`, `pixelRatio: 3.0–4.0`, 60 FPS `rowStrips`)**: `1152×1488` or `1184×1528`, `17 ms` cadence (`RealESRGAN_x2plus` + `GIMM-VFI-R-P` + `BiRefNet_HR-matting`), per-row WebP strips (`~797 MiB – 1.1 GiB`), installed to `%APPDATA%\DesktopCompanion\uhd-packs\<pet_id>\` and enabled via `uhd_pack_pets` in `settings.ini`.
-- **Real `v3.8.0` Runtime Pack Limits** (verified in `src/shiyi_desktop_pet/_pet_pack_files.py`):
-  - Up to **`512` named atlases**, **`2.5 GiB` (`2560 MiB`)** total encoded atlas bytes, **`48,000,000,000 px` (48B px)** total decoded pixels, **`256,000,000 px` (256M px)** per atlas, **`16,383 px`** max side, **`1 MiB`** `pet.json`, and **`8 MiB`** per `audio`/`voice` WAV. Server `COMPANION_MAX_UPLOAD_MB` must be `≥ 2560`.
+- **Real `v3.8.2+` Runtime Pack Limits & Zero-Degradation Policy** (verified in `src/shiyi_desktop_pet/_pet_pack_files.py`):
+  - Up to **`512` named atlases**, **`8 GiB` (`8192 MiB`)** total merged encoded atlas bytes (accommodating UHD base + UHD wide-canvas `addon-packs` at full quality), **`256 MiB`** per single encoded atlas/strip file, **`48,000,000,000 px` (48B px)** total decoded pixels, **`256,000,000 px` (256M px)** per atlas, **`16,383 px`** max side, **`1 MiB`** `pet.json`, and **`8 MiB`** per `audio`/`voice` WAV. Server `COMPANION_MAX_UPLOAD_MB` defaults to `8192` for add-ons (with v2 client/server 8 GiB capability + legacy 2,560 MiB feed compatibility).
+  - **NEVER downgrade approved UHD/wide atlas quality** to work around software lag — optimize or verify the DesktopCompanion streaming pipeline (`tools/benchmark_wide_pacing.py`) instead.
 - **Directory & ID Lock**: Isolate every character build inside `work/pet-runs/<pet_id>/`. Keep `pet_id` (`[a-z][A-Za-z0-9]{0,63}`) identical to the package-root folder name (`out/<pet_id>/`).
 - **Don't Hog the User's Local PC**: Heavy GPU matting, AI-SR, 60fps VFI, AND heavy CPU WebP/ZIP packaging for HD/UHD tiers MUST run end-to-end on **Google Colab** (L4/A100/G4 + Google Drive `DesktopCompanion_UHD/`) unless the user explicitly asks to run locally. Always **disconnect & delete the Colab runtime** immediately once final ZIPs are SHA-256 verified and downloaded.
 - **Zero Unauthorized Side Effects**: **Never** install into `%APPDATA%\DesktopCompanion\`, overwrite `src/shiyi_desktop_pet/resources/pets/`, upload to Hangzhou server, rebuild installers, commit, or push unless explicitly authorized by the user. Never launch visible GUI `DesktopCompanion.exe` windows from agent shell (use `--self-test` only; deliver previews via isolated `preview_pets/` + `.bat` launcher or playable HTML review gallery).
@@ -126,13 +130,15 @@ Follow [Google Flow Automation Runbook](./references/google-flow-automation.md) 
      - Pure cohesive luminous orb/comet (`F → F`, `14 frames`, `~1.17s–1.20s`, `travelStartFrame: 2`, `travelEndFrame: 10`, `travelDistanceRatio: 0.5`, `minDistance: 280`, `maxVerticalRatio: 0.1`, `fx_edge_feather: [0.12, 0.05]`, `autoplayWeight: 4`, `cooldownMs: 35000`, `audio: true`, `burstFootprintWidth: 192`). Always un-premultiply studio gray backdrop contamination on luminous frames.
    - **Non-Default Form Action Richness**: Aim for **~5 distinct canon-grounded actions** per persistent form alongside its flight & 遁光 (e.g., `nangongwan3d` 3 forms × 48 core actions, `ziling` 5 forms × 79 actions).
    - **Menu Visibility (`show_in_menu`)**: `true` for clickable interactions, default `idle`, `moveRight`/`moveLeft`, `burstRight`/`burstLeft`; `false` for internal helpers (`takeoff*`/`land*`, `enter*`/`exit*`, non-default form `idle`, `speakingOnly` loops, grounded-form dummy `move*`).
-4. **Wide-Canvas / 16:9 Addon-Pack (`addon-packs`) Mandatory 1-on-1 Alignment Gate (CRITICAL!)**:
-   - **NEVER autonomously batch-generate, package, or publish wide-canvas actions without explicit per-action user alignment.**
-   - Wide-canvas spells fail easily if the character becomes too small/blurry in a 16:9 frame or if composition/VFX diverges from the user's vision of the canon scene.
-   - **Mandatory Protocol**:
-     1. Align **one action at a time** with the user BEFORE generating keyframes/videos: exact canon moment, aspect ratio & logical canvas size, character height/face pixel budget (character MUST stay large enough that 1:1 native face crops stay razor-sharp!), VFX geometry, and return-to-idle transition.
-     2. Audit **1:1 native-pixel face crops** across multiple frames against `refs_4k/ref_front_face.png` and Pose A. If the face is blurry, off-model, or inconsistent, **HARD FAIL & REDO immediately** — never excuse face blur as "wide-shot framing".
-     3. Keep `/api/v1/addon-packs` untouched/unpublished until the user explicitly inspects and accepts every single wide action.
+4. **Wide-Canvas / 16:9 Addon-Pack (`addon-packs`) Dual-Track Pipeline & Mandatory 1-on-1 Alignment Gate (CRITICAL!)**:
+   - Follow [Wide-Canvas Dual-Track Pipeline](./references/wide-canvas-dual-track-pipeline.md) in full — **NEVER autonomously batch-generate, package, or publish wide-canvas actions without explicit per-action user alignment**.
+   - **Never generate a wide-canvas character directly inside a single 16:9 Flow video** (causes blurry/off-model faces and sudden background pop-in). Always use the proven **Dual-Track 3-Segment Layered Synthesis**:
+     1. **1-on-1 Concept & Canon 4K Refs**: Design each wide spell as ONE continuous 3-segment closed loop (`buildup → climax → return-to-idle`), capturing 4K official episode references first for canon spells.
+     2. **Dual-Model Keyframe Competition + Mockup Gate**: Generate candidate intermediate keyframes using **BOTH GPT-Image 2.6 AND Gemini** (`FG` in `9:16` matte gray locked to `Pose A` scale/footline; `BG` in `16:9` pure `#000000` black void with zero human figures). Present 16:9 `FG+BG` mockups + 1:1 face crops for user approval BEFORE running Flow.
+     3. **Dual-Track 3-Segment Flow Generation**: Generate 6 frame-locked clips (`FG`: `A→FG1`, `FG1→FG2`, `FG2→A`; `BG`: `black→BG1`, `BG1→BG2`, `BG2→black`). **Do NOT upscale to 4K yet.**
+     4. **Seam-Only Static Trim + Rough Preview + Audio/CV Voice**: Trim ONLY the near-static frames at segment joins to remove seam pauses, show the rough-composite MP4 preview for user sign-off, replace abrupt BGM via **Flow Music (`flowmusic.app`)** if needed, and mix **100% official anime CV voice lines** (sidechain ducking `-5` to `-6 dB`, preserving 100% SFX/BGM, verified by blind subagent Ear-QA).
+     5. **Sequential Flow 4K Upscale → Colab 3-Tier Packing (`tools/colab_wide_addon_build.py`)**: Track winning UUIDs in `upscale_4k_plan.json`, run `4K 已高清重塑` one by one, then on Colab run **per-segment 60fps `GIMM-VFI-R-P` BEFORE splicing** → native `1152×2048` `BiRefNet_HR-matting` → physically-exact black-screen unpremultiplication (`0.55s` head/tail fade) + strict **1:1 base-idle scale & footline lock** (`|ΔH|≤2.5px`, `|ΔFoot|≤2.0px`) → 3-tier `rowStrips` (`standard` 1280×720@24fps / `hd` 2560×1440@24fps / `uhd` 2560×1440@60fps).
+     6. **Dual-Backdrop QA & 60fps Pacing Gate**: Audit all QA sheets on `#FFFFFF` & `#11151F`, validate all 3 tiers offscreen via `apply_addon_pack()` + `validate_atlases()`, and verify 60fps pacing via `tools/benchmark_wide_pacing.py --mode surface`. Keep `/api/v1/addon-packs` unpublished until explicit user sign-off.
 5. **Max-Quality Google Flow Policy**:
    - Generate **2–4 candidate takes** for complex choreography, inspect base-take **1:1 face crops + motion cleanliness** first, and re-roll immediately on any face/hand/prop/sharpness defect.
    - **Mandatory `4K 已高清重塑`** (`2160×3840` for 9:16; `3840×2160` for 16:9, 24fps, 48kHz stereo) for every winning clip, triggered sequentially one job at a time, and stored in `work/pet-runs/<pet_id>/videos/`.
@@ -143,9 +149,11 @@ Follow [Google Flow Automation Runbook](./references/google-flow-automation.md) 
 
 See [Cloud Pack & Release Runbook](./references/cloud-pack-and-release-runbook.md) for full Colab, voice, and CLI details.
 
-1. **Mandatory Character Voice Pack (`voice.json` + Clean PCM WAVs) with Blind Subagent Ear-QA**:
-   - Extract researched official canon voice segments, run vocal isolation / BGM cleanup into `work/voice-collection/library/<character>/clean/`.
-   - **Blind Multi-Batch Ear-QA**: Dispatch blind `research` subagents in batches of **15–20 clips** to audition each WAV (or temp MP3) against its verbatim subtitle — checking vocal clarity, zero BGM/SFX bleed, zero word truncation/tail cutoff, and accurate emotion/character match. Never dump 50+ audio files into Primary Brain's main context.
+1. **Mandatory Character Voice Pack (`voice.json` + Clean PCM WAVs) & Action-Embedded CV Voice with Blind Subagent Ear-QA**:
+   - Always use **100% official anime CV spoken audio** (extracted from official episodes and vocal-isolated into `work/voice-collection/library/<character>/clean/`) — never substitute synthetic TTS when canon CV recordings exist.
+   - For iconic signature actions/spells (`audio_<action>.wav`), mix the canon CV line onto the action's SFX/BGM using smooth **sidechain ducking (`-5.0` to `-6.0 dB`)** so speech is clear while preserving 100% of background SFX/music.
+   - Iconic long monologues (>15–70s) that exceed a normal action clip can be wired into `voice.json` as an **ultra-rare easter egg** (`weight: 1`, `< 8 MiB` WAV limit).
+   - **Blind Multi-Batch Ear-QA**: Dispatch blind `research` subagents in batches of **15–20 clips** to audition each WAV (or temp MP3) against its verbatim subtitle — checking vocal clarity, zero BGM/SFX/other-speaker bleed, zero word truncation/tail cutoff, and accurate emotion/character match. Never dump 50+ audio files into Primary Brain's main context.
    - Record approved clips in `work/voice-collection/library/voice_catalog.json` and import via `.\.venv\Scripts\python.exe tools\import_voice_library.py <pack_dir>`. *(Cross-variant reuse: when building a high-definition variant like `nangongwan3d` alongside Q-version `nangongwan`, reuse the verified WAVs from `work/voice-collection/library/<character>/clean/`, remap `actions` in `voice.json`, and validate via `load_voice_pack()`.)*
    - All 3 tiers (`standard`, `hd`, `uhd`) MUST ship with the identical verified voice pack.
 2. **24fps HD Review Build (Before Spending 60fps UHD Compute)**:
@@ -171,8 +179,9 @@ See [Cloud Pack & Release Runbook](./references/cloud-pack-and-release-runbook.m
      - On **white**: zero dress/silk translucency bleed, zero dark glow halo smudges.
      - On **dark**: zero trapped studio-gray pockets in hair, sleeves, ribbons, capes, or inner FX rings.
    - **60fps VFI Motion Strips** (for `uhd`): Verify smooth mid-frame interpolation with zero ghost limbs, doubled props, or broken ribbon seams.
-2. **Qt & Runtime Validation**:
+2. **Qt, Runtime & 60fps Pacing Validation**:
    - Validate every packaged ZIP (`standard`, `hd`, `uhd`) via `_safe_extract_pet_zip` + `PetRegistry` + `AnimationCatalog.validate_atlases()` + `load_voice_pack()` (`QT_QPA_PLATFORM=offscreen`).
+   - For wide-canvas `addon-packs`, additionally run `apply_addon_pack()` across all 3 tiers (checking `d_anchor == (0, 0)` and `d_body == (0.0, 0.0)`) and run `tools/benchmark_wide_pacing.py --mode surface` against the real UHD base + wide addon to confirm `≥99%` exact poses, `p95 ≤ 20 ms`, `max hold ≤ 50 ms`, zero GUI cold decodes, and zero leaked raw cache.
 3. **Mandatory Zero-Install Playable Review Gallery Gate**:
    - Generate `work/review-gallery/index.html` via `tools/build_review_gallery.py` so the user can inspect every Flow video, transparent 24fps/60fps animation on white/dark/checkerboard backdrops, and audio/voice clips directly in browser **before** publishing or installing.
    - Optionally stage isolated desktop preview via `tools.pet_pipeline stage-preview` (`work/pet-runs/<pet_id>/启动<显示名>预览.bat`). Never launch visible GUI windows from agent shell.

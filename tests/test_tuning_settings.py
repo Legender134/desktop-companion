@@ -23,7 +23,7 @@ def sections(path):
 
 
 @pytest.mark.parametrize("version", range(1, 8))
-def test_legacy_ini_retains_all_preferences_without_new_sections(tmp_path, version):
+def test_legacy_ini_retains_all_preferences_in_v11_sections(tmp_path, version):
     store = SettingsStore(tmp_path / "settings.ini")
     store.path.write_text(f"[settings]\nschema_version={version}\npet_id=songyu\nsound_enabled=no\n"
                           "animation_speed=slow\nrelative_y=.125\n", encoding="utf8")
@@ -31,8 +31,11 @@ def test_legacy_ini_retains_all_preferences_without_new_sections(tmp_path, versi
     assert store.load() == expected
     store.save(expected)
     ini = sections(store.path)
-    assert list(ini) == ["settings"]
-    assert ini["settings"]["schema_version"] == str(CURRENT_SCHEMA_VERSION) == "10"
+    assert list(ini) == ["settings", "instance.main"]
+    assert ini["settings"]["schema_version"] == str(CURRENT_SCHEMA_VERSION) == "11"
+    assert ini["settings"]["active_instances"] == ini["settings"]["primary_instance_id"] == "main"
+    assert ini["instance.main"]["pet_id"] == "songyu"
+    assert ini["instance.main"]["relative_y"] == "0.125"
     assert "pet_overrides" not in ini["settings"]
 
 
@@ -47,7 +50,7 @@ def test_sparse_overrides_round_trip_per_pet(tmp_path):
     })
     store.save(changed)
     saved = sections(store.path)
-    assert set(saved) == {"settings", "pet.ziling", "pet.songyu"}
+    assert set(saved) == {"settings", "instance.main", "pet.ziling", "pet.songyu"}
     assert saved["pet.ziling"] == dict(form_weights="whiteForm:35", action_weights="burstLeft:0,burstRight:0",
                                       muted_actions="enterWhite,exitWhite")
     assert saved["pet.songyu"] == {"muted_actions": "summonBell"}
@@ -56,7 +59,7 @@ def test_sparse_overrides_round_trip_per_pet(tmp_path):
     assert loaded.overrides_for("ziling").count == 5
     assert loaded.overrides_for("shiyi") == PetOverrides()
     store.save(replace(loaded, pet_overrides={}))
-    assert set(sections(store.path)) == {"settings"}
+    assert set(sections(store.path)) == {"settings", "instance.main"}
     assert not store.load().voice_on_click_enabled
 
 
@@ -88,7 +91,10 @@ def test_failed_replace_preserves_previous_contents_and_discards_only_new_tempfi
     store = SettingsStore(tmp_path / "settings.ini")
     store.save(AppSettings())
     previous = store.path.read_bytes()
-    with patch.object(Path, "replace", side_effect=OSError("locked")), pytest.raises(OSError):
+    with (
+        patch("shiyi_desktop_pet._pack_archive_io.durable_pack_replace", side_effect=OSError("locked")),
+        pytest.raises(OSError),
+    ):
         store.save(AppSettings(pet_overrides={"ziling": PetOverrides(action_weights={"pipaCast": 0})}))
     assert store.path.read_bytes() == previous
     assert list(tmp_path.iterdir()) == [store.path]
@@ -151,7 +157,7 @@ def test_unavailable_pet_overrides_survive_an_unrelated_save_and_failed_refresh(
         assert app.catalog.pet_id == "shiyi"
         app.dispatch_menu(MenuCommand("ui_theme", "dark"))
         pending = sections(store.path)
-        assert pending["settings"]["pet_id"] == "visitor"
+        assert pending["instance.main"]["pet_id"] == "visitor"
         assert pending["pet.visitor"] == {"action_weights": "future:25,jumping:0,waving:9"}
 
         # Simulate an updated pack whose default now matches the previously saved weight.
@@ -178,7 +184,7 @@ def test_unavailable_pet_overrides_survive_an_unrelated_save_and_failed_refresh(
         assert store.pet_snapshot is registry.snapshot
         assert app.settings.overrides_for("visitor") == PetOverrides(action_weights={"jumping": 0})
         updated = sections(store.path)
-        assert updated["settings"]["pet_id"] == "visitor"
+        assert updated["instance.main"]["pet_id"] == "visitor"
         assert updated["settings"]["ui_theme"] == "dark"
         assert updated["pet.visitor"] == {"action_weights": "jumping:0"}
         assert SettingsStore(store.path).load().overrides_for("visitor") == PetOverrides(

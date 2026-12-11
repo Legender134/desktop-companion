@@ -26,6 +26,7 @@ from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.models import PetDefinition
 from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.music_pack import load_music_pack
+from shiyi_desktop_pet.persona import load_pack_persona
 from shiyi_desktop_pet.voice_pack import load_voice_pack
 from tools.pet_pipeline.cli import build_pet
 from tools.pet_pipeline.spec import load_spec
@@ -579,6 +580,8 @@ def shard_existing_pack(pet_id: str, *, tier: str = "hd") -> Path:
     music_pack = definition.music_pack
     if music_pack is None:
         music_pack = load_music_pack(REPO_ROOT / "src/shiyi_desktop_pet/resources/pets" / pet_id, definition)
+    persona_dir = src_pack if definition.persona else REPO_ROOT / "src/shiyi_desktop_pet/resources/pets" / pet_id
+    persona = definition.persona or load_pack_persona(persona_dir, {a.action_id for a in definition.actions})
 
     shard_dir_name = "uhd60_sharded" if tier == "uhd" else "hd24_sharded"
     dst_root = base_dir / "out" / shard_dir_name
@@ -631,6 +634,8 @@ def shard_existing_pack(pet_id: str, *, tier: str = "hd") -> Path:
             atlas["rowStrips"] = strip_names
 
     audio_paths = {action.audio_path for action in definition.actions if action.audio_path is not None}
+    if persona is not None:
+        shutil.copy2(persona_dir / "persona.json", dst_pack / "persona.json")
     if voice_pack is not None:
         audio_paths.update(voice_pack.files)
     if music_pack is not None:

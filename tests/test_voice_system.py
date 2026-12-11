@@ -259,7 +259,7 @@ def test_schema_8_voice_settings_migrate_persist_and_keep_sfx_independent(tmp_pa
     store = SettingsStore(tmp_path / "settings.ini")
     store.path.write_text("[settings]\nschema_version=8\nsound_enabled=false\n", encoding="utf-8")
     migrated = store.load()
-    assert migrated.schema_version == 10
+    assert migrated.schema_version == 11
     assert migrated.voice_enabled and migrated.voice_subtitles_enabled and migrated.voice_autoplay_enabled
     assert migrated.voice_volume == 0.85
     assert not migrated.sound_enabled

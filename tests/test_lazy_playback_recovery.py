@@ -104,7 +104,7 @@ def test_startup_preserves_preferred_pet_on_late_permission_error(qapp, tmp_path
 
 
 @pytest.mark.parametrize("recovery", ("refresh", "switch"))
-def test_manual_playback_returns_to_idle_once_then_can_resume(qapp, tmp_path, monkeypatch, recovery):
+def test_manual_playback_returns_to_idle_once_then_can_resume(qapp, qtbot, tmp_path, monkeypatch, recovery):
     preferred = _install_pack(tmp_path, "preferred")
     _install_pack(tmp_path, "shiyi")
     asset = preferred / "secondary.webp"
@@ -124,7 +124,7 @@ def test_manual_playback_returns_to_idle_once_then_can_resume(qapp, tmp_path, mo
 
         monkeypatch.setattr(atlas_runtime, "_decode_atlas_image", record)
         app.window.action_requested.emit("secondaryOne")
-        app.animation_timer.timeout.emit()
+        qtbot.waitUntil(lambda: app.current_action == "rest")
 
         assert app.current_action == "rest"
         assert app.timeline.action == "rest"
@@ -146,7 +146,8 @@ def test_manual_playback_returns_to_idle_once_then_can_resume(qapp, tmp_path, mo
             app.dispatch_menu(MenuCommand("refresh_pets"))
             assert app.catalog.pet_id == "preferred"
             app.window.action_requested.emit("secondaryOne")
-            app.animation_timer.timeout.emit()
+            expected = app.catalog.frame_request_key("secondaryOne", 0)
+            qtbot.waitUntil(lambda: app.window.current_frame.identity == expected)
             assert app.current_action == "secondaryOne"
         else:
             app.ui.run(MenuCommand("pet", "shiyi"))
@@ -156,7 +157,7 @@ def test_manual_playback_returns_to_idle_once_then_can_resume(qapp, tmp_path, mo
         app.shutdown()
 
 
-def test_damaged_candidate_does_not_pause_live_pet(qapp, tmp_path):
+def test_damaged_candidate_does_not_pause_live_pet(qapp, qtbot, tmp_path):
     preferred = _install_pack(tmp_path, "preferred")
     _install_pack(tmp_path, "candidate", idle_in_secondary=True)
     registry = PetRegistry(tmp_path, None, validator=AnimationCatalog.load_definition)
@@ -164,6 +165,7 @@ def test_damaged_candidate_does_not_pause_live_pet(qapp, tmp_path):
     try:
         app.start()
         app.trigger_action("hello")
+        qtbot.waitUntil(lambda: app.timeline.action == "hello")
         active_timeline = (app.timeline.action, app.timeline.started_ms)
         _corrupt_payload(tmp_path / "candidate" / "secondary.webp")
         audio.reset_mock()

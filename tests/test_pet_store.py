@@ -22,7 +22,8 @@ from PySide6.QtWidgets import QAbstractButton
 
 from app_support import FakeHook, FakeStartup, FakeTray
 from pack_support import dynamic_manifest, write_fixture_atlases, write_manifest
-from shiyi_desktop_pet import _animation_atlas, audio_player, hd_pack_service, pet_store_service
+from shiyi_desktop_pet import _animation_atlas, _pack_archive_io, audio_player, hd_pack_service, pet_store_service
+from shiyi_desktop_pet._pack_archive_io import valid_install_transaction_id
 from shiyi_desktop_pet.app import DesktopPetApplication
 from shiyi_desktop_pet.hd_pack_service import HdPackController, PackFileAccess
 from shiyi_desktop_pet.menu_controller import MenuCommand
@@ -362,7 +363,9 @@ def test_store_controller_catalog_previews_install_remove(qapp, qtbot, controlle
             assert controller.task_for(pet_id).message == f"正在下载 {entry.display_name} {variant.label}…"
         assert installed.args == [pet_id, tier]
         assert (root / pet_id / "pet.json").is_file()
-        assert json.loads((root / pet_id / ".pack-receipt.json").read_text(encoding="utf-8")) == {
+        receipt = json.loads((root / pet_id / ".pack-receipt.json").read_text(encoding="utf-8"))
+        assert valid_install_transaction_id(receipt.pop("transaction_id"))
+        assert receipt == {
             "sha256": variant.sha256, "size_bytes": variant.size_bytes,
             "installed_size_bytes": sum(f.stat().st_size for f in (root / pet_id).rglob("*")
                                         if f.is_file() and f.name != ".pack-receipt.json"),
@@ -453,7 +456,9 @@ def test_store_detects_and_replaces_published_revision(qtbot, controller, publis
         assert controller.task_for(pet_id).message == f"正在更新 南宫婉 {variant.label}…"
     target = controller.user_pets_root / pet_id
     assert json.loads((target / "pet.json").read_text(encoding="utf-8")) == new_definition
-    assert json.loads((target / ".pack-receipt.json").read_text(encoding="utf-8")) == {
+    receipt = json.loads((target / ".pack-receipt.json").read_text(encoding="utf-8"))
+    assert valid_install_transaction_id(receipt.pop("transaction_id"))
+    assert receipt == {
         "sha256": _sha(payload), "size_bytes": len(payload),
         "installed_size_bytes": sum(f.stat().st_size for f in target.rglob("*")
                                     if f.is_file() and f.name != ".pack-receipt.json"),
@@ -552,7 +557,7 @@ def test_store_failed_directory_swap_restores_old_pack(backend, published_pet, t
     old_receipt = (installed / ".pack-receipt.json").read_bytes()
     old_file = installed / "old-pack-marker"
     old_file.write_bytes(b"old pack")
-    replace_path = Path.replace
+    replace_path = _pack_archive_io.durable_pack_replace
 
     def fail_staged_rename(path, target):
         if path.parent.name == "contents" and target == installed:
@@ -560,7 +565,7 @@ def test_store_failed_directory_swap_restores_old_pack(backend, published_pet, t
             raise OSError("simulated swap failure")
         return replace_path(path, target)
 
-    monkeypatch.setattr(Path, "replace", fail_staged_rename)
+    monkeypatch.setattr(_pack_archive_io, "durable_pack_replace", fail_staged_rename)
     with pytest.raises(OSError, match="simulated swap failure"):
         download_and_install_store_pack(pet_id, variant, root)
     assert old_file.read_bytes() == b"old pack"
@@ -707,7 +712,7 @@ def test_rescan_during_active_pack_swap_preserves_selection(qtbot, gallery_app, 
     reader_arrived = threading.Event()
     gui_thread = threading.get_ident()
     install_lock = hd_pack_service._PACK_INSTALL_LOCK
-    rename = Path.replace
+    rename = _pack_archive_io.durable_pack_replace
     target = store.user_pets_root / pet_id
 
     class ObservedLock:
@@ -726,7 +731,7 @@ def test_rescan_during_active_pack_swap_preserves_selection(qtbot, gallery_app, 
         return rename(path, destination)
 
     monkeypatch.setattr(hd_pack_service, "_PACK_INSTALL_LOCK", ObservedLock())
-    monkeypatch.setattr(Path, "replace", pause_before_publish)
+    monkeypatch.setattr(_pack_archive_io, "durable_pack_replace", pause_before_publish)
     with qtbot.waitSignal(store.packInstalled, timeout=6000):
         assert store.download_variant(pet_id, "standard")
         qtbot.waitUntil(between_renames.is_set)
@@ -924,12 +929,11 @@ def test_cloud_update_button_reloads_active_pack(
         timeout=6000,
     )
     gui_thread = threading.get_ident()
-    gui_decodes = []
+    decodes = []
     decode = _animation_atlas._decode_atlas_image
 
     def record_decode(atlas, dimensions):
-        if threading.get_ident() == gui_thread:
-            gui_decodes.append(atlas.path)
+        decodes.append((atlas.path, threading.get_ident()))
         return decode(atlas, dimensions)
 
     monkeypatch.setattr(_animation_atlas, "_decode_atlas_image", record_decode)
@@ -938,7 +942,9 @@ def test_cloud_update_button_reloads_active_pack(
 
     target = (store.hd_root if tier == "hd" else store.user_pets_root) / pet_id
     assert not (target / "old-only").exists()
-    assert json.loads((target / ".pack-receipt.json").read_text(encoding="utf-8")) == {
+    receipt = json.loads((target / ".pack-receipt.json").read_text(encoding="utf-8"))
+    assert valid_install_transaction_id(receipt.pop("transaction_id"))
+    assert receipt == {
         "sha256": _sha(payload), "size_bytes": len(payload),
         "installed_size_bytes": sum(f.stat().st_size for f in target.rglob("*")
                                     if f.is_file() and f.name != ".pack-receipt.json"),
@@ -953,7 +959,8 @@ def test_cloud_update_button_reloads_active_pack(
     expected_decodes = [app.catalog.manifest_path.with_name("spritesheet.webp")]
     if tier == "hd" and not enabled:
         expected_decodes.append(target / "spritesheet.webp")
-    assert sorted(gui_decodes) == sorted(expected_decodes)
+    assert {path for path, _ in decodes}.issuperset(expected_decodes)
+    assert all(thread != gui_thread for _, thread in decodes)
 
     if tier == "hd" and not enabled:
         assert rendered_colors() == before_colors

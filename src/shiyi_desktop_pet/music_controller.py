@@ -4,18 +4,21 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
 import logging
 import os
 from pathlib import Path
 from random import Random
 
-from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 except (ImportError, OSError):  # pragma: no cover
     QAudioOutput = QMediaDevices = QMediaPlayer = None
 
+from .audio_arbitration import MusicOwner
+from .audio_player import path_in_pack
 from .music_pack import (
     GLOBAL_MUSIC_FORM_ID,
     GLOBAL_MUSIC_PET_ID,
@@ -40,6 +43,17 @@ _GLOBAL_MUSIC_CONFIG = FormMusicDefinition(
     use_builtin_library=True,
     trigger_actions=(),
 )
+
+_START_TIMEOUT_MS = 8_000
+
+
+@dataclass(frozen=True, slots=True)
+class _MusicContext:
+    instance_id: str
+    generation: int
+    pet_id: str
+    form_id: str
+    form_config: FormMusicDefinition | None
 
 
 def _audio_available() -> bool:
@@ -75,10 +89,11 @@ def _dedupe_tracks(tracks: Iterable[MusicTrackDefinition]) -> tuple[MusicTrackDe
 
 
 class MusicController(QObject):
-    """Manage app-wide built-in RMJI music and form-scoped repertoire (e.g., Songyu's Guzheng)."""
+    """Play one track for the whole desktop, with an optional form owner."""
 
     stateChanged = Signal()
-    formTrackFinished = Signal()
+    formTrackFinished = Signal(object, int)
+    formTrackFailed = Signal(object, int)
 
     def __init__(
         self,
@@ -92,27 +107,38 @@ class MusicController(QObject):
     ) -> None:
         super().__init__(parent)
         self._library = library
-        self._builtin_tracks: tuple[MusicTrackDefinition, ...] = _dedupe_tracks(builtin_tracks)
+        self._builtin_tracks = _dedupe_tracks(builtin_tracks)
         self._backend_factory = backend_factory
         self._rng = rng or Random()
         self._logger = logger or _LOGGER
         self._backend: tuple[QMediaPlayer, QAudioOutput] | None = None
-        self._pet_id: str | None = None
-        self._form_id: str | None = None
-        self._form_config: FormMusicDefinition | None = None
+        self._contexts: dict[str, _MusicContext] = {}
+        self._context: _MusicContext | None = None
         self._config: FormMusicDefinition | None = None
         self._tracks: tuple[MusicTrackDefinition, ...] = ()
         self._current: MusicTrackDefinition | None = None
+        self._owner: MusicOwner | None = None
+        self._finished_owner: MusicOwner | None = None
+        self._failed_owner: MusicOwner | None = None
+        self._track_token = 0
+        self._explicit_form_request = False
         self._history: deque[str] = deque(maxlen=12)
         self._sound_enabled = True
         self._user_volume = 0.65
         self._paused = False
         self._ducked = False
-        self._started_by_form = False
         self._form_music_mode = "action_audio"
-        self._should_continue_after_form_track: Callable[[], bool] | None = None
-        self._connected = False
+        self._should_continue_after_form_track: Callable[[MusicOwner], bool] | None = None
+        self._connections: list[tuple[object, Callable]] = []
+        self._backend_playing = False
         self._pending_play = False
+        self._loaded_play_attempted = False
+        self._backend_epoch = 0
+        self._resume_position: int | None = None
+        self._suspended_music: tuple[MusicOwner, int] | None = None
+        self._path_blocked: Callable[[Path], bool] | None = None
+        self._start_timer = QTimer(self)
+        self._start_timer.setSingleShot(True)
 
     @property
     def active_config(self) -> FormMusicDefinition | None:
@@ -120,15 +146,23 @@ class MusicController(QObject):
 
     @property
     def form_config(self) -> FormMusicDefinition | None:
-        return self._form_config
+        return self._context.form_config if self._context is not None else None
 
     @property
     def has_form_music(self) -> bool:
-        return self._form_config is not None
+        return self.form_config is not None
 
     @property
     def has_music(self) -> bool:
         return self._config is not None and (bool(self._tracks) or self._config.allow_custom_import)
+
+    def has_music_for(self, instance_id: str) -> bool:
+        """Only expose another instance's controls when both use the global library."""
+        if self._owner is not None and self._owner.instance_id not in (None, instance_id):
+            return False
+        target = self._contexts.get(instance_id)
+        shared = self.form_config is None and (target is None or target.form_config is None)
+        return self.has_music and (shared or self._context == target)
 
     @property
     def allow_custom_import(self) -> bool:
@@ -147,12 +181,16 @@ class MusicController(QObject):
         return self._current
 
     @property
+    def owner(self) -> MusicOwner | None:
+        return self._owner
+
+    @property
     def paused(self) -> bool:
         return self._paused
 
     @property
     def playing(self) -> bool:
-        return self._config is not None and self._current is not None and not self._paused and self._sound_enabled
+        return self._backend_playing and not self._paused and self._sound_enabled
 
     @property
     def form_music_mode(self) -> str:
@@ -160,16 +198,46 @@ class MusicController(QObject):
 
     @property
     def holding_form_for_song(self) -> bool:
-        """True while a form-triggered library track is actively playing and should finish before form exit."""
+        """Compatibility view of the current form hold."""
+        return self._owner is not None and self.holds_form(self._owner.instance_id)
+
+    def holds_form(self, instance_id: str | None, generation: int | None = None) -> bool:
+        owner = self._owner
         return (
-            self._form_music_mode == "music_library"
-            and self._form_config is not None
-            and self._started_by_form
-            and self.playing
+            owner is not None and owner.kind == "form" and owner.instance_id == instance_id
+            and (generation is None or owner.generation == generation)
+            and self._form_music_mode == "music_library"
+            and (self.playing or (self._suspended_music is not None and not self._paused and self._sound_enabled))
         )
 
-    def set_form_track_continue_predicate(self, callback: Callable[[], bool] | None) -> None:
-        self._should_continue_after_form_track = callback
+    def replaces_action_audio(
+        self, action_key: str, *, instance_id: str = "main", generation: int = 0,
+    ) -> bool:
+        context = self._contexts.get(instance_id)
+        return (
+            context is not None and context.generation == generation
+            and self.holds_form(instance_id, generation)
+            and self._is_music_action(action_key, context.form_config)
+        )
+
+    def set_form_track_continue_predicate(self, callback: Callable | None, *, owner_aware: bool = False) -> None:
+        if callback is None or owner_aware:
+            self._should_continue_after_form_track = callback
+        else:
+            self._should_continue_after_form_track = lambda _owner: callback()
+
+    def is_finished_track(self, owner: MusicOwner, token: int) -> bool:
+        return self._finished_owner == owner and self._is_retired_track(owner, token)
+
+    def is_failed_track(self, owner: MusicOwner, token: int) -> bool:
+        return self._failed_owner == owner and self._is_retired_track(owner, token)
+
+    def _is_retired_track(self, owner: MusicOwner, token: int) -> bool:
+        context = self._contexts.get(owner.instance_id)
+        return (
+            owner.track_token == token and self._owner is None and context is not None
+            and context.generation == owner.generation and context.form_id == owner.form_id
+        )
 
     def configure(
         self,
@@ -183,42 +251,25 @@ class MusicController(QObject):
         self._sound_enabled = bool(sound_enabled)
         if music_volume is not None:
             self._user_volume = max(0.0, min(1.0, float(music_volume)))
-        if form_music_mode is not None and form_music_mode in {"action_audio", "music_library"}:
+        if form_music_mode in {"action_audio", "music_library"}:
             self._form_music_mode = form_music_mode
-        if not self._sound_enabled:
+
+        if self._form_music_mode == "action_audio" and self._owner is not None and self._owner.kind == "form":
+            self.release_media()
+        elif not self._sound_enabled:
             self._stop_backend()
-        elif self._form_music_mode != prev_mode:
-            if self._form_music_mode == "action_audio":
-                if self._started_by_form:
-                    self._stop_backend()
-                    self._current = None
-                    self._paused = False
-                    self._started_by_form = False
-            elif (
-                self._form_music_mode == "music_library"
-                and self._form_config is not None
-                and self._form_config.autoplay
-                and self._tracks
-                and not self.playing
-            ):
-                self._started_by_form = True
-                self._paused = False
-                self._play_next_internal(shuffle=self._form_config.shuffle)
-                return
-        elif not prev_enabled and self._config is not None and not self._paused:
-            if self._current is not None:
-                self._start_track(self._current)
-            elif (
-                self._form_music_mode == "music_library"
-                and self._form_config is not None
-                and self._form_config.autoplay
-                and self._tracks
-            ):
-                self._started_by_form = True
-                self._play_next_internal(shuffle=self._form_config.shuffle)
-                return
-        else:
-            self._apply_volume()
+        elif not prev_enabled and self._owner is not None and self._current is not None and not self._paused:
+            if self._suspended_music is not None:
+                self.resume_pack_media()
+            else:
+                self._start_track(self._current, self._owner)
+        elif self._sound_enabled and self._owner is None and (
+            not prev_enabled or self._form_music_mode != prev_mode
+        ):
+            for context in tuple(self._contexts.values()):
+                if self._autoplay_form(context):
+                    return
+        self._apply_volume()
         self.stateChanged.emit()
 
     def set_ducked(self, ducked: bool) -> None:
@@ -233,372 +284,600 @@ class MusicController(QObject):
         if new_tracks == self._builtin_tracks:
             return
         self._builtin_tracks = new_tracks
-        if self._pet_id is not None and self._form_id is not None:
-            config = self._effective_config(self._form_config)
-            if config is None:
-                self._config = None
-                self._tracks = ()
-                self._current = None
-                self._paused = False
-                self._started_by_form = False
-                self._stop_backend()
-            else:
-                self._config = config
-                merged = self._merge_tracks(self._pet_id, self._form_id, config, self._form_config)
-                self._tracks = merged
-                if self._current is not None and all(t.id != self._current.id for t in merged):
-                    self._current = None
-                    self._paused = False
-                    self._started_by_form = False
-                    self._stop_backend()
+        self._set_context(self._context)
+        if self._current is not None and self._current not in self._playback_tracks():
+            self.release_media()
         self.stateChanged.emit()
 
-    def _effective_config(self, form_config: FormMusicDefinition | None) -> FormMusicDefinition | None:
-        if form_config is not None:
-            return form_config
-        if self._builtin_tracks or self._library.list_tracks(GLOBAL_MUSIC_PET_ID, GLOBAL_MUSIC_FORM_ID):
-            return _GLOBAL_MUSIC_CONFIG
-        return None
+    def _global_tracks(self) -> tuple[MusicTrackDefinition, ...]:
+        return _dedupe_tracks((
+            *self._builtin_tracks,
+            *self._library.list_tracks(GLOBAL_MUSIC_PET_ID, GLOBAL_MUSIC_FORM_ID),
+        ))
+
+    def _set_context(self, context: _MusicContext | None) -> None:
+        self._context = context
+        form_config = self.form_config
+        if context is not None and form_config is not None:
+            self._config = form_config
+            self._tracks = self._merge_tracks(context, form_config)
+        else:
+            self._tracks = self._global_tracks()
+            self._config = _GLOBAL_MUSIC_CONFIG if self._tracks else None
 
     def sync_context(
-        self, pet_id: str, form_id: str, music_pack: MusicPackDefinition | None
-    ) -> None:
-        form_config = music_pack.for_form(form_id) if music_pack is not None else None
-        config = self._effective_config(form_config)
-        same_slot = (self._pet_id, self._form_id) == (pet_id, form_id)
-        if config is None:
-            had = self._config is not None or self._current is not None
-            self._pet_id, self._form_id = pet_id, form_id
-            self._form_config, self._config = None, None
-            self._tracks = ()
-            self._current = None
-            self._paused = False
-            self._started_by_form = False
-            self._stop_backend()
-            if had:
-                self.stateChanged.emit()
-            return
-
-        merged = self._merge_tracks(pet_id, form_id, config, form_config)
-        if same_slot and self._config is not None:
-            self._form_config = form_config
-            self._config = config
-            self._tracks = merged
-            if self._current is not None and all(t.id != self._current.id for t in merged):
-                self._current = None
-                self._started_by_form = False
-                self._stop_backend()
-            self.stateChanged.emit()
-            return
-
-        was_exclusive_form = self._form_config is not None and not self._form_config.use_builtin_library
-        matching_current = (
-            next((t for t in merged if t.id == self._current.id), None)
-            if self._current is not None
-            else None
-        )
-        keep_playing = (
-            not self._started_by_form
-            and not was_exclusive_form
-            and matching_current is not None
-            and not self._paused
-        )
-
-        self._pet_id = pet_id
-        self._form_id = form_id
-        self._form_config = form_config
-        self._config = config
-        self._tracks = merged
-
-        if keep_playing:
-            self._current = matching_current
-            self._apply_volume()
-            self.stateChanged.emit()
-            return
-
-        self._stop_backend()
-        self._current = None
-        self._paused = False
-        self._started_by_form = False
-        if (
-            self._form_music_mode == "music_library"
-            and form_config is not None
-            and form_config.autoplay
-            and self._sound_enabled
-            and self._tracks
-        ):
-            self._started_by_form = True
-            self._play_next_internal(shuffle=form_config.shuffle)
-        else:
-            self.stateChanged.emit()
-
-    def ensure_playing_for_action(self, action_key: str) -> bool:
-        """Guarantee music playback for music-bound actions when music_library mode is selected."""
-        if self._form_music_mode != "music_library":
-            return False
-        key = str(action_key)
-        is_trigger = (
-            (self._form_config is not None and key in self._form_config.trigger_actions)
-            or key.startswith("guzheng")
-        )
-        if not is_trigger or not self._sound_enabled or self._config is None or not self._tracks:
-            return False
-        if self.playing:
-            return True
-        if self._current is None:
-            self._started_by_form = True
-        self._paused = False
-        self._play_next_internal(shuffle=True)
-        return True
-
-    def _merge_tracks(
         self,
         pet_id: str,
         form_id: str,
-        config: FormMusicDefinition,
-        form_config: FormMusicDefinition | None,
+        music_pack: MusicPackDefinition | None,
+        *,
+        instance_id: str = "main",
+        generation: int = 0,
+        fallback_form_music: bool = False,
+    ) -> None:
+        previous = self._contexts.get(instance_id)
+        if previous is not None and generation < previous.generation:
+            return
+        form_config = music_pack.for_form(form_id) if music_pack is not None else None
+        if form_config is None and (fallback_form_music or (pet_id, form_id) == ("songyu", "guzheng")):
+            form_config = replace(
+                _GLOBAL_MUSIC_CONFIG, form_key=form_id, label="抚琴曲库", autoplay=True,
+                trigger_actions=("guzhengPlay",),
+            )
+        context = _MusicContext(instance_id, generation, pet_id, form_id, form_config)
+        if context == previous:
+            return
+        # Entry order decides which already-present form can autoplay when music is enabled.
+        self._contexts.pop(instance_id, None)
+        self._contexts[instance_id] = context
+
+        owner = self._owner
+        if owner is not None and owner.instance_id is not None:
+            if owner.instance_id != instance_id:
+                return
+            same_form = (
+                (owner.generation, owner.form_id) == (generation, form_id)
+                and previous is not None and previous.pet_id == pet_id
+            )
+            if not same_form:
+                self.release_media()
+
+        if (
+            self._context is None or self._context.instance_id == instance_id
+            or (self._owner is None and form_config is not None)
+        ):
+            self._set_context(context)
+            if self._current is not None and self._current not in self._playback_tracks():
+                self.release_media()
+
+        if self._owner is None and self._autoplay_form(context):
+            return
+        if self._context is context:
+            self.stateChanged.emit()
+
+    def _autoplay_form(self, context: _MusicContext) -> bool:
+        config = context.form_config
+        if (
+            self._owner is not None or not self._sound_enabled
+            or self._form_music_mode != "music_library" or config is None or not config.autoplay
+        ):
+            return False
+        tracks = self._merge_tracks(context, config)
+        if not tracks:
+            return False
+        self._set_context(context)
+        self._explicit_form_request = False
+        return self._play_next_internal(
+            tracks, shuffle=config.shuffle, owner=self._form_owner(context),
+        ) is not None
+
+    @staticmethod
+    def _form_owner(context: _MusicContext) -> MusicOwner:
+        return MusicOwner("form", context.instance_id, context.generation, context.form_id, 0)
+
+    @staticmethod
+    def _is_music_action(action_key: str, config: FormMusicDefinition | None) -> bool:
+        key = str(action_key)
+        if config is not None and key in config.trigger_actions:
+            return True
+        return key.startswith("guzheng") and key not in {"guzhengIdle", "guzhengMoveLeft", "guzhengMoveRight"}
+
+    def ensure_playing_for_action(
+        self, action_key: str, *, instance_id: str = "main", generation: int = 0, explicit: bool = False,
+    ) -> bool:
+        """Offer a musical action the player before its dedicated audio starts."""
+        context = self._contexts.get(instance_id)
+        if (
+            context is None or context.generation != generation or not self._sound_enabled
+            or self._form_music_mode != "music_library"
+            or not self._is_music_action(action_key, context.form_config)
+        ):
+            return False
+        owner = self._owner
+        if owner is not None:
+            if owner.kind == "manual":
+                return False
+            if owner.instance_id == instance_id:
+                self._explicit_form_request |= explicit
+                if not self._paused:
+                    return self.playing
+            elif not explicit or self._explicit_form_request:
+                return False
+
+        config = context.form_config or _GLOBAL_MUSIC_CONFIG
+        tracks = self._merge_tracks(context, config)
+        if not tracks:
+            return False
+        self._set_context(context)
+        self._explicit_form_request = explicit
+        self._play_next_internal(tracks, shuffle=True, owner=self._form_owner(context))
+        return self.playing
+
+    def _merge_tracks(
+        self, context: _MusicContext, config: FormMusicDefinition,
     ) -> tuple[MusicTrackDefinition, ...]:
-        tracks: list[MusicTrackDefinition] = list(config.tracks)
+        tracks = list(config.tracks)
         if config.use_builtin_library:
             tracks.extend(self._builtin_tracks)
             if config.allow_custom_import:
                 tracks.extend(self._library.list_tracks(GLOBAL_MUSIC_PET_ID, GLOBAL_MUSIC_FORM_ID))
-                if form_config is not None:
-                    tracks.extend(self._library.list_tracks(pet_id, form_id))
-        elif config.allow_custom_import:
-            tracks.extend(self._library.list_tracks(pet_id, form_id))
+        if config.allow_custom_import and context.form_config is not None:
+            tracks.extend(self._library.list_tracks(context.pet_id, context.form_id))
         return _dedupe_tracks(tracks)
 
-    def _storage_slot(self) -> tuple[str, str]:
-        if self._config is not None and self._config.use_builtin_library:
+    def _storage_slot(self, context: _MusicContext | None) -> tuple[str, str]:
+        config = context.form_config if context is not None else None
+        if context is None or config is None or config.use_builtin_library:
             return GLOBAL_MUSIC_PET_ID, GLOBAL_MUSIC_FORM_ID
-        assert self._pet_id is not None and self._form_id is not None
-        return self._pet_id, self._form_id
+        return context.pet_id, context.form_id
 
-    def _pick_next(self, *, shuffle: bool) -> MusicTrackDefinition | None:
-        if not self._tracks:
+    def _playback_tracks(self) -> tuple[MusicTrackDefinition, ...]:
+        if self._owner is not None and self._owner.instance_id is None:
+            return self._global_tracks()
+        return self._tracks
+
+    def _playback_config(self) -> FormMusicDefinition | None:
+        if self._owner is not None and self._owner.instance_id is None:
+            return _GLOBAL_MUSIC_CONFIG
+        return self._config
+
+    def _pick_next(
+        self, tracks: tuple[MusicTrackDefinition, ...], *, shuffle: bool,
+    ) -> MusicTrackDefinition | None:
+        if not tracks:
             return None
-        if len(self._tracks) == 1:
-            return self._tracks[0]
+        if len(tracks) == 1:
+            return tracks[0]
         if not shuffle:
             if self._current is None:
-                return self._tracks[0]
-            ids = [t.id for t in self._tracks]
+                return tracks[0]
+            ids = [t.id for t in tracks]
             try:
-                idx = (ids.index(self._current.id) + 1) % len(self._tracks)
+                idx = (ids.index(self._current.id) + 1) % len(tracks)
             except ValueError:
                 idx = 0
-            return self._tracks[idx]
+            return tracks[idx]
         recent = set(self._history)
-        candidates = [t for t in self._tracks if t.id not in recent]
+        candidates = [t for t in tracks if t.id not in recent]
         if not candidates:
             current_id = self._current.id if self._current is not None else None
-            candidates = [t for t in self._tracks if t.id != current_id] or list(self._tracks)
+            candidates = [t for t in tracks if t.id != current_id] or list(tracks)
         return self._rng.choice(candidates)
 
-    def _play_next_internal(self, *, shuffle: bool) -> MusicTrackDefinition | None:
-        if self._config is None or not self._tracks:
-            return None
-        track = self._pick_next(shuffle=shuffle)
+    def _play_next_internal(
+        self,
+        tracks: tuple[MusicTrackDefinition, ...],
+        *,
+        shuffle: bool,
+        owner: MusicOwner | None,
+    ) -> MusicTrackDefinition | None:
+        track = self._pick_next(tracks, shuffle=shuffle)
         if track is None:
             return None
         self._paused = False
-        self._start_track(track)
+        started = self._start_track(track, owner or self._manual_owner(track))
         self.stateChanged.emit()
-        return track
+        return track if started else None
 
-    def next_track(self, *, shuffle: bool | None = None) -> MusicTrackDefinition | None:
-        if self._config is None or not self._tracks:
+    def _manual_owner(self, track: MusicTrackDefinition) -> MusicOwner:
+        self._explicit_form_request = False
+        context = self._context
+        if context is None or track in self._global_tracks():
+            return MusicOwner("manual", None, None, None, 0)
+        return MusicOwner("manual", context.instance_id, context.generation, context.form_id, 0)
+
+    def _command_allowed(self, instance_id: str | None, generation: int | None) -> bool:
+        if instance_id is None:
+            return True
+        context = self._contexts.get(instance_id)
+        return (
+            context is not None and (generation is None or context.generation == generation)
+            and (self._owner is None or self._owner.instance_id == instance_id)
+        )
+
+    def _use_command_context(self, instance_id: str | None) -> None:
+        if instance_id is not None:
+            self._set_context(self._contexts[instance_id])
+
+    def next_track(
+        self, *, shuffle: bool | None = None, instance_id: str | None = None, generation: int | None = None,
+    ) -> MusicTrackDefinition | None:
+        if not self._command_allowed(instance_id, generation):
             return None
-        if self._form_config is None or not self._form_config.autoplay:
-            self._started_by_form = False
-        use_shuffle = self._config.shuffle if shuffle is None else shuffle
-        return self._play_next_internal(shuffle=use_shuffle)
+        self._use_command_context(instance_id)
+        config = self._playback_config()
+        if config is None:
+            return None
+        return self._play_next_internal(
+            self._playback_tracks(), shuffle=config.shuffle if shuffle is None else shuffle, owner=None,
+        )
 
-    def play_track(self, track_id: str) -> bool:
-        if self._config is None:
+    def play_track(
+        self, track_id: str, *, instance_id: str | None = None, generation: int | None = None,
+    ) -> bool:
+        if not self._command_allowed(instance_id, generation):
             return False
-        track = next((t for t in self._tracks if t.id == track_id), None)
+        self._use_command_context(instance_id)
+        tracks = _dedupe_tracks((*self._tracks, *self._global_tracks()))
+        track = next((t for t in tracks if t.id == track_id), None)
         if track is None:
             return False
-        if self._form_config is None or not self._form_config.autoplay:
-            self._started_by_form = False
         self._paused = False
-        self._start_track(track)
+        started = self._start_track(track, self._manual_owner(track))
         self.stateChanged.emit()
-        return True
+        return started
 
-    def toggle_paused(self) -> bool:
-        if self._config is None:
+    def toggle_paused(self, *, instance_id: str | None = None, generation: int | None = None) -> bool:
+        if not self._command_allowed(instance_id, generation):
             return False
-        if self._current is None:
-            if self._tracks:
-                self.next_track()
-                return True
-            return False
+        self._use_command_context(instance_id)
+        track, owner = self._current, self._owner
+        if track is None or owner is None:
+            return self.next_track(instance_id=instance_id, generation=generation) is not None
         self._paused = not self._paused
-        if not self._paused and (self._form_config is None or not self._form_config.autoplay):
-            self._started_by_form = False
-        if self._backend is not None:
-            player, _ = self._backend
+        resume = not self._paused and self._sound_enabled
+        if self._suspended_music is not None:
+            if resume:
+                self.resume_pack_media()
+            self.stateChanged.emit()
+            return True
+        backend = self._backend
+        if backend is not None and self._sound_enabled and (
+            self._paused or self._source_matches(backend[0], track)
+        ):
+            self._detach_backend_events()
+            owner = self._renew_owner(owner)
+            player = backend[0]
             if self._paused:
-                self._pending_play = False
                 player.pause()
-            elif self._sound_enabled:
-                self._apply_volume()
-                self._pending_play = True
-                player.play()
-        elif not self._paused and self._sound_enabled:
-            self._start_track(self._current)
+            elif resume:
+                self._watch_backend(player, owner)
+                self._request_backend_play(player, owner)
+        elif resume:
+            self._start_track(track, owner)
         self.stateChanged.emit()
         return True
 
-    def import_tracks(self, source_paths: Iterable[Path]) -> list[MusicTrackDefinition]:
-        if self._config is None:
-            self._config = _GLOBAL_MUSIC_CONFIG
-        elif not self._config.allow_custom_import:
+    def import_tracks(
+        self, source_paths: Iterable[Path], *, instance_id: str | None = None, generation: int | None = None,
+    ) -> list[MusicTrackDefinition]:
+        if not self._command_allowed(instance_id, generation):
             return []
-        slot_pet, slot_form = self._storage_slot()
-        imported = self._library.import_files(slot_pet, slot_form, source_paths)
+        self._use_command_context(instance_id)
+        if self._config is not None and not self._config.allow_custom_import:
+            return []
+        imported = self._library.import_files(*self._storage_slot(self._context), source_paths)
         if imported:
-            pet_id = self._pet_id or GLOBAL_MUSIC_PET_ID
-            form_id = self._form_id or GLOBAL_MUSIC_FORM_ID
-            self._tracks = self._merge_tracks(pet_id, form_id, self._config, self._form_config)
-            if self._form_config is None or not self._form_config.autoplay:
-                self._started_by_form = False
+            self._set_context(self._context)
             self._paused = False
-            self._start_track(imported[0])
+            self._start_track(imported[0], self._manual_owner(imported[0]))
             self.stateChanged.emit()
         return imported
 
-    def remove_custom_track(self, track_id: str) -> bool:
-        if self._config is None or self._pet_id is None or self._form_id is None:
+    def remove_custom_track(
+        self, track_id: str, *, instance_id: str | None = None, generation: int | None = None,
+    ) -> bool:
+        if not self._command_allowed(instance_id, generation):
             return False
-        was_current = self._current is not None and self._current.id == track_id
-        slot_pet, slot_form = self._storage_slot()
-        removed = self._library.remove_track(slot_pet, slot_form, track_id)
-        if not removed and (slot_pet, slot_form) != (self._pet_id, self._form_id):
-            removed = self._library.remove_track(self._pet_id, self._form_id, track_id)
+        self._use_command_context(instance_id)
+        context = self._context
+        slot = self._storage_slot(context)
+        removed = self._library.remove_track(*slot, track_id)
+        if not removed and context is not None and slot != (context.pet_id, context.form_id):
+            removed = self._library.remove_track(context.pet_id, context.form_id, track_id)
         if not removed:
             return False
-        self._tracks = self._merge_tracks(self._pet_id, self._form_id, self._config, self._form_config)
-        if was_current:
-            self._current = None
-            self._stop_backend()
-            if self._tracks and not self._paused and self._sound_enabled:
-                self._play_next_internal(shuffle=self._config.shuffle)
+        self._set_context(context)
+        if self._current is not None and self._current.id == track_id:
+            tracks = self._playback_tracks()
+            config = self._playback_config()
+            owner = self._owner
+            continue_playing = not self._paused and self._sound_enabled
+            self.release_media()
+            if continue_playing and tracks and config is not None:
+                self._play_next_internal(tracks, shuffle=config.shuffle, owner=owner)
                 return True
         self.stateChanged.emit()
         return True
 
-    def release_pack_media(self, pack_dir: Path | None = None) -> None:
-        """Stop only pack-local or form-auto-started playback when switching/reloading a pet."""
-        if self._current is None:
+    def release_instance(self, instance_id: str, generation: int | None = None) -> None:
+        context = self._contexts.get(instance_id)
+        if context is None or (generation is not None and context.generation != generation):
             return
-        in_pack = False
+        del self._contexts[instance_id]
+        if self._owner is not None and self._owner.instance_id == instance_id:
+            self.release_media()
+        if self._context is context:
+            self._set_context(next(iter(self._contexts.values()), None))
+            self.stateChanged.emit()
+
+    def release_pack_media(
+        self, pack_dir: Path | None = None, *, instance_id: str | None = None, generation: int | None = None,
+    ) -> None:
+        """Release the track if it reads the affected directory or belongs to the given form."""
+        if not self._command_allowed(instance_id, generation) or self._current is None:
+            return
         if pack_dir is not None:
             try:
-                in_pack = pack_dir.resolve() in self._current.file.resolve().parents
+                if pack_dir.resolve() not in self._current.file.resolve().parents:
+                    return
             except OSError:
-                in_pack = True
-        if self._started_by_form or in_pack:
+                pass
+        elif self._owner is None or self._owner.kind != "form":
+            return
+        self.release_media()
+        self.stateChanged.emit()
+
+    def suspend_pack_media(self, directory: Path, path_blocked: Callable[[Path], bool]) -> None:
+        """Detach only the affected source and keep the selected track and owner."""
+        self._path_blocked = path_blocked
+        track, owner, backend = self._current, self._owner, self._backend
+        if (
+            track is None or owner is None or backend is None or self._suspended_music is not None
+            or not path_in_pack(track.file, directory)
+        ):
+            return
+        player = backend[0]
+        source = player.source() if hasattr(player, "source") else QUrl.fromLocalFile(str(track.file))
+        if not source.isLocalFile() or not path_in_pack(Path(source.toLocalFile()), directory):
+            return
+        position = player.position() if hasattr(player, "position") else 0
+        self._suspended_music = (owner, position)
+        self._stop_backend()
+        self.stateChanged.emit()
+
+    def resume_pack_media(self) -> None:
+        track, owner, suspended = self._current, self._owner, self._suspended_music
+        if (
+            track is None or owner is None or suspended is None or suspended[0] != owner or self._paused
+            or not self._sound_enabled or (self._path_blocked is not None and self._path_blocked(track.file))
+        ):
+            return
+        self._suspended_music = None
+        if track.file.is_file():
+            self._open_track(track, owner, resume_position=suspended[1])
+        else:
             self.release_media()
+        self.stateChanged.emit()
 
     def release_media(self) -> None:
-        self._stop_backend()
+        self._suspended_music = None
+        self._owner = None
+        self._finished_owner = None
+        self._failed_owner = None
         self._current = None
         self._paused = False
-        self._started_by_form = False
-
-    def _ensure_backend(self) -> tuple[QMediaPlayer, QAudioOutput] | None:
-        if self._backend is None:
-            self._backend = (self._backend_factory or _create_backend)(self)
-            if self._backend is not None and not self._connected:
-                player, _ = self._backend
-                if hasattr(player, "mediaStatusChanged"):
-                    player.mediaStatusChanged.connect(self._on_media_status_changed)
-                self._connected = True
-        return self._backend
+        self._explicit_form_request = False
+        self._stop_backend()
 
     def _effective_volume(self) -> float:
-        base = self._config.volume if self._config is not None else 0.65
-        vol = max(0.0, min(1.0, self._user_volume * base))
-        if self._ducked and self._config is not None:
-            vol *= self._config.duck_volume
-        return max(0.0, min(1.0, vol))
+        config = self._playback_config()
+        base = config.volume if config is not None else 0.65
+        volume = self._user_volume * base
+        if self._ducked and config is not None:
+            volume *= config.duck_volume
+        return max(0.0, min(1.0, volume))
 
     def _apply_volume(self) -> None:
         if self._backend is not None:
             self._backend[1].setVolume(self._effective_volume())
 
-    def _start_track(self, track: MusicTrackDefinition) -> None:
-        self._current = track
-        if track.id not in self._history:
-            self._history.append(track.id)
-        if not self._sound_enabled:
-            self._stop_backend()
-            return
-        backend = self._ensure_backend()
-        if backend is None:
-            return
-        player, output = backend
-        output.setVolume(self._effective_volume())
-        self._pending_play = True
-        player.stop()
-        player.setSource(QUrl.fromLocalFile(str(track.file)))
-        # Windows Media Foundation (windowsmediaplugin.dll in frozen builds) drops
-        # play() called synchronously during LoadingMedia; _on_media_status_changed
-        # re-issues play() when LoadedMedia arrives. Also call play() now for
-        # backends (ffmpeg / test fakes) that accept immediate play().
-        status = player.mediaStatus() if hasattr(player, "mediaStatus") else None
+    def _renew_owner(self, owner: MusicOwner) -> MusicOwner:
+        self._track_token += 1
+        self._owner = replace(owner, track_token=self._track_token)
+        self._finished_owner = None
+        self._failed_owner = None
+        return self._owner
+
+    @staticmethod
+    def _source_matches(player: QMediaPlayer, track: MusicTrackDefinition) -> bool:
+        return (
+            QMediaPlayer is None or not isinstance(player, QMediaPlayer)
+            or player.source() == QUrl.fromLocalFile(str(track.file))
+        )
+
+    def _event_player(self, owner: MusicOwner) -> QMediaPlayer | None:
         if (
-            QMediaPlayer is None
-            or status is None
-            or status != QMediaPlayer.MediaStatus.LoadingMedia
+            self._owner != owner or self._current is None or self._backend is None
+            or self._paused or not self._sound_enabled
         ):
+            return None
+        player = self._backend[0]
+        return player if self._source_matches(player, self._current) else None
+
+    def _connect(self, signal, slot: Callable) -> None:
+        if signal is not None:
+            signal.connect(slot)
+            self._connections.append((signal, slot))
+
+    def _watch_backend(self, player: QMediaPlayer, owner: MusicOwner) -> None:
+        epoch = self._backend_epoch
+
+        def current(callback: Callable) -> Callable:
+            def deliver(*args) -> None:
+                if self._backend_epoch == epoch:
+                    callback(*args)
+            return deliver
+
+        self._connect(getattr(player, "mediaStatusChanged", None), current(lambda status: self._on_media_status_changed(status, owner)))
+        self._connect(getattr(player, "playbackStateChanged", None), current(lambda state: self._on_playback_state(state, owner)))
+        self._connect(getattr(player, "errorOccurred", None), current(lambda _err, _msg: self._playback_failed(owner)))
+        self._connect(self._start_timer.timeout, current(lambda: self._start_timed_out(owner)))
+        self._pending_play = True
+        self._loaded_play_attempted = False
+        self._start_timer.start(_START_TIMEOUT_MS)
+
+    def _start_track(self, track: MusicTrackDefinition, owner: MusicOwner) -> bool:
+        if self._path_blocked is not None and self._path_blocked(track.file):
+            return False
+        owner = self._renew_owner(owner)
+        self._suspended_music = None
+        self._stop_backend()
+        self._current = track
+        return self._open_track(track, owner)
+
+    def _open_track(self, track: MusicTrackDefinition, owner: MusicOwner, *, resume_position: int | None = None) -> bool:
+        if not self._sound_enabled:
+            return True
+        self._resume_position = resume_position
+        try:
+            if self._backend is None:
+                self._backend = (self._backend_factory or _create_backend)(self)
+            if self._backend is None:
+                self._playback_failed(owner)
+                return False
+            player = self._backend[0]
+            self._apply_volume()
+            player.setSource(QUrl.fromLocalFile(str(track.file)))
+            self._watch_backend(player, owner)
+            status = player.mediaStatus() if hasattr(player, "mediaStatus") else None
+            if QMediaPlayer is not None and status == QMediaPlayer.MediaStatus.InvalidMedia:
+                self._playback_failed(owner)
+            elif QMediaPlayer is None or status != QMediaPlayer.MediaStatus.LoadingMedia:
+                self._loaded_play_attempted = QMediaPlayer is not None and status == QMediaPlayer.MediaStatus.LoadedMedia
+                self._request_backend_play(player, owner)
+        except Exception:
+            self._logger.exception("Could not start music track %s", track.id)
+            self._playback_failed(owner)
+        if self._owner == owner and track.id not in self._history:
+            self._history.append(track.id)
+        return self._owner == owner
+
+    def _request_backend_play(self, player: QMediaPlayer, owner: MusicOwner) -> None:
+        if not self._pending_play:
+            return
+        self._pending_play = False
+        self._apply_volume()
+        try:
+            position, self._resume_position = self._resume_position, None
+            if position and hasattr(player, "setPosition"):
+                player.setPosition(position)
             player.play()
+        except Exception:
+            self._logger.exception("Could not begin music playback")
+            self._playback_failed(owner)
+            return
+        if self._owner == owner and not hasattr(player, "playbackStateChanged"):
+            self._mark_backend_playing()
+
+    def _mark_backend_playing(self) -> None:
+        if not self._backend_playing:
+            self._backend_playing = True
+            self._start_timer.stop()
+            self.stateChanged.emit()
+
+    def _detach_backend_events(self) -> None:
+        self._backend_epoch += 1
+        self._resume_position = None
+        self._pending_play = False
+        self._backend_playing = False
+        self._start_timer.stop()
+        connections, self._connections = self._connections, []
+        for signal, slot in connections:
+            disconnect = getattr(signal, "disconnect", None)
+            if disconnect is not None:
+                try:
+                    disconnect(slot)
+                except (RuntimeError, TypeError):
+                    self._logger.debug("Music signal was already disconnected", exc_info=True)
 
     def _stop_backend(self) -> None:
-        self._pending_play = False
+        self._detach_backend_events()
         if self._backend is not None:
-            player, _ = self._backend
-            player.stop()
-            player.setSource(QUrl())
+            player = self._backend[0]
+            try:
+                try:
+                    player.stop()
+                finally:
+                    player.setSource(QUrl())
+            except (RuntimeError, OSError):
+                self._logger.exception("Could not release music media")
 
-    def _on_media_status_changed(self, status: object) -> None:
+    def _on_playback_state(self, state: object, owner: MusicOwner) -> None:
+        player = self._event_player(owner)
+        if player is None or QMediaPlayer is None:
+            return
+        if isinstance(player, QMediaPlayer) and player.playbackState() != state:
+            return
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            self._mark_backend_playing()
+
+    def _start_timed_out(self, owner: MusicOwner) -> None:
+        if not self._backend_playing:
+            self._playback_failed(owner)
+
+    def _playback_failed(self, owner: MusicOwner) -> None:
+        if self._owner != owner or self._paused or not self._sound_enabled:
+            return
+        notify_form = owner.kind == "form" and self.playing
+        self.release_media()
+        if notify_form:
+            self._failed_owner = owner
+        self.stateChanged.emit()
+        if notify_form and self.is_failed_track(owner, owner.track_token):
+            self.formTrackFailed.emit(owner, owner.track_token)
+
+    def _on_media_status_changed(self, status: object, owner: MusicOwner | None = None) -> None:
         if QMediaPlayer is None:
             return
+        event_owner = owner or self._owner
+        if event_owner is None:
+            return
+        player = self._event_player(event_owner)
+        if player is None:
+            return
+        if owner is not None and isinstance(player, QMediaPlayer) and player.mediaStatus() != status:
+            return
         if status == QMediaPlayer.MediaStatus.LoadedMedia:
-            if (
-                self._pending_play
-                and self._backend is not None
-                and not self._paused
-                and self._sound_enabled
-            ):
-                player, output = self._backend
-                output.setVolume(self._effective_volume())
-                player.play()
-        elif status == QMediaPlayer.MediaStatus.BufferedMedia:
-            self._pending_play = False
-        elif status == QMediaPlayer.MediaStatus.EndOfMedia:
-            self._pending_play = False
-            if (
-                self._started_by_form
-                and self._form_music_mode == "music_library"
-                and self._form_config is not None
-            ):
-                should_continue = (
-                    self._should_continue_after_form_track()
-                    if self._should_continue_after_form_track is not None
-                    else True
-                )
-                if not should_continue:
-                    self._current = None
-                    self._started_by_form = False
-                    self._paused = False
-                    self._stop_backend()
-                    self.stateChanged.emit()
-                    self.formTrackFinished.emit()
-                    return
-            if self._config is not None and not self._paused and self._sound_enabled and self._tracks:
-                self._play_next_internal(shuffle=self._config.shuffle)
+            if not self._backend_playing and not self._loaded_play_attempted:
+                # Windows Media Foundation can ignore an early play() request.
+                self._loaded_play_attempted = True
+                self._pending_play = True
+                self._request_backend_play(player, event_owner)
+        elif status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self._playback_failed(event_owner)
+        elif status == QMediaPlayer.MediaStatus.EndOfMedia and self.playing:
+            self._on_track_finished(event_owner)
+
+    def _on_track_finished(self, owner: MusicOwner) -> None:
+        if self._owner != owner:
+            return
+        if (
+            owner.kind == "form" and self._should_continue_after_form_track is not None
+            and not self._should_continue_after_form_track(owner)
+        ):
+            if self._owner != owner:
+                return
+            self.release_media()
+            self._finished_owner = owner
+            self.stateChanged.emit()
+            if self.is_finished_track(owner, owner.track_token):
+                self.formTrackFinished.emit(owner, owner.track_token)
+            return
+        config = self._playback_config()
+        tracks = self._playback_tracks()
+        if self._owner == owner and config is not None and tracks:
+            self._play_next_internal(tracks, shuffle=config.shuffle, owner=owner)
+        elif self._owner == owner:
+            self.release_media()
+            self.stateChanged.emit()
