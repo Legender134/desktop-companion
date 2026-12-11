@@ -16,7 +16,7 @@ _LOGGER = logging.getLogger(__name__)
 _DXGI_FORMAT_B8G8R8A8_UNORM = 87
 _DXGI_USAGE_RENDER_TARGET_OUTPUT = 0x20
 _DXGI_SCALING_STRETCH = 0
-_DXGI_SWAP_EFFECT_FLIP_DISCARD = 4
+_DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL = 3
 _DXGI_ALPHA_MODE_PREMULTIPLIED = 1
 _DXGI_STATUS_OCCLUDED = 0x087A0001
 _DXGI_ERROR_DEVICE_REMOVED = 0x887A0005
@@ -166,7 +166,9 @@ if sys.platform == "win32":
 
     def _check_hr(hr: int, label: str) -> None:
         if hr < 0:
-            raise OSError(f"{label} failed: HRESULT={hr & 0xFFFFFFFF:#010x}")
+            error = OSError(f"{label} failed: HRESULT={hr & 0xFFFFFFFF:#010x}")
+            error.hresult = hr & 0xFFFFFFFF
+            raise error
 
     class _Win32Api:
         """Lazily bound Win32 / D3D11 / DirectComposition DLL entry points."""
@@ -307,7 +309,7 @@ class DCompPresenter:
     - Placing `visual_hwnd` directly below `pet_hwnd` preserves topmost/non-topmost Z-order
       and guarantees Qt child popups (`PetQuickPopover`, `SpeechBubbleWindow`) stay above it.
     - Uploads `Format_ARGB32_Premultiplied` (BGRA8888 LE) straight into the swapchain backbuffer
-      (`DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_ALPHA_MODE_PREMULTIPLIED`, `FLIP_DISCARD`) via
+      (`DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_ALPHA_MODE_PREMULTIPLIED`, `FLIP_SEQUENTIAL`) via
       `UpdateSubresource`, and lets DirectComposition hardware (`IDCompositionVisual::SetTransform`
       with `DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR`) perform arbitrary fractional-DPR
       scaling and horizontal mirroring with zero shaders and zero extra VRAM copies.
@@ -331,6 +333,7 @@ class DCompPresenter:
         self._dcomp_target = ctypes.c_void_p()
         self._dcomp_visual = ctypes.c_void_p()
         self._swapchain = ctypes.c_void_p()
+        self.creation_hresult: int | None = None
         self._sc_size: tuple[int, int] = (0, 0)
         self._last_matrix: tuple[float, float, float, float, float, float] | None = None
         self._last_rect: tuple[int, int, int, int] | None = None
@@ -612,22 +615,21 @@ class DCompPresenter:
         desc.BufferUsage = _DXGI_USAGE_RENDER_TARGET_OUTPUT
         desc.BufferCount = _SWAPCHAIN_BUFFER_COUNT
         desc.Scaling = _DXGI_SCALING_STRETCH
-        desc.SwapEffect = _DXGI_SWAP_EFFECT_FLIP_DISCARD
+        desc.SwapEffect = _DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
         desc.AlphaMode = _DXGI_ALPHA_MODE_PREMULTIPLIED
         desc.Flags = 0
-        _check_hr(
-            _com_call(
-                self._factory, 24, ctypes.c_long,
-                (
-                    ctypes.c_void_p,
-                    ctypes.POINTER(_DXGI_SWAP_CHAIN_DESC1),
-                    ctypes.c_void_p,
-                    ctypes.POINTER(ctypes.c_void_p),
-                ),
-                self._dxgi_dev, ctypes.byref(desc), None, ctypes.byref(self._swapchain),
+        hr = int(_com_call(
+            self._factory, 24, ctypes.c_long,
+            (
+                ctypes.c_void_p,
+                ctypes.POINTER(_DXGI_SWAP_CHAIN_DESC1),
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
             ),
-            "IDXGIFactory2::CreateSwapChainForComposition",
-        )
+            self._dev, ctypes.byref(desc), None, ctypes.byref(self._swapchain),
+        ))
+        self.creation_hresult = hr & 0xFFFFFFFF
+        _check_hr(hr, "IDXGIFactory2::CreateSwapChainForComposition")
         _check_hr(
             _com_call(self._dcomp_visual, 15, ctypes.c_long, (ctypes.c_void_p,), self._swapchain),
             "IDCompositionVisual::SetContent",

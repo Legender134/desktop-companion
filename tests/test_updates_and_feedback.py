@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import gc
 import hashlib
 import io
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import subprocess
 import sys
 import threading
 from urllib.error import HTTPError
+from urllib.parse import quote, quote_plus
 import urllib.request
 import weakref
 
@@ -21,15 +25,29 @@ from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtWidgets import QAbstractButton, QLabel, QLineEdit, QPlainTextEdit
 
 from app_support import _controller
+from shiyi_desktop_pet import diagnostic_redaction, logging_setup
 from shiyi_desktop_pet._release_signing import public_key_from_seed, sign_release_manifest
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.diagnostic_redaction import (
+    clear_registered_secrets,
+    redact_sensitive_text,
+    register_secret,
+    registered_secrets_snapshot,
+    sanitize_feedback_payload,
+    unregister_secret,
+)
 from shiyi_desktop_pet.feedback_service import (
     FeedbackController,
+    _LOG_TAIL_MARGIN_BYTES,
     collect_sanitized_log_tail,
     sanitize_log_text,
+    submit_feedback,
 )
+from shiyi_desktop_pet.logging_setup import configure_logging, install_exception_hook
 from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.product import LOG_FILENAME
 from shiyi_desktop_pet.resource_locator import resource_root
+from shiyi_desktop_pet.secret_store import create_default_secret_store
 from shiyi_desktop_pet.settings import AppSettings, SettingsStore
 from shiyi_desktop_pet.update_service import (
     DownloadCancelledError,
@@ -54,6 +72,24 @@ from desktop_companion_server.app import ReleaseStore, ServerConfig, create_serv
 
 _TEST_RELEASE_SEED = bytes(range(32))
 _TEST_RELEASE_KEYS = {"test": public_key_from_seed(_TEST_RELEASE_SEED).hex()}
+
+
+@pytest.fixture
+def diagnostic_registry(monkeypatch):
+    monkeypatch.setattr(diagnostic_redaction, "_SECRETS", Counter())
+    monkeypatch.setattr(diagnostic_redaction, "_STORE_SECRETS", {})
+
+
+@pytest.fixture
+def diagnostic_logger(monkeypatch):
+    logger = logging.Logger("shiyi_desktop_pet")
+    monkeypatch.setitem(logging.Logger.manager.loggerDict, logger.name, logger)
+    try:
+        yield logger
+    finally:
+        for handler in logger.handlers[:]:
+            logger.removeHandler(handler)
+            handler.close()
 
 
 class _PublishedRegistry:
@@ -117,6 +153,289 @@ def test_log_sanitization_redacts_windows_username(tmp_path: Path):
     assert r"C:\Users\<user>\test" == sanitize_log_text(r"C:\Users\Bob\test")
 
 
+def test_diagnostic_registry_redacts_raw_and_encoded_values(diagnostic_registry):
+    secret = "registry-canary /+?=&demo"
+    encoded = quote(secret, safe="")
+    form_encoded = quote_plus(secret, safe="")
+    register_secret(secret)
+    register_secret(secret)
+    assert secret in registered_secrets_snapshot()
+
+    raw = f"keep before {secret} | {encoded} | {form_encoded} keep after"
+    clean = redact_sensitive_text(raw)
+    assert clean.startswith("keep before ") and clean.endswith(" keep after")
+    assert "registry-canary" not in clean
+
+    unregister_secret(secret)
+    assert redact_sensitive_text(raw) == clean
+    unregister_secret(secret)
+    assert secret not in registered_secrets_snapshot()
+    assert redact_sensitive_text(raw) == raw
+
+    register_secret(secret)
+    clear_registered_secrets()
+    assert not registered_secrets_snapshot()
+
+
+@pytest.mark.parametrize(
+    "text, absent",
+    [
+        pytest.param("Authorization: Bearer header-canary-A9b42pQ", "header-canary-A9b42pQ", id="bearer"),
+        pytest.param("https://demo.example/?api_key=query-canary-Np64qAd&mode=test", "query-canary-Np64qAd", id="query"),
+        pytest.param("https://demo.example/?api_key=encoded-canary%2FNp64qAd&mode=test", "encoded-canary", id="encoded-query"),
+        pytest.param("https://demo.example/?%61pi%5fkey=encoded-name-canary", "encoded-name-canary", id="encoded-name"),
+        pytest.param('{"apiKey":\n  "json-canary value", "ok": true}', "json-canary", id="multiline-json"),
+        pytest.param("x-api-key: header!#canary;end", "canary;end", id="header-punctuation"),
+        pytest.param('password="assignment-canary Rv75gXe"', "assignment-canary Rv75gXe", id="assignment"),
+        pytest.param("Cookie: sid=first-canary; id=second-canary", "second-canary", id="cookie"),
+        pytest.param("https://demo-user:userinfo-canary@demo.example/", "userinfo-canary", id="url-userinfo"),
+        pytest.param("sk-canaryOpenAIdZ18", "sk-canaryOpenAIdZ18", id="sk-provider-key"),
+        pytest.param("ark-canaryProviderPd7", "ark-canaryProviderPd7", id="ark-provider-key"),
+        pytest.param("AIzaCanaryProviderWt10", "AIzaCanaryProviderWt10", id="aiza-provider-key"),
+    ],
+)
+def test_diagnostic_patterns_preserve_surrounding_text(diagnostic_registry, text, absent):
+    clean = sanitize_log_text(f"keep before\n{text}\nkeep after")
+    assert clean.startswith("keep before\n") and clean.endswith("\nkeep after")
+    assert absent not in clean
+
+
+def test_diagnostic_redaction_preserves_windows_username_compatibility(monkeypatch, diagnostic_registry):
+    monkeypatch.setenv("USERNAME", "DiagnosticUser")
+    clean = sanitize_log_text(r"C:\Users\OtherUser\test D:\workspace\DiagnosticUser\pet.json")
+    assert clean == r"C:\Users\<user>\test D:\workspace\<user>\pet.json"
+
+
+def test_diagnostic_file_logger_redacts_messages_and_chained_exceptions(
+    tmp_path, diagnostic_registry, diagnostic_logger,
+):
+    store = create_default_secret_store(tmp_path / "secrets")
+    origin = "https://diagnostic.example"
+    store.set_secret("example", "file-canary-Zt7C4q13 /?", origin=origin)
+    secret = store.get_secret("example", origin=origin)
+    assert secret is not None
+    logger = configure_logging(tmp_path)
+    handler = next(handler for handler in logger.handlers if isinstance(handler, RotatingFileHandler))
+    logger.info("ordinary diagnostic %s", secret)
+    logger.warning(f"literal diagnostic {secret}")
+    handler.doRollover()
+
+    try:
+        try:
+            raise ValueError(f"inner diagnostic {secret}")
+        except ValueError as error:
+            raise RuntimeError(f"outer diagnostic {quote(secret, safe='')}") from error
+    except RuntimeError:
+        logger.exception("failed while formatting %s", secret)
+
+    active = (tmp_path / LOG_FILENAME).read_bytes()
+    rotated = (tmp_path / f"{LOG_FILENAME}.1").read_bytes()
+    assert b"ordinary diagnostic" in rotated and b"literal diagnostic" in rotated
+    assert b"failed while formatting" in active
+    assert b"Traceback" in active
+    assert b"ValueError: inner diagnostic" in active
+    assert b"RuntimeError: outer diagnostic" in active
+    assert b"file-canary-Zt7C4q13" not in active + rotated
+    store.delete_secret("example")
+
+
+def test_diagnostic_reconfigure_repairs_existing_file_handlers(tmp_path, diagnostic_registry, diagnostic_logger):
+    secret = "reconfigure-canary-F40wG2"
+    register_secret(secret)
+    logger = configure_logging(tmp_path)
+    target_handler = next(h for h in logger.handlers if isinstance(h, RotatingFileHandler))
+    target_handler.setFormatter(logging.Formatter("target %(message)s"))
+    extra_path = tmp_path / "attached-after-target.log"
+    extra_handler = logging.FileHandler(extra_path, encoding="utf-8")
+    extra_handler.setFormatter(logging.Formatter("extra %(message)s"))
+    logger.addHandler(extra_handler)
+
+    attached = tuple(logger.handlers)
+    assert configure_logging(tmp_path) is logger
+    assert tuple(logger.handlers) == attached
+    logger.warning("reconfigured diagnostic %s", secret)
+    for path in (tmp_path / LOG_FILENAME, extra_path):
+        data = path.read_bytes()
+        assert b"reconfigured diagnostic" in data
+        assert secret.encode() not in data
+
+
+def test_failed_log_write_keeps_record_and_exception_out_of_stderr(
+    tmp_path, monkeypatch, capsys, diagnostic_registry, diagnostic_logger,
+):
+    secret = "synthetic-failed-write-canary"
+    register_secret(secret)
+    logger = configure_logging(tmp_path)
+    handler = next(h for h in logger.handlers if isinstance(h, RotatingFileHandler))
+
+    def fail_rollover(_record):
+        raise OSError(secret)
+
+    logger.warning("malformed %d", secret)
+    monkeypatch.setattr(handler, "shouldRollover", fail_rollover)
+    monkeypatch.setattr(logging, "raiseExceptions", True)
+    logger.warning("failed write %s", secret)
+    stderr = capsys.readouterr().err
+    assert "could not write" in stderr
+    assert secret not in stderr
+    assert secret.encode() not in (tmp_path / LOG_FILENAME).read_bytes()
+
+
+def test_diagnostic_exception_hooks_redact_main_and_worker_tracebacks(
+    tmp_path, monkeypatch, capsys, diagnostic_registry, diagnostic_logger,
+):
+    secret = "hook-canary-A56QK0"
+    register_secret(secret)
+    monkeypatch.setattr(sys, "excepthook", sys.__excepthook__)
+    monkeypatch.setattr(threading, "excepthook", threading.__excepthook__)
+    monkeypatch.setattr(logging_setup.QTimer, "singleShot", lambda *_: None)
+    logger = configure_logging(tmp_path)
+    install_exception_hook(logger, hook_supplier=lambda: None, tray_supplier=lambda: None)
+
+    try:
+        raise ValueError(f"main diagnostic {secret}")
+    except ValueError:
+        sys.excepthook(*sys.exc_info())
+
+    def fail_on_worker():
+        raise RuntimeError(f"worker diagnostic {secret}")
+
+    worker = threading.Thread(target=fail_on_worker, name="diagnostic-hook-test")
+    worker.start()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    data = (tmp_path / LOG_FILENAME).read_bytes()
+    assert b"ValueError: main diagnostic" in data
+    assert b"RuntimeError: worker diagnostic" in data
+    assert secret.encode() not in data
+    assert secret not in capsys.readouterr().err
+
+
+def test_diagnostic_log_tail_redacts_before_character_and_line_limits(tmp_path, diagnostic_registry):
+    secret = "begin-canary-Zp51\nend-canary-Hq72"
+    register_secret(secret)
+    log_path = tmp_path / LOG_FILENAME
+    log_path.write_text(f"discard diagnostic\n{secret}\nkeep diagnostic", encoding="utf-8")
+
+    line_tail = collect_sanitized_log_tail(log_path, max_lines=2)
+    char_tail = collect_sanitized_log_tail(log_path, max_chars=len("end-canary-Hq72\nkeep diagnostic"))
+    for tail in (line_tail, char_tail):
+        assert tail.endswith("keep diagnostic")
+        assert "discard diagnostic" not in tail
+        assert "canary" not in tail
+    assert len(line_tail.splitlines()) <= 2
+    assert len(char_tail) <= len("end-canary-Hq72\nkeep diagnostic")
+
+
+def test_diagnostic_log_tail_drops_incomplete_line_at_bounded_read_start(tmp_path, diagnostic_registry):
+    max_chars = 80
+    log_path = tmp_path / LOG_FILENAME
+    keep = "keep complete diagnostic"
+    # The bounded read starts inside the credential, beyond its recognizable header.
+    credential = "A" * (_LOG_TAIL_MARGIN_BYTES + max_chars * 4) + "boundary-canary-Uh45"
+    log_path.write_text(f"Authorization: Bearer {credential}\n{keep}\n", encoding="utf-8")
+
+    assert collect_sanitized_log_tail(log_path, max_chars=max_chars) == keep
+
+    # The cutoff can also hide the key introducing a pretty-printed JSON value.
+    padding = " " * (_LOG_TAIL_MARGIN_BYTES + max_chars * 4)
+    log_path.write_text(f'{{"password":{padding}\n"boundary-canary-Uh45"}}\n{keep}\n', encoding="utf-8")
+    assert collect_sanitized_log_tail(log_path, max_chars=max_chars) == keep
+
+
+def test_diagnostic_feedback_sanitizes_nested_payload_and_http_bytes(diagnostic_registry):
+    secret = "http-canary-Ps62 /?"
+    register_secret(secret)
+    encoded = quote(secret, safe="")
+    payload = {
+        "category": "bug",
+        "contact": f"qq:123456 {secret}",
+        "content": f"问题仍可复现 {encoded}",
+        "extra_info": {"log": [f"keep log {secret}", {"detail": encoded}], "count": 2},
+    }
+    expected = sanitize_feedback_payload(payload)
+    assert "http-canary-Ps62" not in json.dumps(expected)
+    assert payload["extra_info"]["log"][0] == f"keep log {secret}"
+
+    def opener(request, *, timeout):
+        assert request.get_method() == "POST"
+        assert request.full_url == "https://diagnostic.example/api/v1/feedback"
+        assert b"http-canary-Ps62" not in request.data
+        sent = json.loads(request.data)
+        assert sent == expected
+        assert sent["category"] == "bug"
+        assert sent["contact"].startswith("qq:123456 ")
+        assert sent["content"].startswith("问题仍可复现 ")
+        assert sent["extra_info"]["log"][0].startswith("keep log ")
+        assert sent["extra_info"]["count"] == 2
+        return io.BytesIO(b'{"ok": true, "id": 1}')
+
+    assert submit_feedback("https://diagnostic.example", payload, opener=opener)["id"] == 1
+
+
+def test_short_secret_preserves_feedback_fields_and_size_limit(qtbot, diagnostic_registry):
+    # This credential is also part of the fixed field names "content" and "contact".
+    register_secret("ont")
+    bodies = []
+
+    def opener(request, **kwargs):
+        bodies.append(json.loads(request.data))
+        return io.BytesIO(b'{"ok": true, "id": 7}')
+
+    controller = FeedbackController(submitter=lambda url, data: submit_feedback(url, data, opener=opener))
+    try:
+        assert controller.submit(category="bug", content="message ont", contact="ont", include_diagnostics=False)
+        qtbot.waitUntil(lambda: controller.snapshot.last_ticket_id == 7)
+        assert bodies[0]["content"] == "message [REDACTED_SECRET]"
+        assert bodies[0]["contact"] == "[REDACTED_SECRET]"
+        assert not controller.submit(category="bug", content="X" * 3997 + "ont", include_diagnostics=False)
+        assert "4000" in controller.snapshot.last_error
+        assert len(bodies) == 1
+    finally:
+        controller.shutdown()
+
+
+def test_diagnostic_feedback_controller_redacts_fields_before_truncation_and_failure_logs(
+    qtbot, tmp_path, diagnostic_registry, diagnostic_logger,
+):
+    secret = "contact-canary-3xQ70b /?"
+    failure_secret = "failure-canary-6Pc2L3"
+    register_secret(secret)
+    register_secret(failure_secret)
+    log_dir = tmp_path / "logs"
+    logger = configure_logging(log_dir)
+    failure_log = io.StringIO()
+    logger.addHandler(logging.StreamHandler(failure_log))
+    diagnostic_path = tmp_path / "existing.log"
+    diagnostic_path.write_text(f"existing log {secret}\n", encoding="utf-8")
+    submitted = []
+
+    def fail_submit(_server_url, payload):
+        submitted.append(payload)
+        raise OSError(f"deliberate feedback failure {failure_secret}")
+
+    controller = FeedbackController(log_path=diagnostic_path, submitter=fail_submit, logger=logger)
+    contact_prefix = "qq:123456 " + "x" * 170 + " "
+    try:
+        assert controller.submit(category="bug", content=f"问题仍可复现 {secret}", contact=contact_prefix + secret)
+        qtbot.waitUntil(lambda: not controller.snapshot.submitting)
+        payload, = submitted
+        assert payload["content"].startswith("问题仍可复现 ")
+        assert payload["contact"].startswith(contact_prefix)
+        assert len(payload["contact"]) <= 200
+        assert payload["extra_info"].startswith("existing log ")
+        assert "contact-canary" not in json.dumps(payload)
+        assert "deliberate feedback failure" in controller.snapshot.last_error
+        assert failure_secret not in controller.snapshot.last_error
+        assert "deliberate feedback failure" in failure_log.getvalue()
+        assert failure_secret not in failure_log.getvalue()
+        data = (log_dir / LOG_FILENAME).read_bytes()
+        assert b"deliberate feedback failure" in data
+        assert failure_secret.encode() not in data
+    finally:
+        controller.shutdown()
+
+
 def test_download_rejects_sha256_mismatch(local_backend, tmp_path: Path):
     base_url, server_app = local_backend
     payload = b"MZ-real-installer-content"
@@ -133,7 +452,7 @@ def test_download_rejects_sha256_mismatch(local_backend, tmp_path: Path):
     assert not list((tmp_path / "updates").glob("*"))
 
 
-def test_hub_updates_and_feedback_end_to_end(qapp, qtbot, local_backend, tmp_path: Path):
+def test_hub_updates_and_feedback_end_to_end(qapp, qtbot, local_backend, tmp_path: Path, diagnostic_registry):
     base_url, server_app = local_backend
     _publish_test_release(
         server_app.releases, base_url, "3.0.0", "DesktopCompanion-Setup-3.0.0.exe",
@@ -219,6 +538,15 @@ def test_hub_updates_and_feedback_end_to_end(qapp, qtbot, local_backend, tmp_pat
         # Draft text must remain untouched!
         assert "新灵伴" in content_edit.toPlainText()
 
+        contact_secret = "hub-contact-canary-T3G71zRc /?"
+        register_secret(contact_secret)
+        contact_padding = " " + "x" * 170 + " "
+        contact_prefix = "qq:123456" + contact_padding
+        assert len(contact_prefix) < 200 < len(contact_prefix + contact_secret)
+        contact_edit.end(False)
+        contact_edit.insert(contact_padding + contact_secret)
+        assert contact_edit.text() == contact_prefix + contact_secret
+
         # 5. Select category pet_wish and submit feedback to local backend
         wish_btn = hub.page.findChild(QAbstractButton, "feedback_category_pet_wish")
         qtbot.mouseClick(wish_btn, Qt.MouseButton.LeftButton)
@@ -232,7 +560,9 @@ def test_hub_updates_and_feedback_end_to_end(qapp, qtbot, local_backend, tmp_pat
         rows = server_app.feedback.list_items()["items"]
         assert len(rows) == 1
         assert rows[0]["category"] == "pet_wish"
-        assert rows[0]["contact"] == "qq:123456"
+        assert rows[0]["contact"].startswith(contact_prefix)
+        assert len(rows[0]["contact"]) <= 200
+        assert "hub-contact-canary" not in rows[0]["contact"]
         assert rows[0]["pet_id"] == "shiyi"
         assert "DemoUser" not in rows[0]["extra_info"]
         assert "<user>" in rows[0]["extra_info"]

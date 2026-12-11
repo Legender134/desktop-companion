@@ -20,11 +20,19 @@ _MANIFEST_NAME = "pet.json"
 _MAX_MANIFEST_BYTES = 1024 * 1024
 _MAX_ATLASES = 512
 _MAX_ROW_STRIPS = 256
-_MAX_ATLAS_BYTES = 2560 * 1024 * 1024
+_MAX_ATLAS_BYTES = 8192 * 1024 * 1024
+_MAX_SINGLE_ATLAS_FILE_BYTES = 256 * 1024 * 1024
 _MAX_DECODED_PIXELS = 48_000_000_000
 _MAX_ATLAS_DIMENSION = 16_383
 _MAX_ATLAS_PIXELS = 256_000_000
 _MAX_AUDIO_BYTES = 8 * 1024 * 1024
+
+
+def _check_atlas_file_size(size: int, label: str) -> None:
+    if size > _MAX_ATLAS_BYTES:
+        raise ValueError(f"encoded atlas files may total at most {_MAX_ATLAS_BYTES // (1024 * 1024)} MiB")
+    if size > _MAX_SINGLE_ATLAS_FILE_BYTES:
+        raise ValueError(f"encoded atlas {label} may be at most {_MAX_SINGLE_ATLAS_FILE_BYTES // (1024 * 1024)} MiB")
 
 
 def is_valid_pet_id(value: object) -> bool:
@@ -41,6 +49,8 @@ def _declared_pack_files(definition: PetDefinition) -> tuple[Path, ...]:
     if definition.music_pack is not None:
         files.add(definition.music_pack.manifest_path)
         files.update(definition.music_pack.all_files)
+    if definition.persona is not None:
+        files.add(definition.manifest_path.with_name("persona.json"))
     return tuple(sorted(files))
 
 

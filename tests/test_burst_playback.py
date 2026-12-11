@@ -180,7 +180,7 @@ def test_cold_burst_starts_actual_hd_direction_when_its_row_is_ready(
 
 def test_warm_manual_burst_draws_first_frame_and_retimes_idle_timer(burst_app):
     app, clock, audio, pending = burst_app(location="left")
-    app.catalog.preload_action_atlases("dashRight")
+    app._startup_media(lambda: app.catalog.rendered_frame("dashRight", 0))
     app.animation_timer.setInterval(50)
     clock.now = 200
     app.trigger_action("dashRight")
@@ -276,7 +276,7 @@ def test_interrupt_wander_restarts_animation_after_cancelling_preload(burst_app,
 def test_fixed_look_interrupts_manual_burst_without_resuming_it(burst_app, monkeypatch, cold):
     app, clock, audio, pending = burst_app()
     if not cold:
-        app.catalog.preload_action_atlases("dashLeft")
+        app._startup_media(lambda: app.catalog.rendered_frame("dashLeft", 0))
     app.trigger_action("dashRight")
     if not cold:
         clock.tick(250)
@@ -349,7 +349,7 @@ def test_fixed_look_discards_pending_autonomous_burst(burst_app, monkeypatch):
     audio.assert_not_called()
 
 
-def test_manual_fixed_distance_burst_reverses_at_edge(burst_pack, burst_app):
+def test_manual_fixed_distance_burst_reverses_at_edge(burst_pack, burst_app, qtbot):
     path = burst_pack / "burstTest" / "pet.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
     for action in ("dashRight", "dashLeft"):
@@ -364,10 +364,10 @@ def test_manual_fixed_distance_burst_reverses_at_edge(burst_pack, burst_app):
     assert app._manual_burst_target == target
     assert audio.call_args.args[0].name == "dashLeft.wav"
     clock.finish_action()
-    assert app._pet_position() == target
+    qtbot.waitUntil(lambda: app._pet_position() == target)
 
 
-def test_pending_scripted_burst_is_not_advanced_by_completed_clip(burst_app):
+def test_pending_scripted_burst_is_not_advanced_by_completed_clip(burst_app, qtbot):
     app, clock, audio, pending = burst_app()
     app.trigger_sequence("combo")
     assert app.behavior.current_action == "manualShowcase"
@@ -383,10 +383,10 @@ def test_pending_scripted_burst_is_not_advanced_by_completed_clip(burst_app):
     assert app.timeline.started_ms == clock.now
     audio.assert_called_once()
     clock.finish_action()
-    assert not app.multiform.playing_sequence
+    qtbot.waitUntil(lambda: not app.multiform.playing_sequence)
 
 
-def test_instant_sequence_replacement_keeps_new_sequence_after_old_preload_is_cancelled(burst_app):
+def test_instant_sequence_replacement_keeps_new_sequence_after_old_preload_is_cancelled(burst_app, qtbot):
     app, clock, audio, pending = burst_app(location="left")
     assert app.trigger_sequence("dunguangDash")
     assert app._pending_playback is PlaybackOwner.SCRIPTED
@@ -406,17 +406,18 @@ def test_instant_sequence_replacement_keeps_new_sequence_after_old_preload_is_ca
     audio.assert_called_once()
 
     clock.finish_action()
-    assert not app.multiform.playing_sequence
+    qtbot.waitUntil(lambda: not app.multiform.playing_sequence)
     assert app.timeline.action == "rest"
 
 
-def test_scripted_burst_cancels_without_snapping_on_drag(burst_app):
+def test_scripted_burst_cancels_without_snapping_on_drag(burst_app, qtbot):
     app, clock, _, pending = burst_app(location="left")
     app.trigger_sequence("dunguangDash")
     _complete(app, pending[0])
     start = app._pet_position()
     target = app._manual_burst_target
     clock.tick(240)
+    qtbot.waitUntil(lambda: app._pet_position().x > start.x)
     midflight = app._pet_position()
     assert start.x < midflight.x < target.x
 
@@ -429,7 +430,7 @@ def test_scripted_burst_cancels_without_snapping_on_drag(burst_app):
 
 
 @pytest.mark.parametrize("owner", ("manual", "sequence", "wander"))
-def test_burst_miss_holds_displacement_until_pose_is_available(burst_app, monkeypatch, owner):
+def test_burst_miss_holds_displacement_until_pose_is_available(burst_app, qtbot, monkeypatch, owner):
     app, clock, _, pending = burst_app(location="left", wander=owner == "wander")
     if owner == "wander":
         monkeypatch.setattr(app._rng, "randint", lambda lower, upper: upper)
@@ -457,7 +458,7 @@ def test_burst_miss_holds_displacement_until_pose_is_available(burst_app, monkey
 
     miss = False
     clock.tick(now + 1)
-    assert app._pet_position().x > start.x
+    qtbot.waitUntil(lambda: app._pet_position().x > start.x)
     assert app.window.current_frame.identity[3] == 4
 
 
@@ -629,7 +630,7 @@ def test_action_sound_clears_ducking_on_completion_stop_and_failed_start(burst_a
     duck.assert_called_with(False)
 
 
-def test_autonomous_burst_holds_last_frame_and_arrives(burst_app, monkeypatch):
+def test_autonomous_burst_holds_last_frame_and_arrives(burst_app, monkeypatch, qtbot):
     app, clock, _, pending = burst_app(wander=True)
     monkeypatch.setattr(app._rng, "randint", lambda lower, upper: upper)
     monkeypatch.setattr(app._rng, "random", lambda: 1.0)
@@ -645,7 +646,7 @@ def test_autonomous_burst_holds_last_frame_and_arrives(burst_app, monkeypatch):
 
     for elapsed in (spec.cycle_ms, spec.cycle_ms + spec.hold_ms - 4):
         clock.tick(start + elapsed)
-        assert app.window.current_frame.identity[1:4:2] == ("dashLeft", final_frame)
+        qtbot.waitUntil(lambda: app.window.current_frame.identity[1:4:2] == ("dashLeft", final_frame))
         assert app.wander_target == target
         assert app._pet_position() == Point(round(target.x), round(target.y))
     clock.tick(start + spec.cycle_ms + spec.hold_ms)
@@ -673,7 +674,7 @@ def test_single_shot_deadline_snaps_early_and_static_gaze_sleeps(burst_app, monk
     assert app.animation_timer.interval() == 251
 
 
-def test_frame_and_move_share_geometry_commit_and_dpr_rasterizes(burst_app, monkeypatch):
+def test_frame_and_move_share_geometry_commit_and_dpr_rasterizes(burst_app, monkeypatch, qtbot):
     app, _, _, _ = burst_app()
     window = app.window
     geometry = Mock(wraps=window.setGeometry)
@@ -685,10 +686,13 @@ def test_frame_and_move_share_geometry_commit_and_dpr_rasterizes(burst_app, monk
         geometry.assert_not_called()
     geometry.assert_called_once()
     assert window.pet_position() == QPointF(300, 145)
+    previous = window._scaled_image
     monkeypatch.setattr(window, "devicePixelRatioF", lambda: 2.0)
     window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
     assert window.current_frame is frame
-    assert window._scaled_image.devicePixelRatio() == 2.0
+    assert window._scaled_image is previous
+    qtbot.waitUntil(lambda: window._scaled_image.devicePixelRatio() == 2.0)
+    assert window.current_frame.identity == frame.identity
 
 
 def test_slow_shallow_wander_accumulates_fractional_pixels(burst_app, monkeypatch):

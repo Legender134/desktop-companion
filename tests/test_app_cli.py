@@ -1,6 +1,7 @@
 from io import StringIO
 import json
 import sys
+import threading
 
 import pytest
 
@@ -16,6 +17,15 @@ from app_support import (
     MemorySettingsStore,
     _catalog,
 )
+
+
+@pytest.fixture(autouse=True)
+def restore_thread_exception_hook():
+    previous = threading.excepthook
+    try:
+        yield
+    finally:
+        threading.excepthook = previous
 
 
 def test_self_test_reports_resources_qt_and_webp(source_pet_ids):

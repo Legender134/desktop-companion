@@ -8,7 +8,7 @@ from threading import Lock
 from types import MappingProxyType
 from typing import ClassVar
 
-from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import QImage, QPainter
 
 from ._animation_atlas import (
@@ -20,6 +20,7 @@ from ._animation_layers import (
 )
 from ._pet_pack_files import _MAX_ATLAS_DIMENSION, _MAX_ATLAS_PIXELS
 from .constants import KEY_TO_ACTION
+from .hit_zones import HitZoneDefinition
 from .models import (
     ActionId,
     ActionKey,
@@ -32,7 +33,9 @@ from .models import (
     PetTransformationDefinition,
     RenderedFrame,
 )
+from .render_resources import DecodeBudgetExceeded
 from .pet_registry import PetDefinition, PetRegistry
+from .render_resources import PackRevision, ScopedSurfaceCache, SharedRenderResources
 from .resource_locator import resource_root
 
 
@@ -43,6 +46,7 @@ _RENDERED_FRAME_CACHE_PIXELS = 160_000_000
 _ASYNC_PRELOAD_ATLAS_PIXELS = 16_000_000
 _ASYNC_PRELOAD_STRIP_PIXELS = 2_000_000
 _RESIDENT_LOOP_BYTES = int(_SURFACE_CACHE_BYTES * _RESIDENT_BUDGET_RATIO)
+_NATIVE_SURFACE = object()
 
 
 def _seconds(milliseconds: int) -> str:
@@ -117,7 +121,8 @@ class AnimationCatalog(_LayeredAnimationFrames):
     pack_tier: str = "standard"
 
     def __init__(
-        self, definition: PetDefinition, *, inspected_atlases: _AtlasInspection | None = None
+        self, definition: PetDefinition, *, inspected_atlases: _AtlasInspection | None = None,
+        render_resources: SharedRenderResources | None = None, reload_revision: bool = False,
     ):
         if not definition.atlases:
             raise ValueError("pet pack must define at least one atlas")
@@ -126,6 +131,12 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self._atlas_cache = _AtlasCache(
             definition, self.icon_atlas, inspected_atlases=inspected_atlases
         )
+        self._definition = definition
+        self._initial_source_revision = self._atlas_cache.source_revision or PackRevision.from_definition(definition)
+        self.pack_revision: PackRevision | None = None
+        self._shared_frames: tuple[SharedRenderResources, PackRevision, ScopedSurfaceCache] | None = None
+        if render_resources is not None:
+            render_resources.bind_catalog(self, reload=reload_revision)
         self._atlas_dimensions = self._atlas_cache.dimensions
         self._atlas_definitions = self._atlas_cache.definitions
         self._icon_image = self._atlas_cache.icon()
@@ -155,6 +166,9 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self.forms = definition.forms
         self.has_form_bursts = any(form.burst_right_action or form.burst_left_action for form in self.forms)
         self.transformations = definition.transformations
+        self._form_transition_actions = frozenset(
+            action for item in self.transformations for action in (item.enter_action, item.exit_action)
+        )
         self.sequences = definition.sequences
         self.cooldown_groups = definition.cooldown_groups
         self._form_map = {form.key: form for form in self.forms}
@@ -167,7 +181,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self._action_map = {action.action_id: action for action in definition.actions}
         self._action_definitions = definition.actions
         self._validate_transition_canvases()
-        self._forms_by_action = self._collect_action_forms()
+        self._forms_by_action = definition.collect_action_forms()
         self._rendered_actions: OrderedDict[
             tuple[ActionKey, str], tuple[RenderedFrame, ...]
         ] = OrderedDict()
@@ -214,13 +228,53 @@ class AnimationCatalog(_LayeredAnimationFrames):
         definition = snapshot.by_id(pet_id)
         if definition is None:
             raise ValueError(f"unknown pet: {pet_id}")
-        return cls.load_definition(definition)
+        return cls.load_definition(definition, inspected_atlases=snapshot._inspections.get(definition.manifest_path))
 
     @classmethod
     def load_definition(
-        cls, definition: PetDefinition, *, inspected_atlases: _AtlasInspection | None = None
+        cls, definition: PetDefinition, *, inspected_atlases: _AtlasInspection | None = None,
+        render_resources: SharedRenderResources | None = None, reload_revision: bool = False,
     ) -> "AnimationCatalog":
-        return cls(definition, inspected_atlases=inspected_atlases)
+        return cls(
+            definition, inspected_atlases=inspected_atlases,
+            render_resources=render_resources, reload_revision=reload_revision,
+        )
+
+    def source_revision(self, *, refresh: bool = False) -> PackRevision:
+        if refresh:
+            return self._atlas_cache.refresh_source_revision(self._definition)
+        return self._atlas_cache.source_revision or self._initial_source_revision
+
+    def bind_render_resources(self, resources: SharedRenderResources, revision: PackRevision) -> None:
+        same_content = revision.overlay_fingerprint == self._initial_source_revision.overlay_fingerprint
+        self._atlas_cache.bind_render_resources(resources, revision, seed_initial=same_content)
+        current = self._shared_frames
+        if current is None or current[:2] != (resources, revision):
+            if hasattr(self, "_frame_cache_lock"):
+                self.clear_frame_cache()
+            self._shared_frames = resources, revision, ScopedSurfaceCache(resources, revision)
+        self.pack_revision = revision
+
+    def _native_surfaces(self) -> ScopedSurfaceCache | None:
+        if self._shared_frames is None:
+            return None
+        resources, revision, cache = self._shared_frames
+        session = resources.current_session()
+        if (session is not None and session.resources is resources and session.revision != revision
+                and session.revision.source == revision.source and session.revision.tier == revision.tier):
+            return session.surface_cache
+        return cache
+
+    @staticmethod
+    def _cached_native_frame(cache: ScopedSurfaceCache, key: object) -> RenderedFrame | None:
+        result = cache.get_ready(((_NATIVE_SURFACE, key), 0, 0, False))
+        return result[0] if result is not None else None
+
+    @staticmethod
+    def _store_native_frame(
+        cache: ScopedSurfaceCache, key: object, frame: RenderedFrame, epoch: int,
+    ) -> None:
+        cache.put((_NATIVE_SURFACE, key), 0, 0, frame.image, frame=frame, epoch=epoch)
 
     @property
     def idle_action(self) -> ActionKey:
@@ -290,6 +344,48 @@ class AnimationCatalog(_LayeredAnimationFrames):
             return width, height
         return max(1, round(width / pixel_ratio)), max(1, round(height / pixel_ratio))
 
+    def is_wide_action(self, action: ActionKey) -> bool:
+        definition = self._action_map.get(action)
+        return bool(definition and definition.wide_canvas and definition.role is ActionRole.INTERACTION
+                    and len(definition.layers) == 1)
+
+    def actor_rect(self, frame: RenderedFrame, form_key: str | None) -> QRectF | None:
+        """Actor footprint on the displayed canvas, in unscaled logical pixels."""
+        identity = frame.action_identity
+        if len(identity) < 2 or identity[0] != self.pet_id:
+            return None
+        action = self._action_map.get(identity[1])
+        if action is None:
+            return None
+        ratio = frame.pixel_ratio
+        if action.interaction_rect is not None:
+            x, y, width, height = action.interaction_rect
+            # The rectangle is authored against the union of all layers. The
+            # rendered anchor locates the canvas after optional layers are omitted.
+            positions = [_layer_position(layer) for layer in action.layers]
+            left = min(column for column, _ in positions)
+            top = min(row for _, row in positions)
+            canvas_w = frame.native_size[0] if frame.native_size else frame.image.width()
+            anchor_x = canvas_w - frame.anchor.x() if frame.canonical_x_flipped else frame.anchor.x()
+            x += (left + anchor_x) / ratio
+            y += (top + frame.anchor.y()) / ratio
+            if frame.canonical_x_flipped:
+                x = canvas_w / ratio - x - width
+            return QRectF(x, y, width, height)
+        if not self.is_wide_action(action.action_id):
+            return None
+        owner = self.form_for_action(action.action_id, form_key) or self.default_form
+        idle = self.definition(self.idle_action_for(owner))
+        body = next(layer for layer in idle.layers if layer.hit_test)
+        atlas = self._atlas_definitions[body.atlas_id]
+        x, y = _layer_position(body)
+        width, height = _scaled_layer_size(atlas.cell_width, atlas.cell_height, body.scale_percent)
+        if frame.canonical_x_flipped != (idle.mirror_of is not None):
+            x = -x - width
+        idle_ratio = idle.pixel_ratio or self.pixel_ratio
+        return QRectF(frame.anchor.x() / ratio + x / idle_ratio,
+                      frame.anchor.y() / ratio + y / idle_ratio, width / idle_ratio, height / idle_ratio)
+
     def supports_gaze_for(self, form_key: str) -> bool:
         return self._form_definition(form_key).gaze_action is not None
 
@@ -312,12 +408,15 @@ class AnimationCatalog(_LayeredAnimationFrames):
     def look_frame_for(
         self, form_key: str, degrees: float, effects_quality: str = "full"
     ) -> RenderedFrame:
+        action, index = self.look_pose_for(form_key, degrees)
+        return self.rendered_frame(action, index, effects_quality)
+
+    def look_pose_for(self, form_key: str, degrees: float) -> tuple[ActionKey, int]:
         action = self._form_definition(form_key).gaze_action
         if action is None:
             raise ValueError("direction must be a supported gaze step")
         angles = self.look_degrees_for(form_key)
-        index = self._look_index(angles, degrees)
-        return self.rendered_frame(action, index, effects_quality)
+        return action, self._look_index(angles, degrees)
 
     @staticmethod
     def _look_index(angles: tuple[float, ...], degrees: float) -> int:
@@ -330,32 +429,13 @@ class AnimationCatalog(_LayeredAnimationFrames):
         return index % len(angles)
 
     def bound_burst_for(self, form_key: str, direction: int) -> ActionKey | None:
-        form = self._form_definition(form_key)
-        if direction == 1:
-            return form.burst_right_action
-        if direction == -1:
-            return form.burst_left_action
-        return None
+        return self._form_definition(form_key).burst_action_for(direction)
 
     def movement_actions_for(
         self, form_key: str, direction: int, *, include_burst: bool = True
     ) -> tuple[PetActionDefinition, ...]:
-        form = self._form_definition(form_key)
-        moves = tuple(self.definition(action) for action in form.move_actions_for(direction))
-        if not include_burst:
-            return moves
-        if self.has_form_bursts:
-            burst = self.bound_burst_for(form_key, direction)
-            return (*moves, self.definition(burst)) if burst is not None else moves
-        if not moves or moves[0].autoplay_weight <= 0:
-            return moves
-        return (
-            *moves,
-            *(
-                definition
-                for definition in self._action_definitions
-                if definition.role is ActionRole.BURST_MOVE and definition.direction == direction
-            ),
+        return self._form_definition(form_key).movement_definitions(
+            direction, self._action_map, has_form_bursts=self.has_form_bursts, include_burst=include_burst,
         )
 
     def allows_wander_for(self, form_key: str) -> bool:
@@ -378,35 +458,15 @@ class AnimationCatalog(_LayeredAnimationFrames):
             if action != self._overlay_action and not self.is_speaking_action(action)
         )
 
+    def hit_zones_for(self, form_key: str) -> tuple[HitZoneDefinition, ...]:
+        zones = self._form_definition(form_key).hit_zones
+        return self._definition.hit_zones if zones is None else zones
+
+    def is_form_transition_action(self, action: ActionKey) -> bool:
+        return action == self._overlay_action or action in self._form_transition_actions
+
     def representative_action_for(self, form_key: str) -> ActionKey:
         return self._form_definition(form_key).representative_action
-
-    def _collect_action_forms(self) -> dict[ActionKey, tuple[str, ...]]:
-        owners: dict[ActionKey, list[str]] = {}
-        for form in self.forms:
-            actions = {
-                form.idle_action,
-                form.gaze_action,
-                form.representative_action,
-                form.speaking_action,
-                *form.interaction_actions,
-            }
-            for direction in (-1, 1):
-                for movement in self.movement_actions_for(form.key, direction):
-                    actions.update((movement.action_id, movement.takeoff_action, movement.land_action))
-            for transformation in self.transformations:
-                if transformation.from_form == form.key:
-                    actions.add(transformation.enter_action)
-                if transformation.to_form == form.key:
-                    actions.update(choice.action_id for choice in transformation.resident_actions)
-                    actions.add(transformation.exit_action)
-            for action in actions - {None}:
-                owners.setdefault(action, []).append(form.key)
-
-        for definition in self._action_definitions:
-            if not self.has_form_bursts and definition.role is ActionRole.BURST_MOVE:
-                owners.setdefault(definition.action_id, [self.default_form])
-        return {action: tuple(forms) for action, forms in owners.items()}
 
     def form_for_action(
         self, action: ActionKey, current_form: str | None = None
@@ -460,14 +520,40 @@ class AnimationCatalog(_LayeredAnimationFrames):
         """Compose a single frame for playback, with a bounded cache of recent frames."""
         return self._get_rendered_frame(action, index, effects_quality, retain=True)
 
+    def cached_rendered_frame(
+        self, action: ActionKey, index: int, effects_quality: str = "full",
+    ) -> RenderedFrame | None:
+        """Look up an already composed native pose without opening a file or waiting for a producer."""
+        key = action, effects_quality, index
+        shared = self._native_surfaces()
+        if shared is not None:
+            return self._cached_native_frame(shared, key)
+        with self._frame_cache_lock:
+            sequence = self._rendered_actions.get((action, effects_quality))
+            if sequence is not None and 0 <= index < len(sequence):
+                return sequence[index]
+            if self._last_streamed_frame is not None and self._last_streamed_frame[0] == key:
+                return self._last_streamed_frame[1]
+            return self._rendered_frame_cache.get(key)
+
     def _get_rendered_frame(
         self, action: ActionKey, index: int, effects_quality: str, *, retain: bool
     ) -> RenderedFrame:
         self._check_effects_quality(effects_quality)
         if type(index) is not int or not 0 <= index < self.spec(action).frame_count:
             raise IndexError(f"frame {index} is outside action {action}")
-        action_key = (action, effects_quality)
         key = (action, effects_quality, index)
+        shared = self._native_surfaces()
+        if shared is not None:
+            frame = self._cached_native_frame(shared, key)
+            if frame is not None:
+                return frame
+            epoch = shared.epoch
+            frame = self._compose_frame(action, index, effects_quality)
+            if retain:
+                self._store_native_frame(shared, key, frame, epoch)
+            return frame
+        action_key = (action, effects_quality)
         with self._frame_cache_lock:
             cached_action = self._rendered_actions.get(action_key)
             if cached_action is not None:
@@ -507,6 +593,11 @@ class AnimationCatalog(_LayeredAnimationFrames):
     ) -> tuple[RenderedFrame, ...]:
         """Materialize an action's complete, anchor-aligned frame tuple."""
         self._check_effects_quality(effects_quality)
+        if self._shared_frames is not None:
+            return tuple(
+                self._get_rendered_frame(action, index, effects_quality, retain=False)
+                for index in range(self.spec(action).frame_count)
+            )
         cache_key = (action, effects_quality)
         with self._frame_cache_lock:
             if cache_key in self._rendered_actions:
@@ -597,6 +688,18 @@ class AnimationCatalog(_LayeredAnimationFrames):
         """Draw the authored effect over idle frame zero, sharing one world anchor."""
         return self._get_transition_frame(from_form, to_form, index, effects_quality, retain=True)
 
+    def cached_transition_frame(
+        self, from_form: str, to_form: str, index: int, effects_quality: str,
+    ) -> RenderedFrame | None:
+        identity = self.frame_request_key(self.form_transition_effect.action, index, effects_quality,
+                                          overlay=(from_form, to_form))
+        shared = self._native_surfaces()
+        if shared is not None:
+            return self._cached_native_frame(shared, identity)
+        with self._frame_cache_lock:
+            frame = self._last_transition_frame
+            return frame if frame is not None and frame.identity == identity else None
+
     def _get_transition_frame(
         self, from_form: str, to_form: str, index: int, effects_quality: str, *, retain: bool
     ) -> RenderedFrame:
@@ -604,11 +707,18 @@ class AnimationCatalog(_LayeredAnimationFrames):
         if effect is None or not 0 <= index < self.spec(effect.action).frame_count:
             raise ValueError("transition frame is outside the configured formTransitionEffect")
         identity = self.frame_request_key(effect.action, index, effects_quality, overlay=(from_form, to_form))
-        with self._frame_cache_lock:
-            previous = self._last_transition_frame
-            if previous is not None and previous.identity == identity:
+        shared = self._native_surfaces()
+        if shared is not None:
+            previous = self._cached_native_frame(shared, identity)
+            if previous is not None:
                 return previous
-            generation = self._frame_cache_generation
+            epoch = shared.epoch
+        else:
+            with self._frame_cache_lock:
+                previous = self._last_transition_frame
+                if previous is not None and previous.identity == identity:
+                    return previous
+                generation = self._frame_cache_generation
         form = from_form if index < effect.swap_frame else to_form
         idle = self.rendered_frame(self.idle_action_for(form), 0, effects_quality)
         overlay = (
@@ -646,11 +756,15 @@ class AnimationCatalog(_LayeredAnimationFrames):
         frame = RenderedFrame(
             image, body_image, body_rect.translated(-origin), -origin, identity,
             pixel_ratio=overlay.pixel_ratio,
+            canonical_x_flipped=idle.canonical_x_flipped,
         )
         if retain:
-            with self._frame_cache_lock:
-                if generation == self._frame_cache_generation:
-                    self._last_transition_frame = frame
+            if shared is not None:
+                self._store_native_frame(shared, identity, frame, epoch)
+            else:
+                with self._frame_cache_lock:
+                    if generation == self._frame_cache_generation:
+                        self._last_transition_frame = frame
         return frame
 
     def frame_request_key(
@@ -711,19 +825,21 @@ class AnimationCatalog(_LayeredAnimationFrames):
                     )
                     if phys_w * phys_h * 4 <= _SURFACE_CACHE_BYTES:
                         row, col = self._cell_coordinates(layer, local_index)
+                        canonical_x_flipped = definition.mirror_of is not None
                         surface = self._atlas_cache.read_cell_scaled(
                             layer.atlas_id,
                             row,
                             col,
                             phys_w,
                             phys_h,
-                            mirror=definition.mirror_of is not None,
+                            mirror=canonical_x_flipped,
+                            transient=self.is_wide_action(action),
                         )
                         if surface.devicePixelRatio() != screen_dpr:
                             surface.setDevicePixelRatio(screen_dpr)
                         pos_x, pos_y = _layer_position(layer)
                         anchor = QPoint(-pos_x, -pos_y)
-                        if definition.mirror_of is not None:
+                        if canonical_x_flipped:
                             anchor = QPoint(cw - anchor.x(), anchor.y())
                         identity = (
                             self.pet_id,
@@ -740,6 +856,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
                             identity,
                             pixel_ratio=pixel_ratio,
                             native_size=(cw, ch),
+                            canonical_x_flipped=canonical_x_flipped,
                         )
         return self._get_rendered_frame(action, index, effects_quality, retain=False)
 
@@ -855,10 +972,11 @@ class AnimationCatalog(_LayeredAnimationFrames):
             pixel_ratio=pixel_ratio,
             native_size=(cw, ch),
             mirrored=mirrored,
+            canonical_x_flipped=mirrored,
         )
 
-    def strip_decode_bytes(self, atlas_id: str) -> int:
-        return self._atlas_cache.strip_pixel_size(atlas_id) * 4
+    def strip_decode_bytes(self, atlas_id: str, row: int | None = None) -> int:
+        return self._atlas_cache.strip_decode_bytes(atlas_id, row)
 
     def strip_surface_bytes(
         self,
@@ -912,6 +1030,28 @@ class AnimationCatalog(_LayeredAnimationFrames):
             for fidx, lidx, _ in entries
         )
 
+    def opening_strip_cells(
+        self, action: ActionKey, effects_quality: str,
+    ) -> dict[tuple[str, int], tuple[tuple[object, ...], ...]]:
+        """Group the first four rows' worth of valid authored poses by source row."""
+        simple = self._simple_strip_layer(action, effects_quality)
+        if simple is None:
+            return {}
+        definition, layer = simple
+        atlas = self._atlas_definitions[layer.atlas_id]
+        columns = self._atlas_dimensions[layer.atlas_id][0] // atlas.cell_width
+        limit = 4 * columns
+        rows: dict[tuple[str, int], list[tuple[object, ...]]] = {}
+        for index in range(self.spec(action).frame_count):
+            key = self._strip_cell_key(definition, layer, index)
+            if key is None:
+                continue
+            rows.setdefault((key[2], key[3]), []).append(key)
+            limit -= 1
+            if limit == 0:
+                break
+        return {row: tuple(dict.fromkeys(keys)) for row, keys in rows.items()}
+
     def upcoming_strip_batch_plans(
         self,
         action: ActionKey,
@@ -927,6 +1067,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
         cap_to_native: bool = False,
         use_canonical_key: bool = False,
         horizon_out: list[tuple[str, int]] | None = None,
+        horizon_rows: int | None = None,
     ) -> tuple[tuple[str, int, int], ...]:
         """Return upcoming (atlas_id, row, start_col) strip plans within a bounded total row horizon."""
         simple = self._simple_strip_layer(action, effects_quality)
@@ -934,7 +1075,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
             return ()
         definition, layer = simple
         spec = self.spec(action)
-        if spec.frame_count <= 1:
+        if spec.frame_count <= 1 and horizon_rows is None:
             return ()
         atlas = self._atlas_definitions[layer.atlas_id]
         cw, ch = atlas.cell_width, atlas.cell_height
@@ -946,7 +1087,9 @@ class AnimationCatalog(_LayeredAnimationFrames):
         strip_surface_bytes = max(1, phys_w * phys_h * 4 * cols)
         avail = _SURFACE_CACHE_BYTES if available_stream_bytes is None else max(1, available_stream_bytes)
         fit = avail // strip_surface_bytes
-        if fit >= 5:
+        if horizon_rows is not None:
+            horizon_strips = max(1, min(8, horizon_rows, fit))
+        elif fit >= 5:
             horizon_strips = min(6, fit)
         elif fit >= 2:
             horizon_strips = max(2, fit - 1)
@@ -954,10 +1097,12 @@ class AnimationCatalog(_LayeredAnimationFrames):
             horizon_strips = 1
         del inflight_bytes  # row_unplayed already bounds total cached+in-flight+uncached rows to horizon_strips
         lookahead_frames = min(64, max(cols * horizon_strips, round(1200 * spec.frame_count / max(1, spec.cycle_ms))))
-        indices = (
-            frame_index,
-            *self.upcoming_frame_indices(action, frame_index, loop=loop, lookahead_frames=lookahead_frames),
-        )
+        if horizon_rows is not None:
+            lookahead_frames = spec.frame_count - 1
+        if loop is None:
+            loop = spec.loops != 1 or self.is_speaking_action(action)
+        end = frame_index + 1 + min(lookahead_frames, spec.frame_count - 1)
+        indices = (i % spec.frame_count for i in range(frame_index, end if loop else min(end, spec.frame_count)))
         # Group only unplayed frames in playback order per (atlas_id, row) and bound TOTAL horizon rows
         # (counting both cached and uncached rows) so lookahead never wraps around and evicts playhead rows.
         row_unplayed: OrderedDict[tuple[str, int], list[tuple[int, int, int]]] = OrderedDict()
@@ -1053,6 +1198,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
         on_frame: Callable[[object, RenderedFrame, QImage], bool] | None = None,
         use_canonical_mirror: bool = False,
         on_decoded: Callable[[], None] | None = None,
+        is_cell_useful: Callable[[int, object], bool] | None = None,
     ) -> list[tuple[object, RenderedFrame, QImage]]:
         """Decode one row strip transiently and stream-scale its frames for SurfaceCache."""
         simple = self._simple_strip_layer(action, effects_quality)
@@ -1071,7 +1217,9 @@ class AnimationCatalog(_LayeredAnimationFrames):
             cw, ch, pixel_ratio, scale_percent, screen_dpr, cap_to_native=cap_to_native
         )
         if phys_w * phys_h * 4 > _SURFACE_CACHE_BYTES:
-            return []
+            raise DecodeBudgetExceeded(
+                f"Display surface {phys_w} x {phys_h} for {action} exceeds the render budget"
+            )
         strip = self._atlas_cache.decode_strip_transient(atlas_id, row)
         if on_decoded is not None:
             on_decoded()
@@ -1088,18 +1236,15 @@ class AnimationCatalog(_LayeredAnimationFrames):
         for fidx, lidx, col in ordered:
             if is_current is not None and not is_current():
                 break
+            identity = self.pet_id, action, effects_quality, fidx, ((atlas_id, lidx),)
+            pub_key = self._strip_cell_key(definition, layer, fidx) if use_canonical_mirror else identity
+            if is_cell_useful is not None and not is_cell_useful(fidx, pub_key):
+                continue
             surface = self._atlas_cache.scale_strip_cell(
                 strip, atlas, 0, col, phys_w, phys_h, mirror=scale_mirror
             )
             if surface.devicePixelRatio() != screen_dpr:
                 surface.setDevicePixelRatio(screen_dpr)
-            identity = (
-                self.pet_id,
-                action,
-                effects_quality,
-                fidx,
-                ((atlas_id, lidx),),
-            )
             # Canonical ("cell", ...) entries always store unmirrored surface + mask;
             # callers wrap them via make_strip_rendered_frame() and flip on demand.
             compact = RenderedFrame(
@@ -1111,11 +1256,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
                 pixel_ratio=pixel_ratio,
                 native_size=(cw, ch),
                 mirrored=False,
-            )
-            pub_key: object = (
-                self._strip_cell_key(definition, layer, fidx)
-                if use_canonical_mirror
-                else identity
+                canonical_x_flipped=scale_mirror,
             )
             if on_frame is not None:
                 if not on_frame(pub_key, compact, surface):
@@ -1162,15 +1303,37 @@ class AnimationCatalog(_LayeredAnimationFrames):
         body_h: int,
     ) -> tuple[QImage, QImage]:
         idle_action = self.idle_action_for(form)
+        idle_mirrored = self.definition(idle_action).mirror_of is not None
         cache_key = (idle_action, effects_quality, target_w, target_h, body_w, body_h)
-        with self._frame_cache_lock:
-            cached = self._transition_idle_cache.get(cache_key)
-            if cached is not None:
-                self._transition_idle_cache.move_to_end(cache_key)
-                return cached
+        shared = self._native_surfaces()
+        if shared is not None:
+            prepared = self._cached_native_frame(shared, cache_key)
+            if prepared is not None:
+                return prepared.image, prepared.body_image
+            epoch = shared.epoch
+        else:
+            with self._frame_cache_lock:
+                cached = self._transition_idle_cache.get(cache_key)
+                if cached is not None:
+                    self._transition_idle_cache.move_to_end(cache_key)
+                    return cached
+
+        def remember(image: QImage, body: QImage) -> tuple[QImage, QImage]:
+            if shared is not None:
+                prepared = RenderedFrame(
+                    image, body, body.rect(), QPoint(), cache_key, canonical_x_flipped=idle_mirrored,
+                )
+                self._store_native_frame(shared, cache_key, prepared, epoch)
+            else:
+                with self._frame_cache_lock:
+                    self._transition_idle_cache[cache_key] = image, body
+                    if len(self._transition_idle_cache) > 16:
+                        self._transition_idle_cache.popitem(last=False)
+            return image, body
+
         simple = self._simple_strip_layer(idle_action, effects_quality)
         if simple is not None:
-            idle_def, layer = simple
+            _, layer = simple
             local_idx = _local_frame_index(layer, 0)
             if local_idx is not None:
                 row, col = self._cell_coordinates(layer, local_idx)
@@ -1183,7 +1346,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
                     col,
                     target_w,
                     target_h,
-                    mirror=idle_def.mirror_of is not None,
+                    mirror=idle_mirrored,
                 )
                 scaled_body = (
                     scaled_idle
@@ -1195,12 +1358,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
                         Qt.TransformationMode.FastTransformation,
                     )
                 )
-                result = (scaled_idle, scaled_body)
-                with self._frame_cache_lock:
-                    self._transition_idle_cache[cache_key] = result
-                    if len(self._transition_idle_cache) > 16:
-                        self._transition_idle_cache.popitem(last=False)
-                return result
+                return remember(scaled_idle, scaled_body)
         idle = self._get_rendered_frame(idle_action, 0, effects_quality, retain=False)
         scaled_idle = (
             idle.image
@@ -1222,12 +1380,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
                 Qt.TransformationMode.FastTransformation,
             )
         )
-        result = (scaled_idle, scaled_body)
-        with self._frame_cache_lock:
-            self._transition_idle_cache[cache_key] = result
-            if len(self._transition_idle_cache) > 16:
-                self._transition_idle_cache.popitem(last=False)
-        return result
+        return remember(scaled_idle, scaled_body)
 
     def upcoming_transition_batch_plans(
         self,
@@ -1351,7 +1504,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
             return []
 
         ordered = self._order_row_entries(entries, start_col)
-        geom_cache: dict[str, tuple[QRect, QRect, QPoint, QRect, int, int, QRect, QRect, QImage, QImage]] = {}
+        geom_cache: dict[str, tuple[QRect, QRect, QPoint, QRect, int, int, QRect, bool, QImage, QImage]] = {}
         overlay_pair = (from_form, to_form)
         results: list[tuple[object, RenderedFrame, QImage]] = []
         for fidx, _, col in ordered:
@@ -1360,7 +1513,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
             form = from_form if fidx < effect.swap_frame else to_form
             cached_geom = geom_cache.get(form)
             if cached_geom is None:
-                _, idle_img_rect, idle_anchor, idle_body_rect, idle_ratio = self._transition_idle_geometry(
+                idle_action, idle_img_rect, idle_anchor, idle_body_rect, idle_ratio = self._transition_idle_geometry(
                     form, effects_quality
                 )
                 idle_scale = overlay_ratio / idle_ratio
@@ -1407,13 +1560,13 @@ class AnimationCatalog(_LayeredAnimationFrames):
                     phys_w,
                     phys_h,
                     ov_dst,
-                    idle_rel,
+                    self.definition(idle_action).mirror_of is not None,
                     idle_img,
                     body_img,
                 )
                 geom_cache[form] = cached_geom
 
-            bounds, body_rect, origin, idle_dst, phys_w, phys_h, ov_dst, _, idle_img, body_img = cached_geom
+            bounds, body_rect, origin, idle_dst, phys_w, phys_h, ov_dst, idle_mirrored, idle_img, body_img = cached_geom
             ov_scaled = self._atlas_cache.scale_strip_cell(
                 strip, atlas, 0, col, ov_dst.width(), ov_dst.height(), mirror=ov_mirror
             )
@@ -1435,6 +1588,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
                 identity,
                 pixel_ratio=overlay_ratio,
                 native_size=(bounds.width(), bounds.height()),
+                canonical_x_flipped=idle_mirrored,
             )
             if on_frame is not None:
                 if not on_frame(identity, compact, surface):
@@ -1570,11 +1724,16 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self, action: ActionKey, effects_quality: str = "full"
     ) -> bool:
         """Return True when *action* requires decoding a large non-resident HD atlas or strip."""
-        with self._frame_cache_lock:
-            if (action, effects_quality) in self._rendered_actions:
+        shared = self._native_surfaces()
+        if shared is not None:
+            if shared.contains_ready_key(((_NATIVE_SURFACE, (action, effects_quality, 0)), 0, 0, False)):
                 return False
-            if (action, effects_quality, 0) in self._rendered_frame_cache:
-                return False
+        else:
+            with self._frame_cache_lock:
+                if (action, effects_quality) in self._rendered_actions:
+                    return False
+                if (action, effects_quality, 0) in self._rendered_frame_cache:
+                    return False
         definition = self._action_map.get(action)
         if definition is None:
             return False
@@ -1743,6 +1902,8 @@ class AnimationCatalog(_LayeredAnimationFrames):
     def clear_frame_cache(self) -> None:
         """Release animation data while keeping the copied icon available."""
         self._atlas_cache.clear()
+        if self._shared_frames is not None:
+            self._shared_frames[2].clear()
         with self._frame_cache_lock:
             self._frame_cache_generation += 1
             self._rendered_actions.clear()

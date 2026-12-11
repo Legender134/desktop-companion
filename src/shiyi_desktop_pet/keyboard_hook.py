@@ -5,13 +5,14 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Protocol
 
 from PySide6.QtCore import QObject, Qt, Signal, Slot
 
 from .constants import KEY_TO_ACTION
+from .instance_router import DigitIntent, InputSnapshot
 
 
 WH_KEYBOARD_LL = 13
@@ -90,6 +91,7 @@ class KeyboardDecisionEngine:
 class _HookInputSnapshot:
     enabled: bool
     hover_hit_test: Callable[[], bool]
+    routed_input: InputSnapshot | None = None
 
 
 class HookLifecycleState(Enum):
@@ -279,8 +281,10 @@ class LowLevelKeyboardHook(QObject):
     """Coordinate a Windows keyboard hook through an auditable state machine."""
 
     digit_pressed = Signal(int)
+    digit_intent_pressed = Signal(object)
     hook_failed = Signal(str)
     _digit_detected = Signal(int)
+    _digit_intent_detected = Signal(object)
     _failure_detected = Signal(str)
 
     def __init__(
@@ -317,6 +321,10 @@ class LowLevelKeyboardHook(QObject):
             self._deliver_digit,
             Qt.ConnectionType.QueuedConnection,
         )
+        self._digit_intent_detected.connect(
+            self._deliver_digit_intent,
+            Qt.ConnectionType.QueuedConnection,
+        )
         self._failure_detected.connect(
             self._deliver_failure,
             Qt.ConnectionType.QueuedConnection,
@@ -341,20 +349,16 @@ class LowLevelKeyboardHook(QObject):
             )
 
     def set_enabled(self, enabled: bool) -> None:
-        snapshot = self._input_snapshot
-        self._input_snapshot = _HookInputSnapshot(
-            bool(enabled),
-            snapshot.hover_hit_test,
-        )
+        self._input_snapshot = replace(self._input_snapshot, enabled=bool(enabled))
 
     def set_hover_hit_test(self, hover_hit_test: Callable[[], bool]) -> None:
         if not callable(hover_hit_test):
             raise TypeError("hover_hit_test must be callable")
-        snapshot = self._input_snapshot
-        self._input_snapshot = _HookInputSnapshot(
-            snapshot.enabled,
-            hover_hit_test,
-        )
+        self._input_snapshot = replace(self._input_snapshot, hover_hit_test=hover_hit_test)
+
+    def set_input_snapshot(self, snapshot: InputSnapshot) -> None:
+        """Publish an immutable GUI sample for subsequent physical presses."""
+        self._input_snapshot = replace(self._input_snapshot, routed_input=snapshot)
 
     def start(self, timeout: float = 2.0) -> None:
         if timeout <= 0:
@@ -756,13 +760,18 @@ class LowLevelKeyboardHook(QObject):
         is_down = message in _KEYDOWN_MESSAGES
         snapshot = self._input_snapshot
         hovered = False
+        intent = None
         if is_down and not self._engine.is_down(vk_code) and snapshot.enabled:
-            try:
-                hovered = bool(snapshot.hover_hit_test())
-            except BaseException:
-                self._engine.handle(vk_code, True, False, False)
-                self._record_callback_failure("keyboard hook hit test failed")
-                return self._call_next_no_throw(n_code, w_param, l_param)
+            if snapshot.routed_input is not None:
+                intent = snapshot.routed_input.digit_intent(digit)
+                hovered = intent is not None
+            else:
+                try:
+                    hovered = bool(snapshot.hover_hit_test())
+                except BaseException:
+                    self._engine.handle(vk_code, True, False, False)
+                    self._record_callback_failure("keyboard hook hit test failed")
+                    return self._call_next_no_throw(n_code, w_param, l_param)
 
         decision = self._engine.handle(
             vk_code,
@@ -772,7 +781,10 @@ class LowLevelKeyboardHook(QObject):
         )
         if decision.digit is not None:
             try:
-                self._queue_digit(decision.digit)
+                if intent is None:
+                    self._queue_digit(decision.digit)
+                else:
+                    self._digit_intent_detected.emit(intent)
             except BaseException:
                 try:
                     self._engine.mark_press_passed_through(vk_code)
@@ -822,6 +834,10 @@ class LowLevelKeyboardHook(QObject):
     @Slot(int)
     def _deliver_digit(self, digit: int) -> None:
         self.digit_pressed.emit(digit)
+
+    @Slot(object)
+    def _deliver_digit_intent(self, intent: DigitIntent) -> None:
+        self.digit_intent_pressed.emit(intent)
 
     @Slot(str)
     def _deliver_failure(self, message: str) -> None:

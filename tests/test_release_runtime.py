@@ -106,7 +106,7 @@ def test_older_songyu_manifest_finishes_looping_steps_and_form_representative(de
     assert app.catalog.spec("bellIdle").loops is None
 
 
-def test_on_disk_pack_damaged_after_scan_cannot_interrupt_old_pet(desktop, tmp_path):
+def test_on_disk_pack_damaged_after_scan_cannot_interrupt_old_pet(desktop, qtbot, tmp_path):
     user = tmp_path / "user-packs"
     copy = shutil.copytree(resource_root() / "pets/songyu", user / "customflight")
     manifest_path = copy / "pet.json"
@@ -116,7 +116,9 @@ def test_on_disk_pack_damaged_after_scan_cannot_interrupt_old_pet(desktop, tmp_p
     registry = PetRegistry(resource_root() / "pets", user, validator=AnimationCatalog.load_definition)
     app, _ = desktop("shiyi", registry=registry)
     assert registry.snapshot.by_id("customflight") is not None
-    app.dispatch_menu(MenuCommand("action", app.catalog.action_ids[4]))
+    action = app.catalog.action_ids[4]
+    app.dispatch_menu(MenuCommand("action", action))
+    qtbot.waitUntil(lambda: app.timeline.action == action)
     old_catalog, old_frame, old_action = app.catalog, app.window.current_frame, app.timeline.action
     saved = list(app.settings_store.saved)
     (copy / "spritesheet.webp").write_bytes(b"damaged test copy")
@@ -127,7 +129,7 @@ def test_on_disk_pack_damaged_after_scan_cannot_interrupt_old_pet(desktop, tmp_p
     assert app.settings.pet_id == "shiyi" and app.settings_store.saved == saved
 
 
-def test_nangongwan_eight_second_gaze_timeout_respects_long_action_and_audio(desktop, monkeypatch):
+def test_nangongwan_eight_second_gaze_timeout_respects_long_action_and_audio(desktop, monkeypatch, qtbot):
     app, clock = desktop("nangongwan")
 
     def unexpected_batch(*args):
@@ -138,6 +140,7 @@ def test_nangongwan_eight_second_gaze_timeout_respects_long_action_and_audio(des
     app._gaze_tick()
     assert app.behavior.mode is BehaviorMode.GAZE
     app.dispatch_menu(MenuCommand("action", "completeShowcase"))
+    qtbot.waitUntil(lambda: app.timeline.action == "completeShowcase")
     started = app.timeline.started_ms
     stop = Mock(wraps=app._audio_player.stop)
     monkeypatch.setattr(app._audio_player, "stop", stop)
@@ -149,10 +152,11 @@ def test_nangongwan_eight_second_gaze_timeout_respects_long_action_and_audio(des
     stop.assert_not_called()
     app._animation_tick()
     index = app.catalog.spec("completeShowcase").frame_index_at(clock.now - started)
-    assert app.window.current_frame is app.catalog.rendered_frame("completeShowcase", index)
+    expected = app.catalog.frame_request_key("completeShowcase", index)
+    qtbot.waitUntil(lambda: app.window.current_frame.identity == expected)
 
 
-def test_restore_at_songyu_safe_stop_rearms_wander_and_autoplay(desktop):
+def test_restore_at_songyu_safe_stop_rearms_wander_and_autoplay(desktop, qtbot):
     app, clock = desktop(wander_enabled=True)
     assert app.wander_timer.isActive() and app.autonomous_timer.isActive()
     app.dispatch_menu(MenuCommand("sequence", "dunguangDash"))
@@ -160,7 +164,8 @@ def test_restore_at_songyu_safe_stop_rearms_wander_and_autoplay(desktop):
     assert not app.autonomous_timer.isActive() and not app.wander_timer.isActive()
     assert app.timeline.action == "burstRight"
     clock.finish_clip(app)
-    assert app.behavior.mode is BehaviorMode.WANDER and not app.multiform.busy
+    qtbot.waitUntil(lambda: app.behavior.mode is BehaviorMode.WANDER)
+    assert not app.multiform.busy
     assert app.wander_timer.isActive() and app.autonomous_timer.isActive()
     app.shutdown()
     assert not any(timer.isActive() for timer in (

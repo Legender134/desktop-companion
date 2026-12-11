@@ -32,6 +32,7 @@ class MenuCommand:
     kind: str
     value: object | None = None
     target: str | None = None
+    instance_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -799,11 +800,15 @@ class MenuController:
 
         return tuple(flatten(self.items))
 
-    def create_menu(self, parent: QWidget | None = None) -> QMenu:
+    def create_menu(
+        self, parent: QWidget | None = None, *, instance_id: str | None = None
+    ) -> QMenu:
         menu = _DetailMenu(parent)
+        menu._shiyi_instance_id = instance_id
         self._rebuild(menu)
         menu.aboutToShow.connect(lambda current=menu: self.refresh(current))
         self._menus.append(menu)
+        menu.destroyed.connect(lambda *_: self._menus.remove(menu))
         return menu
 
     def _rebuild(self, menu: QMenu, details_enabled: bool = False) -> None:
@@ -817,7 +822,7 @@ class MenuController:
         groups: dict[str, QActionGroup] = {}
         retained: list[object] = []
         self._populate(
-            menu, self.items, bindings, groups, retained, details_enabled
+            menu, self.items, bindings, groups, retained, details_enabled, menu._shiyi_instance_id
         )
         menu._shiyi_bindings = bindings
         menu._shiyi_retained = retained
@@ -1007,6 +1012,7 @@ class MenuController:
         groups: dict[str, QActionGroup],
         retained: list[object],
         details_enabled: bool,
+        instance_id: str | None,
     ) -> None:
         menu.setToolTipsVisible(False)
         if isinstance(menu, _DetailMenu):
@@ -1033,6 +1039,7 @@ class MenuController:
                     groups,
                     retained,
                     details_enabled,
+                    instance_id,
                 )
                 continue
 
@@ -1052,7 +1059,7 @@ class MenuController:
                 group.addAction(action)
             if item.command is not None:
                 action.triggered.connect(
-                    lambda checked=False, current=item: self._trigger(current, checked)
+                    lambda checked=False, current=item: self._trigger(current, checked, instance_id)
                 )
             bindings.append(_ActionBinding(action, item))
 
@@ -1067,10 +1074,12 @@ class MenuController:
             )
         )
 
-    def _trigger(self, item: MenuItem, checked: bool) -> None:
+    def _trigger(self, item: MenuItem, checked: bool, instance_id: str | None) -> None:
         command = item.command
         if command is None:
             return
         if command.kind == "toggle":
             command = replace(command, value=bool(checked))
+        if instance_id is not None and command.kind != "quit":
+            command = replace(command, instance_id=instance_id)
         self._dispatch(command)

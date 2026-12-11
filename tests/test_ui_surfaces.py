@@ -74,6 +74,173 @@ def quick(c):
     return c.ui.popover
 
 
+def test_popover_rebind_cancels_scale_and_routes_to_clicked_instance(make_app):
+    from shiyi_desktop_pet.ui.widgets import ScaleControl
+
+    app = make_app(ai_enabled=True)
+    first = app.primary_instance
+    second = app.spawn_pet("songyu")
+    first.window.show()
+    second.window.show()
+    original = first.scale_percent
+    pop = quick(app)
+    pop.findChild(ScaleControl)._on_slider_moved(225)
+    assert first.window.scale_percent == 225
+    second.window.menu_requested.emit(second.window.body_global_rect().center().toPoint())
+    pop = app.ui.popover
+    assert pop.state.instance is second and first.window.scale_percent == original
+    button(pop, "scale_150").click()
+    assert second.scale_percent == 150 and first.scale_percent == original
+    button(pop, "chat").click()
+    assert app.ui.chat_input.state.instance is second
+    app.ui.close_chat_input()
+    app.ui.open_popover(second.instance_id, QPoint())
+    button(app.ui.popover, "dismissPet").click()
+    assert tuple(app.instances.values()) == (first,)
+
+
+def test_gallery_instances_tray_and_empty_desktop(make_app, qtbot):
+    from PySide6.QtWidgets import QComboBox, QSystemTrayIcon
+    from shiyi_desktop_pet.tray_controller import TrayController
+
+    app = make_app()
+    first = app.primary_instance
+    hub = app.ui.open_hub("gallery", instance_id=first.instance_id)
+    hub.browse("songyu")
+    assert hub.state.instance is first
+    button(hub.page, "summonPet").click()
+    second, = app.instance_router.by_pet_id("songyu")
+    first.window.show()
+    second.window.hide()
+    button(hub.page, "focusPet").click()
+    assert second.window.isVisible() and hub.state.instance is second
+    assert hub.rail.findChild(QComboBox, "hubInstancePicker").currentData() == second.instance_id
+    hub.show_page("actions")
+    assert hub.page.state.instance is second
+    hub.show_page("full_settings")
+    assert hub.page.target_id == second.pet_id
+    hub.page.choose_target(first.pet_id)
+    assert hub.state.instance is first and app.primary_instance is first
+    hub.show_page("chat")
+    assert hub.nav["chat"].text() == "AI 对话"
+    assert app.ui.open_hub(instance_id=second.instance_id) is hub
+    assert hub.browsing_pet_id == "songyu"
+    menu = SlimTrayMenu(app.ui)
+    tray = TrayController(None, None, menu=menu, on_activate=app.activate)
+    menu.aboutToShow.emit()
+    entries = menu.desktop_menu.actions()
+    assert [a.menu().objectName() for a in entries[:2]] == [first.instance_id, second.instance_id]
+    entries[0].menu().actions()[1].trigger()
+    assert not first.window.isVisible() and second.window.isVisible()
+    next(a for a in entries if a.text() == "全部隐藏").trigger()
+    assert not second.window.isVisible()
+    tray._activated(QSystemTrayIcon.ActivationReason.DoubleClick)
+    assert second.window.isVisible() and not first.window.isVisible()
+    next(a for a in entries if a.text() == "全部显示").trigger()
+    assert first.window.isVisible()
+    menu.aboutToHide.emit()
+    hub.browse("songyu")
+    button(hub.page, "dismissPet").click()
+    assert first.instance_id in app.instances and second.instance_id not in app.instances
+    hub.browse(first.pet_id)
+    button(hub.page, "dismissPet").click()
+    assert not app.instances
+    assert app.tray.companion_icons[-1][1] == ""
+    tray._activated(QSystemTrayIcon.ActivationReason.DoubleClick)
+    hub = app.ui.hub
+    assert hub.isVisible() and hub.page_key == "gallery"
+    hub.show_page("actions")
+    assert any("召唤到桌面后可用" in item.text() for item in hub.page.findChildren(QLabel))
+    hub.show_page("full_settings")
+    assert hub.page.target_id and hub.page.action_rows
+    assert app.ui.open_hub("about") is hub and hub.page_key == "display"
+    assert hub.page.about_card.isVisible()
+    button(hub.page, "ui_theme_dark").click()
+    assert app.settings.ui_theme == "dark"
+    assert button(hub.page, "restoreWallpaper").isEnabled()
+    hub.browse("shiyi")
+    button(hub.page, "usePet").click()
+    assert app.primary_instance.pet_id == "shiyi"
+
+
+def test_scale_hint_tracks_target_screen_preview_dpr_and_tier(make_app, monkeypatch):
+    from PySide6.QtCore import QObject, QRect, Signal
+    from shiyi_desktop_pet.ui.widgets import ScaleControl
+
+    class Screen(QObject):
+        geometryChanged = Signal(QRect)
+
+        def __init__(self, width, height, dpr):
+            super().__init__()
+            self.rect = QRect(0, 0, width, height)
+            self.dpr = dpr
+
+        def geometry(self):
+            return self.rect
+
+        def devicePixelRatio(self):
+            return self.dpr
+
+    app = make_app()
+    instance = app.primary_instance
+    hub = app.ui.open_hub("display")
+    scale = hub.page.findChild(ScaleControl)
+    screen = Screen(1920, 1080, 2)
+    monkeypatch.setattr(instance.window, "screen", lambda: screen)
+    monkeypatch.setattr(instance.catalog, "pack_tier", "hd")
+    scale._on_slider_moved(199)
+    assert scale.quality_hint.isHidden()
+    scale._on_slider_moved(200)
+    assert not scale.quality_hint.isHidden()
+    screen.dpr = 1
+    QCoreApplication.sendEvent(instance.window, QEvent(QEvent.Type.DevicePixelRatioChange))
+    assert scale.quality_hint.isHidden()
+    screen = Screen(2160, 3840, 1)
+    QCoreApplication.sendEvent(instance.window, QEvent(QEvent.Type.ScreenChangeInternal))
+    assert not scale.quality_hint.isHidden()
+    instance.catalog.pack_tier = "uhd"
+    instance.contextCommitted.emit(instance.instance_id, instance.pet_id, instance.stable_form_id, instance.generation)
+    assert scale.quality_hint.isHidden()
+    instance.catalog.pack_tier = "hd"
+    screen.geometryChanged.emit(screen.rect)
+    assert not scale.quality_hint.isHidden()
+    scale._cancel_preview()
+    assert scale.quality_hint.isHidden() and instance.window.scale_percent == instance.scale_percent == 100
+
+
+def test_wallpaper_controls_bind_to_live_form_and_transfer_owner(make_app, monkeypatch, tmp_path, qtbot):
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QFileDialog
+
+    app = make_app()
+    second = app.spawn_pet("songyu")
+    hub = app.ui.open_hub("display", instance_id=second.instance_id)
+    assert not app.settings.wallpaper_sync_enabled
+    image_path = tmp_path / "local.png"
+    picture = QImage(4, 4, QImage.Format.Format_RGB32)
+    picture.fill(Qt.GlobalColor.blue)
+    assert picture.save(str(image_path))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(image_path), ""))
+    button(hub.page, "bindWallpaper_form").click()
+    key = f"{second.pet_id}:{second.stable_form_id}"
+    qtbot.waitUntil(lambda: app.settings.wallpaper_bindings.get(key) == str(image_path))
+    button(hub.page, "wallpaper_restore_on_exit").click()
+    assert app.settings.wallpaper_restore_on_exit
+    button(hub.page, "wallpaper_sync_enabled").click()
+    assert app.settings.wallpaper_sync_enabled
+    app.ui.open_popover(second.instance_id, QPoint())
+    button(app.ui.popover, "wallpaperOwner").click()
+    assert app.settings.wallpaper_owner_instance_id == second.instance_id
+    assert button(app.ui.popover.scroll.widget(), "wallpaperOwner").isChecked()
+    app.ui.close_popover()
+    restored = []
+    monkeypatch.setattr(app.wallpaper_sync, "restore", lambda: restored.append(True))
+    button(hub.page, "restoreWallpaper").click()
+    assert restored == [True]
+    button(hub.page, "wallpaper_sync_enabled").click()
+    assert not app.settings.wallpaper_sync_enabled
+
+
 def button(root, name):
     item = root.findChild(QAbstractButton, name)
     assert item is not None, name

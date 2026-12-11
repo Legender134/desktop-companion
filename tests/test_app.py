@@ -254,7 +254,7 @@ def test_application_coalesces_position_and_settings_writes_and_flushes_on_shutd
         controller.shutdown()
 
 
-def test_cold_burst_holds_displacement_until_the_required_pose_is_ready(qapp, tmp_path, monkeypatch):
+def test_cold_burst_holds_displacement_until_the_required_pose_is_ready(qapp, qtbot, tmp_path, monkeypatch):
     manifest = dynamic_manifest()
     pack = write_manifest(tmp_path, manifest)
     assert dynamic_atlas().save(str(pack / "spritesheet.webp"), "WEBP")
@@ -267,27 +267,38 @@ def test_cold_burst_holds_displacement_until_the_required_pose_is_ready(qapp, tm
         monkeypatch.setattr(controller, "_current_screen_area", lambda: Rect(0, 0, 1200, 800))
         controller._move_window(Point(45, 100))
         controller.trigger_action("dashRight")
+        qtbot.waitUntil(lambda: controller._manual_burst_target is not None)
         frame = controller.window.current_frame
         target = controller._manual_burst_target
         origin = controller._pet_position()
         assert target is not None and target != origin
 
+        controller.animation_timer.stop()
         monkeypatch.setattr(controller.catalog, "streams_action", lambda action: True)
-        monkeypatch.setattr(controller._preloader, "ready_frame", lambda *args, **kwargs: None)
-        requested = []
-        monkeypatch.setattr(controller._preloader, "request_frame", lambda key, *args, **kw: requested.append(key))
+        scale, dpr_key, cap, _ = controller._target_surface_parameters()
+        controller._preloader.retarget(scale, dpr_key / 1000, cap_to_native=cap)
         start = controller.timeline.started_ms
-        controller._advance_manual(start + 270)
-        assert controller._pet_position() == origin
-        controller._advance_manual(start + 405)
-        assert controller._pet_position() == origin
-        controller._advance_manual(start + 540)
-        assert controller._pet_position() == origin
-        assert controller.window.current_frame is frame
-        assert requested[-1][3] == 6
-        monkeypatch.setattr(controller.catalog, "streams_action", lambda action: False)
-        controller._advance_manual(start + 540)
-        assert controller._pet_position() == target
+        now = start
+        monkeypatch.setattr(controller, "_now_ms", lambda: now)
+        requested = []
+
+        def hold_request(key, *args, **kwargs):
+            requested.append((key, args, kwargs))
+
+        with monkeypatch.context() as cold:
+            cold.setattr(controller._preloader, "ready_frame", lambda *args, **kwargs: None)
+            cold.setattr(controller._preloader, "request_frame", hold_request)
+            for elapsed in (270, 405, 540):
+                now = start + elapsed
+                controller._advance_manual(now)
+                assert controller._pet_position() == origin
+            assert controller.window.current_frame is frame
+            key, args, kwargs = requested[-1]
+            assert key[3] == 6 and controller._stream_request[0] == key
+
+        controller._preloader.request_frame(key, *args, **kwargs)
+        qtbot.waitUntil(lambda: controller._pet_position() == target)
+        assert controller.window.current_frame.identity == key
     finally:
         controller.shutdown()
 
@@ -589,7 +600,7 @@ def test_remaining_menu_commands_hook_digit_and_activation(qapp):
     controller.dispatch_menu(MenuCommand("center"))
     controller.dispatch_menu(MenuCommand("about"))
     assert about == [
-        ("关于桌面灵伴", "桌面灵伴 3.8.2\n可用宠物：4（南宫婉Q版、十一、宋玉、紫灵）")
+        ("关于桌面灵伴", "桌面灵伴 3.9.0\n可用宠物：4（南宫婉Q版、十一、宋玉、紫灵）")
     ]
 
     hooks[0].digit_pressed.emit(4)

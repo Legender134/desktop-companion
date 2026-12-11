@@ -406,7 +406,7 @@ def _remove_character_atlas(directory: Path) -> None:
 
 def _make_atlas_total_too_large(directory: Path) -> None:
     with directory.joinpath("character.webp").open("wb") as stream:
-        stream.seek(2560 * 1024 * 1024)
+        stream.seek(8192 * 1024 * 1024)
         stream.write(b"x")
 
 
@@ -560,7 +560,7 @@ def _add_mismatched_sequence_autoplay(pack: dict[str, object]) -> None:
             None,
             "minDurationMs cannot exceed maxDurationMs",
         ),
-        (lambda pack: None, _make_atlas_total_too_large, "2560 MiB"),
+        (lambda pack: None, _make_atlas_total_too_large, "8192 MiB"),
         (
             lambda pack: pack.update(description="unsafe\ndescription"),
             None,

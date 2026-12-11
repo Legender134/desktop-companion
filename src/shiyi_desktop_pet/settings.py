@@ -3,22 +3,46 @@
 from __future__ import annotations
 
 import configparser
+import hashlib
+import json
 import logging
 import math
-from collections.abc import Iterator, Mapping
+import os
+import re
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Event
 from typing import Protocol
 
+from . import _pack_archive_io
+from ._pack_archive_io import InstallSettingsState, valid_install_transaction_id
+from .diagnostic_redaction import redact_sensitive_text
+from .llm_provider import LLMProviderError, validate_base_url
+from .persona import PetPersonaDefinition, parse_persona
 from .pet_registry import PetRegistry, PetRegistrySnapshot, is_valid_pet_id
 from .product import DEFAULT_PET_ID
 from .resource_locator import resource_root
 from .tuning_catalog import TuningCatalog
 
 
-CURRENT_SCHEMA_VERSION = 10
+CURRENT_SCHEMA_VERSION = 11
+MAIN_INSTANCE_ID = "main"
+_INSTANCE_ID = re.compile(r"p_[0-9a-fA-F]{1,32}")
+_LEGACY_INSTANCE_FIELDS = ("pet_id", "screen_name", "relative_x", "relative_y", "scale_percent")
+_GLOBAL_SETTING_FIELDS = (
+    "schema_version", "wander_enabled", "wander_intensity", "gaze_enabled", "gaze_mode",
+    "autonomous_actions_enabled", "auto_form_switch_enabled", "hover_digits_enabled", "always_on_top",
+    "sound_enabled", "menu_details_enabled", "auto_update_check_enabled", "animation_speed",
+    "movement_speed", "effects_quality", "ui_theme", "form_switch_mode", "form_music_mode",
+    "voice_enabled", "voice_volume", "voice_subtitles_enabled", "voice_autoplay_enabled",
+    "voice_on_click_enabled", "pack_storage_dir", "wallpaper_sync_enabled",
+    "wallpaper_restore_on_exit", "wallpaper_owner_instance_id",
+    "ai_enabled", "ai_provider_id", "ai_base_url", "ai_model",
+)
 MIN_SCALE_PERCENT = 50
 MAX_SCALE_PERCENT = 300
 VALID_SCALES = frozenset(range(MIN_SCALE_PERCENT, MAX_SCALE_PERCENT + 1))
@@ -35,8 +59,16 @@ def clamp_scale_percent(value: int) -> int:
     return min(MAX_SCALE_PERCENT, max(MIN_SCALE_PERCENT, value))
 
 
+def is_valid_instance_id(value: object) -> bool:
+    return isinstance(value, str) and (value == MAIN_INSTANCE_ID or _INSTANCE_ID.fullmatch(value) is not None)
+
+
 class Logger(Protocol):
     def warning(self, message: str, *args: object) -> None: ...
+
+
+class _SchemaVersionError(ValueError):
+    """Settings version metadata with a safe diagnostic."""
 
 
 @dataclass(frozen=True)
@@ -71,6 +103,24 @@ def _clamped_weights(weights: Mapping[str, int]) -> dict[str, int]:
 
 
 @dataclass(frozen=True)
+class InstanceSettings:
+    """Persisted placement and presentation for one pet instance."""
+
+    instance_id: str
+    pet_id: str
+    screen_name: str = ""
+    relative_x: float = 0.85
+    relative_y: float = 0.75
+    scale_percent: int = 100
+    form_id: str = ""
+    pinned_wallpaper: str = ""
+
+    def __post_init__(self) -> None:
+        if not is_valid_instance_id(self.instance_id):
+            raise ValueError(f"invalid pet instance ID: {self.instance_id!r}")
+
+
+@dataclass(frozen=True)
 class AppSettings:
     schema_version: int = CURRENT_SCHEMA_VERSION
     pet_id: str = DEFAULT_PET_ID
@@ -85,13 +135,13 @@ class AppSettings:
     sound_enabled: bool = True
     menu_details_enabled: bool = False
     auto_update_check_enabled: bool = True
-    scale_percent: int = 100
+    scale_percent: int = InstanceSettings.scale_percent
     animation_speed: str = "normal"
     movement_speed: str = "normal"
     effects_quality: str = "full"
-    screen_name: str = ""
-    relative_x: float = 0.85
-    relative_y: float = 0.75
+    screen_name: str = InstanceSettings.screen_name
+    relative_x: float = InstanceSettings.relative_x
+    relative_y: float = InstanceSettings.relative_y
     ui_theme: str = "system"
     form_switch_mode: str = "transition"
     form_music_mode: str = "action_audio"
@@ -104,6 +154,65 @@ class AppSettings:
     voice_autoplay_enabled: bool = True
     voice_on_click_enabled: bool = True
     pack_storage_dir: str = ""
+    confirmed_large_install_roots: frozenset[str] = frozenset()
+    active_instances: tuple[str, ...] = (MAIN_INSTANCE_ID,)
+    primary_instance_id: str = MAIN_INSTANCE_ID
+    instances: dict[str, InstanceSettings] = field(default_factory=dict)
+    wallpaper_sync_enabled: bool = False
+    wallpaper_restore_on_exit: bool = False
+    wallpaper_owner_instance_id: str = ""
+    wallpaper_bindings: dict[str, str] = field(default_factory=dict)
+    ai_enabled: bool = False
+    ai_provider_id: str = "openai"
+    ai_base_url: str = "https://api.openai.com/v1"
+    ai_model: str = "gpt-4o-mini"
+    ai_persona_overrides: dict[str, PetPersonaDefinition] = field(default_factory=dict, repr=False)
+    _primary_projection: InstanceSettings | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        records = {
+            instance_id: instance for instance_id, instance in self.instances.items()
+            if is_valid_instance_id(instance_id) and isinstance(instance, InstanceSettings)
+            and instance.instance_id == instance_id
+        }
+        active = tuple(dict.fromkeys(
+            instance_id for instance_id in self.active_instances
+            if is_valid_instance_id(instance_id) and instance_id in records
+        ))
+        fallback = InstanceSettings(MAIN_INSTANCE_ID, DEFAULT_PET_ID)
+        primary_id = ""
+        primary = fallback
+        legacy_values = {name: getattr(self, name) for name in _LEGACY_INSTANCE_FIELDS}
+        if active:
+            primary_id = self.primary_instance_id if self.primary_instance_id in active else active[0]
+            primary = records[primary_id]
+            # dataclasses.replace supplies the old projection even for a record-only update.
+            # Copy only fields the caller changed relative to that projection.
+            previous = self._primary_projection
+            if previous is not None:
+                changes = {}
+                for name, value in legacy_values.items():
+                    old_value = getattr(previous, name)
+                    if value is not old_value and value != old_value:
+                        changes[name] = value
+                if changes:
+                    primary = replace(primary, **changes)
+        elif self.active_instances:
+            primary_id = MAIN_INSTANCE_ID
+            active = (primary_id,)
+            primary = records.get(primary_id, fallback)
+            if self._primary_projection is None and not self.instances and self.active_instances == active:
+                primary = replace(primary, **legacy_values)
+
+        if primary_id:
+            records[primary_id] = primary
+        ordered_records = {instance_id: records[instance_id] for instance_id in active}
+        object.__setattr__(self, "instances", ordered_records | records)
+        object.__setattr__(self, "active_instances", active)
+        object.__setattr__(self, "primary_instance_id", primary_id)
+        object.__setattr__(self, "_primary_projection", primary)
+        for name in _LEGACY_INSTANCE_FIELDS:
+            object.__setattr__(self, name, getattr(primary, name))
 
     def overrides_for(self, pet_id: str) -> PetOverrides:
         return self.pet_overrides.get(pet_id, PetOverrides())
@@ -127,6 +236,20 @@ class AppSettings:
         return result
 
 
+def validate_ai_settings(provider_id: str, base_url: str, model: str) -> None:
+    """Only credential-free endpoint and model identifiers belong in the INI."""
+    if (not isinstance(provider_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", provider_id)
+            or not isinstance(base_url, str) or not 1 <= len(base_url) <= 2048
+            or not isinstance(model, str) or not 1 <= len(model) <= 256
+            or not model.isprintable() or not model.strip()
+            or any(redact_sensitive_text(v) != v for v in (provider_id, base_url, model))):
+        raise ValueError("Invalid AI configuration.")
+    try:
+        validate_base_url(base_url)
+    except LLMProviderError:
+        raise ValueError("Invalid AI endpoint.") from None
+
+
 def _read_weights(value: str) -> dict[str, int]:
     result = {}
     for item in value.split(","):
@@ -146,6 +269,9 @@ class SettingsStore:
         self.path = Path(path)
         self._logger = logger or logging.getLogger(__name__)
         self.pet_snapshot: PetRegistrySnapshot | None = None
+        self._install_commit: tuple[str, Callable[[str], Event | None]] | None = None
+        self._install_retirements: dict[str, Event] = {}
+        self.save_generation = 0
 
     @contextmanager
     def using_pet_snapshot(self, snapshot: PetRegistrySnapshot) -> Iterator[None]:
@@ -155,6 +281,48 @@ class SettingsStore:
             yield
         finally:
             self.pet_snapshot = previous
+
+    @contextmanager
+    def committing_install(self, transaction_id: str, prepare: Callable[[str], Event | None]) -> Iterator[None]:
+        """Bind the receipt and its rollback journal to this INI replacement."""
+        if not valid_install_transaction_id(transaction_id):
+            raise ValueError("Invalid pack install transaction ID")
+        previous = self._install_commit
+        self._install_commit = transaction_id, prepare
+        try:
+            yield
+        finally:
+            self._install_commit = previous
+
+    def read_install_state(self, *, require_readable: bool = False) -> InstallSettingsState | None:
+        """Read the exact settings commit evidence without loading pet resources."""
+        try:
+            with self.path.open("rb") as stream:
+                raw = stream.read(2 * 1024 * 1024 + 1)
+        except FileNotFoundError:
+            return InstallSettingsState("", "")
+        except OSError as error:
+            if require_readable:
+                raise OSError("无法确认当前设置文件的资源包安装事务。") from error
+            return None
+        if len(raw) > 2 * 1024 * 1024:
+            return None
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            lines, _ = self._split_wallpaper_bindings(raw.decode("utf-8").splitlines(True))
+            parser.read_file(lines)
+            section = parser["settings"]
+            if not 0 <= self._read_schema_version(section) <= CURRENT_SCHEMA_VERSION:
+                return None
+            transaction_id = section.get("pack_install_transaction", "")
+            previous_ids = section.get("pack_install_previous_transactions", "")
+        except (KeyError, UnicodeError, ValueError, configparser.Error):
+            return None
+        previous_transaction_ids = frozenset(previous_ids.split(",")) if previous_ids else frozenset()
+        if (transaction_id and not valid_install_transaction_id(transaction_id)
+                or not all(valid_install_transaction_id(value) for value in previous_transaction_ids)):
+            return None
+        return InstallSettingsState(transaction_id, hashlib.sha256(raw).hexdigest(), previous_transaction_ids)
 
     def _installed_catalog(self, pet_id: str, settings: AppSettings | None = None) -> TuningCatalog | None:
         # Standalone stores have no published registry. Prefer the selected tier.
@@ -205,32 +373,151 @@ class SettingsStore:
 
         parser = configparser.ConfigParser(interpolation=None)
         try:
-            with self.path.open("r", encoding="utf-8") as settings_file:
-                parser.read_file(settings_file)
+            lines, bindings = self._split_wallpaper_bindings(self.path.read_text(encoding="utf-8").splitlines(True))
+            try:
+                parser.read_file(lines)
+            except configparser.Error:
+                recovered = self._recover_instance_sections(lines)
+                if recovered is None:
+                    raise
+                parser = recovered
             if "settings" not in parser:
                 raise ValueError("missing [settings] section")
             schema_version = self._read_schema_version(parser["settings"])
             if schema_version > CURRENT_SCHEMA_VERSION:
-                raise ValueError(f"unsupported schema version {schema_version}")
+                raise _SchemaVersionError("unsupported schema version")
             if schema_version < 0:
-                raise ValueError(f"invalid schema version {schema_version}")
-            return self._load_known_schema(parser, defer_pet_validation)
+                raise _SchemaVersionError("invalid schema version")
+            settings = self._load_known_schema(parser, schema_version, defer_pet_validation)
+            return replace(settings, wallpaper_bindings=bindings)
         except (OSError, UnicodeError, configparser.Error, ValueError) as error:
-            self._logger.warning("Could not load settings from %s: %s", self.path, error)
+            # ConfigParser errors can include a complete line of user input.
+            reason = str(error) if isinstance(error, _SchemaVersionError) else type(error).__name__
+            self._logger.warning("Could not load settings from %s (%s)", self.path, reason)
             return AppSettings()
+
+    @staticmethod
+    def _split_wallpaper_bindings(lines: list[str]) -> tuple[list[str], dict[str, str]]:
+        # Binding IDs preserve case (e.g. whiteForm) and use ':' inside the key.
+        # All existing INI sections retain their case-insensitive keys and delimiters.
+        settings_lines, binding_lines = [], []
+        for name, start, end in SettingsStore._section_spans(lines):
+            target = binding_lines if name == "wallpaper.bindings" else settings_lines
+            target.extend(lines[start:end])
+        if not binding_lines:
+            return settings_lines, {}
+        parser = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+        parser.optionxform = str
+        try:
+            parser.read_file(binding_lines)
+        except configparser.Error:
+            return settings_lines, {}
+        return settings_lines, SettingsStore._valid_wallpaper_bindings(parser["wallpaper.bindings"])
+
+    @staticmethod
+    def _valid_wallpaper_bindings(bindings: Mapping[str, str]) -> dict[str, str]:
+        result = {}
+        for key, value in bindings.items():
+            parts = key.split(":")
+            path = SettingsStore._normalize_storage_dir(value)
+            if len(parts) <= 2 and all(is_valid_pet_id(part) for part in parts) and path:
+                result[key] = path
+        return result
+
+    @staticmethod
+    def _section_spans(lines: list[str]) -> list[tuple[str, int, int]]:
+        sections = [("", 0)]
+        option_indent = None
+        for index, line in enumerate(lines):
+            value = line.strip()
+            if not value or value.startswith(("#", ";")):
+                continue
+            indent = len(line) - len(line.lstrip())
+            if option_indent is not None and indent > option_indent:
+                # An indented option continuation may look like a section heading.
+                continue
+            header = configparser.ConfigParser.SECTCRE.match(value)
+            if header:
+                sections.append((header.group("header"), index))
+                option_indent = None
+            elif option := configparser.ConfigParser.OPTCRE.match(value):
+                option_indent = indent if option.group("option").rstrip() else None
+            elif option_indent is not None:
+                option_indent = indent
+
+        ends = [start for _, start in sections[1:]] + [len(lines)]
+        return [(name, start, end) for (name, start), end in zip(sections, ends, strict=True)]
+
+    def _recover_instance_sections(self, lines: list[str]) -> configparser.ConfigParser | None:
+        """Retry v11 INI parsing with malformed or duplicate instance sections omitted."""
+        sections = self._section_spans(lines)
+        counts = Counter(name for name, _, _ in sections)
+        retained = []
+        for name, start, end in sections:
+            chunk = "".join(lines[start:end])
+            # Keep a valid header from becoming a continuation after removing the preceding stanza.
+            if name:
+                chunk = chunk.lstrip()
+            if name.startswith("instance."):
+                if counts[name] > 1:
+                    continue
+                try:
+                    configparser.ConfigParser(interpolation=None).read_string(chunk)
+                except configparser.Error:
+                    continue
+            retained.append(chunk)
+        if len(retained) == len(sections):
+            return None
+
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read_string("".join(retained), source=str(self.path))
+            if "settings" in parser and self._read_schema_version(parser["settings"]) == CURRENT_SCHEMA_VERSION:
+                return parser
+        except (configparser.Error, ValueError):
+            pass
+        return None
 
     def save(self, settings: AppSettings) -> None:
         normalized = self._normalize(settings)
         parser = configparser.ConfigParser(interpolation=None)
-        parser["settings"] = {
-            item.name: (
-                ",".join(sorted(getattr(normalized, item.name)))
-                if item.name in {"hd_pack_pets", "uhd_pack_pets"}
-                else str(getattr(normalized, item.name))
+        global_values = {name: str(getattr(normalized, name)) for name in _GLOBAL_SETTING_FIELDS}
+        previous_settings = self.read_install_state(require_readable=True)
+        install_commit = self._install_commit
+        previous_id = previous_settings.transaction_id if previous_settings is not None else ""
+        previous_ids = previous_settings.previous_transaction_ids | {previous_id} if previous_settings else frozenset()
+        retired_ids = {key for key, event in self._install_retirements.items() if event.is_set()}
+        pending_ids = self._install_retirements.keys() - retired_ids
+        if (install_commit is not None and previous_settings is None) or not pending_ids <= previous_ids:
+            raise OSError("无法确认当前设置文件的资源包安装事务。")
+        install_id = install_commit[0] if install_commit is not None else previous_id
+        if install_id:
+            global_values["pack_install_transaction"] = install_id
+        # Keep proofs until journal cleanup has positively acknowledged
+        # retirement. Proofs from a previous process remain conservative.
+        retained_ids = previous_ids - retired_ids - {install_id, ""}
+        if retained_ids:
+            global_values["pack_install_previous_transactions"] = ",".join(sorted(retained_ids))
+        if normalized.confirmed_large_install_roots:
+            global_values["confirmed_large_install_roots"] = json.dumps(
+                sorted(normalized.confirmed_large_install_roots), ensure_ascii=False,
             )
-            for item in fields(normalized)
-            if item.name != "pet_overrides"
+        parser["settings"] = global_values | {
+            "active_instances": ",".join(normalized.active_instances),
+            "primary_instance_id": normalized.primary_instance_id,
+            "hd_pack_pets": ",".join(sorted(normalized.hd_pack_pets)),
+            "uhd_pack_pets": ",".join(sorted(normalized.uhd_pack_pets)),
         }
+        for instance_id, instance in normalized.instances.items():
+            parser[f"instance.{instance_id}"] = {
+                "pet_id": instance.pet_id,
+                "screen_name": instance.screen_name,
+                "relative_x": str(instance.relative_x),
+                "relative_y": str(instance.relative_y),
+                "scale_percent": str(instance.scale_percent),
+                "form_id": instance.form_id,
+                "pinned_wallpaper": instance.pinned_wallpaper,
+            }
         for pet_id, overrides in sorted(self._validated_overrides(settings).items()):
             values = {}
             for key in ("form_weights", "action_weights"):
@@ -241,23 +528,58 @@ class SettingsStore:
                 values["muted_actions"] = ",".join(sorted(overrides.muted_actions))
             parser[f"pet.{pet_id}"] = values
 
+        for pet_id, persona in normalized.ai_persona_overrides.items():
+            if not is_valid_pet_id(pet_id) or not isinstance(persona, PetPersonaDefinition):
+                continue
+            document = json.dumps(persona.to_dict(), ensure_ascii=False)
+            if redact_sensitive_text(document) == document and redact_sensitive_text(pet_id) == pet_id:
+                parser[f"persona.{pet_id}"] = {"definition": document}
+
+        if normalized.wallpaper_bindings:
+            parser.optionxform = str
+            parser["wallpaper.bindings"] = normalized.wallpaper_bindings
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary_path = None
+        retirement = None
         try:
             with NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=self.path.parent,
                                     prefix=f"{self.path.name}.", suffix=".tmp", delete=False) as settings_file:
                 temporary_path = Path(settings_file.name)
                 parser.write(settings_file)
-            temporary_path.replace(self.path)
+                settings_file.flush()
+                os.fsync(settings_file.fileno())
+            if install_commit is not None and previous_settings is not None:
+                retirement = install_commit[1](previous_settings.digest)
+            expected = temporary_path.stat()
+            try:
+                _pack_archive_io.durable_pack_replace(temporary_path, self.path)
+            except OSError as error:
+                # A storage wrapper can fail after the rename. The exact file
+                # identity distinguishes a committed replacement from a failed one.
+                try:
+                    actual = self.path.stat()
+                except OSError:
+                    raise error from None
+                if not expected.st_ino or temporary_path.exists() or not os.path.samestat(expected, actual):
+                    raise
+                self._logger.warning("Settings replacement completed despite a storage error")
+            if retirement is not None:
+                self._install_retirements[install_id] = retirement
+            for key in self._install_retirements.keys() - retained_ids - {install_id}:
+                del self._install_retirements[key]
+            self.save_generation += 1
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
 
-    def _load_known_schema(self, parser: configparser.ConfigParser, defer_pet_validation: bool) -> AppSettings:
+    def _load_known_schema(
+        self, parser: configparser.ConfigParser, schema_version: int, defer_pet_validation: bool
+    ) -> AppSettings:
         """Overlay older schemas' known values on current defaults."""
         defaults = AppSettings()
         section = parser["settings"]
-        values = {item.name: getattr(defaults, item.name) for item in fields(defaults)}
+        values = {}
         theme = section.get("ui_theme", defaults.ui_theme).strip().lower()
         values["ui_theme"] = theme if theme in VALID_UI_THEMES else defaults.ui_theme
         switch_mode = section.get("form_switch_mode", defaults.form_switch_mode).strip().lower()
@@ -270,8 +592,6 @@ class SettingsStore:
             if form_music_mode in VALID_FORM_MUSIC_MODES
             else defaults.form_music_mode
         )
-        pet_id = section.get("pet_id", defaults.pet_id).strip()
-        values["pet_id"] = pet_id if is_valid_pet_id(pet_id) else defaults.pet_id
         values["wander_enabled"] = self._read_bool(section, "wander_enabled", defaults.wander_enabled)
         wander_intensity = section.get(
             "wander_intensity", defaults.wander_intensity
@@ -320,8 +640,6 @@ class SettingsStore:
         values["auto_update_check_enabled"] = self._read_bool(
             section, "auto_update_check_enabled", defaults.auto_update_check_enabled
         )
-        scale = self._read_int(section, "scale_percent", defaults.scale_percent)
-        values["scale_percent"] = scale if scale in VALID_SCALES else defaults.scale_percent
         animation_speed = section.get("animation_speed", defaults.animation_speed).lower()
         values["animation_speed"] = (
             animation_speed if animation_speed in VALID_SPEEDS else defaults.animation_speed
@@ -338,13 +656,6 @@ class SettingsStore:
             if effects_quality in VALID_EFFECTS_QUALITIES
             else defaults.effects_quality
         )
-        values["screen_name"] = section.get("screen_name", defaults.screen_name)
-        values["relative_x"] = self._clamp(
-            self._read_float(section, "relative_x", defaults.relative_x), defaults.relative_x
-        )
-        values["relative_y"] = self._clamp(
-            self._read_float(section, "relative_y", defaults.relative_y), defaults.relative_y
-        )
         raw_hd = section.get("hd_pack_pets", "")
         values["hd_pack_pets"] = frozenset(
             item.strip() for item in raw_hd.split(",") if item.strip() and is_valid_pet_id(item.strip())
@@ -356,6 +667,36 @@ class SettingsStore:
         values["hd_pack_pets"] -= values["uhd_pack_pets"]
         raw_storage_dir = section.get("pack_storage_dir", defaults.pack_storage_dir).strip()
         values["pack_storage_dir"] = SettingsStore._normalize_storage_dir(raw_storage_dir)
+        try:
+            confirmed_roots = json.loads(section.get("confirmed_large_install_roots", "[]"))
+        except (ValueError, RecursionError):
+            confirmed_roots = []
+        if isinstance(confirmed_roots, list):
+            values["confirmed_large_install_roots"] = frozenset(
+                root for value in confirmed_roots if (root := SettingsStore._normalize_storage_dir(value))
+            )
+        for key in ("wallpaper_sync_enabled", "wallpaper_restore_on_exit"):
+            values[key] = self._read_bool(section, key, False)
+        owner_id = section.get("wallpaper_owner_instance_id", "").strip()
+        values["wallpaper_owner_instance_id"] = owner_id if is_valid_instance_id(owner_id) else ""
+        ai_fields = {key: section.get(key, getattr(defaults, key))
+                     for key in ("ai_provider_id", "ai_base_url", "ai_model")}
+        try:
+            validate_ai_settings(ai_fields["ai_provider_id"], ai_fields["ai_base_url"], ai_fields["ai_model"])
+        except ValueError:
+            pass  # Recover with AI disabled, preserving the other settings.
+        else:
+            values.update(ai_fields, ai_enabled=self._read_bool(section, "ai_enabled", False))
+        personas = {}
+        for name in parser.sections():
+            if name.startswith("persona.") and is_valid_pet_id(pet_id := name[8:]):
+                document = parser[name].get("definition", "")
+                if len(document) <= 65536:
+                    try:
+                        personas[pet_id] = parse_persona(json.loads(document))
+                    except (ValueError, RecursionError):
+                        pass
+        values["ai_persona_overrides"] = personas
         overrides = {}
         for name in parser.sections():
             if not name.startswith("pet.") or not is_valid_pet_id(pet_id := name[4:]):
@@ -368,20 +709,55 @@ class SettingsStore:
             ).normalized()
             if tuning.count:
                 overrides[pet_id] = tuning
-        loaded = AppSettings(**(values | {"pet_overrides": overrides}))
+        if schema_version <= 10:
+            legacy = self._read_instance(section, MAIN_INSTANCE_ID, legacy=True)
+            values["instances"] = {MAIN_INSTANCE_ID: legacy}
+        else:
+            # A blank list records that the user closed every instance.
+            raw_active = section.get("active_instances", MAIN_INSTANCE_ID)
+            values["active_instances"] = tuple(item.strip() for item in raw_active.split(",")) if raw_active else ()
+            values["primary_instance_id"] = section.get("primary_instance_id", "").strip()
+            values["instances"] = {
+                instance_id: instance
+                for name in parser.sections()
+                if name.startswith("instance.") and is_valid_instance_id(instance_id := name[9:])
+                if (instance := self._read_instance(parser[name], instance_id)) is not None
+            }
+        loaded = AppSettings(**values, pet_overrides=overrides)
         if defer_pet_validation:
             return loaded
         return replace(loaded, pet_overrides=self._validated_overrides(loaded))
+
+    def _read_instance(
+        self, section: configparser.SectionProxy, instance_id: str, *, legacy: bool = False
+    ) -> InstanceSettings | None:
+        pet_id = self._normalize_asset_key(section.get("pet_id", ""))
+        if not pet_id:
+            if not legacy:
+                return None
+            pet_id = DEFAULT_PET_ID
+        defaults = InstanceSettings(instance_id, pet_id)
+        scale = self._read_int(section, "scale_percent", defaults.scale_percent)
+        return InstanceSettings(
+            instance_id,
+            pet_id,
+            screen_name=section.get("screen_name", defaults.screen_name),
+            relative_x=self._clamp(self._read_float(section, "relative_x", defaults.relative_x), defaults.relative_x),
+            relative_y=self._clamp(self._read_float(section, "relative_y", defaults.relative_y), defaults.relative_y),
+            scale_percent=scale if scale in VALID_SCALES else defaults.scale_percent,
+            form_id="" if legacy else self._normalize_asset_key(section.get("form_id", "")),
+            pinned_wallpaper="" if legacy else self._normalize_asset_key(section.get("pinned_wallpaper", "")),
+        )
 
     @staticmethod
     def _read_schema_version(section: configparser.SectionProxy) -> int:
         """Read a present schema marker strictly; absent markers predate versioning."""
         if "schema_version" not in section:
-            return CURRENT_SCHEMA_VERSION
+            return 0
         try:
             return int(section["schema_version"])
-        except ValueError as error:
-            raise ValueError("malformed schema version") from error
+        except ValueError:
+            raise _SchemaVersionError("malformed schema version") from None
 
     @staticmethod
     def _read_bool(section: configparser.SectionProxy, name: str, default: bool) -> bool:
@@ -419,9 +795,10 @@ class SettingsStore:
             return frozenset(p.strip() for p in values if isinstance(p, str) and is_valid_pet_id(p.strip()))
 
         uhd_pets = valid_pets(settings.uhd_pack_pets)
-        return AppSettings(
+        validate_ai_settings(settings.ai_provider_id, settings.ai_base_url, settings.ai_model)
+        return replace(
+            settings,
             schema_version=CURRENT_SCHEMA_VERSION,
-            pet_id=SettingsStore._normalize_pet_id(settings.pet_id),
             wander_enabled=bool(settings.wander_enabled),
             wander_intensity=(
                 settings.wander_intensity.lower()
@@ -446,11 +823,6 @@ class SettingsStore:
             voice_on_click_enabled=bool(settings.voice_on_click_enabled),
             menu_details_enabled=bool(settings.menu_details_enabled),
             auto_update_check_enabled=bool(settings.auto_update_check_enabled),
-            scale_percent=(
-                settings.scale_percent
-                if type(settings.scale_percent) is int and settings.scale_percent in VALID_SCALES
-                else AppSettings.scale_percent
-            ),
             animation_speed=(
                 settings.animation_speed.lower()
                 if settings.animation_speed.lower() in VALID_SPEEDS
@@ -477,12 +849,30 @@ class SettingsStore:
                 if settings.form_music_mode in VALID_FORM_MUSIC_MODES
                 else AppSettings.form_music_mode
             ),
-            screen_name=str(settings.screen_name),
-            relative_x=SettingsStore._clamp(float(settings.relative_x), AppSettings.relative_x),
-            relative_y=SettingsStore._clamp(float(settings.relative_y), AppSettings.relative_y),
             hd_pack_pets=valid_pets(settings.hd_pack_pets) - uhd_pets,
             uhd_pack_pets=uhd_pets,
             pack_storage_dir=SettingsStore._normalize_storage_dir(settings.pack_storage_dir),
+            confirmed_large_install_roots=frozenset(
+                root for value in settings.confirmed_large_install_roots
+                if (root := SettingsStore._normalize_storage_dir(value))
+            ),
+            wallpaper_bindings=SettingsStore._valid_wallpaper_bindings(settings.wallpaper_bindings),
+            instances={instance_id: SettingsStore.normalize_instance(instance)
+                       for instance_id, instance in settings.instances.items()},
+        )
+
+    @staticmethod
+    def normalize_instance(instance: InstanceSettings) -> InstanceSettings:
+        scale = instance.scale_percent
+        return replace(
+            instance,
+            pet_id=SettingsStore._normalize_asset_key(instance.pet_id) or DEFAULT_PET_ID,
+            screen_name=str(instance.screen_name),
+            relative_x=SettingsStore._clamp(float(instance.relative_x), InstanceSettings.relative_x),
+            relative_y=SettingsStore._clamp(float(instance.relative_y), InstanceSettings.relative_y),
+            scale_percent=scale if type(scale) is int and scale in VALID_SCALES else InstanceSettings.scale_percent,
+            form_id=SettingsStore._normalize_asset_key(instance.form_id),
+            pinned_wallpaper=SettingsStore._normalize_asset_key(instance.pinned_wallpaper),
         )
 
     @staticmethod
@@ -495,6 +885,6 @@ class SettingsStore:
         return text
 
     @staticmethod
-    def _normalize_pet_id(value: object) -> str:
+    def _normalize_asset_key(value: object) -> str:
         normalized = value.strip() if isinstance(value, str) else ""
-        return normalized if is_valid_pet_id(normalized) else AppSettings.pet_id
+        return normalized if is_valid_pet_id(normalized) else ""

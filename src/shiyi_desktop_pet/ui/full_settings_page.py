@@ -143,7 +143,7 @@ class FullSettingsPage(HubPage):
         self.voice_toggles = {}
         for key, title in (("voice_enabled", "播放语音"), ("voice_on_click_enabled", "左键点击说话"),
                            ("voice_subtitles_enabled", "语音字幕")):
-            button = self._compact_button(title, lambda k=key: self.hub.manager.run(self.state.toggle_command(k)),
+            button = self._compact_button(title, lambda k=key: self.hub.run(self.state.toggle_command(k)),
                                           name=key, checked=False)
             self.voice_toggles[key] = button
             controls.addWidget(button)
@@ -249,6 +249,10 @@ class FullSettingsPage(HubPage):
     def choose_target(self, pet_id):
         if pet_id != self.target_id:
             self.hub.tuning_target = pet_id
+            live = self.state.instance_for_pet(pet_id)
+            if live is not None and live.instance_id != self.state.instance_id:
+                self.hub.select_instance(live.instance_id)
+                return
             self.sync()
             self.hub.update_tuning_badge()
 
@@ -359,11 +363,11 @@ class FullSettingsPage(HubPage):
 
     def _set_rotation(self, mode):
         if self.target_id == self.state.pet_id:
-            self.hub.manager.run(MenuCommand("toggle", mode == "auto", "auto_form_switch_enabled"))
+            self.hub.run(MenuCommand("toggle", mode == "auto", "auto_form_switch_enabled"))
 
     def _set_transition(self, mode):
         if self.target_id == self.state.pet_id:
-            self.hub.manager.run(MenuCommand("form_switch_mode", mode))
+            self.hub.run(MenuCommand("form_switch_mode", mode))
 
     def _reset_equal_forms(self):
         self.form_guard.hide()
@@ -405,12 +409,12 @@ class FullSettingsPage(HubPage):
             return
         action = entry.ids[0]
         if entry.command_kind == "action" and entry.fixed_label:
-            self.hub.manager.run(MenuCommand("preview_action", action))
+            self.hub.run(MenuCommand("preview_action", action))
             return
         target = None
         if entry.command_kind == "action" and entry.form in self.state.catalog.forms_for_action(action):
             target = entry.form
-        self.hub.manager.run(MenuCommand(entry.command_kind, action, target))
+        self.hub.run(MenuCommand(entry.command_kind, action, target))
 
     def _select_quick_filter(self, key):
         self._quick_filter = key
@@ -537,6 +541,8 @@ class FullSettingsPage(HubPage):
         audio_count = sum(action.audio_path is not None for action in self.catalog.pet.actions)
         text = (f"{len(self.form_names)} 种形态 · {len(self.catalog.pet.actions)} 个动作 · "
                 f"{audio_count} 个有声 · {overrides.count} 项自定义")
+        if self.target_id != active:
+            text += " · 实时控制召唤到桌面后可用"
         self.stats.setText(text)
         self.stats.setToolTip(text)
         self.reset_pet_button.setEnabled(overrides.count > 0)

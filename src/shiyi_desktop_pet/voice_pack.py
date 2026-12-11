@@ -24,6 +24,7 @@ from .models import ActionRole, PetDefinition
 
 VOICE_MANIFEST_NAME = "voice.json"
 _VOICE_ID = re.compile(r"[a-z][A-Za-z0-9_-]{0,63}")
+_VOICE_TRIGGER = re.compile(r"(?:hit:)?[a-z][A-Za-z0-9_-]{0,63}")
 _MAX_CLIPS = 256
 _MAX_DURATION_MS = 1_200_000
 DEFAULT_COOLDOWN_MS = 25_000
@@ -108,9 +109,11 @@ class VoiceClipSelector:
         form_id: str,
         action_id: str | None = None,
         trigger: str | None = None,
+        triggers: tuple[str, ...] = (),
         category: str | None = None,
         clip_id: str | None = None,
     ) -> VoiceClipDefinition | None:
+        """Choose one line using the first eligible trigger in ``triggers`` or ``trigger``."""
         if self._manifest_path != pack.manifest_path:
             self._history.clear()
             self._manifest_path = pack.manifest_path
@@ -120,18 +123,29 @@ class VoiceClipSelector:
             if (not clip.forms or form_id in clip.forms)
             and (category is None or clip.category == category)
         ]
-        if trigger is not None:
-            triggered = [
-                clip for clip in candidates
-                if trigger in clip.triggers and (action_id is None or not clip.actions or action_id in clip.actions)
-            ]
-            if trigger == "click" and clip_id is None and not any(
-                clip.weight > 0 and clip.text != last_text for clip in triggered
-            ):
-                # Offer the whole form when no fresh, playable click line matches.
-                action_id = None
+        preferred_triggers = triggers or ((trigger,) if trigger is not None else ())
+        if preferred_triggers:
+            for preferred_trigger in preferred_triggers:
+                triggered = [
+                    clip for clip in candidates
+                    if preferred_trigger in clip.triggers
+                    and (action_id is None or not clip.actions or action_id in clip.actions)
+                ]
+                if clip_id is not None:
+                    triggered = [clip for clip in triggered if clip.id == clip_id]
+                elif preferred_trigger == "click":
+                    triggered = [clip for clip in triggered if clip.weight > 0 and clip.text != last_text]
+                else:
+                    triggered = [clip for clip in triggered if clip.weight > 0]
+                if triggered:
+                    candidates = triggered
+                    break
             else:
-                candidates = triggered
+                if clip_id is None and "click" in preferred_triggers:
+                    # Offer the whole form when no fresh, playable click line matches.
+                    action_id = None
+                else:
+                    candidates = []
         if clip_id is not None:
             chosen = next((clip for clip in candidates if clip.id == clip_id), None)
         else:
@@ -302,7 +316,7 @@ def _parse_clip(
         clip_id, audio, text.strip(), category, duration, start, end, float(volume), weight,
         _identifiers(clip, "forms", _PACK_KEY, forms),
         _identifiers(clip, "actions", _ACTION_KEY, actions),
-        _identifiers(clip, "triggers", _VOICE_ID),
+        _identifiers(clip, "triggers", _VOICE_TRIGGER),
         speaking,
     )
 

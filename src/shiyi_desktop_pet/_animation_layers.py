@@ -95,14 +95,18 @@ class _LayeredAnimationFrames:
                 drawn_layers.append((layer, local_index, rect, layer_image))
 
         if not drawn_layers:
-            raise ValueError(f"action {definition.key} frame has no rendered layers")
-        union = QRect(drawn_layers[0][2])
-        for _, _, rect, _ in drawn_layers[1:]:
-            union = union.united(rect)
-        if (
-            len(drawn_layers) == 1
-            and drawn_layers[0][0] is body_layer
-            and body_image is not None
+            if not definition.wide_canvas or len(definition.layers) != 1:
+                raise ValueError(f"action {definition.key} frame has no rendered layers")
+            # A null frameMap cell is a transparent pose on the same canvas.
+            body_image = self._transparent_body_image(body_layer)
+            body_rect = self._layer_rect(body_layer, body_image)
+            union = QRect(body_rect)
+        else:
+            union = QRect(drawn_layers[0][2])
+            for _, _, rect, _ in drawn_layers[1:]:
+                union = union.united(rect)
+        if body_image is not None and (
+            not drawn_layers or (len(drawn_layers) == 1 and drawn_layers[0][0] is body_layer)
         ):
             composed = body_image
         else:
@@ -123,7 +127,8 @@ class _LayeredAnimationFrames:
             body_rect = self._layer_rect(body_layer, body_image)
         translated_body = body_rect.translated(-union.left(), -union.top())
         anchor = QPoint(-union.left(), -union.top())
-        if definition.mirror_of is not None:
+        canonical_x_flipped = definition.mirror_of is not None
+        if canonical_x_flipped:
             same_image = composed is body_image
             composed = composed.flipped(Qt.Orientation.Horizontal)
             body_image = (
@@ -153,6 +158,7 @@ class _LayeredAnimationFrames:
         return RenderedFrame(
             composed, body_image, translated_body, anchor, identity,
             pixel_ratio=definition.pixel_ratio or getattr(self, "pixel_ratio", 1.0),
+            canonical_x_flipped=canonical_x_flipped,
         )
 
     def _prefetch_layer_cells(

@@ -11,6 +11,19 @@ _RELEASE_PETS = json.loads(
 )
 
 
+@pytest.fixture(autouse=True)
+def isolate_desktop_wallpaper(monkeypatch, tmp_path_factory):
+    from shiyi_desktop_pet import wallpaper_service, wallpaper_sync, windows_wallpaper
+
+    def unexpected_native_call(*args, **kwargs):
+        pytest.fail("Inject a fake wallpaper backend for this test")
+
+    monkeypatch.setattr(windows_wallpaper.WindowsDesktopWallpaperBackend, "snapshot", unexpected_native_call)
+    monkeypatch.setattr(windows_wallpaper.WindowsDesktopWallpaperBackend, "apply", unexpected_native_call)
+    monkeypatch.setattr(wallpaper_service, "apply_windows_desktop_wallpaper", unexpected_native_call)
+    monkeypatch.setattr(wallpaper_sync, "default_sync_root", lambda: tmp_path_factory.mktemp("wallpaper-sync"))
+
+
 @pytest.fixture(scope="session")
 def release_pet_ids():
     return sorted(_RELEASE_PETS)

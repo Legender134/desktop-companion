@@ -4,6 +4,20 @@
   "description": "一只好奇亲人、略带呆萌气质的银黑经典虎斑猫。",
   "spriteVersionNumber": 4,
   "defaultForm": "default",
+  "hitZones": [
+    {
+      "id": "head", "rect": [0.075, 0.02, 0.45, 0.42],
+      "actions": [{"action": "review", "weight": 1}], "cooldownMs": 1200
+    },
+    {
+      "id": "paw", "rect": [0.13, 0.82, 0.30, 0.17],
+      "actions": [{"action": "waving", "weight": 1}], "cooldownMs": 1200
+    },
+    {
+      "id": "belly", "rect": [0.27, 0.47, 0.53, 0.27],
+      "actions": [{"action": "failed", "weight": 1}], "cooldownMs": 1200
+    }
+  ],
   "iconFrame": {
     "atlas": "character",
     "row": 0,

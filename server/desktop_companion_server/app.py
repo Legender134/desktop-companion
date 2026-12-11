@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import csv
 import hashlib
@@ -24,11 +24,15 @@ import re
 import secrets
 import sqlite3
 import stat
+import struct
 import tempfile
 import threading
 import time
 from typing import Any, BinaryIO, Iterator
+from types import MappingProxyType
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+import zipfile
+import zlib
 
 
 _LOGGER = logging.getLogger("desktop_companion_server")
@@ -58,6 +62,12 @@ HTTP_WORKERS = 32
 HTTP_PENDING_REQUESTS = 32
 _CLIENT_DISCONNECTS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 MAX_PET_PREVIEW_BYTES = 4 * 1024 * 1024
+_MIB = 1024**2
+_LEGACY_MODULAR_ARCHIVE_BYTES = 2560 * _MIB
+_ADDON_ARCHIVE_BYTES = 8192 * _MIB
+_ADDON_ARCHIVE_MEMBERS = 8192
+_ADDON_MEMBER_BYTES = 256 * _MIB
+_ADDON_ARCHIVE_HEADER = "X-DesktopCompanion-Addon-Archive"
 _PET_PREVIEW_TYPES = {".png": "image/png", ".webp": "image/webp"}
 _PET_TIER_LABELS = {"standard": "轻享", "hd": "原画", "uhd": "母带"}
 
@@ -172,7 +182,7 @@ class ServerConfig:
     admin_password: str = ""
     session_secret: str = ""
     public_base_url: str = ""
-    max_upload_mb: int = 2560
+    max_upload_mb: int = 8192
     initial_version: str = "3.0.0"
     rate_limit_max: int = 10
     rate_limit_window_sec: int = 600
@@ -180,9 +190,11 @@ class ServerConfig:
     login_limit_window_sec: int = 900
 
     trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
+    signed_pack_catalog_dir: Path | None = None
 
     @classmethod
     def from_env(cls) -> ServerConfig:
+        signed_dir = os.environ.get("COMPANION_SIGNED_PACK_CATALOG_DIR", "").strip()
         return cls(
             host=os.environ.get("COMPANION_HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=int(os.environ.get("COMPANION_PORT", "47635")),
@@ -191,7 +203,8 @@ class ServerConfig:
             session_secret=os.environ.get("COMPANION_SESSION_SECRET", "") or secrets.token_hex(32),
             public_base_url=os.environ.get("COMPANION_PUBLIC_BASE_URL", "").strip().rstrip("/"),
             trusted_proxies=tuple(ip.strip() for ip in os.environ.get("COMPANION_TRUSTED_PROXIES", "127.0.0.1,::1").split(",") if ip.strip()),
-            max_upload_mb=max(1, int(os.environ.get("COMPANION_MAX_UPLOAD_MB", "2560"))),
+            max_upload_mb=max(1, int(os.environ.get("COMPANION_MAX_UPLOAD_MB", "8192"))),
+            signed_pack_catalog_dir=Path(signed_dir).resolve() if signed_dir else None,
             initial_version=os.environ.get("COMPANION_INITIAL_VERSION", "3.0.0").strip() or "3.0.0",
             rate_limit_max=max(1, int(os.environ.get("COMPANION_RATE_LIMIT_MAX", "10"))),
             rate_limit_window_sec=max(1, int(os.environ.get("COMPANION_RATE_LIMIT_WINDOW_SEC", "600"))),
@@ -278,7 +291,8 @@ class SessionManager:
         if len(parts) != 3:
             return False
         issued_raw, nonce, sig = parts
-        if not (issued_raw.isascii() and issued_raw.isdecimal() and len(issued_raw) <= 20) or not nonce or len(sig) != 64:
+        if (not re.fullmatch(r"[0-9]{1,20}", issued_raw)
+                or not re.fullmatch(r"[0-9a-f]{24}", nonce) or not _SHA256_RE.fullmatch(sig)):
             return False
         issued = int(issued_raw)
         now = int(time.time())
@@ -1183,7 +1197,7 @@ class _LegacyPackStore:
             return path.open("rb") if path is not None else None
 
     def save_upload_stream(
-        self, filename: str, rfile: Any, content_length: int, max_bytes: int
+        self, filename: str, rfile: Any, content_length: int, max_bytes: int, *, validate_archive: bool = False,
     ) -> dict[str, Any]:
         if not self._valid_filename(filename):
             raise ValueError("非法的文件名")
@@ -1215,6 +1229,9 @@ class _LegacyPackStore:
                     remaining -= len(chunk)
             if written != content_length:
                 raise ValueError("上传数据不完整，连接提前中断")
+            if validate_archive:
+                with tmp_path.open("rb") as handle:
+                    self._archive_metadata(handle, written)
             target = self.pending_dir / filename
             with self._lock:
                 tmp_path.replace(target)
@@ -1228,6 +1245,9 @@ class _LegacyPackStore:
             "size_bytes": written,
         }
 
+    def _archive_metadata(self, handle: BinaryIO, size_bytes: int) -> dict[str, int]:
+        return {}
+
     def _publish_pack(self, entry: dict[str, Any], packs: list[dict[str, Any]]) -> None:
         filename = entry["filename"]
         pending = self.pending_dir / filename
@@ -1240,10 +1260,12 @@ class _LegacyPackStore:
             size_bytes = os.fstat(handle.fileno()).st_size
             if size_bytes <= 0:
                 raise ValueError(f"文件大小无效：{filename}")
+            metadata = self._archive_metadata(handle, size_bytes)
+            handle.seek(0)
             sha256_hex = hashlib.file_digest(handle, "sha256").hexdigest()
         if entry["sha256"] and entry["sha256"] != sha256_hex:
             raise ValueError(f"文件 SHA-256 不匹配：{filename}")
-        entry.update(sha256=sha256_hex, size_bytes=size_bytes)
+        entry.update(sha256=sha256_hex, size_bytes=size_bytes, **metadata)
 
         if not staged:
             self._write_raw_packs(packs)
@@ -1717,17 +1739,161 @@ class PetStore:
             return self._catalog(pets, base_url)
 
 
-_WALLPAPER_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_WALLPAPER_MIME_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 MAX_WALLPAPER_UPLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB lossless 4K/8K image
+MAX_WALLPAPER_CATALOG_BYTES = 512 * 1024
+_MAX_PUBLIC_WALLPAPER_CATALOG_BYTES = 240 * 1024
+_MAX_WALLPAPER_COUNT = 256
+_LEGACY_WALLPAPER = {
+    "id": "songyu_wallpaper_4k",
+    "pet_id": "songyu",
+    "form_id": None,
+    "title": "宋玉 4K 原画壁纸",
+    "filename": "songyu_wallpaper_4k.png",
+    "mime_type": "image/png",
+    "width": 3840,
+    "height": 2160,
+    "size_bytes": 9_100_329,
+    "sha256": "590747789d5d20f60da63be80d7f185ff46905c61b36c2bdb2fc1d5905de0b76",
+    "is_default": True,
+}
+
+
+def _png_wallpaper_dimensions(stream: BinaryIO, size: int) -> tuple[int, int] | None:
+    if stream.read(8) != b"\x89PNG\r\n\x1a\n":
+        return None
+    dimensions = None
+    has_pixels = False
+    while stream.tell() + 12 <= size:
+        length, name = struct.unpack(">I4s", stream.read(8))
+        if stream.tell() + length + 4 > size:
+            break
+        checksum = zlib.crc32(name)
+        if dimensions is None:
+            if name != b"IHDR" or length != 13:
+                break
+            header = stream.read(13)
+            dimensions = struct.unpack(">II", header[:8])
+            checksum = zlib.crc32(header, checksum)
+        else:
+            remaining = length
+            while remaining:
+                data = stream.read(min(STREAM_CHUNK_BYTES, remaining))
+                if not data:
+                    return None
+                checksum = zlib.crc32(data, checksum)
+                remaining -= len(data)
+        if checksum != int.from_bytes(stream.read(4), "big"):
+            break
+        if name == b"IDAT" and length > 0:
+            has_pixels = True
+        if name == b"IEND":
+            return dimensions if not length and has_pixels and stream.tell() == size else None
+    return None
+
+
+def _wallpaper_dimensions(stream: BinaryIO, suffix: str, size: int) -> tuple[int, int]:
+    if suffix == ".png":
+        dimensions = _png_wallpaper_dimensions(stream, size)
+        if dimensions is not None:
+            return dimensions
+    elif suffix in {".jpg", ".jpeg"} and stream.read(2) == b"\xff\xd8":
+        stream.seek(size - 2)
+        if stream.read(2) == b"\xff\xd9":
+            stream.seek(2)
+            dimensions = None
+            while stream.tell() + 4 <= size:
+                if stream.read(1) != b"\xff":
+                    break
+                marker = stream.read(1)
+                while marker == b"\xff":
+                    marker = stream.read(1)
+                length = int.from_bytes(stream.read(2), "big")
+                end = stream.tell() + length - 2
+                if length < 2 or end >= size - 2:
+                    break
+                if marker == b"\xda" and dimensions is not None:
+                    return dimensions
+                if marker and marker[0] in {0xC0, 0xC1, 0xC2} and length >= 8:
+                    _, height, width = struct.unpack(">BHH", stream.read(5))
+                    dimensions = width, height
+                stream.seek(end)
+    elif suffix == ".webp":
+        header = stream.read(12)
+        if header[:4] == b"RIFF" and header[8:] == b"WEBP" and int.from_bytes(header[4:8], "little") + 8 == size:
+            while stream.tell() + 8 <= size:
+                name, length = struct.unpack("<4sI", stream.read(8))
+                end = stream.tell() + length + (length & 1)
+                if end > size:
+                    break
+                data = stream.read(min(10, length))
+                if name == b"VP8L" and len(data) >= 5 and data[0] == 0x2F:
+                    bits = int.from_bytes(data[1:5], "little")
+                    return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+                if name == b"VP8 " and len(data) == 10 and data[3:6] == b"\x9d\x01\x2a":
+                    width, height = struct.unpack("<HH", data[6:10])
+                    return width & 0x3FFF, height & 0x3FFF
+                stream.seek(end)
+    raise ValueError("壁纸文件格式无效或与文件扩展名不符")
+
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    class _FileBasicInfo(ctypes.Structure):
+        _fields_ = [(field, ctypes.c_longlong) for field in
+                    ("creation_time", "access_time", "write_time", "change_time")] + [("attributes", wintypes.DWORD)]
+
+    _get_file_info = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+    _get_file_info.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    _get_file_info.restype = wintypes.BOOL
+
+
+def _wallpaper_file_version(stream: BinaryIO, info: os.stat_result) -> tuple[int, ...] | None:
+    if os.name == "nt":
+        basic = _FileBasicInfo()
+        # Python 3.12 st_ctime on Windows is creation time. NT ChangeTime
+        # also changes on same-size writes followed by restoring LastWriteTime.
+        if not _get_file_info(msvcrt.get_osfhandle(stream.fileno()), 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+            return None
+        changed = basic.change_time
+    else:
+        changed = info.st_ctime_ns
+    if not changed or not info.st_ino:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed
+
+
+@dataclass(frozen=True)
+class _WallpaperProof:
+    version: tuple[int, ...] | None
+    digest: str
+    dimensions: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class _WallpaperSnapshot:
+    listed: bytes
+    proofs: MappingProxyType
+    public: bytes
 
 
 class WallpaperStore:
-    """Lossless character wallpaper storage served directly with Range support."""
+    """Serve legacy uploads and atomically publish immutable wallpaper revisions."""
 
     def __init__(self, wallpapers_dir: Path) -> None:
         self.wallpapers_dir = wallpapers_dir
         self.wallpapers_dir.mkdir(parents=True, exist_ok=True)
+        self.catalog_path = wallpapers_dir / "catalog.json"
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._snapshot: _WallpaperSnapshot | None = None
+        self._proof_jobs: dict[tuple, Future[_WallpaperProof | None]] = {}
+        self._epoch = 0
+        legacy = self._file_proof(_LEGACY_WALLPAPER)
+        self._legacy_available = legacy is not None and legacy.digest == _LEGACY_WALLPAPER["sha256"]
 
     @staticmethod
     def _valid_name(filename: str) -> bool:
@@ -1735,7 +1901,7 @@ class WallpaperStore:
             ".." not in filename
             and _SAFE_FILENAME_RE.fullmatch(filename) is not None
             and not _WINDOWS_DEVICE_RE.match(filename)
-            and Path(filename).suffix.lower() in _WALLPAPER_EXTENSIONS
+            and Path(filename).suffix.lower() in _WALLPAPER_MIME_TYPES
         )
 
     def resolve_download(self, filename: str) -> Path | None:
@@ -1743,6 +1909,200 @@ class WallpaperStore:
             return None
         path = self.wallpapers_dir / filename
         return path if stat.S_ISREG(_path_mode(path)) else None
+
+    def _file_proof(self, asset: dict[str, Any], previous: _WallpaperProof | None = None,
+                    *, dimensions: bool = False) -> _WallpaperProof | None:
+        filename = asset["filename"]
+        try:
+            path = self.resolve_download(filename)
+            if path is None:
+                return None
+            with path.open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                if info.st_size != asset["size_bytes"] or not os.path.samestat(info, path.lstat()):
+                    return None
+                version = _wallpaper_file_version(stream, info)
+                if version is not None and previous is not None and previous.version == version:
+                    return previous
+
+                def still_current() -> bool:
+                    return (version == _wallpaper_file_version(stream, os.fstat(stream.fileno()))
+                            and os.path.samestat(info, path.lstat()))
+
+                def verify() -> _WallpaperProof | None:
+                    shape = _wallpaper_dimensions(stream, path.suffix.lower(), info.st_size) if dimensions else None
+                    stream.seek(0)
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    return _WallpaperProof(version, digest, shape) if still_current() else None
+
+                if version is None:
+                    return verify()
+                key = filename, version, dimensions
+                with self._lock:
+                    job = self._proof_jobs.get(key)
+                    owner = job is None
+                    if owner:
+                        if len(self._proof_jobs) >= _MAX_WALLPAPER_COUNT:
+                            oldest = next((k for k, v in self._proof_jobs.items() if v.done()), None)
+                            if oldest is not None:
+                                del self._proof_jobs[oldest]
+                        job = self._proof_jobs[key] = Future()
+                if not owner:
+                    proof = job.result()
+                    return proof if still_current() else None
+                try:
+                    proof = verify()
+                except BaseException as error:
+                    with self._lock:
+                        del self._proof_jobs[key]
+                    job.set_exception(error)
+                    raise
+                if proof is None:
+                    with self._lock:
+                        del self._proof_jobs[key]
+                job.set_result(proof)
+                return proof
+        except OSError:
+            return None
+
+    def _read_catalog(self) -> dict[str, Any] | None:
+        try:
+            with self.catalog_path.open("rb") as stream:
+                catalog = json.load(stream)
+        except FileNotFoundError:
+            return None
+        if (not isinstance(catalog, dict) or type(catalog.get("schema_version")) is not int
+                or catalog["schema_version"] != 1
+                or not isinstance(catalog.get("revision"), str)
+                or not isinstance(catalog.get("wallpapers"), list)
+                or not isinstance(catalog.get("published_filenames"), dict)):
+            raise ValueError("壁纸目录文件无效")
+        return catalog
+
+    @staticmethod
+    def _public_catalog(assets: list[dict[str, Any]]) -> dict[str, Any]:
+        body = json.dumps(assets, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return {"schema_version": 1, "revision": hashlib.sha256(body).hexdigest(), "wallpapers": assets}
+
+    def get_catalog(self) -> dict[str, Any]:
+        while True:
+            with self._lock:
+                epoch, previous = self._epoch, self._snapshot
+            catalog = self._read_catalog()
+            assets = ([_LEGACY_WALLPAPER] if catalog is None
+                      else [self._asset_metadata(row) for row in catalog["wallpapers"]])
+            listed = json.dumps(assets, sort_keys=True).encode("ascii")
+            proofs = {}
+            visible = []
+            for asset in assets:
+                identity = asset["filename"], asset["size_bytes"]
+                if identity not in proofs:
+                    old = previous.proofs.get(identity) if previous is not None else None
+                    proofs[identity] = self._file_proof(asset, old)
+                proof = proofs[identity]
+                if proof is not None and proof.digest == asset["sha256"]:
+                    visible.append(asset)
+            snapshot = previous
+            if snapshot is None or listed != snapshot.listed or proofs != snapshot.proofs:
+                public = json.dumps(self._public_catalog(visible)).encode("ascii")
+                snapshot = _WallpaperSnapshot(listed, MappingProxyType(proofs), public)
+            with self._lock:
+                if self._epoch != epoch or self._snapshot is not previous:
+                    continue
+                if catalog is None and visible:
+                    self._legacy_available = True
+                self._snapshot = snapshot
+            return json.loads(snapshot.public)
+
+    @classmethod
+    def _asset_metadata(cls, row: object) -> dict[str, Any]:
+        if not isinstance(row, dict):
+            raise ValueError("壁纸条目必须是对象")
+        asset_id, pet_id, form_id = (row.get(field) for field in ("id", "pet_id", "form_id"))
+        if any(not isinstance(value, str) or not _SAFE_PET_ID_RE.fullmatch(value) for value in (asset_id, pet_id)):
+            raise ValueError("无效的壁纸 id 或 pet_id")
+        if "form_id" not in row or (
+            form_id is not None and (not isinstance(form_id, str) or not _SAFE_PET_ID_RE.fullmatch(form_id))
+        ):
+            raise ValueError("无效的壁纸 form_id")
+        title = row.get("title")
+        if (not isinstance(title, str) or not title.strip() or len(title) > 160
+                or any(ord(char) < 32 or 127 <= ord(char) <= 159 or 0xD800 <= ord(char) <= 0xDFFF for char in title)):
+            raise ValueError("无效的壁纸标题")
+        filename = row.get("filename")
+        if not isinstance(filename, str) or not cls._valid_name(filename):
+            raise ValueError("无效的壁纸文件名")
+        mime_type = row.get("mime_type")
+        if mime_type != _WALLPAPER_MIME_TYPES[Path(filename).suffix.lower()]:
+            raise ValueError("壁纸 MIME 类型与文件名不符")
+        width, height, size = (row.get(field) for field in ("width", "height", "size_bytes"))
+        if (any(type(value) is not int or not 1 <= value <= 16_384 for value in (width, height))
+                or width * height > 100_000_000):
+            raise ValueError("无效的壁纸尺寸")
+        if type(size) is not int or not 1 <= size <= MAX_WALLPAPER_UPLOAD_BYTES:
+            raise ValueError("无效的壁纸文件大小")
+        digest = row.get("sha256")
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest.lower()):
+            raise ValueError("无效的壁纸 SHA-256")
+        is_default = row.get("is_default")
+        if type(is_default) is not bool:
+            raise ValueError("壁纸 is_default 必须是布尔值")
+        return {
+            "id": asset_id, "pet_id": pet_id, "form_id": form_id, "title": title.strip(),
+            "filename": filename, "mime_type": mime_type, "width": width, "height": height,
+            "size_bytes": size, "sha256": digest.lower(), "is_default": is_default,
+        }
+
+    def publish_catalog(self, payload: dict[str, Any]) -> dict[str, Any]:
+        rows = payload.get("wallpapers")
+        if not isinstance(rows, list) or len(rows) > _MAX_WALLPAPER_COUNT:
+            raise ValueError("无效的壁纸目录条目数量")
+        assets = [self._asset_metadata(row) for row in rows]
+        seen_ids: set[str] = set()
+        defaults: set[tuple[str, str | None]] = set()
+        with self._write_lock:
+            previous = self._read_catalog()
+            published = dict(previous["published_filenames"]) if previous is not None else {}
+            verified = {}
+            for asset in assets:
+                filename = asset["filename"]
+                if asset["id"] in seen_ids:
+                    raise ValueError("壁纸 id 重复")
+                seen_ids.add(asset["id"])
+                if asset["is_default"]:
+                    binding = (asset["pet_id"], asset["form_id"])
+                    if binding in defaults:
+                        raise ValueError("同一灵伴和形态只能有一张默认壁纸")
+                    defaults.add(binding)
+                previous_file = published.get(filename.lower())
+                identity = {"filename": filename, "sha256": asset["sha256"]}
+                if previous_file is not None and identity != previous_file:
+                    raise ValueError(f"已发布的壁纸文件不可更改：{filename}")
+                if filename.lower() == _LEGACY_WALLPAPER["filename"] and (
+                    filename != _LEGACY_WALLPAPER["filename"] or asset["sha256"] != _LEGACY_WALLPAPER["sha256"]
+                ):
+                    raise ValueError("旧版宋玉壁纸必须保留原始字节")
+                key = filename, asset["size_bytes"]
+                if key not in verified:
+                    verified[key] = self._file_proof(asset, dimensions=True)
+                proof = verified[key]
+                if proof is None or proof.digest != asset["sha256"] or proof.dimensions != (asset["width"], asset["height"]):
+                    raise ValueError(f"壁纸文件摘要或尺寸校验失败：{filename}")
+                published[filename.lower()] = identity
+            catalog = self._public_catalog(assets)
+            # Leave room for clients to wrap the public response with its source URL.
+            if len(json.dumps(catalog, ensure_ascii=False).encode("utf-8")) > _MAX_PUBLIC_WALLPAPER_CATALOG_BYTES:
+                raise ValueError("壁纸目录超过大小限制")
+            # Commit the immutable filename history together with the visible revision.
+            ReleaseStore._atomic_write(
+                self.catalog_path, json.dumps({**catalog, "published_filenames": published}, ensure_ascii=True).encode("utf-8"),
+            )
+            snapshot = _WallpaperSnapshot(json.dumps(assets, sort_keys=True).encode("ascii"),
+                                          MappingProxyType(verified), json.dumps(catalog).encode("ascii"))
+            with self._lock:
+                self._epoch += 1
+                self._snapshot = snapshot
+            return catalog
 
     def save_upload_stream(self, filename: str, rfile: Any, length: int, limit: int) -> dict[str, Any]:
         if not self._valid_name(filename):
@@ -1766,13 +2126,27 @@ class WallpaperStore:
                     tmp_file.write(chunk)
                     hasher.update(chunk)
                     remaining -= len(chunk)
-            with self._lock:
+            digest = hasher.hexdigest()
+            with self._write_lock:
+                catalog = self._read_catalog()
+                pinned = catalog["published_filenames"].get(filename.lower()) if catalog is not None else None
+                legacy_name = filename.lower() == _LEGACY_WALLPAPER["filename"]
+                with self._lock:
+                    legacy_available = self._legacy_available
+                if legacy_name and legacy_available:
+                    pinned = {"filename": _LEGACY_WALLPAPER["filename"], "sha256": _LEGACY_WALLPAPER["sha256"]}
+                if pinned is not None and (filename != pinned["filename"] or digest != pinned["sha256"]):
+                    raise ValueError("已发布的壁纸文件不可更改，请使用新文件名")
                 tmp_path.replace(self.wallpapers_dir / filename)
                 tmp_path = None
+                with self._lock:
+                    self._epoch += 1
+                    if filename == _LEGACY_WALLPAPER["filename"] and digest == _LEGACY_WALLPAPER["sha256"]:
+                        self._legacy_available = True
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
-        return {"filename": filename, "sha256": hasher.hexdigest(), "size_bytes": length}
+        return {"filename": filename, "sha256": digest, "size_bytes": length}
 
 
 class AddonPackStore(_LegacyPackStore):
@@ -1781,6 +2155,50 @@ class AddonPackStore(_LegacyPackStore):
     def __init__(self, addon_dir: Path) -> None:
         super().__init__(addon_dir, "/downloads/addon-packs/")
         self.addon_dir = self.directory
+
+    def save_upload_stream(
+        self, filename: str, rfile: Any, content_length: int, max_bytes: int,
+    ) -> dict[str, Any]:
+        return super().save_upload_stream(
+            filename, rfile, content_length, min(max_bytes, _ADDON_ARCHIVE_BYTES), validate_archive=True,
+        )
+
+    def _archive_metadata(self, handle: BinaryIO, size_bytes: int) -> dict[str, int]:
+        if size_bytes > _ADDON_ARCHIVE_BYTES:
+            raise ValueError("扩展包超过压缩大小限制")
+        try:
+            trailer = zipfile._EndRecData(handle)
+            if trailer is None:
+                raise ValueError("无效的扩展包 ZIP 文件")
+            if trailer[zipfile._ECD_ENTRIES_TOTAL] > _ADDON_ARCHIVE_MEMBERS or trailer[zipfile._ECD_SIZE] > 16 * _MIB:
+                raise ValueError("扩展包超过文件数量或目录大小限制")
+            with zipfile.ZipFile(handle) as archive:
+                members = archive.infolist()
+                expanded = sum(member.file_size for member in members)
+        except zipfile.BadZipFile as error:
+            raise ValueError("无效的扩展包 ZIP 文件") from error
+        if (len(members) > _ADDON_ARCHIVE_MEMBERS or not 0 < expanded <= _ADDON_ARCHIVE_BYTES
+                or any(member.file_size > _ADDON_MEMBER_BYTES for member in members)):
+            raise ValueError("扩展包超过解压大小、文件数量或单个文件限制")
+        return {"expanded_size_bytes": expanded, "archive_members": len(members)}
+
+    def public_catalog(self, public_base_url: str, *, extended: bool) -> dict[str, Any]:
+        max_bytes = _ADDON_ARCHIVE_BYTES if extended else _LEGACY_MODULAR_ARCHIVE_BYTES
+        max_entries = _ADDON_ARCHIVE_MEMBERS if extended else 1024
+        packs = []
+        for pack in self.get_catalog(public_base_url):
+            try:
+                compressed = _metadata_int(pack, "size_bytes", 0)
+                expanded = _metadata_int(pack, "expanded_size_bytes", 0)
+                members = _metadata_int(pack, "archive_members", 0)
+            except ValueError:
+                continue
+            if 0 <= compressed <= max_bytes and 0 <= expanded <= max_bytes and 0 <= members <= max_entries:
+                packs.append(pack)
+        payload = {"packs": packs}
+        if extended:
+            payload["addon_archive_version"] = 2
+        return payload
 
     def upsert_pack(self, payload: dict[str, Any], public_base_url: str) -> list[dict[str, Any]]:
         pet_id = str(payload.get("pet_id", "") or "").strip()
@@ -1844,6 +2262,16 @@ class MusicPackStore(_LegacyPackStore):
     def __init__(self, music_dir: Path) -> None:
         super().__init__(music_dir, "/downloads/music-packs/")
         self.music_dir = self.directory
+
+    def save_upload_stream(
+        self, filename: str, rfile: Any, content_length: int, max_bytes: int,
+    ) -> dict[str, Any]:
+        return super().save_upload_stream(filename, rfile, content_length, min(max_bytes, _LEGACY_MODULAR_ARCHIVE_BYTES))
+
+    def _archive_metadata(self, handle: BinaryIO, size_bytes: int) -> dict[str, int]:
+        if size_bytes > _LEGACY_MODULAR_ARCHIVE_BYTES:
+            raise ValueError("音乐包超过压缩大小限制")
+        return {}
 
     def upsert_pack(self, payload: dict[str, Any], public_base_url: str) -> list[dict[str, Any]]:
         pack_id = str(payload.get("pack_id", "") or "").strip()
@@ -2558,6 +2986,47 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:
         self.do_GET()
 
+    def _serve_pack_catalog(self, kind: str) -> None:
+        app = self.server.app
+        extended = kind == "addon-packs" and self.headers.get(_ADDON_ARCHIVE_HEADER) == "2"
+        headers = {"Cache-Control": "no-cache"}
+        if kind == "addon-packs":
+            headers["Vary"] = _ADDON_ARCHIVE_HEADER
+
+        signed_dir = app.config.signed_pack_catalog_dir
+        if signed_dir is not None:
+            name = f"{kind}-v2.json" if extended else f"{kind}.json"
+            path = signed_dir / name
+            limit = _MIB // 2 if kind == "hd-packs" else 2 * _MIB
+            try:
+                if not stat.S_ISREG(_path_mode(path)):
+                    raise ValueError("Signed pack catalog is missing")
+                with path.open("rb") as handle:
+                    body = handle.read(limit + 1)
+                if len(body) > limit:
+                    raise ValueError("Signed pack catalog is too large")
+                envelope = json.loads(body.decode("utf-8"))
+                if (not isinstance(envelope, dict) or envelope.get("catalog_type") != kind
+                        or not isinstance(envelope.get("signature"), str)
+                        or (kind == "addon-packs" and (envelope.get("addon_archive_version") == 2) != extended)):
+                    raise ValueError("Signed pack catalog does not match its endpoint")
+            except (OSError, ValueError, RecursionError):
+                _LOGGER.exception("Cannot serve signed pack catalog %s", name)
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "error": "资源包目录暂不可用"}, headers)
+            else:
+                self._send_bytes(HTTPStatus.OK, body, "application/json; charset=utf-8", headers)
+            return
+
+        base = self._public_base_url()
+        if kind == "addon-packs":
+            payload = app.addon_packs.public_catalog(base, extended=extended)
+        elif kind == "pet-store":
+            payload = {"pets": app.pet_store.get_catalog(base)}
+        else:
+            store = app.hd_packs if kind == "hd-packs" else app.music_packs
+            payload = {"packs": store.get_catalog(base)}
+        self._send_json(HTTPStatus.OK, payload, headers)
+
     def do_GET(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path
@@ -2586,23 +3055,29 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/v1/hd-packs":
-            packs = self.server.app.hd_packs.get_catalog(self._public_base_url())
-            self._send_json(HTTPStatus.OK, {"packs": packs}, {"Cache-Control": "no-cache"})
+            self._serve_pack_catalog("hd-packs")
             return
 
         if path == "/api/v1/pet-store":
-            pets = self.server.app.pet_store.get_catalog(self._public_base_url())
-            self._send_json(HTTPStatus.OK, {"pets": pets}, {"Cache-Control": "no-cache"})
+            self._serve_pack_catalog("pet-store")
+            return
+
+        if path == "/api/v1/wallpapers":
+            try:
+                catalog = self.server.app.wallpapers.get_catalog()
+            except (OSError, ValueError):
+                _LOGGER.exception("Could not read wallpaper catalog")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "壁纸目录不可用"})
+                return
+            self._send_json(HTTPStatus.OK, catalog, {"Cache-Control": "no-cache"})
             return
 
         if path == "/api/v1/addon-packs":
-            packs = self.server.app.addon_packs.get_catalog(self._public_base_url())
-            self._send_json(HTTPStatus.OK, {"packs": packs}, {"Cache-Control": "no-cache"})
+            self._serve_pack_catalog("addon-packs")
             return
 
         if path == "/api/v1/music-packs":
-            packs = self.server.app.music_packs.get_catalog(self._public_base_url())
-            self._send_json(HTTPStatus.OK, {"packs": packs}, {"Cache-Control": "no-cache"})
+            self._serve_pack_catalog("music-packs")
             return
 
         if path.startswith("/downloads/pet-store/previews/"):
@@ -2865,6 +3340,24 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "pets": pets})
             return
 
+        if path == "/admin/api/wallpapers/catalog":
+            if not self._require_admin():
+                return
+            data = self._read_json_body(MAX_WALLPAPER_CATALOG_BYTES)
+            if data is None:
+                return
+            try:
+                catalog = self.server.app.wallpapers.publish_catalog(data)
+            except ValueError as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
+                return
+            except OSError:
+                _LOGGER.exception("Could not publish wallpaper catalog")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "壁纸目录发布失败"})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, **catalog})
+            return
+
         if path.startswith("/admin/api/feedback/"):
             self._handle_feedback_update(path[len("/admin/api/feedback/"):])
             return
@@ -2979,6 +3472,10 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
             except ValueError as error:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(error)})
                 return
+            except OSError:
+                _LOGGER.exception("Could not save wallpaper upload")
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "壁纸上传失败"})
+                return
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -3026,7 +3523,7 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.LENGTH_REQUIRED, {"ok": False, "error": "缺少 Content-Length"})
                 return
             content_length = int(raw_len)
-            max_bytes = max(1024, self.server.app.config.max_upload_mb) * 1024 * 1024
+            max_bytes = self.server.app.config.max_upload_mb * _MIB
             try:
                 info = self.server.app.addon_packs.save_upload_stream(
                     filename, self.rfile, content_length, max_bytes
@@ -3284,8 +3781,12 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
         data = self._read_json_body(4096)
         if data is None:
             return
-        candidate = str(data.get("password", "") or "")
-        if not hmac.compare_digest(candidate, configured):
+        candidate = data.get("password")
+        try:
+            accepted = isinstance(candidate, str) and hmac.compare_digest(candidate.encode("utf-8"), configured.encode("utf-8"))
+        except UnicodeEncodeError:
+            accepted = False
+        if not accepted:
             self.server.app.login_limiter.record_failure(client_ip)
             self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "管理员口令错误"})
             return
@@ -3347,20 +3848,11 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = ServerConfig.from_env()
     if args.host is not None or args.port is not None or args.data_dir is not None:
-        cfg = ServerConfig(
+        cfg = replace(
+            cfg,
             host=args.host or cfg.host,
             port=args.port if args.port is not None else cfg.port,
             data_dir=Path(args.data_dir).resolve() if args.data_dir else cfg.data_dir,
-            admin_password=cfg.admin_password,
-            session_secret=cfg.session_secret,
-            public_base_url=cfg.public_base_url,
-            max_upload_mb=cfg.max_upload_mb,
-            trusted_proxies=cfg.trusted_proxies,
-            initial_version=cfg.initial_version,
-            rate_limit_max=cfg.rate_limit_max,
-            rate_limit_window_sec=cfg.rate_limit_window_sec,
-            login_limit_max=cfg.login_limit_max,
-            login_limit_window_sec=cfg.login_limit_window_sec,
         )
 
     server = create_server(cfg)

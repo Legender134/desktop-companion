@@ -10,8 +10,11 @@ from typing import TYPE_CHECKING, ClassVar
 from PySide6.QtCore import QPoint, QRect
 from PySide6.QtGui import QImage
 
+from .hit_zones import HitZoneDefinition
+
 if TYPE_CHECKING:
     from .music_pack import MusicPackDefinition
+    from .persona import PetPersonaDefinition
     from .voice_pack import VoicePackDefinition
 
 
@@ -95,6 +98,8 @@ class PetActionDefinition:
     land_action: ActionKey | None = None
     speaking_only: bool = False
     pixel_ratio: float | None = None
+    wide_canvas: bool = False
+    interaction_rect: tuple[float, float, float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -115,6 +120,7 @@ class PetFormDefinition:
     speaking_action: ActionKey | None = None
     extra_move_right_actions: tuple[ActionKey, ...] = ()
     extra_move_left_actions: tuple[ActionKey, ...] = ()
+    hit_zones: tuple[HitZoneDefinition, ...] | None = None
 
     def move_actions_for(self, direction: int) -> tuple[ActionKey, ...]:
         if direction == 1 and self.move_right_action is not None:
@@ -122,6 +128,31 @@ class PetFormDefinition:
         if direction == -1 and self.move_left_action is not None:
             return (self.move_left_action, *self.extra_move_left_actions)
         return ()
+
+    def burst_action_for(self, direction: int) -> ActionKey | None:
+        if direction == 1:
+            return self.burst_right_action
+        if direction == -1:
+            return self.burst_left_action
+        return None
+
+    def movement_definitions(
+        self, direction: int, actions: Mapping[ActionKey, PetActionDefinition], *,
+        has_form_bursts: bool, include_burst: bool = True,
+    ) -> tuple[PetActionDefinition, ...]:
+        moves = tuple(actions[key] for key in self.move_actions_for(direction))
+        if not include_burst:
+            return moves
+        if has_form_bursts:
+            burst = self.burst_action_for(direction)
+            return (*moves, actions[burst]) if burst is not None else moves
+        if not moves or moves[0].autoplay_weight <= 0:
+            return moves
+        bursts = (
+            action for action in actions.values()
+            if action.role is ActionRole.BURST_MOVE and action.direction == direction
+        )
+        return (*moves, *bursts)
 
 
 @dataclass(frozen=True)
@@ -224,6 +255,35 @@ class PetDefinition:
     voice_pack: "VoicePackDefinition | None" = None
     music_pack: "MusicPackDefinition | None" = None
     installed_addons: tuple[str, ...] = ()
+    hit_zones: tuple[HitZoneDefinition, ...] = ()
+    persona: "PetPersonaDefinition | None" = None
+
+    def collect_action_forms(self) -> dict[ActionKey, tuple[str, ...]]:
+        """Index every action owned by each form, including transformation and movement phases."""
+        actions = {action.action_id: action for action in self.actions}
+        has_form_bursts = any(form.burst_right_action or form.burst_left_action for form in self.forms)
+        owners: dict[ActionKey, list[str]] = {}
+        for form in self.forms:
+            bound = {
+                form.idle_action, form.gaze_action, form.representative_action, form.speaking_action,
+                *form.interaction_actions,
+            }
+            for direction in (-1, 1):
+                for move in form.movement_definitions(direction, actions, has_form_bursts=has_form_bursts):
+                    bound.update((move.action_id, move.takeoff_action, move.land_action))
+            for transformation in self.transformations:
+                if transformation.from_form == form.key:
+                    bound.add(transformation.enter_action)
+                if transformation.to_form == form.key:
+                    bound.update(choice.action_id for choice in transformation.resident_actions)
+                    bound.add(transformation.exit_action)
+            for key in bound - {None}:
+                owners.setdefault(key, []).append(form.key)
+        if not has_form_bursts:
+            for action in self.actions:
+                if action.role is ActionRole.BURST_MOVE:
+                    owners.setdefault(action.action_id, [self.default_form])
+        return {key: tuple(forms) for key, forms in owners.items()}
 
     @property
     def spritesheet_path(self) -> Path:
@@ -314,6 +374,14 @@ class RenderedFrame:
     cacheable: bool = True
     native_size: tuple[int, int] | None = None
     mirrored: bool = False
+    canonical_x_flipped: bool = False
+
+    @property
+    def action_identity(self) -> tuple[object, ...]:
+        identity = self.identity
+        while len(identity) == 2 and identity[0] == "form-cleanup" and isinstance(identity[1], tuple):
+            identity = identity[1]
+        return identity
 
     def body_only(self) -> "RenderedFrame":
         if self.native_size is not None:
@@ -326,4 +394,5 @@ class RenderedFrame:
             self.body_image, self.body_image, body_rect,
             self.anchor - self.body_rect.topLeft(), ("form-cleanup", self.identity),
             self.pixel_ratio, self.cacheable, native_size, self.mirrored,
+            self.canonical_x_flipped,
         )

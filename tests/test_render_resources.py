@@ -1,0 +1,709 @@
+"""Exercise caches, decode workers and file barriers across pet instances."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from dataclasses import replace
+from gc import collect
+from os import utime
+from pathlib import Path
+from threading import Event
+
+import pytest
+from PySide6.QtCore import QPoint, QPointF, QRect
+from PySide6.QtGui import QColor, QImage
+
+from shiyi_desktop_pet.animation_catalog import AnimationCatalog, AtlasFrameError
+from shiyi_desktop_pet._animation_atlas import _inspect_atlases
+from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader, DecodeBudgetBusy, PreloadCancelled
+from shiyi_desktop_pet.models import RenderedFrame
+from shiyi_desktop_pet.pet_registry import PetRegistry, PetRegistrySnapshot
+from shiyi_desktop_pet.pet_window import PetWindow
+from shiyi_desktop_pet.render_resources import PackRevision, ScopedSurfaceCache, SharedRenderResources
+
+from pack_support import dynamic_manifest, write_manifest
+from test_multi_pet_routing import two_pets
+
+
+def _image(color: str, width: int = 4, height: int = 2) -> QImage:
+    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(QColor(color))
+    return image
+
+
+def _frame(identity, color="red") -> RenderedFrame:
+    image = _image(color)
+    return RenderedFrame(image, image, QRect(0, 0, 4, 2), QPoint(), identity)
+
+
+def _write_atlas(path: Path, color: str, height: int) -> None:
+    image = _image(color, 16, height)
+    for y in range(height):
+        for column in range(1, 16, 2):
+            image.setPixelColor(column, y, QColor(0, 0, 0, 0))
+    for column in range(2, 16, 2):
+        image.setPixelColor(column, height - 1, QColor(column * 9, 100, 255 - column * 8))
+    assert image.save(str(path), "WEBP", 100)
+
+
+def _definition(root: Path, color: str):
+    manifest = dynamic_manifest("sharedPet")
+    manifest["atlases"]["character"].update(cellWidth=2, cellHeight=2)
+    directory = write_manifest(root, manifest)
+    path = directory / "spritesheet.webp"
+    _write_atlas(path, color, 8)
+    strips = tuple(directory / f"row-{row}.webp" for row in range(4))
+    for strip in strips:
+        _write_atlas(strip, color, 2)
+    definition = PetRegistry._load_definition(directory, is_bundled=False)
+    atlas = replace(definition.atlases[0], row_strips=strips)
+    return replace(definition, atlases=(atlas,))
+
+
+def test_revision_isolates_source_tier_overlay_and_reloads(tmp_path):
+    shared = SharedRenderResources()
+    first_definition = _definition(tmp_path / "one", "red")
+    catalog = AnimationCatalog(first_definition, render_resources=shared)
+    try:
+        first = catalog.pack_revision
+        second = AnimationCatalog(first_definition, render_resources=shared)
+        assert first == second.pack_revision
+        assert first.pet_id == "sharedPet"
+        assert first.source_root == first_definition.manifest_path.parent.resolve()
+        red = shared.open_session("a", first).surface_cache
+        other_path = AnimationCatalog(_definition(tmp_path / "two", "blue"), render_resources=shared)
+        tier = AnimationCatalog(replace(first_definition, pack_tier="hd"), render_resources=shared)
+        addon = AnimationCatalog(
+            replace(first_definition, installed_addons=("newLayer",)), render_resources=shared,
+        )
+        assert len({first, other_path.pack_revision, tier.pack_revision, addon.pack_revision}) == 4
+        with pytest.raises(PreloadCancelled, match="Pack revision retired"):
+            shared.open_session("late", first)
+        identity = catalog.frame_request_key("hello", 0)
+        assert identity == other_path.frame_request_key("hello", 0)
+        blue = shared.open_session("b", other_path.pack_revision).surface_cache
+        red.put(identity, 100, 1.0, _image("red"))
+        assert blue.get(identity, 100, 1.0) is None
+        assert shared.invalidate_revision(first) is None
+        strip = first_definition.atlases[0].row_strips[2]
+        _write_atlas(strip, "lime", 2)
+        reload = shared.bind_catalog(second, reload=True)
+        assert reload.reload_epoch > first.reload_epoch
+        assert reload.overlay_fingerprint != first.overlay_fingerprint
+        assert second.frame_request_key("hello", 0) == identity
+        assert second.rendered_frame("hello", 0).image.pixelColor(0, 0).green() > 100
+        assert red.get(identity, 100, 1.0) is None
+    finally:
+        shared.shutdown()
+
+
+def test_publication_retires_displaced_fingerprints_after_last_reader_and_keeps_scanned_variants(tmp_path):
+    definition = _definition(tmp_path, "red")
+    shared = SharedRenderResources()
+    first = AnimationCatalog(definition, render_resources=shared).pack_revision
+    session = shared.open_session("already-open", first)
+    other = AnimationCatalog(replace(definition, pet_id="anotherPet"), render_resources=shared).pack_revision
+    previous = []
+    try:
+        for index in range(32):
+            with shared.reloading(definition.pet_id) as publish:
+                candidate = replace(definition, display_name=str(index))
+                base = AnimationCatalog(candidate, render_resources=shared).pack_revision
+                overlay = AnimationCatalog(replace(candidate, installed_addons=("effect",)),
+                                           render_resources=shared).pack_revision
+                publish()
+            for obsolete in (first, *previous):
+                with pytest.raises(PreloadCancelled):
+                    shared.open_session("late", obsolete)
+            assert all(shared.is_valid(revision) for revision in (first, other, base, overlay))
+            assert shared.metrics()["live_revisions"] == 4
+            previous = [base, overlay]
+        with session.processing():
+            session.detach()
+            assert shared.is_valid(first)
+        assert not shared.is_valid(first)
+        assert shared.metrics()["live_revisions"] == 3
+    finally:
+        session.detach()
+        shared.shutdown()
+
+
+def test_ordinary_reinspection_retires_unleased_fingerprints(tmp_path):
+    definition = _definition(tmp_path, "red")
+    registry = PetRegistry(tmp_path, None)
+    resources = registry.render_resources = SharedRenderResources()
+    inspection = _inspect_atlases(definition, definition.atlases[0].key)
+    snapshot = PetRegistrySnapshot((definition,), (), _inspections={definition.manifest_path: inspection})
+    atlas = definition.atlases[0].row_strips[0]
+    original_stamp = atlas.stat()
+    revisions = []
+    try:
+        for index in range(32):
+            _write_atlas(atlas, "red" if index % 2 else "blue", 2)
+            utime(atlas, ns=(original_stamp.st_atime_ns, original_stamp.st_mtime_ns + (index + 1) * 10**9))
+            current = registry.load_inspected_catalog(snapshot, definition).pack_revision
+            resources.open_session("switching", current).detach()
+            revisions.append(current)
+            if index == 0:
+                sibling = resources.open_session("sibling", current)
+
+        assert len({revision.overlay_fingerprint for revision in revisions}) == 32
+        assert resources.metrics()["live_revisions"] == 2
+        with sibling.processing():
+            sibling.detach()
+            assert resources.is_valid(revisions[0])
+            with pytest.raises(PreloadCancelled, match="Pack revision retired"):
+                resources.open_session("late", revisions[0])
+        assert resources.metrics()["live_revisions"] == 1
+        for obsolete in revisions[:-1]:
+            with pytest.raises(PreloadCancelled, match="Pack revision retired"):
+                resources.open_session("late", obsolete)
+        resources.open_session("current", current).detach()
+    finally:
+        resources.shutdown()
+
+
+def test_binding_replaces_a_superseded_revision_even_while_its_session_is_live(tmp_path):
+    resources = SharedRenderResources()
+    catalog = AnimationCatalog(_definition(tmp_path, "red"), render_resources=resources)
+    superseded = catalog.pack_revision
+    sibling = resources.open_session("sibling", superseded)
+    try:
+        resources.invalidate_revision(superseded, only_if_unused=True)
+        assert resources.is_valid(superseded)
+        replacement = resources.bind_catalog(catalog)
+        assert replacement.reload_epoch > superseded.reload_epoch
+        resources.open_session("returning", replacement).detach()
+        with sibling.processing():
+            assert resources.is_valid(superseded)
+        sibling.detach()
+        assert not resources.is_valid(superseded)
+        assert resources.bind_catalog(catalog) == replacement
+    finally:
+        resources.shutdown()
+
+
+def test_complete_publication_retires_removed_and_deferred_pack_revisions_and_late_preview(tmp_path):
+    definition = _definition(tmp_path / "base", "red")
+    removed = replace(_definition(tmp_path / "removed", "blue"), pet_id="removed")
+    registry = PetRegistry(tmp_path / "base", None)
+    resources = registry.render_resources = SharedRenderResources()
+    inspection = _inspect_atlases(definition, definition.atlases[0].key)
+    try:
+        old = AnimationCatalog(definition, inspected_atlases=inspection, render_resources=resources).pack_revision
+        gone = AnimationCatalog(removed, render_resources=resources).pack_revision
+        changed = replace(definition, display_name="Changed")
+        latest = _inspect_atlases(changed, changed.atlases[0].key)
+        snapshot = PetRegistrySnapshot((changed,), (), _inspections={changed.manifest_path: latest})
+        with resources.reloading(None) as publish:
+            publish(replace(snapshot, scan_complete=False))
+        assert not resources.is_valid(old) and resources.is_valid(gone)
+        with resources.reloading(None) as publish:
+            current = registry.load_inspected_catalog(snapshot, changed).pack_revision
+            rejected = AnimationCatalog(removed, render_resources=resources).pack_revision
+            publish(snapshot)
+        assert registry._load_preview_icon(definition, inspection) is not None
+        assert resources.metrics()["live_revisions"] == 1 and resources.is_valid(current)
+        for revision in (old, gone, rejected):
+            with pytest.raises(PreloadCancelled):
+                resources.open_session("late", revision)
+    finally:
+        resources.shutdown()
+
+
+def test_worker_cannot_bind_in_abandoned_reload_context(tmp_path):
+    resources = SharedRenderResources()
+    catalog = AnimationCatalog(_definition(tmp_path, "red"))
+    try:
+        with resources.reloading(catalog.pet_id):
+            worker_context = copy_context()
+        with pytest.raises(PreloadCancelled):
+            worker_context.run(resources.bind_catalog, catalog)
+        assert not resources.metrics()["live_revisions"]
+    finally:
+        resources.shutdown()
+
+
+def test_claims_scope_retarget_and_account_for_shared_bytes_once(tmp_path):
+    shared = SharedRenderResources(surface_cache_bytes=512)
+    revision = PackRevision(tmp_path / "pet.json", "standard", "overlay", 1)
+    first = shared.open_session("a", revision)
+    second = shared.open_session("b", revision)
+    a, b = first.surface_cache, second.surface_cache
+    try:
+        frame = _frame("cell")
+        assert a.put("cell", 100, 1.0, frame.image, frame=frame, resident=True, priority=6, tag="left")
+        assert b.get_ready(("cell", 100, 1000, False), resident=True, priority=2, tag="right")
+        occupied = shared.surface_cache.bytes_used
+        assert occupied == frame.image.sizeInBytes()
+        assert a.demote_resident_except(tag_predicate=lambda tag: tag == "right") == 0
+        assert shared.surface_cache.resident_bytes == occupied
+        assert b.put("cell", 200, 2.0, frame.image, frame=frame, resident=True)
+        assert b.put("cell", 200, 2.0, frame.image, frame=frame, resident=True, cap_to_native=True)
+        assert b.demote_resident_except(scale_percent=200, cap_to_native=True) == 2
+        assert shared.surface_cache.resident_bytes == occupied
+        first.detach()
+        assert shared.surface_cache.bytes_used == occupied * 3
+        assert b.get("cell", 100, 1.0) is frame.image
+        second.detach()
+        assert shared.surface_cache.bytes_used == 0
+    finally:
+        shared.shutdown()
+
+
+def test_quota_reclaims_borrowed_resident_and_stream_bytes(tmp_path):
+    shared = SharedRenderResources(surface_cache_bytes=100, memory_bytes=8 * 1024**3)
+    revision = PackRevision(tmp_path / "pet.json", "standard", "overlay", 1)
+    a = shared.open_session("a", revision).surface_cache
+    b = shared.open_session("b", revision).surface_cache
+    try:
+        assert shared.resident_quota_for(2) == 32
+        assert shared.stream_quota_for(2) == 17
+        for key in ("a1", "a2"):
+            frame = _frame(key)
+            assert a.put(key, 100, 1.0, frame.image, frame=frame, resident=True, priority=10)
+        urgent = _frame("b1")
+        assert b.put("b1", 100, 1.0, urgent.image, frame=urgent, resident=True)
+        assert shared.surface_cache.resident_bytes == 64
+        assert b.put("ahead", 100, 1.0, _image("blue", 4, 1))
+        assert a.get("a1", 100, 1.0) is None
+        assert b.get("b1", 100, 1.0) is urgent.image
+        assert shared.evaluate_spawn_capacity(2).reason == "soft_limit"
+        assert shared.evaluate_spawn_capacity(3, allow_above_soft=True).accepted
+        assert shared.evaluate_spawn_capacity(6, allow_above_soft=True).reason == "hard_limit"
+        assert shared.evaluate_spawn_capacity(0, required_bytes=101).reason == "budget"
+    finally:
+        shared.shutdown()
+
+
+def test_scoped_resident_claims_survive_oversized_stream_and_priority_borrowing(tmp_path):
+    shared = SharedRenderResources(surface_cache_bytes=100)
+    revision = PackRevision(tmp_path / "pet.json", "standard", "overlay", 1)
+    a = shared.open_session("a", revision).surface_cache
+    b = shared.open_session("b", revision).surface_cache
+    first, protected, ahead = _frame("a"), _frame("b"), _image("blue", 4, 1)
+    try:
+        assert a.put("a", 100, 1.0, first.image, frame=first, resident=True, priority=10)
+        assert b.put("b", 100, 1.0, protected.image, frame=protected, resident=True)
+        assert a.put("ahead", 100, 1.0, ahead)
+        assert not a.put("oversized", 100, 1.0, _image("red", 12, 1))
+        assert shared.surface_cache.bytes_used == 80
+        assert a.get("ahead", 100, 1.0) is ahead
+        assert a.put("borrow", 100, 1.0, first.image, frame=first, resident=True, priority=5)
+        assert shared.surface_cache.resident_bytes == 64
+        a.clear()
+        assert shared.surface_cache.resident_bytes == protected.image.sizeInBytes()
+        assert b.get_ready(("b", 100, 1000, False))[0] is protected
+    finally:
+        shared.shutdown()
+
+
+def test_denied_scoped_replacement_preserves_ready_frame_and_mask(tmp_path):
+    shared = SharedRenderResources(surface_cache_bytes=128)
+    revision = PackRevision(tmp_path / "pet.json", "standard", "overlay", 1)
+    a = shared.open_session("a", revision).surface_cache
+    b = shared.open_session("b", revision).surface_cache
+    first, protected, mask = _frame("a"), _frame("b"), _image("white", 1, 1)
+    try:
+        assert a.put("a", 100, 1.0, first.image, frame=first, resident=True)
+        assert b.put("b", 100, 1.0, protected.image, frame=protected, mask=mask, resident=True)
+        oversized = _image("red", 22, 1)
+        assert not a.put("b", 100, 1.0, oversized, frame=replace(protected, image=oversized, body_image=oversized))
+        assert b.get_ready(("b", 100, 1000, False)) == (protected, protected.image, mask)
+        assert shared.surface_cache.bytes_used == 68
+        assert shared.surface_cache.resident_bytes == 68
+        assert a.put("b", 100, 1.0, protected.image, frame=protected)
+        assert b.get_ready(("b", 100, 1000, False))[2] is mask
+    finally:
+        shared.shutdown()
+
+
+def test_scoped_preloader_retries_admission_after_resident_pressure(qtbot, tmp_path):
+    shared = SharedRenderResources(surface_cache_bytes=100)
+    revision = PackRevision(tmp_path / "pet.json", "standard", "overlay", 1)
+    a = shared.open_session("a", revision)
+    b = shared.open_session("b", revision)
+    preloader = AsyncAtlasPreloader(decode_session=a)
+    small = _frame("resident")
+    larger = _image("red", 12, 1)
+    waiting = RenderedFrame(larger, larger, larger.rect(), QPoint(), "waiting")
+    calls = []
+
+    def render():
+        calls.append("waiting")
+        return waiting, larger
+
+    try:
+        assert a.surface_cache.put("a", 100, 1.0, small.image, frame=small, resident=True)
+        assert b.surface_cache.put("b", 100, 1.0, small.image, frame=small, resident=True)
+        preloader.request_frame("waiting", render, 100, 1.0)
+        qtbot.waitUntil(lambda: len(calls) == 1 and preloader._active is None)
+        assert not preloader.is_frame_cached("waiting", 100, 1.0)
+        b.detach()
+        preloader.request_frame("waiting", render, 100, 1.0)
+        qtbot.waitUntil(lambda: preloader.is_frame_cached("waiting", 100, 1.0))
+        assert len(calls) == 2
+        assert preloader.ready_frame("waiting", 100, 1.0)[1] is larger
+    finally:
+        preloader.shutdown()
+        shared.shutdown()
+
+
+def test_discarded_scoped_cache_releases_only_its_own_claims(tmp_path):
+    shared = SharedRenderResources(surface_cache_bytes=128)
+    revision = PackRevision(tmp_path / "pet.json", "standard", "overlay", 1)
+    discarded = ScopedSurfaceCache(shared, revision)
+    retained = ScopedSurfaceCache(shared, revision)
+    frame = _frame("shared")
+    try:
+        assert discarded.put("shared", 100, 1.0, frame.image, frame=frame, resident=True)
+        assert retained.get_ready(("shared", 100, 1000, False), resident=True)[0] is frame
+        assert discarded.put("private", 100, 1.0, _image("blue"))
+        del discarded
+        collect()
+        assert shared.surface_cache.bytes_used == frame.image.sizeInBytes()
+        assert retained.get_ready(("shared", 100, 1000, False))[0] is frame
+        assert retained.get("private", 100, 1.0) is None
+        retained.clear()
+        assert not shared.surface_cache
+    finally:
+        shared.shutdown()
+
+
+def test_same_revision_coalesces_raw_strip_reads_and_cancel_drains(qtbot, tmp_path, monkeypatch):
+    definition = _definition(tmp_path, "red")
+    row_bytes = 16 * 2 * 4 + definition.atlases[0].row_strips[2].stat().st_size
+    shared = SharedRenderResources(strip_workers=2, decode_budget_bytes=row_bytes)
+    catalog_a = AnimationCatalog(definition, render_resources=shared)
+    catalog_b = AnimationCatalog(definition, render_resources=shared)
+    session_a = shared.open_session("a", catalog_a.pack_revision)
+    session_b = shared.open_session("b", catalog_b.pack_revision)
+    preloader_a = AsyncAtlasPreloader(decode_session=session_a)
+    preloader_b = AsyncAtlasPreloader(decode_session=session_b)
+    entered, resume, follower, decoded = Event(), Event(), Event(), Event()
+    reader = catalog_a._atlas_cache._read_strip
+    reads = []
+
+    def slow_read(key, row):
+        reads.append((key, row))
+        entered.set()
+        assert resume.wait(3)
+        return reader(key, row)
+
+    monkeypatch.setattr(catalog_a._atlas_cache, "_read_strip", slow_read)
+    monkeypatch.setattr(catalog_b._atlas_cache, "_read_strip", lambda *args: pytest.fail("second row read"))
+
+    def follower_read():
+        follower.set()
+        catalog_b.preload_row("character", 2)
+        decoded.set()
+
+    try:
+        preloader_a.request_lookahead("row-two", lambda: catalog_a.preload_row("character", 2))
+        assert entered.wait(3)
+        assert shared.metrics()["decode_bytes"] == row_bytes
+        preloader_b.request_lookahead("row-two", follower_read)
+        assert follower.wait(3)
+        barrier = preloader_a.detach()
+        session_a_drained = session_a.detach()
+        assert barrier is not None and not barrier.is_set()
+        assert session_a_drained is not None and not session_a_drained.is_set()
+        assert catalog_a.pack_revision in shared.revisions_for_directory(definition.manifest_path.parent)
+        resume.set()
+        assert barrier.wait(3) and session_a_drained.wait(3) and decoded.wait(3)
+        assert reads == [("character", 2)]
+        assert catalog_b._atlas_cache.is_cell_resident("character", 2)
+    finally:
+        resume.set()
+        preloader_a.shutdown()
+        preloader_b.shutdown()
+        shared.shutdown()
+
+
+def test_invalidate_directory_includes_closed_session_ordinary_read(qtbot, tmp_path):
+    shared = SharedRenderResources()
+    revision = PackRevision(tmp_path / "pet.json", "standard", "overlay", 1)
+    session = shared.open_session("a", revision)
+    preloader = AsyncAtlasPreloader(decode_session=session)
+    entered, resume = Event(), Event()
+
+    def read():
+        entered.set()
+        assert resume.wait(3)
+
+    try:
+        preloader.request(read, "old-clip")
+        assert entered.wait(3)
+        assert session.detach() is not None
+        events = shared.invalidate_directory(tmp_path)
+        assert len(events) == 1 and not events[0].is_set()
+        with pytest.raises(PreloadCancelled):
+            shared.open_session("b", revision)
+        resume.set()
+        assert events[0].wait(3)
+    finally:
+        resume.set()
+        preloader.shutdown()
+        shared.shutdown()
+
+
+def test_shared_opening_frame_survives_eviction(qtbot, tmp_path):
+    shared = SharedRenderResources(surface_cache_bytes=32)
+    session = shared.open_session("a", PackRevision(tmp_path / "pet.json", "standard", "overlay", 1))
+    preloader = AsyncAtlasPreloader(decode_session=session)
+    first, later = _frame("first"), _frame("later", "blue")
+    done = []
+    preloader.preloadFinished.connect(lambda *args: done.append(args))
+
+    def work(_, publish, on_decoded):
+        on_decoded()
+        assert publish("first", first, first.image)
+        assert publish("later", later, later.image)
+
+    try:
+        generation = preloader.request_opening_strip_batch(
+            "row", work, "opening", 100, 1.0, opening_identity="first", stagger_decode=True,
+        )
+        qtbot.waitUntil(lambda: bool(done))
+        assert done == [(generation, "opening", None)]
+        assert not session.surface_cache.contains_ready("first", 100, 1.0)
+        assert preloader.ready_frame("first", 100, 1.0)[1] is first.image
+    finally:
+        preloader.shutdown()
+        shared.shutdown()
+
+
+def test_windows_share_asymmetric_canonical_pixels_and_build_the_mirrored_mask(qtbot, tmp_path, monkeypatch):
+    definition = _definition(tmp_path, "red")
+    shared = SharedRenderResources()
+    catalog_a = AnimationCatalog(definition, render_resources=shared)
+    catalog_b = AnimationCatalog(definition, render_resources=shared)
+    session_a = shared.open_session("a", catalog_a.pack_revision)
+    session_b = shared.open_session("b", catalog_b.pack_revision)
+    unmasked = PetWindow(catalog_a, use_window_mask=False)
+    masked = PetWindow(catalog_b, use_window_mask=True)
+    qtbot.addWidget(unmasked)
+    qtbot.addWidget(masked)
+    unmasked.set_render_session(session_a)
+    masked.set_render_session(session_b)
+    monkeypatch.setattr(unmasked, "devicePixelRatioF", lambda: 1.0)
+    monkeypatch.setattr(masked, "devicePixelRatioF", lambda: 1.0)
+
+    try:
+        identity, right_frame, surface = catalog_a.decode_strip_batch(
+            "walkRight", "character", 1, 100, 1.0, use_canonical_mirror=True,
+        )[0]
+        assert identity == catalog_b.strip_surface_key("walkLeft", 0)
+        assert surface.pixelColor(0, 0).alpha() == 255
+        assert surface.pixelColor(1, 0).alpha() == 0
+        assert session_a.surface_cache.put(identity, 100, 1.0, surface, frame=right_frame, resident=True)
+        unmasked.set_frame(right_frame, 100, prescaled=surface, preserve_anchor=False)
+        left_frame = catalog_b.make_strip_rendered_frame("walkLeft", 0, "full", surface)
+        masked.set_frame(left_frame, 100, preserve_anchor=False)
+        assert unmasked.mask().isEmpty()
+        assert masked._scaled_image is surface
+        assert masked.mask().contains(QPoint(1, 0))
+        assert not masked.mask().contains(QPoint(0, 0))
+        assert masked.body_hit_test(QPointF(1.5, 0.5))
+        assert not masked.body_hit_test(QPointF(0.5, 0.5))
+
+        monkeypatch.setattr(masked, "devicePixelRatioF", lambda: 2.0)
+        masked.set_frame(left_frame, 100, preserve_anchor=False)
+        assert masked._scaled_image.devicePixelRatio() == 2.0
+        assert masked._scaled_image.width() == 2 * surface.width()
+        assert unmasked._scaled_image is surface
+        assert session_a.surface_cache.get(identity, 100, 1.0) is surface
+    finally:
+        unmasked.close()
+        masked.close()
+        shared.shutdown()
+
+
+def test_shared_decode_budget_rejects_oversized_reader_without_opening_a_file(tmp_path, monkeypatch):
+    catalog = AnimationCatalog(_definition(tmp_path, "red"))
+    shared = SharedRenderResources(decode_budget_bytes=127)
+    try:
+        shared.bind_catalog(catalog)
+        monkeypatch.setattr(catalog._atlas_cache, "_read_strip", lambda *args: pytest.fail("opened oversized strip"))
+        with pytest.raises(AtlasFrameError, match="exceeds the shared decode budget"):
+            catalog.rendered_frame("hello", 0)
+    finally:
+        shared.shutdown()
+
+
+def test_same_strip_consumers_share_the_reservation_until_composition_finishes(tmp_path):
+    shared = SharedRenderResources(surface_cache_bytes=64, decode_budget_bytes=128)
+    revision = PackRevision(tmp_path / "pet.json", "standard", "overlay", 1)
+    first = shared.open_session("first", revision)
+    follower = shared.open_session("follower", revision)
+    other = shared.open_session("other", revision)
+    holding, following, waiting, other_decoded, finish_first, finish_follower = (Event() for _ in range(6))
+
+    def hold_strip():
+        with first.processing():
+            shared.read_image(revision, "strip", 96, lambda: _image("red", 12), keep_for_composition=True)
+            holding.set()
+            assert finish_first.wait(3)
+
+    def follow_strip():
+        with follower.processing():
+            shared.read_image(
+                revision, "strip", 96, lambda: pytest.fail("shared strip decoded twice"), keep_for_composition=True,
+            )
+            following.set()
+            assert finish_follower.wait(3)
+
+    def read_other():
+        def decode():
+            other_decoded.set()
+            return _image("blue", 8)
+
+        with other.processing():
+            waiting.set()
+            shared.read_image(revision, "other", 64, decode)
+
+    try:
+        with ThreadPoolExecutor(3) as workers:
+            try:
+                producer = workers.submit(hold_strip)
+                assert holding.wait(3)
+                subscriber = workers.submit(follow_strip)
+                assert following.wait(3)
+                pending = workers.submit(read_other)
+                assert waiting.wait(3)
+                assert not other_decoded.wait(0.05)
+                finish_first.set()
+                producer.result(3)
+                assert not other_decoded.wait(0.05)
+                finish_follower.set()
+                subscriber.result(3)
+                pending.result(3)
+                assert other_decoded.is_set()
+            finally:
+                finish_first.set()
+                finish_follower.set()
+    finally:
+        shared.shutdown()
+
+
+def test_shared_catalogs_reuse_native_frames_and_do_not_retain_whole_actions(tmp_path, monkeypatch):
+    shared = SharedRenderResources(surface_cache_bytes=1024)
+    definition = _definition(tmp_path, "red")
+    first = AnimationCatalog(definition, render_resources=shared)
+    second = AnimationCatalog(definition, render_resources=shared)
+    composed = []
+    original = second._compose_frame
+
+    def compose(action, index, quality):
+        composed.append(index)
+        return original(action, index, quality)
+
+    monkeypatch.setattr(second, "_compose_frame", compose)
+    try:
+        raw_bytes = shared.surface_cache.bytes_used
+        first_frame = first.rendered_frame("rest", 0)
+        frame_bytes = first_frame.image.sizeInBytes()
+        assert not first._rendered_frame_cache
+        assert shared.surface_cache.bytes_used == raw_bytes + frame_bytes
+        assert second.rendered_frame("rest", 0) is first_frame
+        assert not composed
+        assert shared.surface_cache.bytes_used == raw_bytes + frame_bytes
+        first.clear_frame_cache()
+        assert second.rendered_frame("rest", 0) is first_frame
+        frames = second.rendered_frames("rest")
+        assert frames[0] is first_frame and len(frames) == 3
+        assert composed == [1, 2]
+        assert not second._rendered_actions and not second._rendered_frame_cache
+        assert shared.surface_cache.bytes_used == raw_bytes + frame_bytes
+        second.clear_frame_cache()
+        assert shared.surface_cache.bytes_used == raw_bytes
+        idle, body = first._transition_scaled_idle("default", "full", 4, 4, 4, 4)
+        shared_idle, shared_body = second._transition_scaled_idle("default", "full", 4, 4, 4, 4)
+        assert idle is shared_idle and body is shared_body
+        assert not first._transition_idle_cache and not second._transition_idle_cache
+        assert shared.surface_cache.bytes_used == raw_bytes + idle.sizeInBytes()
+    finally:
+        shared.shutdown()
+
+
+def test_decode_budget_contention_distinguishes_impossible_compositions(tmp_path):
+    shared = SharedRenderResources(surface_cache_bytes=64, decode_budget_bytes=128)
+    revision = PackRevision(tmp_path / "pet.json", "standard", "overlay", 1)
+    first = shared.open_session("a", revision)
+    second = shared.open_session("b", revision)
+    held, release = Event(), Event()
+
+    def hold():
+        with second.processing():
+            shared.read_image(revision, "other", 64, lambda: _image("blue", 8), keep_for_composition=True)
+            held.set()
+            assert release.wait(3)
+
+    def unexpected_read():
+        pytest.fail("opened a file without decode budget")
+
+    try:
+        with ThreadPoolExecutor(1) as workers:
+            future = workers.submit(hold)
+            try:
+                assert held.wait(3)
+                with first.processing():
+                    shared.read_image(revision, "first", 64, lambda: _image("red", 8), keep_for_composition=True)
+                    with pytest.raises(DecodeBudgetBusy):
+                        shared.read_image(revision, "retry", 32, unexpected_read)
+                    with pytest.raises(ValueError, match="composition exceeds"):
+                        shared.read_image(revision, "impossible", 65, unexpected_read)
+                    release.set()
+                    future.result(3)
+                    retry = shared.read_image(revision, "retry", 32, lambda: _image("red"))
+                    assert not retry.isNull()
+            finally:
+                release.set()
+    finally:
+        shared.shutdown()
+
+
+def test_two_windows_reuse_then_reload_the_same_pack_epoch(two_pets):
+    app, first, second, *_ = two_pets
+    shared = app.render_resources
+    old = first.pack_revision
+    assert old == second.pack_revision
+    assert first.window._surface_cache is first._preloader.surface_cache
+    assert second.window._surface_cache is second._preloader.surface_cache
+    assert shared.visible_count == 2
+    assert first._resident_budget_bytes() == shared.resident_quota_for(2)
+    frame = _frame(("cell", "sentinel"), "blue")
+    source = first.window._surface_cache
+    source.put(frame.identity, 100, 1.0, frame.image, frame=frame, resident=True)
+    assert second._ready_surface(frame.identity, 100, 1.0, False, resident=True)[1] is frame.image
+
+    assert app._refresh_pets(notify=False)
+    assert first.pack_revision == second.pack_revision
+    assert first.pack_revision.reload_epoch > old.reload_epoch
+    assert second._ready_surface(frame.identity, 100, 1.0, False) is None
+    second.window._surface_cache.put(frame.identity, 100, 2.0, frame.image, frame=frame, resident=True)
+    app._close_pet_instance(first.instance_id)
+    assert shared.visible_count == 1 and second._resident_budget_bytes() == shared.resident_quota_for(1)
+    assert second._ready_surface(frame.identity, 100, 2.0, False)[1] is frame.image
+
+
+def test_forced_reload_and_pack_replacement_with_a_live_sibling(two_pets):
+    app, first, second, *_ = two_pets
+    previous = second.pack_revision
+    first._switch_pet(first.pet_id, force=True)
+    assert first.pack_revision.reload_epoch > previous.reload_epoch
+    assert second.pack_revision == previous
+    assert app.render_resources.is_valid(previous)
+
+    before = first.pack_revision
+    with pytest.raises(OSError, match="simulated rollback"):
+        with app._voice_files.changing(first.catalog.manifest_path.parent, None):
+            with pytest.raises(ValueError):
+                app.add_instance_for_testing("third", first.pet_id)
+            first._switch_pet(first.pet_id, force=True)
+            assert first.pack_revision == before
+            assert not app._refresh_pets(notify=False, changed_pet=first.pet_id)
+            raise OSError("simulated rollback")
+
+    assert first.pack_revision == second.pack_revision
+    assert first.pack_revision.reload_epoch > before.reload_epoch
+    assert app.render_resources.is_valid(first.pack_revision)

@@ -409,7 +409,7 @@ def test_optional_audio_skips_synchronous_warming_when_unavailable(
 
 @pytest.mark.parametrize("failure", ("window", "tray", "settings"))
 def test_pet_menu_failure_discards_staged_audio_and_continues_old_clip(
-    qapp, tmp_path, monkeypatch, recording_effect, failure
+    qapp, qtbot, tmp_path, monkeypatch, recording_effect, failure
 ):
     old_root, new_root = tmp_path / "old", tmp_path / "new"
     old_pack = _make_audio_pack(old_root, {"audio": "audio_greet.wav", "audioLoop": True})
@@ -432,6 +432,7 @@ def test_pet_menu_failure_discards_staged_audio_and_continues_old_clip(
         app.start(startup=True)
         assert app._audio_warmup.isActive()
         app.trigger_action("greet")
+        qtbot.waitUntil(lambda: player._active_wav is not None)
         original_frame = app.window.current_frame
         original_catalog = app.catalog
         original_sound = player._active_wav
@@ -572,7 +573,7 @@ def test_bundled_songyu_sequences_and_transformations_route_action_audio(
 
         controller.dispatch_menu(MenuCommand("sequence", "dunguangDash"))
         finish("burstRight", "burstRight")
-        assert controller.current_action == "idle"
+        qtbot.waitUntil(lambda: controller.current_action == "idle")
 
         controller.dispatch_menu(MenuCommand("transformation", "enterBell"))
         finish("summonBell", "summonBell")

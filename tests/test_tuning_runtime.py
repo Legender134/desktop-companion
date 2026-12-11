@@ -327,7 +327,7 @@ def test_form_rotation_weights_apply_to_peer_and_hub_with_safe_zero_fallback(
 
 
 def test_muting_playing_action_stops_only_its_sound_and_residents_use_same_audio_gate(
-    qapp, tmp_path, monkeypatch
+    qapp, qtbot, tmp_path, monkeypatch
 ):
     pet = _multiform_definition(tmp_path)
     has_audio = {"spell", "changeEnter", "foxResident", "changeExit", "finalPose"}
@@ -350,6 +350,7 @@ def test_muting_playing_action_stops_only_its_sound_and_residents_use_same_audio
     try:
         app.start()
         app.trigger_action("spell")
+        qtbot.waitUntil(lambda: app.timeline.action == "spell")
         assert audio.play.call_args.args[0].name == "spell.wav"
         audio.reset_mock()
 
@@ -392,7 +393,7 @@ def test_muting_playing_action_stops_only_its_sound_and_residents_use_same_audio
         app.shutdown()
 
 
-def test_ziling_burst_and_overlay_keep_animating_when_individually_muted(qapp):
+def test_ziling_burst_and_overlay_keep_animating_when_individually_muted(qapp, qtbot):
     app, *_ = _controller(qapp, settings=AppSettings(
         pet_id="ziling", gaze_enabled=False, sound_enabled=False, form_switch_mode="instant"
     ))
@@ -403,11 +404,13 @@ def test_ziling_burst_and_overlay_keep_animating_when_individually_muted(qapp):
         app._settings = replace(app.settings, sound_enabled=True)
         _edit_runtime(app, muted_actions=frozenset({"burstLeft", "burstRight", "formShiftOverlay"}))
         app.trigger_action("burstRight")
+        qtbot.waitUntil(lambda: app.timeline.action in {"burstLeft", "burstRight"})
         assert app.current_action in {"burstLeft", "burstRight"}
         assert app._motion.manual_burst_target is not None
         audio.play.assert_not_called()
 
         app.trigger_action("pipaCast")
+        qtbot.waitUntil(lambda: app.timeline.action == "pipaCast")
         assert app.current_action == "pipaCast"
         assert audio.play.call_args.args[0].name == "audio_pipaCast.wav"
         audio.reset_mock()

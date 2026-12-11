@@ -161,21 +161,46 @@ High-end 3D Chinese xianxia donghua CG ultra-fast spiritual light-dash (遁光) 
 
 ---
 
-## 7. Wide-Canvas / 16:9 Addon-Pack Hero Spells (Mandatory 1-on-1 Alignment & Face-Sharpness Rules)
+## 7. Wide-Canvas / 16:9 Addon-Pack Hero Spells (Dual-Track 9:16 FG + 16:9 Black-Void BG)
 
-> **CRITICAL HARD-WON LESSON (Do NOT Repeat Previous Wide-Spell Failures)**:
-> Never batch-generate wide-canvas (`16:9` / `addon-packs`) actions autonomously! Previous wide actions failed because: (a) the choreography diverged from what the user actually envisioned for the canon scene, (b) the character was placed too far back/small in the 16:9 frame so her face turned blurry and off-model, and (c) multi-action takes were packed without per-action 1:1 face-crop rejection.
+> **CRITICAL HARD-WON LESSON (Use Dual-Track Synthesis, Never Single-Track 16:9)**:
+> Generating a character directly inside a 16:9 Flow video shrinks the character to ~25–30% frame height → blurry/off-model faces and sudden background pop-in. Always follow [wide-canvas-dual-track-pipeline.md](./wide-canvas-dual-track-pipeline.md): split every wide spell into **9:16 FG (character on matte gray, locked to `Pose A`)** + **16:9 BG (pure `#000000` black-void VFX, zero human figures)** across **3 closed-loop segments**, with dual-model (`GPT-Image 2.6` + `Gemini`) keyframe competition and user mockup sign-off before Flow!
 
-### Mandatory Pre-Generation Checklist (One Action at a Time)
-1. **1-on-1 Scene Spec Lock**: Before generating a single keyframe or video, confirm with the user for **that specific action**:
-   - Exact canon scene / episode reference & camera angle,
-   - Logical canvas aspect ratio & character placement (left/center/right, standing vs levitating),
-   - **Minimum character height budget** (keep character large enough in the 16:9 frame that face & hair ornaments retain crisp, unmistakable donghua likeness — never shrink the character into a tiny blurry silhouette just to fit giant background scenery!),
-   - Exact VFX geometry, color palette, timing arc, and seamless return to idle.
-2. **Keyframe & Base-Take 1:1 Face-Crop Gate (Before 4K Upscale)**:
-   - Crop the character's face at **1:1 native pixel scale** from both the GPT-Image 16:9 keyframe AND at least 4 timestamps (`0.5s`, `2.5s`, `5.0s`, `7.5s`) of the base Flow take, and compare side-by-side against `refs_4k/ref_front_face.png` and approved Pose A.
-   - **HARD FAIL & REDO immediately** on ANY face softness, identity drift, melted ornaments, extra fingers, camera zoom/pan drift, or unaligned VFX — never rationalize blur as "wide shot distance".
-3. **Strict Matte Studio Background & Clean VFX Boundary**:
-   - Keep the exact flat unlit matte neutral gray (`#9EA1A8`) background with ZERO painted scenery, ZERO sky/clouds, ZERO ground horizon, and ZERO clipping of spell halos/weapons at the 16:9 frame edges so `BiRefNet_HR-matting` + optical FX rescue stays spotless on both `#FFFFFF` and `#11151F` desktops.
-4. **User Per-Action Approval Before Packing/Publishing**:
-   - Show the user the finished wide clip / matted preview for each action individually; only package or publish `addon-packs` after explicit user sign-off.
+### 7A. FG Intermediate Keyframe Prompt (`FG1` / `FG2`, `9:16`, Solid Matte Gray)
+
+Pass approved `Pose A` (`1080×1920`) + `refs_4k/ref_front_face.png` + optional 4K canon action reference into BOTH `gpt_image_generate` (`gpt-image-2.6-sunburst`) and `image-generator` (Gemini):
+
+```text
+High-end 3D Chinese xianxia donghua CG character action keyframe matching the exact character identity, face, hair ornaments, costume, and standing scale/footline of the reference standing master (Pose A).
+[Background Lock] Completely flat, unlit, solid uniform matte neutral gray studio background (#9EA1A8), zero floor shadow, zero gradient, zero scenery, zero background domain effects (keep the character clean for portrait matting).
+[Pose & Climax] <CHARACTER_SHORT_DESC> holds the exact canon spell pose for <SPELL_NAME> (<EXACT_HAND_GESTURE_WEAPON_EXPRESSION>), full-body centered horizontally at the exact same footline and body height as Pose A so it aligns 1:1 seamlessly.
+[Identity & Sharpness Guard] Razor-sharp 1:1 facial fidelity matching ref_front_face, crisp 5-finger hands, exact left/right costume asymmetry, zero painterly blur.
+```
+
+### 7B. BG Spell VFX Plate Prompt (`BG1` / `BG2`, `16:9`, Pure `#000000` Black Void, ZERO Character)
+
+```text
+Cinematic 16:9 widescreen 3D Chinese xianxia donghua spell VFX environment plate for <SPELL_NAME> on a PURE SOLID BLACK (#000000) background.
+[Strict No-Character Rule] ZERO human figures, ZERO silhouettes, ZERO faces, ZERO floating character bodies — ONLY pure spell energy, <VFX_ELEMENTS_AND_COLOR_PALETTE>.
+[Edge & Composition Lock] Leave a clean luminous central focal space around bottom-center (x=50%, bottom-anchored) where the 1:1 foreground character stands; ALL outer spell effects, mist, petals, rings, and glow MUST fade smoothly and completely to pure #000000 black well inside the 16:9 frame edges (ZERO rectangular border clipping, ZERO gray background tint) so black-screen unpremultiplication produces spotless straight-alpha transparency on both white (#FFFFFF) and dark (#11151F) desktops.
+```
+
+### 7C. Google Flow Dual-Track 3-Segment Lock (`Omni 1.2 Flash`)
+
+- **FG Track (`9:16` Portrait, matte gray `#9EA1A8`)** — 3 segments (`Pose A → FG1`, `FG1 → FG2`, `FG2 → Pose A`):
+  ```text
+  High-end 3D Chinese xianxia donghua CG character spell animation seamlessly bridging the exact Start Frame to the exact End Frame.
+  [Camera & Background Lock] Completely static locked camera, uniform flat matte neutral gray background (#9EA1A8), zero floor shadow, zero zoom/pan, constant character scale and footline.
+  [Motion] Smooth, continuous, natural <SEGMENT_ACTION_DESCRIPTION> with crisp flowing hair, sleeves, and ribbons, zero pause/freeze mid-clip, razor-sharp face and 5-finger hands throughout.
+  ```
+- **BG Track (`16:9` Landscape, pure `#000000` black void, ZERO human figures)** — 3 segments (`BG0_black → BG1`, `BG1 → BG2`, `BG2 → BG0_black`):
+  ```text
+  Cinematic 16:9 3D Chinese xianxia donghua pure spell VFX animation on a completely pure solid black (#000000) void, bridging the exact Start Frame to the exact End Frame.
+  [Strict Rules] ZERO human figures or silhouettes anywhere in frame; static locked camera; outer glow/particles stay cleanly inside the 16:9 edges fading to pure #000000 black.
+  [Motion] <SEG1: organically bloom and materialize from pure black into the climax VFX / SEG2: sustain and surge the full spell VFX dynamically / SEG3: gracefully dissipate and dissolve back into complete pure #000000 black>.
+  ```
+
+### Mandatory Gates Before 4K Upscale & Packing
+1. **Mockup Approval Gate**: Composite 16:9 `FG+BG` mockups + 1:1 face crops and get user approval BEFORE launching Flow.
+2. **Seam-Only Static Trim + Rough Preview Gate**: Trim ONLY near-static head/tail frames at segment seams, present rough-composite MP4 preview (+ cohesive Flow Music BGM / official CV voice sidechain-ducked `-5` to `-6 dB`) for user sign-off BEFORE spending Flow `4K 已高清重塑` credits or Colab GPU hours.
+3. **Colab 3-Tier Packing & 60fps Gate**: Run `tools/colab_wide_addon_build.py` (per-segment 60fps VFI before splicing → native 1152×2048 FG matting → physically-exact black-screen unpremultiplication + `0.55s` head/tail fade + 1:1 base-idle scale lock), audit dual-backdrop QA sheets (`#FFFFFF` & `#11151F`), and verify 60fps pacing with `tools/benchmark_wide_pacing.py --mode surface`.

@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import array
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import lru_cache
 import math
 from pathlib import Path
 import sys
+from threading import Condition, Event, Thread
 import wave
-
-from .hd_pack_service import PackFileAccess
 
 
 _BUCKET_MS = 25
@@ -20,7 +19,7 @@ _OPEN_PEAK_RATIO = 0.045
 _CLOSE_PEAK_RATIO = 0.025
 _MIN_OPEN_RMS = 0.008
 _MIN_CLOSE_RMS = 0.004
-_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="speech-envelope")
+_MAX_PENDING_REQUESTS = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,18 +53,94 @@ def load_speech_envelope(path: Path) -> SpeechEnvelope:
     """Return a cached speech-activity envelope for a WAV voice clip."""
     try:
         stat = path.stat()
-        return _cached_speech_envelope(str(path), stat.st_mtime_ns, stat.st_size)
+        return _cached_speech_envelope(str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
     except (OSError, wave.Error, EOFError):
         return SpeechEnvelope.make_continuous()
 
 
+class _EnvelopeWorker:
+    """Queue one read per pending path and let each subscriber cancel independently."""
+
+    def __init__(self) -> None:
+        self._condition = Condition()
+        self._pending: dict[Path, list[Future[SpeechEnvelope]]] = {}
+        self._active: tuple[Path, Event] | None = None
+        self._thread: Thread | None = None
+
+    def submit(self, path: Path) -> Future[SpeechEnvelope]:
+        job: Future[SpeechEnvelope] = Future()
+        with self._condition:
+            # A canceled utterance should free capacity even when an earlier
+            # native read has not finished.
+            for queued_path, jobs in tuple(self._pending.items()):
+                remaining = [queued for queued in jobs if not queued.cancelled()]
+                if remaining:
+                    self._pending[queued_path] = remaining
+                else:
+                    del self._pending[queued_path]
+            if sum(map(len, self._pending.values())) >= _MAX_PENDING_REQUESTS:
+                job.set_result(SpeechEnvelope.make_continuous())
+                return job
+            self._pending.setdefault(path, []).append(job)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = Thread(target=self._run, name="DesktopCompanionSpeechEnvelope", daemon=True)
+                self._thread.start()
+            self._condition.notify()
+        return job
+
+    def release(self, directory: Path) -> tuple[Event, ...]:
+        with self._condition:
+            queued = [self._pending.pop(path) for path in tuple(self._pending) if path.is_relative_to(directory)]
+            active = self._active
+        # Future callbacks can submit work. Delivery must stay outside the lock.
+        for jobs in queued:
+            for job in jobs:
+                job.cancel()
+        return (active[1],) if active is not None and active[0].is_relative_to(directory) else ()
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: bool(self._pending))
+                path = next(iter(self._pending))
+                jobs = [job for job in self._pending.pop(path) if job.set_running_or_notify_cancel()]
+                if not jobs:
+                    continue
+                drained = Event()
+                # Publish the active lease before opening the path. Queue
+                # retirement can then cancel it or return its lease, with no gap.
+                self._active = path, drained
+            error = None
+            try:
+                result = load_speech_envelope(path)
+            except BaseException as failure:
+                error = failure
+            finally:
+                with self._condition:
+                    self._active = None
+                    drained.set()
+            for job in jobs:
+                if error is None:
+                    job.set_result(result)
+                else:
+                    job.set_exception(error)
+
+
+_worker = _EnvelopeWorker()
+
+
 def request_speech_envelope(path: Path) -> Future[SpeechEnvelope]:
-    return _worker.submit(load_speech_envelope, path)
+    return _worker.submit(path.resolve())
+
+
+def release_speech_envelopes(directory: Path) -> tuple[Event, ...]:
+    """Cancel queued clip analysis and drain started readers before a pack moves."""
+    return _worker.release(directory)
 
 
 @lru_cache(maxsize=128)
-def _cached_speech_envelope(path_str: str, _mtime_ns: int, _size: int) -> SpeechEnvelope:
-    with PackFileAccess.reading(), wave.open(path_str, "rb") as stream:
+def _cached_speech_envelope(path_str: str, _mtime_ns: int, _ctime_ns: int, _size: int) -> SpeechEnvelope:
+    with wave.open(path_str, "rb") as stream:
         channels = stream.getnchannels()
         sampwidth = stream.getsampwidth()
         framerate = stream.getframerate()

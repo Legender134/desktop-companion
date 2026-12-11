@@ -4,19 +4,23 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import hashlib
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import threading
 import time
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
+from ._migration_retirement import file_identity, retire_verified_file
+from ._pack_archive_io import inspect_pack_recovery_artifacts
 from ._pet_pack_files import _MANIFEST_NAME, is_valid_pet_id
-from .hd_pack_service import PackFileAccess, _PACK_INSTALL_LOCK
+from .hd_pack_service import PackFileAccess, PackFileChange, _PACK_INSTALL_LOCK
 
 
 from .addon_pack import ADDON_MANIFEST_NAME, is_valid_addon_id
@@ -24,6 +28,8 @@ from .music_pack import BUILTIN_MUSIC_CATALOG_NAME
 
 _LOGGER = logging.getLogger(__name__)
 STORAGE_SUBDIRS = ("pets", "hd-packs", "uhd-packs", "addon-packs", "music-packs")
+_WALLPAPER_SUBDIR = "wallpapers"
+_WALLPAPER_OBJECT_NAME = re.compile(r"([0-9a-f]{64})\.(?:png|jpg|jpeg|webp)")
 _COPY_CHUNK_BYTES = 256 * 1024
 _FREE_SPACE_MARGIN_BYTES = 64 * 1024 * 1024
 
@@ -58,10 +64,14 @@ class StorageResolution:
     def music_packs_root(self) -> Path:
         return self.active_root / "music-packs"
 
+    @property
+    def wallpapers_root(self) -> Path:
+        return self.active_root / _WALLPAPER_SUBDIR
+
 
 @dataclass(frozen=True, slots=True)
 class StorageUsage:
-    """Disk usage summary across all managed pack subdirectories."""
+    """Disk usage summary for installed packs and the wallpaper cache."""
 
     total_bytes: int = 0
     standard_bytes: int = 0
@@ -70,6 +80,9 @@ class StorageUsage:
     pack_count: int = 0
     addon_bytes: int = 0
     music_bytes: int = 0
+    wallpaper_bytes: int = 0
+    incomplete: bool = False
+    failed_categories: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +109,14 @@ def format_storage_size(num_bytes: int) -> str:
     if size < 1024 * 1024 * 1024:
         return f"{size / (1024 * 1024):.1f} MB"
     return f"{size / (1024 * 1024 * 1024):.2f} GB"
+
+
+def format_usage_total(usage: StorageUsage, previous: StorageUsage | None = None) -> str:
+    size = format_storage_size(usage.total_bytes)
+    if not usage.incomplete:
+        return size
+    previous_text = f"，上次完整统计 {format_storage_size(previous.total_bytes)}" if previous else ""
+    return f"至少 {size}（{usage.failed_categories} 类资源未能完整读取{previous_text}）"
 
 
 def _is_reparse_point(path: Path) -> bool:
@@ -320,136 +341,299 @@ def validate_target_storage_dir(
     return resolved
 
 
-def _walk_dir_bytes(entry: Path) -> int:
-    total = 0
-    for root_str, dirs, files in os.walk(entry, followlinks=False):
-        root_path = Path(root_str)
-        dirs[:] = [d for d in dirs if not _is_reparse_point(root_path / d)]
-        for filename in files:
-            fp = root_path / filename
-            try:
-                info = fp.lstat()
-            except OSError:
-                continue
-            if stat.S_ISREG(info.st_mode):
-                total += info.st_size
-    return total
+def _ordinary_stat(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError(f"资源包含不受支持的符号链接或目录联接：{path}")
+    return info
 
 
-def _subdir_size_and_packs(subdir: Path, *, mode: str = "pet") -> tuple[int, int]:
-    if not subdir.is_dir() or _is_reparse_point(subdir):
-        return 0, 0
-    total = 0
-    packs = 0
+def _check_existing_ancestors(path: Path) -> None:
+    for candidate in (*reversed(path.parents), path):
+        try:
+            _ordinary_stat(candidate)
+        except FileNotFoundError:
+            return  # Remaining components do not exist yet.
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
+def _directories(parent: Path, *, optional: bool = False):
     try:
-        entries = list(subdir.iterdir())
-    except OSError:
-        return 0, 0
-    for entry in entries:
-        if entry.name.startswith(".") or _is_reparse_point(entry) or not entry.is_dir():
+        info = _ordinary_stat(parent)
+    except FileNotFoundError:
+        if optional:
+            return
+        raise
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(str(parent))
+    for child in sorted(parent.iterdir()):
+        info = _ordinary_stat(child)
+        if not child.name.startswith(".") and stat.S_ISDIR(info.st_mode):
+            yield child
+
+
+def _regular_manifest(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(_ordinary_stat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _ensure_no_unresolved_installs(root: Path) -> None:
+    """A migration cannot detach a candidate from its original journal or rollback copy."""
+    for tier in STORAGE_SUBDIRS:
+        directory = root / tier
+        try:
+            _ordinary_stat(directory)
+        except FileNotFoundError:
             continue
-        if mode == "pet":
-            if is_valid_pet_id(entry.name) and (entry / _MANIFEST_NAME).is_file():
-                packs += 1
-            total += _walk_dir_bytes(entry)
-        elif mode == "music":
-            if is_valid_addon_id(entry.name) and (entry / BUILTIN_MUSIC_CATALOG_NAME).is_file():
-                packs += 1
-            total += _walk_dir_bytes(entry)
-        elif mode == "addon":
-            if not is_valid_pet_id(entry.name):
-                continue
-            try:
-                sub_entries = list(entry.iterdir())
-            except OSError:
-                continue
-            for addon_entry in sub_entries:
-                if addon_entry.name.startswith(".") or _is_reparse_point(addon_entry) or not addon_entry.is_dir():
-                    continue
-                if is_valid_addon_id(addon_entry.name) and (addon_entry / ADDON_MANIFEST_NAME).is_file():
-                    packs += 1
-                total += _walk_dir_bytes(addon_entry)
-    return total, packs
+        namespace = is_valid_pet_id if tier == "addon-packs" else None
+        blocked = inspect_pack_recovery_artifacts(directory, child_namespace=namespace)
+        if blocked:
+            raise ValueError(f"无法确认资源包安装状态，已保留原目录和备份：{min(blocked)}")
+
+
+def _pack_candidates(tier: Path):
+    for child in _directories(tier, optional=True):
+        if tier.name == "addon-packs":
+            if is_valid_pet_id(child.name):
+                for addon in _directories(child):
+                    yield addon, is_valid_addon_id(addon.name) and _regular_manifest(addon / ADDON_MANIFEST_NAME)
+        elif tier.name == "music-packs":
+            yield child, is_valid_addon_id(child.name) and _regular_manifest(child / BUILTIN_MUSIC_CATALOG_NAME)
+        else:
+            yield child, is_valid_pet_id(child.name) and _regular_manifest(child / _MANIFEST_NAME)
+
+
+def _walk_pack(pack: Path):
+    for root_str, dirs, files in os.walk(pack, followlinks=False, onerror=_raise_walk_error):
+        current = Path(root_str)
+        yield current, _ordinary_stat(current)
+        for name in dirs:
+            if not stat.S_ISDIR(_ordinary_stat(current / name).st_mode):
+                raise NotADirectoryError(str(current / name))
+        for name in files:
+            path = current / name
+            info = _ordinary_stat(path)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError(f"资源不是常规文件：{path}")
+            yield path, info
+
+
+def _wallpaper_cache_files(cache: Path) -> list[tuple[Path, Path, int]]:
+    """Enumerate managed objects before the index; fail if their tree cannot be read."""
+    try:
+        cache_info = _ordinary_stat(cache)
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISDIR(cache_info.st_mode):
+        raise NotADirectoryError(str(cache))
+    files = []
+    objects = cache / "objects"
+    try:
+        info = _ordinary_stat(objects)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError(str(objects))
+        for path in sorted(objects.iterdir()):
+            info = _ordinary_stat(path)
+            if _WALLPAPER_OBJECT_NAME.fullmatch(path.name):
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError(f"壁纸缓存文件无效：{path}")
+                files.append((path, path.relative_to(cache), info.st_size))
+    index = cache / "catalog.json"
+    try:
+        info = _ordinary_stat(index)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"壁纸缓存文件无效：{index}")
+        files.append((index, index.relative_to(cache), info.st_size))
+    return files
 
 
 def measure_storage_usage(root: Path) -> StorageUsage:
-    """Measure exact disk footprint across pets/, hd-packs/, uhd-packs/, addon-packs/, and music-packs/."""
-    std_bytes, std_packs = _subdir_size_and_packs(root / "pets", mode="pet")
-    hd_bytes, hd_packs = _subdir_size_and_packs(root / "hd-packs", mode="pet")
-    uhd_bytes, uhd_packs = _subdir_size_and_packs(root / "uhd-packs", mode="pet")
-    addon_bytes, addon_packs = _subdir_size_and_packs(root / "addon-packs", mode="addon")
-    music_bytes, music_packs = _subdir_size_and_packs(root / "music-packs", mode="music")
+    """Measure installed packs and managed wallpaper cache files."""
+    sizes = dict.fromkeys((*STORAGE_SUBDIRS, _WALLPAPER_SUBDIR), 0)
+    pack_count = failed_categories = 0
+    for tier in STORAGE_SUBDIRS:
+        try:
+            for pack, installed in _pack_candidates(root / tier):
+                pack_count += int(installed)
+                for _, info in _walk_pack(pack):
+                    if stat.S_ISREG(info.st_mode):
+                        sizes[tier] += info.st_size
+        except OSError:
+            failed_categories += 1
+    try:
+        sizes[_WALLPAPER_SUBDIR] = sum(
+            size for _, _, size in _wallpaper_cache_files(root / _WALLPAPER_SUBDIR)
+        )
+    except (OSError, ValueError):
+        failed_categories += 1
     return StorageUsage(
-        total_bytes=std_bytes + hd_bytes + uhd_bytes + addon_bytes + music_bytes,
-        standard_bytes=std_bytes,
-        hd_bytes=hd_bytes,
-        uhd_bytes=uhd_bytes,
-        pack_count=std_packs + hd_packs + uhd_packs + addon_packs + music_packs,
-        addon_bytes=addon_bytes,
-        music_bytes=music_bytes,
+        total_bytes=sum(sizes.values()), standard_bytes=sizes["pets"], hd_bytes=sizes["hd-packs"],
+        uhd_bytes=sizes["uhd-packs"], addon_bytes=sizes["addon-packs"], music_bytes=sizes["music-packs"],
+        wallpaper_bytes=sizes[_WALLPAPER_SUBDIR], pack_count=pack_count,
+        incomplete=bool(failed_categories), failed_categories=failed_categories,
     )
 
 
-def _discover_pack_dirs(root: Path) -> list[tuple[str, str, Path]]:
-    """Return [(subdir_name, pack_rel_key, pack_path), ...] for valid installed packs."""
-    items: list[tuple[str, str, Path]] = []
-    for sub in STORAGE_SUBDIRS:
-        sub_path = root / sub
-        if not sub_path.is_dir() or _is_reparse_point(sub_path):
-            continue
-        try:
-            children = sorted(sub_path.iterdir(), key=lambda p: p.name.lower())
-        except OSError:
-            continue
-        for child in children:
-            if child.name.startswith(".") or _is_reparse_point(child) or not child.is_dir():
-                continue
-            if sub == "addon-packs":
-                if not is_valid_pet_id(child.name):
-                    continue
+@dataclass(frozen=True, slots=True)
+class StorageMeasurement:
+    usage: StorageUsage | None
+    free_bytes: int | None
+
+
+class StorageUsageCache(QObject):
+    """Share background accounting for the current root and its content revision."""
+
+    changed = Signal()
+    _measured = Signal(int, object)
+
+    def __init__(self, root: Path, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.root = root
+        self.measurement: StorageMeasurement | None = None
+        self.last_complete_usage: StorageUsage | None = None
+        self._revision = 0
+        self._running = False
+        self._requested = False
+        self._stopped = False
+        self._start_timer = QTimer(self)
+        self._start_timer.setSingleShot(True)
+        self._start_timer.timeout.connect(self._start_measurement)
+        self._measured.connect(self._accept_measurement, Qt.ConnectionType.QueuedConnection)
+
+    def request(self) -> None:
+        self._requested = True
+        if not self._stopped and not self._running and self.measurement is None:
+            self._start_timer.start(0)
+
+    def invalidate(self, root: Path | None = None) -> None:
+        if self._stopped:
+            return
+        if root is not None and root != self.root:
+            self.root = root
+            self.last_complete_usage = None
+        self._revision += 1
+        self.measurement = None
+        if self._requested:
+            self.request()
+        self.changed.emit()
+
+    def stop(self) -> None:
+        self._stopped = True
+        self._start_timer.stop()
+
+    @Slot()
+    def _start_measurement(self) -> None:
+        root, revision = self.root, self._revision
+        self._running = True
+
+        def work() -> None:
+            try:
+                usage = measure_storage_usage(root)
+            except OSError:
+                _LOGGER.warning("Could not measure managed resource usage at %s", root, exc_info=True)
+                usage = None
+            # A new storage root may not have been created yet. Its nearest
+            # existing ancestor still reports the free space on that volume.
+            free_bytes = None
+            for path in (root, *root.parents):
                 try:
-                    addons = sorted(child.iterdir(), key=lambda p: p.name.lower())
+                    free_bytes = shutil.disk_usage(path).free
+                    break
+                except FileNotFoundError:
+                    continue
                 except OSError:
-                    continue
-                for addon_dir in addons:
-                    if addon_dir.name.startswith(".") or _is_reparse_point(addon_dir) or not addon_dir.is_dir():
-                        continue
-                    if not is_valid_addon_id(addon_dir.name):
-                        continue
-                    manifest = addon_dir / ADDON_MANIFEST_NAME
-                    if not _is_reparse_point(manifest) and manifest.is_file():
-                        items.append((sub, f"{child.name}/{addon_dir.name}", addon_dir))
-            elif sub == "music-packs":
-                if not is_valid_addon_id(child.name):
-                    continue
-                manifest = child / BUILTIN_MUSIC_CATALOG_NAME
-                if not _is_reparse_point(manifest) and manifest.is_file():
-                    items.append((sub, child.name, child))
-            else:
-                if not is_valid_pet_id(child.name):
-                    continue
-                manifest = child / _MANIFEST_NAME
-                if not _is_reparse_point(manifest) and manifest.is_file():
-                    items.append((sub, child.name, child))
-    return items
+                    break
+            try:
+                self._measured.emit(revision, StorageMeasurement(usage, free_bytes))
+            except RuntimeError:
+                # A background scan may finish after the Qt host is destroyed.
+                pass
+
+        worker = threading.Thread(target=work, name="DesktopCompanionStorageUsage", daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            _LOGGER.warning("Could not start managed resource usage measurement", exc_info=True)
+            self._accept_measurement(revision, StorageMeasurement(None, None))
+
+    @Slot(int, object)
+    def _accept_measurement(self, revision: int, result: StorageMeasurement) -> None:
+        self._running = False
+        if self._stopped:
+            return
+        if revision != self._revision:
+            self.request()
+            return
+        self.measurement = result
+        if result.usage is not None and not result.usage.incomplete:
+            self.last_complete_usage = result.usage
+        self.changed.emit()
 
 
-def _collect_pack_files(pack_dir: Path) -> list[tuple[Path, Path, int]]:
-    """Collect [(source_file, relative_path, size_bytes)] inside one pack directory."""
-    files: list[tuple[Path, Path, int]] = []
-    for root_str, dirs, filenames in os.walk(pack_dir, followlinks=False):
-        cur = Path(root_str)
-        dirs[:] = sorted(d for d in dirs if not _is_reparse_point(cur / d))
-        for name in sorted(filenames):
-            fp = cur / name
-            info = fp.lstat()
-            if stat.S_ISLNK(info.st_mode) or (
-                getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-            ):
-                raise ValueError(f"资源包包含不受支持的符号链接：{fp}")
-            if stat.S_ISREG(info.st_mode):
-                files.append((fp, fp.relative_to(pack_dir), info.st_size))
-    return files
+@dataclass
+class _MigrationInventory:
+    packs: list[tuple[str, str, Path]]
+    files: dict[Path, os.stat_result]
+    directories: dict[Path, tuple[int, int]]
+
+
+def _migration_inventory(root: Path) -> _MigrationInventory:
+    packs = []
+    files = {}
+    directories = {}
+
+    def directory(path: Path):
+        if path != root and path.relative_to(root) not in directories:
+            info = _ordinary_stat(path)
+            directories[path.relative_to(root)] = info.st_dev, info.st_ino
+            directory(path.parent)
+
+    for tier in STORAGE_SUBDIRS:
+        base = root / tier
+        for pack, installed in _pack_candidates(base):
+            if installed:
+                packs.append((tier, pack.relative_to(base).as_posix(), pack))
+                for path, info in _walk_pack(pack):
+                    if stat.S_ISDIR(info.st_mode):
+                        directory(path)
+                    else:
+                        files[path.relative_to(root)] = info
+    for path, _, _ in _wallpaper_cache_files(root / _WALLPAPER_SUBDIR):
+        files[path.relative_to(root)] = _ordinary_stat(path)
+        directory(path.parent)
+    return _MigrationInventory(packs, files, directories)
+
+
+def _verify_staging(source: Path, staging: Path, inventory: _MigrationInventory,
+                    digests: dict[Path, str]) -> None:
+    fresh = _migration_inventory(source)
+    staged = {path.relative_to(staging): info for path, info in _walk_pack(staging) if path != staging}
+    expected = set(inventory.files) | set(inventory.directories)
+    if (fresh.files.keys() != inventory.files.keys() or fresh.directories != inventory.directories
+            or staged.keys() != expected or fresh.packs != inventory.packs
+            or any(not stat.S_ISDIR(staged[path].st_mode) for path in inventory.directories)):
+        raise OSError("迁移校验失败，资源清单发生变化。")
+    for relative, original in inventory.files.items():
+        for root in (source, staging):
+            path = root / relative
+            with path.open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_size != original.st_size
+                        or (root == source and file_identity(info) != file_identity(original))
+                        or hashlib.file_digest(stream, "sha256").hexdigest() != digests[relative]
+                        or file_identity(info) != file_identity(_ordinary_stat(path))):
+                    raise OSError(f"迁移校验失败，文件已更改：{relative}")
 
 
 class StorageMigrationController(QObject):
@@ -459,7 +643,8 @@ class StorageMigrationController(QObject):
     migrationCompleted = Signal(bool, str)
 
     _progressUpdated = Signal(object, object, str)
-    _stagingReady = Signal(object, object, object, object)
+    _stagingReady = Signal(object, object, object, object, object)
+    _readersReady = Signal(object, object)
     _workerFailed = Signal(str)
     _cleanupFinished = Signal(object, str, int)
 
@@ -467,6 +652,8 @@ class StorageMigrationController(QObject):
         self,
         *,
         commit_callback: Callable[[Path, Path, bool, list[tuple[str, str, Path]], Path | None], None],
+        prepare_callback: Callable[[Path, Path], tuple[PackFileChange, ...]] | None = None,
+        rollback_callback: Callable[[], None] | None = None,
         file_access: PackFileAccess | None = None,
         downloads_active: Callable[[], bool] = lambda: False,
         logger: logging.Logger | None = None,
@@ -474,14 +661,18 @@ class StorageMigrationController(QObject):
     ) -> None:
         super().__init__(parent)
         self._commit_callback = commit_callback
+        self._prepare_callback = prepare_callback
+        self._rollback_callback = rollback_callback
         self.file_access = file_access
         self._downloads_active = downloads_active
         self._logger = logger or _LOGGER
         self.state = StorageMigrationState()
         self._stopped = False
+        self._cancel_drain = threading.Event()
 
         self._progressUpdated.connect(self._on_progress, Qt.ConnectionType.QueuedConnection)
         self._stagingReady.connect(self._on_staging_ready, Qt.ConnectionType.QueuedConnection)
+        self._readersReady.connect(self._on_readers_ready, Qt.ConnectionType.QueuedConnection)
         self._workerFailed.connect(self._on_worker_failed, Qt.ConnectionType.QueuedConnection)
         self._cleanupFinished.connect(self._on_cleanup_finished, Qt.ConnectionType.QueuedConnection)
 
@@ -491,6 +682,7 @@ class StorageMigrationController(QObject):
 
     def stop(self) -> None:
         self._stopped = True
+        self._cancel_drain.set()
 
     def start_switch(
         self,
@@ -501,8 +693,16 @@ class StorageMigrationController(QObject):
     ) -> bool:
         if self._stopped or self.is_busy or self._downloads_active():
             return False
-        source = Path(source_root).resolve()
-        target = Path(target_root).resolve()
+        try:
+            _check_existing_ancestors(Path(source_root).absolute())
+            _check_existing_ancestors(Path(target_root).absolute())
+            source = Path(source_root).resolve()
+            target = Path(target_root).resolve()
+        except OSError as error:
+            self._on_worker_failed(str(error))
+            return False
+        if migrate_existing and _paths_overlap(source, target):
+            return False
         if not migrate_existing:
             self.state = StorageMigrationState(
                 phase="switching",
@@ -511,7 +711,7 @@ class StorageMigrationController(QObject):
                 migrate_existing=False,
             )
             self.stateChanged.emit()
-            self._finalize_commit(source, target, False, [], None)
+            self._prepare_commit(source, target, False, [], None)
             return True
 
         self.state = StorageMigrationState(
@@ -537,49 +737,47 @@ class StorageMigrationController(QObject):
     def _run_stage_copy(self, source: Path, target: Path) -> None:
         staging: Path | None = None
         try:
-            packs = _discover_pack_dirs(source)
-            if not packs:
+            _ensure_no_unresolved_installs(source)
+            _ensure_no_unresolved_installs(target)
+            inventory = _migration_inventory(source)
+            digests: dict[Path, str] = {}
+            if not inventory.files:
                 if not self._stopped:
-                    self._stagingReady.emit(source, target, [], None)
+                    self._stagingReady.emit(source, target, inventory, None, digests)
                 return
 
-            plan: list[tuple[str, str, Path, list[tuple[Path, Path, int]]]] = []
-            total_bytes = 0
-            for sub, pet_id, pack_path in packs:
-                files = _collect_pack_files(pack_path)
-                plan.append((sub, pet_id, pack_path, files))
-                total_bytes += sum(size for _, _, size in files)
-
+            total_bytes = sum(info.st_size for info in inventory.files.values())
             target.mkdir(parents=True, exist_ok=True)
-            staging = target / f".migrate-staging-{uuid4().hex[:8]}"
-            staging.mkdir(parents=False, exist_ok=False)
+            candidate = target / f".migrate-staging-{uuid4().hex}"
+            candidate.mkdir()
+            staging = candidate
+            for relative in inventory.directories:
+                (staging / relative).mkdir(parents=True, exist_ok=True)
 
             copied = 0
             last_emit = 0.0
-            for sub, pet_id, _, files in plan:
-                dest_pack = staging / sub / pet_id
-                dest_pack.mkdir(parents=True, exist_ok=True)
-                for src_file, rel_path, expected_size in files:
-                    if self._stopped:
-                        raise RuntimeError("应用正在退出，已中止迁移。")
-                    dst_file = dest_pack / rel_path
-                    dst_file.parent.mkdir(parents=True, exist_ok=True)
-                    written = 0
-                    with src_file.open("rb") as fin, dst_file.open("wb") as fout:
-                        while chunk := fin.read(_COPY_CHUNK_BYTES):
-                            fout.write(chunk)
-                            written += len(chunk)
-                            copied += len(chunk)
-                            now = time.monotonic()
-                            if not self._stopped and now - last_emit >= 0.08:
-                                last_emit = now
-                                self._progressUpdated.emit(
-                                    copied,
-                                    total_bytes,
-                                    f"正在迁移资源包：{format_storage_size(copied)} / {format_storage_size(total_bytes)}",
-                                )
-                    if written != expected_size:
-                        raise OSError(f"迁移校验失败，文件长度不一致：{rel_path}")
+            for relative, info in inventory.files.items():
+                hasher = hashlib.sha256()
+                with (source / relative).open("rb") as fin, (staging / relative).open("xb") as fout:
+                    if file_identity(info) != file_identity(os.fstat(fin.fileno())):
+                        raise OSError(f"迁移校验失败，源文件已被替换：{relative}")
+                    while chunk := fin.read(_COPY_CHUNK_BYTES):
+                        if self._stopped:
+                            raise RuntimeError("应用正在退出，已中止迁移。")
+                        fout.write(chunk)
+                        hasher.update(chunk)
+                        copied += len(chunk)
+                        now = time.monotonic()
+                        if now - last_emit >= 0.08:
+                            last_emit = now
+                            self._progressUpdated.emit(
+                                copied, total_bytes,
+                                f"正在迁移资源包：{format_storage_size(copied)} / {format_storage_size(total_bytes)}",
+                            )
+                digest = digests[relative] = hasher.hexdigest()
+                if relative.parts[:2] == (_WALLPAPER_SUBDIR, "objects") and digest != relative.stem:
+                    raise OSError(f"迁移校验失败，壁纸缓存摘要不一致：{relative}")
+            _verify_staging(source, staging, inventory, digests)
 
             if self._stopped:
                 shutil.rmtree(staging, ignore_errors=True)
@@ -589,7 +787,7 @@ class StorageMigrationController(QObject):
                     total_bytes,
                     f"复制完成（{format_storage_size(total_bytes)}），正在安全切换目录…",
                 )
-                self._stagingReady.emit(source, target, packs, staging)
+                self._stagingReady.emit(source, target, inventory, staging, digests)
         except Exception as exc:
             if staging is not None:
                 shutil.rmtree(staging, ignore_errors=True)
@@ -613,8 +811,9 @@ class StorageMigrationController(QObject):
         self,
         source: Path,
         target: Path,
-        packs: list[tuple[str, str, Path]],
+        inventory: _MigrationInventory,
         staging: Path | None,
+        digests: dict[Path, str],
     ) -> None:
         if self._stopped:
             if staging is not None:
@@ -629,7 +828,49 @@ class StorageMigrationController(QObject):
             migrate_existing=True,
         )
         self.stateChanged.emit()
-        self._finalize_commit(source, target, True, packs, staging)
+        self._prepare_commit(source, target, True, inventory.packs, staging, inventory, digests)
+
+    def _prepare_commit(
+        self,
+        source: Path,
+        target: Path,
+        migrate_existing: bool,
+        packs: list[tuple[str, str, Path]],
+        staging: Path | None,
+        inventory: _MigrationInventory | None = None,
+        digests: dict[Path, str] | None = None,
+    ) -> None:
+        def finish(error: Exception | None = None) -> None:
+            self._finalize_commit(source, target, migrate_existing, packs, staging, preparation_error=error,
+                                  inventory=inventory, digests=digests)
+
+        try:
+            changes = self._prepare_callback(source, target) if self._prepare_callback is not None else ()
+            if any(not barrier.is_set() for change in changes for barrier in change.release_barriers):
+                worker = threading.Thread(
+                    target=self._wait_for_readers, args=(changes, finish),
+                    name="DesktopCompanionStorageDrain", daemon=True,
+                )
+                worker.start()
+                return
+        except Exception as error:
+            finish(error)
+        else:
+            finish()
+
+    def _wait_for_readers(
+        self, changes: tuple[PackFileChange, ...], finish: Callable[[Exception | None], None],
+    ) -> None:
+        error = None
+        try:
+            for change in changes:
+                change.wait_for_release(self._cancel_drain)
+        except Exception as exc:
+            error = exc
+        self._readersReady.emit(finish, error)
+
+    def _on_readers_ready(self, finish: Callable[[Exception | None], None], error: Exception | None) -> None:
+        finish(error)
 
     def _finalize_commit(
         self,
@@ -638,28 +879,58 @@ class StorageMigrationController(QObject):
         migrate_existing: bool,
         packs: list[tuple[str, str, Path]],
         staging: Path | None,
+        *,
+        preparation_error: Exception | None = None,
+        inventory: _MigrationInventory | None = None,
+        digests: dict[Path, str] | None = None,
     ) -> None:
         moved_pairs: list[tuple[Path, Path, Path | None]] = []
+        wallpaper_rel_paths: list[Path] = []
+
+        def swap(src_staged: Path, dst_final: Path, backup: Path, *, is_directory: bool) -> None:
+            if _has_reparse_ancestor(dst_final):
+                raise ValueError(f"目标资源不能包含符号链接或目录联接：{dst_final}")
+            dst_final.parent.mkdir(parents=True, exist_ok=True)
+            previous: Path | None = None
+            if dst_final.exists():
+                if not (dst_final.is_dir() if is_directory else dst_final.is_file()):
+                    raise ValueError(f"目标资源路径类型无效：{dst_final}")
+                # Root setters may clean up completed installer backups during rebinding.
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                dst_final.rename(backup)
+                previous = backup
+            moved_pairs.append((dst_final, src_staged, previous))
+            src_staged.rename(dst_final)
+
         try:
+            if preparation_error is not None:
+                raise preparation_error
+            if self._stopped:
+                raise RuntimeError("应用正在退出，已中止迁移。")
             target.mkdir(parents=True, exist_ok=True)
             for sub in STORAGE_SUBDIRS:
-                (target / sub).mkdir(parents=True, exist_ok=True)
+                directory = target / sub
+                if _has_reparse_ancestor(directory):
+                    raise ValueError(f"目标资源目录不能包含符号链接或目录联接：{directory}")
+                directory.mkdir(parents=True, exist_ok=True)
 
             with _PACK_INSTALL_LOCK:
+                _ensure_no_unresolved_installs(target)
+                if migrate_existing:
+                    _ensure_no_unresolved_installs(source)
                 if staging is not None:
                     for sub, pack_key, _ in packs:
-                        src_staged = staging / sub / pack_key
-                        dst_final = target / sub / pack_key
-                        dst_final.parent.mkdir(parents=True, exist_ok=True)
-                        backup: Path | None = None
-                        if dst_final.exists():
-                            backup = dst_final.parent / f".previous-{dst_final.name}-{uuid4().hex[:8]}"
-                            dst_final.rename(backup)
-                        moved_pairs.append((dst_final, src_staged, backup))
-                        src_staged.rename(dst_final)
+                        relative = Path(sub) / pack_key
+                        swap(staging / relative, target / relative,
+                             staging / ".destination-backups" / relative, is_directory=True)
+                    wallpaper_files = _wallpaper_cache_files(staging / _WALLPAPER_SUBDIR)
+                    for staged_file, rel_path, _ in wallpaper_files:
+                        relative = Path(_WALLPAPER_SUBDIR) / rel_path
+                        swap(staged_file, target / relative,
+                             staging / ".destination-backups" / relative, is_directory=False)
+                        wallpaper_rel_paths.append(relative)
 
-            # Commit callback runs on GUI thread: releases audio/atlas handles,
-            # rebinds registry/store/hd controllers, saves settings.ini, and reloads pets.
+            # Rebind and save on the GUI thread after readers release the old paths.
             self._commit_callback(source, target, migrate_existing, packs, staging)
 
         except Exception as exc:
@@ -675,8 +946,16 @@ class StorageMigrationController(QObject):
                     except OSError:
                         rollback_failed = True
                         self._logger.exception("Could not restore %s from %s", dst_final, backup)
-            if staging is not None:
+            if self._rollback_callback is not None:
+                try:
+                    self._rollback_callback()
+                except Exception:
+                    rollback_failed = True
+                    self._logger.exception("Could not restore application storage bindings")
+            if staging is not None and not rollback_failed:
                 self._start_cleanup(target, "", [staging])
+            if self._stopped:
+                return
             err_msg = (
                 f"切换存储路径失败，部分目标目录未能回滚：{exc}" if rollback_failed
                 else f"切换存储路径失败，已自动回滚：{exc}"
@@ -686,27 +965,28 @@ class StorageMigrationController(QObject):
             self.migrationCompleted.emit(False, err_msg)
             return
 
-        done_msg = (
-            f"已切换存储路径并迁移 {len(packs)} 个资源包。"
-            if migrate_existing and packs else "已切换灵宠资源存储路径。"
-        )
-        obsolete = [backup for _, _, backup in moved_pairs if backup is not None]
-        if staging is not None:
-            obsolete.append(staging)
-        if migrate_existing:
-            obsolete.extend(old_pack_dir for _, _, old_pack_dir in packs)
+        migrated = []
+        if packs:
+            migrated.append(f"{len(packs)} 个资源包")
+        if wallpaper_rel_paths:
+            migrated.append("壁纸缓存")
+        done_msg = f"已切换存储路径并迁移{'和'.join(migrated)}。" if migrated else "已切换灵宠资源存储路径。"
+        obsolete = [staging] if staging is not None else []
         if obsolete:
             self.state = StorageMigrationState(
                 phase="cleaning", message="正在后台清理旧资源目录…", target_root=target,
                 migrate_existing=migrate_existing,
             )
             self.stateChanged.emit()
-            self._start_cleanup(target, done_msg, obsolete, source if packs else None)
+            self._start_cleanup(
+                target, done_msg, obsolete, source, inventory, digests,
+            )
         else:
             self._on_cleanup_finished(target, done_msg, 0)
 
     def _start_cleanup(
         self, target: Path, message: str, obsolete: list[Path], source: Path | None = None,
+        inventory: _MigrationInventory | None = None, digests: dict[Path, str] | None = None,
     ) -> None:
         def cleanup() -> None:
             warnings = 0
@@ -718,12 +998,31 @@ class StorageMigrationController(QObject):
                 except OSError:
                     warnings += 1
                     self._logger.exception("Could not remove migration directory %s", directory)
-            if source is not None:
-                for sub in STORAGE_SUBDIRS:
+            if source is not None and inventory is not None and digests is not None:
+                for relative, original in inventory.files.items():
                     try:
-                        (source / sub).rmdir()
+                        _check_existing_ancestors(source)
+                        for parent in reversed(relative.parents[:-1]):
+                            info = _ordinary_stat(source / parent)
+                            if not info.st_ino or (info.st_dev, info.st_ino) != inventory.directories[parent]:
+                                raise OSError(f"迁移后的源目录已被替换：{source / parent}")
+                        _check_existing_ancestors(target / relative)
+                        retire_verified_file(source / relative, target / relative, original, digests[relative])
                     except OSError:
+                        warnings += 1
+                        self._logger.warning("Kept migrated source %s", source / relative, exc_info=True)
+                for relative, identity in sorted(inventory.directories.items(),
+                                                 key=lambda item: -len(item[0].parts)):
+                    directory = source / relative
+                    try:
+                        _check_existing_ancestors(directory)
+                        info = _ordinary_stat(directory)
+                        if info.st_ino and (info.st_dev, info.st_ino) == identity:
+                            directory.rmdir()  # Only an inventoried, still-empty directory.
+                    except FileNotFoundError:
                         pass
+                    except OSError:
+                        warnings += 1
             if message and not self._stopped:
                 self._cleanupFinished.emit(target, message, warnings)
 
@@ -739,7 +1038,7 @@ class StorageMigrationController(QObject):
         if self._stopped:
             return
         if warnings:
-            message += f"（有 {warnings} 个旧目录未自动删除，可稍后手动清理）"
+            message += f"（有 {warnings} 项旧资源已保留，请检查原目录）"
         self.state = StorageMigrationState(phase="done", message=message, target_root=target)
         self.stateChanged.emit()
         self.migrationCompleted.emit(True, message)

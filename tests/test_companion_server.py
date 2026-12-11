@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from base64 import b64decode
 import hashlib
 import http.client
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import sys
 import threading
 import urllib.error
 import urllib.request
+import zipfile
 
 import pytest
 
@@ -96,6 +99,286 @@ def test_health_and_default_latest_manifest(live_server):
     assert manifest["version"] == "3.0.0"
     assert manifest["download_url"] == ""
     assert manifest["mandatory"] is False
+
+
+def _wallpaper_test_asset(filename, body, **changes):
+    return {
+        "id": "songyu-4k",
+        "pet_id": "songyu",
+        "form_id": None,
+        "title": "宋玉原画",
+        "filename": filename,
+        "mime_type": "image/png",
+        "width": 2,
+        "height": 3,
+        "size_bytes": len(body),
+        "sha256": hashlib.sha256(body).hexdigest(),
+        "is_default": True,
+        **changes,
+    }
+
+
+_WALLPAPER_TEST_PNG = b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAACXBIWXMAAA9hAAAPYQGoP6dpAAAAFElEQVQImWNUMXVjYGBgYmBgQFAAC/8ApW/4/dEAAAAASUVORK5CYII="
+)
+
+
+def test_wallpaper_catalog_publish_integrity_and_legacy_downloads(live_server, live_http_server, monkeypatch):
+    base_url, _ = live_server
+    public_url = f"{base_url}/api/v1/wallpapers"
+    admin_url = f"{base_url}/admin/api/wallpapers/catalog"
+    upload_url = f"{base_url}/admin/api/wallpapers/upload"
+    download_url = f"{base_url}/downloads/wallpapers"
+    status, headers, body = _request(public_url)
+    assert status == 200
+    assert headers["Cache-Control"] == "no-cache"
+    empty = json.loads(body)
+    assert empty["schema_version"] == 1
+    assert empty["revision"]
+    assert empty["wallpapers"] == []
+    assert _request(admin_url, method="POST", json_body={"wallpapers": []})[0] == 401
+
+    admin = {"Cookie": _login_cookie(base_url)}
+    filename = "wallpaper-v1.png"
+    png = _WALLPAPER_TEST_PNG
+    assert _request(f"{upload_url}/{filename}", method="PUT", raw_body=b"legacy bytes", headers=admin)[0] == 200
+    assert _request(f"{download_url}/{filename}")[2] == b"legacy bytes"
+    status, _, body = _request(f"{upload_url}/{filename}", method="PUT", raw_body=png, headers=admin)
+    assert status == 200
+    asset = _wallpaper_test_asset(filename, png)
+    assert json.loads(body)["sha256"] == asset["sha256"]
+
+    def publish(*rows):
+        return _request(admin_url, method="POST", json_body={"wallpapers": list(rows)}, headers=admin)
+
+    assert publish({**asset, "filename": "missing.png"})[0] == 400
+    assert publish({**asset, "sha256": "0" * 64})[0] == 400
+    assert publish({**asset, "width": 3})[0] == 400
+    assert publish({**asset, "size_bytes": len(png) + 1})[0] == 400
+    assert publish({**asset, "mime_type": "image/jpeg"})[0] == 400
+    assert publish({**asset, "filename": "../wallpaper-v1.png"})[0] == 400
+    assert publish({key: value for key, value in asset.items() if key != "form_id"})[0] == 400
+    assert publish(asset, {**asset, "id": "default-conflict"})[0] == 400
+    assert publish(asset, {**asset, "form_id": "new-form"})[0] == 400
+    damaged = bytearray(png)
+    damaged[damaged.index(b"IDAT") + 4] ^= 1
+    bad_file = bytes(damaged)
+    assert _request(f"{upload_url}/bad.png", method="PUT", raw_body=bad_file, headers=admin)[0] == 200
+    assert publish(_wallpaper_test_asset("bad.png", bad_file))[0] == 400
+    assert json.loads(_request(public_url)[2]) == empty
+
+    form_asset = {**asset, "id": "form-wallpaper", "form_id": "new-form"}
+    status, _, body = publish(asset, form_asset)
+    assert status == 200
+    catalog = json.loads(_request(public_url)[2])
+    assert catalog == {key: value for key, value in json.loads(body).items() if key != "ok"}
+    assert catalog["wallpapers"] == [asset, form_asset]
+    assert catalog["revision"] != empty["revision"]
+    status, _, body = _request(f"{download_url}/{filename}")
+    assert (status, body) == (200, png)
+    status, headers, body = _request(f"{download_url}/{filename}", method="HEAD")
+    assert (status, body, headers["Content-Length"]) == (200, b"", str(len(png)))
+    status, _, body = _request(f"{download_url}/{filename}", headers={"Range": "bytes=0-3"})
+    assert (status, body) == (206, png[:4])
+    assert _request(f"{upload_url}/{filename}", method="PUT", raw_body=b"replacement", headers=admin)[0] == 400
+
+    def fail_atomic_write(*args):
+        raise OSError("injected catalog write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server_module.ReleaseStore, "_atomic_write", staticmethod(fail_atomic_write))
+        assert publish()[0] == 500
+    assert json.loads(_request(public_url)[2]) == catalog
+    assert publish()[0] == 200
+    assert json.loads(_request(public_url)[2]) == empty
+
+    store = live_http_server.app.wallpapers
+    live_http_server.app.wallpapers = server_module.WallpaperStore(store.wallpapers_dir)
+    assert json.loads(_request(public_url)[2]) == empty
+    assert _request(f"{upload_url}/{filename}", method="PUT", raw_body=b"replacement", headers=admin)[0] == 400
+    assert _request(f"{download_url}/{filename}")[2] == png
+
+
+def _damage_wallpaper_without_changing_size(path):
+    original_info = path.stat()
+    original = path.read_bytes()
+    damaged = bytes([original[0] ^ 1]) + original[1:]
+    path.write_bytes(damaged)
+    os.utime(path, ns=(original_info.st_atime_ns, original_info.st_mtime_ns))
+    return damaged
+
+
+def test_verified_wallpaper_snapshot_rechecks_only_changed_files_outside_lock(tmp_path, monkeypatch):
+    store = server_module.WallpaperStore(tmp_path)
+    png = _WALLPAPER_TEST_PNG
+    first, second = (_wallpaper_test_asset(name, png, id=name[:-4], is_default=False)
+                     for name in ("first.png", "second.png"))
+    for row in (first, second):
+        (tmp_path / row["filename"]).write_bytes(png)
+    published = store.publish_catalog({"wallpapers": [first, second]})
+    hashed = []
+    digest = hashlib.file_digest
+    def count(stream, *args):
+        assert not store._lock.locked()
+        hashed.append(Path(stream.name).name)
+        return digest(stream, *args)
+    monkeypatch.setattr(hashlib, "file_digest", count)
+    copy = store.get_catalog()
+    copy["wallpapers"].clear()
+    assert store.get_catalog() == published
+    assert hashed == []
+    _damage_wallpaper_without_changing_size(tmp_path / "first.png")
+    assert store.get_catalog()["wallpapers"] == [second]
+    assert store.get_catalog()["wallpapers"] == [second]
+    assert hashed == ["first.png"]
+
+
+def test_changed_wallpaper_hash_does_not_block_publication_or_revive_old_snapshot(tmp_path, monkeypatch):
+    store = server_module.WallpaperStore(tmp_path)
+    png = _WALLPAPER_TEST_PNG
+    path = tmp_path / "image.png"
+    path.write_bytes(png)
+    store.publish_catalog({"wallpapers": [_wallpaper_test_asset(path.name, png)]})
+    _damage_wallpaper_without_changing_size(path)
+    started, resume = threading.Event(), threading.Event()
+    digest = hashlib.file_digest
+    def slow(stream, *args):
+        started.set()
+        assert resume.wait(3)
+        return digest(stream, *args)
+    monkeypatch.setattr(hashlib, "file_digest", slow)
+    observed = []
+    reader = threading.Thread(target=lambda: observed.append(store.get_catalog()))
+    reader.start()
+    try:
+        assert started.wait(2)
+        empty = store.publish_catalog({"wallpapers": []})
+        assert store.get_catalog() == empty
+    finally:
+        resume.set()
+        reader.join(3)
+    assert observed == [empty]
+
+
+def test_simultaneous_gets_share_one_changed_file_digest(tmp_path, monkeypatch):
+    store = server_module.WallpaperStore(tmp_path)
+    path = tmp_path / "shared.png"
+    path.write_bytes(_WALLPAPER_TEST_PNG)
+    asset = _wallpaper_test_asset(path.name, _WALLPAPER_TEST_PNG)
+    store.publish_catalog({"wallpapers": [asset]})
+    _damage_wallpaper_without_changing_size(path)
+    hashing, waiting, resume = threading.Event(), threading.Event(), threading.Event()
+    calls = []
+    digest = hashlib.file_digest
+
+    def slow(stream, *args):
+        assert not store._lock.locked()
+        calls.append(stream.name)
+        hashing.set()
+        assert resume.wait(3)
+        return digest(stream, *args)
+
+    class ObservedFuture(server_module.Future):
+        def result(self, *args, **kwargs):
+            waiting.set()
+            return super().result(*args, **kwargs)
+
+    monkeypatch.setattr(server_module, "Future", ObservedFuture)
+    monkeypatch.setattr(hashlib, "file_digest", slow)
+    with server_module.ThreadPoolExecutor(max_workers=2) as readers:
+        first = readers.submit(store.get_catalog)
+        try:
+            assert hashing.wait(2)
+            second = readers.submit(store.get_catalog)
+            assert waiting.wait(2)
+        finally:
+            resume.set()
+        assert first.result()["wallpapers"] == second.result()["wallpapers"] == []
+    assert len(calls) == 1
+
+
+def test_unicode_password_and_malformed_session_signature(live_server, live_http_server):
+    from dataclasses import replace
+    url, config = live_server
+    live_http_server.app.config = replace(config, admin_password="正确🔐")
+    assert _request(f"{url}/admin/login", method="POST", json_body={"password": "别的密码"})[0] == 401
+    assert _request(f"{url}/admin/login", method="POST", json_body={"password": "正确🔐"})[0] == 200
+    assert _request(f"{url}/admin/login", method="POST", json_body={"password": "\ud800"})[0] == 401
+    sessions = live_http_server.app.sessions
+    stamp, nonce, sig = sessions.issue().split(".")
+    assert not sessions.verify(f"{stamp}.{nonce}." + "非" * 64)
+    assert not sessions.verify(f"{stamp}.\ud800.{sig}")
+
+
+def test_wallpaper_catalog_excludes_damaged_or_missing_files_and_recovers(live_server, live_http_server):
+    base_url, config = live_server
+    data_dir = config.data_dir / "wallpapers"
+    public_url = f"{base_url}/api/v1/wallpapers"
+    upload_url = f"{base_url}/admin/api/wallpapers/upload"
+    admin = {"Cookie": _login_cookie(base_url)}
+    png = _WALLPAPER_TEST_PNG
+    pet_default = _wallpaper_test_asset("default.png", png)
+    form_default = _wallpaper_test_asset("form.png", png, id="form-wallpaper", form_id="new-form")
+    for asset in (pet_default, form_default):
+        assert _request(
+            f"{upload_url}/{asset['filename']}", method="PUT", raw_body=png, headers=admin,
+        )[0] == 200
+    assert _request(
+        f"{base_url}/admin/api/wallpapers/catalog", method="POST",
+        json_body={"wallpapers": [pet_default, form_default]}, headers=admin,
+    )[0] == 200
+    full_catalog = json.loads(_request(public_url)[2])
+    assert json.loads(_request(public_url)[2]) == full_catalog
+
+    first_file = data_dir / pet_default["filename"]
+    damaged = _damage_wallpaper_without_changing_size(first_file)
+    only_form = json.loads(_request(public_url)[2])
+    assert only_form["wallpapers"] == [form_default]
+    assert only_form["revision"] != full_catalog["revision"]
+
+    second_file = data_dir / form_default["filename"]
+    second_file.write_bytes(b"truncated")
+    empty = json.loads(_request(public_url)[2])
+    assert empty["wallpapers"] == []
+    assert empty["revision"] != only_form["revision"]
+    second_file.unlink()
+    assert json.loads(_request(public_url)[2]) == empty
+
+    live_http_server.app.wallpapers = server_module.WallpaperStore(data_dir)
+    assert json.loads(_request(public_url)[2]) == empty
+    for asset in (pet_default, form_default):
+        url = f"{upload_url}/{asset['filename']}"
+        assert _request(url, method="PUT", raw_body=damaged, headers=admin)[0] == 400
+        assert _request(url, method="PUT", raw_body=png, headers=admin)[0] == 200
+    assert json.loads(_request(public_url)[2]) == full_catalog
+
+
+def test_wallpaper_catalog_preserves_deployed_songyu_and_explicit_empty(live_server, live_http_server, monkeypatch):
+    base_url, config = live_server
+    filename = "songyu_wallpaper_4k.png"
+    deployed = _WALLPAPER_TEST_PNG
+    monkeypatch.setattr(server_module, "_LEGACY_WALLPAPER", _wallpaper_test_asset(filename, deployed))
+    legacy_path = config.data_dir / "wallpapers" / filename
+    legacy_path.write_bytes(deployed)
+    live_http_server.app.wallpapers = server_module.WallpaperStore(config.data_dir / "wallpapers")
+    admin = {"Cookie": _login_cookie(base_url)}
+    public_url = f"{base_url}/api/v1/wallpapers"
+    initial_catalog = json.loads(_request(public_url)[2])
+    assert initial_catalog["wallpapers"] == [_wallpaper_test_asset(filename, deployed)]
+    _damage_wallpaper_without_changing_size(legacy_path)
+    unavailable = json.loads(_request(public_url)[2])
+    assert unavailable["wallpapers"] == []
+    assert unavailable["revision"] != initial_catalog["revision"]
+    legacy_path.write_bytes(deployed)
+    assert json.loads(_request(public_url)[2]) == initial_catalog
+    assert _request(
+        f"{base_url}/admin/api/wallpapers/catalog", method="POST", json_body={"wallpapers": []}, headers=admin,
+    )[0] == 200
+    assert json.loads(_request(public_url)[2])["wallpapers"] == []
+    assert _request(
+        f"{base_url}/admin/api/wallpapers/upload/{filename}", method="PUT", raw_body=b"replacement", headers=admin,
+    )[0] == 400
+    assert _request(f"{base_url}/downloads/wallpapers/{filename}")[2] == deployed
 
 
 def test_feedback_submission_validation_persistence_and_rate_limit(live_server):
@@ -557,22 +840,29 @@ def test_legacy_pack_upsert_preserves_healthy_and_pending_archives(live_server, 
             f"{admin}/upsert", method="POST", json_body={**identity, **fields}, headers=headers,
         )
 
-    assert upload("healthy.zip", b"healthy")[0] == 200
+    def archive_bytes(label):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("payload.txt", label)
+        return stream.getvalue()
+
+    healthy, pending, replacement = map(archive_bytes, ("healthy", "pending", "replacement"))
+    assert upload("healthy.zip", healthy)[0] == 200
     assert _request(f"{public}/healthy.zip")[0] == 404
     assert upsert(filename="healthy.zip")[0] == 200
-    assert upload("other.zip", b"pending")[0] == 200
+    assert upload("other.zip", pending)[0] == 200
     assert upsert(filename="missing.zip")[0] == 400
     for malformed in ([], {}, False, float("nan"), float("inf")):
         assert upsert(filename="healthy.zip", **{field: malformed})[0] == 400
-    assert _request(f"{public}/healthy.zip")[2] == b"healthy"
+    assert _request(f"{public}/healthy.zip")[2] == healthy
 
-    assert upload("healthy.zip", b"replacement")[0] == 200
-    assert _request(f"{public}/healthy.zip")[2] == b"healthy"
+    assert upload("healthy.zip", replacement)[0] == 200
+    assert _request(f"{public}/healthy.zip")[2] == healthy
     assert upsert(filename="healthy.zip")[0] == 200
-    assert _request(f"{public}/healthy.zip")[2] == b"replacement"
+    assert _request(f"{public}/healthy.zip")[2] == replacement
     assert _request(f"{public}/other.zip")[0] == 404
     assert upsert(filename="other.zip")[0] == 200
-    assert _request(f"{public}/other.zip")[2] == b"pending"
+    assert _request(f"{public}/other.zip")[2] == pending
     assert _request(f"{public}/healthy.zip")[0] == 404
 
 
@@ -641,7 +931,7 @@ def test_untrusted_forwarding_and_bounded_limiter(monkeypatch):
     handler.client_address = ("192.0.2.10", 1234)
     handler.headers = {"Host": "localhost", "X-Forwarded-Proto": "https", "X-Forwarded-For": "192.0.2.1"}
     assert handler._public_base_url() == "http://localhost" and handler._client_ip() == "192.0.2.10"
-    assert handler.timeout == 30 and ServerConfig().max_upload_mb == 2560
+    assert handler.timeout == 30 and ServerConfig().max_upload_mb == 8192
     assert not server.SessionManager("test").verify("².nonce." + "0" * 64)
     clock = [1.0]
     monkeypatch.setattr(server.time, "monotonic", lambda: clock[0])

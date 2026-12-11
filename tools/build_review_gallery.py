@@ -40,11 +40,11 @@ NEW_OR_REBUILT: dict[str, set[str]] = {
         "tiannanPourTeapot", "tiannanDoorwaySalute", "tiannanPetalCatch",
     },
     "mazhimo": {
-        "idle", "speak", "strokeBeard", "feichangdeHao", "scholarSalute",
+        "idle", "strokeBeard", "feichangdeHao", "scholarSalute",
         "sketchAlbum", "drinkGourd", "serveTea", "jadeSlipMessage",
         "haoranBaguaSeal", "twoFingerInkSeal", "substituteEscape",
         "takeoffRight", "moveRight", "landRight", "burstRight",
-        "summonBrush", "dismissBrush", "brushIdle", "brushSpeak",
+        "summonBrush", "dismissBrush", "brushIdle",
         "inkVortexScroll", "inkBirdsPainting", "inkTaijiVortex", "inkDragonGuiyuan",
         "brushTakeoffRight", "brushMoveRight", "brushLandRight", "brushBurstRight",
         "rideBrushTakeoffRight", "rideBrushMoveRight", "rideBrushLandRight",

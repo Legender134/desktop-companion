@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 from types import MappingProxyType
 
+from .hit_zones import HitZoneDefinition, parse_hit_zones
 from .models import (
     ActionRole,
     AnimationSpec,
@@ -27,15 +28,18 @@ from ._pet_pack_files import (
     _ACTION_KEY,
     _ATLAS_PATH,
     _MAX_ATLAS_BYTES,
+    _MAX_ATLAS_DIMENSION,
     _MAX_ATLASES,
     _MAX_ROW_STRIPS,
     _PACK_KEY,
+    _check_atlas_file_size,
     _is_int_between,
     _is_number_between,
     _parse_action_audio,
     _parse_manifest_identity,
 )
 from .music_pack import load_music_pack
+from .persona import load_pack_persona
 from .voice_pack import load_voice_pack
 
 
@@ -66,6 +70,7 @@ def _load_manifest(
         "cooldownGroups",
         "actions",
         "forms",
+        "hitZones",
         "transformations",
         "sequences",
     }
@@ -105,6 +110,7 @@ def _load_manifest(
     ):
         raise ValueError("formRotation.mode must be hubDefault or peerUniform")
     digit_shortcuts = _parse_digit_shortcuts(manifest.get("digitShortcuts", {}), actions)
+    hit_zones = parse_hit_zones(manifest.get("hitZones", []), "hitZones")
     forms = _parse_forms(manifest.get("forms"))
     default_form = manifest.get("defaultForm")
     pixel_ratio = manifest.get("pixelRatio", 1.0)
@@ -126,6 +132,7 @@ def _load_manifest(
         sequences,
         icon_atlas,
         effect,
+        pixel_ratio=float(pixel_ratio),
     )
     definition = PetDefinition(
         pet_id=pet_id,
@@ -148,11 +155,14 @@ def _load_manifest(
         form_rotation_mode=rotation["mode"],
         burst_footprint_width=footprint,
         pixel_ratio=float(pixel_ratio),
+        hit_zones=hit_zones,
+        persona=load_pack_persona(directory, {a.action_id for a in actions}),
     )
     voice_pack = load_voice_pack(directory, definition)
     music_pack = load_music_pack(directory, definition)
     if voice_pack is not None or music_pack is not None:
-        return replace(definition, voice_pack=voice_pack, music_pack=music_pack)
+        definition = replace(definition, voice_pack=voice_pack, music_pack=music_pack)
+    _validate_hit_zone_actions(definition)
     return definition
 
 
@@ -197,6 +207,7 @@ def _stat_regular_atlas_file(path: Path, missing_msg: str, link_msg: str) -> int
         raise ValueError(link_msg)
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(missing_msg)
+    _check_atlas_file_size(info.st_size, path.name)
     return info.st_size
 
 
@@ -335,6 +346,7 @@ def _parse_actions(
         "audio",
         "audioVolume",
         "audioLoop",
+        "interactionRect",
     }
     for key, raw_entry in value.items():
         if not isinstance(raw_entry, dict):
@@ -502,6 +514,14 @@ def _parse_actions(
         if sum(layer.hit_test for layer in layers) != 1:
             raise ValueError(f"actions.{key} must contain exactly one hitTest layer")
         body = next(layer for layer in layers if layer.hit_test)
+        interaction_rect = None
+        if "interactionRect" in raw_entry:
+            rect = raw_entry["interactionRect"]
+            if (not isinstance(rect, list) or len(rect) != 4
+                    or not all(_is_number_between(n, 0, _MAX_ATLAS_DIMENSION) for n in rect)
+                    or rect[2] <= 0 or rect[3] <= 0):
+                raise ValueError(f"actions.{key}.interactionRect must be [x, y, positive width, positive height]")
+            interaction_rect = tuple(float(n) for n in rect)
 
         mirror_of = raw_entry.get("mirrorOf")
         if mirror_of is not None and (
@@ -546,6 +566,7 @@ def _parse_actions(
                 takeoff_action=raw_entry.get("takeoffAction"),
                 land_action=raw_entry.get("landAction"),
                 speaking_only=speaking_only,
+                interaction_rect=interaction_rect,
             )
         )
     finite_interactions = {
@@ -661,7 +682,7 @@ def _parse_forms(value: object) -> tuple[PetFormDefinition, ...]:
     burst_fields = {"burstRightAction", "burstLeftAction"}
     duration_fields = {"minDurationMs", "maxDurationMs"}
     allowed = required | movement_fields | set(extra_movement_fields) | burst_fields | duration_fields | {
-        "gazeAction", "allowWander", "speakingAction",
+        "gazeAction", "allowWander", "speakingAction", "hitZones",
     }
     for key, raw_entry in value.items():
         if (
@@ -739,6 +760,10 @@ def _parse_forms(value: object) -> tuple[PetFormDefinition, ...]:
                 speaking_action=raw_entry.get("speakingAction"),
                 extra_move_right_actions=extra_moves[0],
                 extra_move_left_actions=extra_moves[1],
+                hit_zones=(
+                    parse_hit_zones(raw_entry["hitZones"], f"forms.{key}.hitZones")
+                    if "hitZones" in raw_entry else None
+                ),
             )
         )
     return tuple(definitions)
@@ -1051,6 +1076,8 @@ def _validate_references(
     sequences: tuple[PetSequenceDefinition, ...],
     icon_atlas: object,
     effect: PetFormTransitionEffect | None,
+    *,
+    pixel_ratio: float = 1.0,
 ) -> None:
     atlas_map = {item.key: item for item in atlases}
     action_map = {str(item.action_id): item for item in actions}
@@ -1068,6 +1095,20 @@ def _validate_references(
                 raise ValueError(
                     f"actions.{action.key}.layers references an unknown atlas"
                 )
+        if action.interaction_rect is not None:
+            # The rect is authored on the unmirrored action canvas in logical pixels.
+            bounds = []
+            for layer in action.layers:
+                atlas = atlas_map[layer.atlas_id]
+                left = layer.offset_x - round(layer.anchor_x * layer.scale_percent / 100)
+                top = layer.offset_y - round(layer.anchor_y * layer.scale_percent / 100)
+                bounds.append((left, top, left + round(atlas.cell_width * layer.scale_percent / 100),
+                               top + round(atlas.cell_height * layer.scale_percent / 100)))
+            lefts, tops, rights, bottoms = zip(*bounds)
+            ratio = action.pixel_ratio or pixel_ratio
+            x, y, w, h = action.interaction_rect
+            if (x + w) * ratio > max(rights) - min(lefts) or (y + h) * ratio > max(bottoms) - min(tops):
+                raise ValueError(f"actions.{action.key}.interactionRect is outside the action canvas")
         if action.mirror_of is not None:
             source = action_map.get(str(action.mirror_of))
             if source is None:
@@ -1253,6 +1294,38 @@ def _validate_references(
         existing = bucket_specs.setdefault(autoplay.bucket, signature)
         if existing != signature:
             raise ValueError("autoplay bucket definitions must match")
+
+
+def _validate_hit_zone_actions(definition: PetDefinition) -> None:
+    scoped_zones: list[tuple[str, tuple[HitZoneDefinition, ...], PetFormDefinition | None]] = [
+        ("hitZones", definition.hit_zones, None),
+        *((f"forms.{form.key}.hitZones", form.hit_zones, form) for form in definition.forms if form.hit_zones),
+    ]
+    if not any(zones for _, zones, _ in scoped_zones):
+        return
+    reserved = set(definition.speaking_action_ids)
+    if definition.form_transition_effect is not None:
+        reserved.add(definition.form_transition_effect.action)
+    finite_interactions = {
+        action.action_id
+        for action in definition.actions
+        if action.role is ActionRole.INTERACTION
+        and action.spec is not None
+        and action.spec.loops is not None
+        and action.action_id not in reserved
+    }
+    owners = definition.collect_action_forms()
+    for prefix, zones, form in scoped_zones:
+        for zone in zones:
+            for choice in zone.actions:
+                if choice.action not in finite_interactions:
+                    raise ValueError(
+                        f"{prefix}.{zone.id} must reference a finite interaction action: {choice.action}"
+                    )
+                if form is not None and form.key not in owners.get(choice.action, ()):
+                    raise ValueError(
+                        f"{prefix}.{zone.id} action must belong to its form: {choice.action}"
+                    )
 
 
 def _validate_progressive_transformation(
