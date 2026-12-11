@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import codecs
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -16,7 +17,8 @@ from threading import Event, Lock, Thread
 from time import monotonic
 from types import MappingProxyType
 from typing import Protocol
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 from .secret_store import SecretStore, SecretStoreError, normalize_origin
 
@@ -103,6 +105,7 @@ class ProviderPreset:
 PROVIDER_PRESETS = MappingProxyType({
     preset.provider_id: preset for preset in (
         ProviderPreset("openai", "OpenAI", "https://api.openai.com/v1", True),
+        ProviderPreset("gemini", "Gemini (OpenAI 兼容)", "https://generativelanguage.googleapis.com/v1beta/openai", True),
         ProviderPreset("deepseek", "DeepSeek", "https://api.deepseek.com", True),
         ProviderPreset("qwen", "Qwen / DashScope", "https://dashscope.aliyuncs.com/compatible-mode/v1", True),
         ProviderPreset("doubao", "Doubao / Ark", "https://ark.cn-beijing.volces.com/api/v3", True),
@@ -117,6 +120,39 @@ _BASE_PATH = re.compile(r"(?:[A-Za-z0-9/_.~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})*")
 _LINE_BREAK = re.compile(rb"[\r\n]")
 _FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call", "insufficient_system_resource"}
 _POLL_INTERVAL = 0.05
+
+
+def _resolve_https_proxy(target_host: str) -> tuple[str, int, dict[str, str] | None] | None:
+    """Resolve an HTTP CONNECT proxy for non-loopback HTTPS targets via system/env proxy settings."""
+    if not target_host or target_host == "localhost" or _is_loopback(target_host):
+        return None
+    try:
+        if proxy_bypass(target_host):
+            return None
+        proxies = getproxies()
+    except Exception:
+        return None
+    raw_proxy = (proxies.get("https") or proxies.get("http") or "").strip()
+    if not raw_proxy:
+        return None
+    if "://" not in raw_proxy:
+        raw_proxy = "http://" + raw_proxy
+    try:
+        parsed = urlsplit(raw_proxy)
+        if parsed.scheme.lower() != "http" or not parsed.hostname:
+            return None
+        port = parsed.port or 80
+        if not 1 <= port <= 65535:
+            return None
+    except ValueError:
+        return None
+    tunnel_headers: dict[str, str] | None = None
+    if parsed.username is not None:
+        user = unquote(parsed.username)
+        password = unquote(parsed.password or "")
+        token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        tunnel_headers = {"Proxy-Authorization": f"Basic {token}"}
+    return parsed.hostname, port, tunnel_headers
 
 
 def _is_loopback(host: str) -> bool:
@@ -337,8 +373,17 @@ class OpenAICompatibleProvider:
         if transfer.cancelled:
             return
         url = urlsplit(self._base_url)
-        connection_type = HTTPSConnection if url.scheme == "https" else HTTPConnection
-        connection = connection_type(url.hostname, url.port, timeout=min(self._connect_timeout, self._total_timeout))
+        connect_timeout = min(self._connect_timeout, self._total_timeout)
+        if url.scheme == "https":
+            proxy = _resolve_https_proxy(url.hostname or "")
+            if proxy is not None:
+                proxy_host, proxy_port, tunnel_headers = proxy
+                connection = HTTPSConnection(proxy_host, proxy_port, timeout=connect_timeout)
+                connection.set_tunnel(url.hostname or "", url.port or 443, headers=tunnel_headers)
+            else:
+                connection = HTTPSConnection(url.hostname, url.port, timeout=connect_timeout)
+        else:
+            connection = HTTPConnection(url.hostname, url.port, timeout=connect_timeout)
         # http.client's optional wire trace prints headers and bodies directly to stdout.
         connection.set_debuglevel(0)
         try:

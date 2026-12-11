@@ -1,7 +1,7 @@
 [Setup]
 AppId={{024D8DE0-D8D7-46BD-B09D-CB89484282B4}
 AppName=桌面灵伴
-AppVersion=3.9.0
+AppVersion=3.9.1
 AppPublisher=桌面灵伴
 DefaultDirName={localappdata}\Programs\DesktopCompanion
 DefaultGroupName=桌面灵伴
@@ -15,14 +15,14 @@ OutputDir=..\artifacts
 OutputBaseFilename=桌面灵伴安装程序
 Compression=lzma2/ultra64
 CompressionThreads=1
-LZMADictionarySize=131072
+LZMADictionarySize=65536
 LZMANumFastBytes=273
 SolidCompression=yes
 CloseApplications=force
 RestartApplications=no
 UninstallDisplayIcon={app}\DesktopCompanion.exe
 SetupIconFile=..\src\shiyi_desktop_pet\resources\app.ico
-VersionInfoVersion=3.9.0.0
+VersionInfoVersion=3.9.1.0
 
 [Languages]
 Name: chinesesimplified; MessagesFile: "languages\ChineseSimplified.isl"
