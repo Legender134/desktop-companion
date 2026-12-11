@@ -123,10 +123,94 @@ def test_provider_streams_incremental_utf8_and_keeps_the_configured_base_path():
 
 
 def test_provider_presets_and_url_validation():
-    assert set(PROVIDER_PRESETS) == {"openai", "deepseek", "qwen", "doubao", "ollama", "lmstudio", "custom"}
+    assert set(PROVIDER_PRESETS) == {"openai", "gemini", "deepseek", "qwen", "doubao", "ollama", "lmstudio", "custom"}
+    assert PROVIDER_PRESETS["gemini"].base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert PROVIDER_PRESETS["gemini"].requires_api_key is True
     assert validate_base_url("HTTPS://EXAMPLE.COM:443/compatible-mode/v1/") == "https://example.com/compatible-mode/v1"
     assert validate_base_url("http://[0:0:0:0:0:0:0:1]:11434/v1") == "http://[::1]:11434/v1"
     assert validate_base_url("http://localhost:1234/v1") == "http://localhost:1234/v1"
+
+
+def test_provider_uses_system_http_proxy_tunnel_for_remote_https_only(monkeypatch):
+    calls: list[tuple[str, object]] = []
+
+    class _FakeSocket:
+        def settimeout(self, _value):
+            pass
+
+        def shutdown(self, _how):
+            pass
+
+    class _FakeResponse:
+        status = 200
+        length = 0
+
+        class headers:
+            @staticmethod
+            def get_content_type():
+                return "text/event-stream"
+
+        def __init__(self):
+            self._chunks = iter([_DONE])
+
+        def read1(self, _size):
+            return next(self._chunks, b"")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    class _FakeHTTPSConnection:
+        def __init__(self, host, port=None, timeout=None):
+            calls.append(("init", (host, port)))
+            self.sock = _FakeSocket()
+
+        def set_tunnel(self, host, port=None, headers=None):
+            calls.append(("tunnel", (host, port, headers)))
+
+        def set_debuglevel(self, level):
+            calls.append(("debug", level))
+
+        def connect(self):
+            calls.append(("connect", True))
+
+        def request(self, method, path, body, headers):
+            calls.append(("request", (method, path, headers.get("Authorization"))))
+
+        def getresponse(self):
+            return _FakeResponse()
+
+        def close(self):
+            calls.append(("close", True))
+
+    monkeypatch.setattr(llm_provider, "HTTPSConnection", _FakeHTTPSConnection)
+    monkeypatch.setattr(llm_provider, "getproxies", lambda: {"https": "http://127.0.0.1:7897"})
+    monkeypatch.setattr(llm_provider, "proxy_bypass", lambda _host: False)
+
+    store = SessionSecretStore()
+    store.set_secret("gemini", _KEY_CANARY, origin="https://generativelanguage.googleapis.com")
+    provider = OpenAICompatibleProvider(
+        "gemini", "https://generativelanguage.googleapis.com/v1beta/openai", store
+    )
+    assert list(provider.stream(_REQUEST, Event())) == [CompletionFinish()]
+    assert ("init", ("127.0.0.1", 7897)) in calls
+    assert ("tunnel", ("generativelanguage.googleapis.com", 443, None)) in calls
+    assert ("request", ("POST", "/v1beta/openai/chat/completions", f"Bearer {_KEY_CANARY}")) in calls
+
+    # proxy_bypass should force direct connection
+    calls.clear()
+    monkeypatch.setattr(llm_provider, "proxy_bypass", lambda _host: True)
+    assert list(provider.stream(_REQUEST, Event())) == [CompletionFinish()]
+    assert ("init", ("generativelanguage.googleapis.com", None)) in calls
+    assert not any(kind == "tunnel" for kind, _ in calls)
+
+    # Loopback targets must never resolve a system proxy
+    monkeypatch.setattr(llm_provider, "proxy_bypass", lambda _host: False)
+    assert llm_provider._resolve_https_proxy("localhost") is None
+    assert llm_provider._resolve_https_proxy("127.0.0.1") is None
+    assert llm_provider._resolve_https_proxy("::1") is None
 
 
 def test_network_request_uses_dpapi_key_only_at_bound_origin(windows_store, monkeypatch, capsys):

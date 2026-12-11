@@ -217,7 +217,7 @@ def test_controller_refreshes_release_after_expired_delta(tmp_path, monkeypatch)
     monkeypatch.setattr(update_service, "download_delta_update", expired_delta)
     monkeypatch.setattr(update_service, "fetch_latest_release", checked_fetch)
     controller = update_service.UpdateController(
-        server_url="https://example.test", current_version="3.9.0", updates_dir=tmp_path,
+        server_url="https://example.test", current_version="3.9.1", updates_dir=tmp_path,
         downloader=download_installer, public_keys=keys, require_signature=True,
     )
     try:

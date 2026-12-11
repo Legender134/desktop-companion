@@ -3,13 +3,14 @@
 import gc
 import json
 import shutil
+import time
 from dataclasses import replace
 from random import Random
 from unittest.mock import Mock
 from weakref import ref
 
 import pytest
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QCoreApplication, QPoint
 
 from shiyi_desktop_pet import _animation_atlas
 from shiyi_desktop_pet import app as app_module
@@ -35,6 +36,12 @@ class Clock:
         assert app.timeline.action == action
         self.now += 1
         app._animation_tick()
+        deadline = time.monotonic() + 2.0
+        while (pet := app.primary_instance) is not None and pet._pending_playback is not None:
+            if time.monotonic() >= deadline:
+                break
+            QCoreApplication.processEvents()
+            time.sleep(0.005)
 
 
 @pytest.fixture
