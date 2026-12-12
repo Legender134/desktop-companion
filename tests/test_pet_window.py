@@ -321,6 +321,7 @@ def test_realistic_double_click_emits_only_jump_and_no_drag_transaction(qtbot):
             Qt.MouseButton.NoButton,
         )
     )
+    assert window.body_click_pending
     window.mouseDoubleClickEvent(
         _mouse_event(
             QEvent.Type.MouseButtonDblClick,
@@ -343,6 +344,40 @@ def test_realistic_double_click_emits_only_jump_and_no_drag_transaction(qtbot):
     qtbot.wait(QGuiApplication.styleHints().mouseDoubleClickInterval() + 50)
 
     assert events == [("action", ActionId.JUMP)]
+    assert not window.body_click_pending
+
+
+def test_moving_window_beneath_stationary_pointer_preserves_one_body_click(qtbot):
+    window = PetWindow(AnimationCatalog.load_default())
+    qtbot.addWidget(window)
+    window.set_frame(_body_frame(), 100)
+    clicks, drags = [], []
+    window.body_clicked.connect(clicks.append)
+    window.drag_started.connect(lambda: drags.append(True))
+    left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+    local, cursor = QPointF(80, 80), QPointF(380, 200)
+    window.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, local, cursor, left, left))
+    assert window.body_click_pending
+    shift = QPointF(QGuiApplication.styleHints().startDragDistance() + 5, 0)
+    window.move(window.pos() + shift.toPoint())
+    window.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, local - shift, cursor, none, left))
+    window.mouseReleaseEvent(_mouse_event(QEvent.Type.MouseButtonRelease, local - shift, cursor, left, none))
+    assert window.body_click_pending and not drags and not clicks
+    window._single_click_timer.stop()
+    window._confirm_single_click()
+    assert not window.body_click_pending and not drags and len(clicks) == 1
+
+
+@pytest.mark.parametrize("cancel", ["hide", "minimize", "close"])
+def test_disappearing_window_releases_delayed_body_click(qtbot, cancel):
+    window = PetWindow(AnimationCatalog.load_default())
+    qtbot.addWidget(window)
+    window.set_frame(_body_frame(), 100)
+    window.show()
+    qtbot.mouseClick(window, Qt.MouseButton.LeftButton, pos=QPoint(80, 80))
+    assert window.body_click_pending
+    {"hide": window.hide, "minimize": window.showMinimized, "close": window.close}[cancel]()
+    assert not window.body_click_pending and not window._single_click_timer.isActive()
 
 
 def test_sub_threshold_jitter_double_click_emits_only_jump(qtbot):
@@ -477,9 +512,11 @@ def test_capture_cancellation_ends_instance_drag_and_requires_held_left_button(d
     window.drag_started.connect(lambda: starts.append(True))
     window.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, point, point, left, left))
     assert window._pending_press_offset is not None
+    assert window.body_click_pending
     if dragging:
         window.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, moved, moved, none, left))
         assert pet.behavior.mode == BehaviorMode.DRAGGING
+        assert not window.body_click_pending
     if cancel == "hide":
         window.hide()
         window.show()
@@ -493,6 +530,7 @@ def test_capture_cancellation_ends_instance_drag_and_requires_held_left_button(d
         assert pet.behavior.mode != BehaviorMode.DRAGGING
     window.mouseMoveEvent(_mouse_event(QEvent.Type.MouseMove, moved, moved, none, none))
     assert starts == ([True] if dragging else [])
+    assert not window.body_click_pending
     assert pet.behavior.mode != BehaviorMode.DRAGGING
     assert not window._drag_active and window._pending_press_offset is None
 

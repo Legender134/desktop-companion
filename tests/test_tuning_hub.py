@@ -30,6 +30,55 @@ def _shown(page):
     return [item for item in page.action_rows if not item.isHidden()]
 
 
+@pytest.mark.parametrize("kind", ["action", "form"])
+def test_ui_fix_switch_discards_uncommitted_weight_and_rejects_retired_rows(make_app, qtbot, monkeypatch, kind):
+    app = make_app("ziling")
+    first = app.primary_instance
+    second = app.spawn_pet("songyu", focus=False)
+    hub = app.ui.open_hub("full_settings", instance_id=first.instance_id)
+    page = hub.page
+    action = _action(page, "moveLeft")
+    audio = _action(page, "pipaCast").audio
+    form = page.form_rows["default"]
+    spin = (action if kind == "action" else form).weight.spin
+    hub.scroll.ensureWidgetVisible(spin)
+    spin.setFocus()
+    qtbot.waitUntil(spin.hasFocus)
+    spin.selectAll()
+    qtbot.keyClicks(spin, "37")
+    assert spin.lineEdit().text() == "37" and spin.value() != 37
+    before = {key: page.tuning.overrides(key) for key in ("ziling", "songyu")}
+    app.ui.open_hub("full_settings", instance_id=second.instance_id)
+    assert page is hub.page and page.target_id == "songyu"
+    assert all(page.tuning.overrides(key) == value for key, value in before.items())
+
+    # Simulate callbacks already queued before retirement. Even replacing the
+    # page's target by the original catalog cannot revive the old controls.
+    controls = (action.weight.spin, form.weight.spin, audio, action.preview, action.reset, form.reset)
+    assert all(widget.signalsBlocked() for widget in controls)
+    for widget in controls:
+        widget.blockSignals(False)
+    commands = []
+    monkeypatch.setattr(hub, "run", commands.append)
+    for instance in (second, first):
+        app.ui.open_hub("full_settings", instance_id=instance.instance_id)
+        assert page.target_id == instance.pet_id
+        action.weight.spin.valueChanged.emit(41)
+        form.weight.spin.valueChanged.emit(43)
+        audio.clicked.emit()
+        action.preview.clicked.emit()
+        assert all(page.tuning.overrides(key) == value for key, value in before.items())
+        assert not commands
+    current = _action(page, "moveLeft")
+    current.weight.spin.setValue(39)
+    page.form_rows["default"].weight.spin.setValue(36)
+    action.reset.clicked.emit()
+    form.reset.clicked.emit()
+    assert page.tuning.overrides("ziling").action_weights["moveLeft"] == 39
+    assert page.tuning.overrides("ziling").form_weights["default"] == 36
+    assert page.tuning.overrides("songyu") == before["songyu"]
+
+
 def test_probability_rounding_accounts_for_every_row():
     assert _percentages({"a": 2, "b": 2, "c": 2, "d": 0}) == {"a": 34, "b": 33, "c": 33, "d": 0}
     assert _percentages({"a": 0, "b": 0}) == {"a": 0, "b": 0}

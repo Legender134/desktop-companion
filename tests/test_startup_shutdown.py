@@ -97,3 +97,223 @@ def test_ziling_shutdown_hides_before_teardown_without_decoding_atlases(qapp, mo
         clear_audio.assert_called_once_with()
     finally:
         app.shutdown()
+
+
+@pytest.mark.parametrize("phase", ["begin_close", "finish_close"])
+def test_v17_pet_failure_isolated_and_only_unfinished_close_retried(qapp, monkeypatch, phase):
+    app, store, _, hooks, _ = _controller(qapp)
+    first = app.primary_instance
+    second = app.spawn_pet(first.pet_id, instance_id="p_a2")
+    app.start()
+    store.saved.clear()
+    successful = Mock(wraps=getattr(second, phase))
+    monkeypatch.setattr(second, phase, successful)
+    original = getattr(first, phase)
+    attempts = []
+
+    def fail_once(*args, **kwargs):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise RuntimeError("first pet")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(first, phase, fail_once)
+    try:
+        app.shutdown()
+        assert hooks[0].stopped and successful.call_count == 1
+        assert not app._shutdown_complete and not first.window.isVisible()
+        app.shutdown()
+        app.shutdown()
+        assert app._shutdown_complete and len(attempts) == 2
+        assert successful.call_count == 1 and len(store.saved) == 1
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize("target,method", [
+    ("ai_conversation", "shutdown"), ("wallpaper_sync", "shutdown"), ("ui", "shutdown"),
+    ("music", "release_media"), ("tray", "hide"), ("updater", "shutdown"),
+    ("feedback_client", "shutdown"), ("hd_packs", "shutdown"), ("pet_store", "shutdown"),
+    ("addon_packs", "shutdown"), ("music_packs", "shutdown"), ("storage_migration", "stop"),
+    ("storage_usage_cache", "stop"), ("wallpapers", "shutdown"), ("render_resources", "shutdown"),
+    ("wallpaper_sync", "wait_for_shutdown"), ("render_resources", "wait_for_workers"),
+])
+def test_v17_shutdown_service_failures_are_independent(qapp, monkeypatch, target, method):
+    app, store, _, hooks, _ = _controller(qapp)
+    service = getattr(app, target)
+    original = getattr(service, method)
+    fault = Mock(side_effect=RuntimeError("injected cleanup failure"))
+    stop = Mock(wraps=hooks[0].stop)
+    monkeypatch.setattr(hooks[0], "stop", stop)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(service, method, fault)
+            app.shutdown()
+            assert not app._shutdown_complete and app._shutdown_pending
+            assert fault.called and stop.call_count == 1
+            assert not app.window.isVisible()
+        retry = Mock(wraps=original)
+        monkeypatch.setattr(service, method, retry)
+        app.shutdown()
+        assert app._shutdown_complete and not app._shutdown_pending
+        assert retry.call_count == stop.call_count == len(store.saved) == 1
+    finally:
+        app.shutdown()
+
+
+def test_v17_request_quit_survives_hide_failure_and_reentry(qapp, monkeypatch):
+    app, store, _, hooks, _ = _controller(qapp)
+    quit_app = Mock()
+    monkeypatch.setattr(qapp, "quit", quit_app)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(app, "_hide_for_shutdown", Mock(side_effect=RuntimeError("hide")))
+            app.request_quit()
+            quit_app.assert_called_once()
+        monkeypatch.setattr(app.ui, "shutdown", app.shutdown)
+        app.shutdown()
+        assert hooks[0].stopped and len(store.saved) == 1
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize("fault", ["post", "unhook", "persistent"])
+def test_v18_v19_real_hook_stop_retries_preserve_callback_and_disable_input(qapp, monkeypatch, fault):
+    from time import monotonic
+    from test_keyboard_hook import FakeKeyboardBackend, LowLevelKeyboardHook, HookLifecycleState
+
+    backend = FakeKeyboardBackend(
+        post_results=(False, True) if fault == "post" else None, post_result=fault != "persistent",
+        unhook_results=(False, True) if fault == "unhook" else (True,),
+    )
+    hook = LowLevelKeyboardHook(lambda: True, backend_factory=lambda: backend)
+    app, store, *_ = _controller(qapp, hook_factory=lambda *a, **kw: hook)
+    app.start()
+    worker = hook._thread
+    try:
+        start = monotonic()
+        app.shutdown()
+        assert monotonic() - start < 1.7
+        assert not hook._input_snapshot.enabled and not hook._input_snapshot.routed_input.visible_hits
+        if fault == "persistent":
+            assert not app._shutdown_complete and "hook" in app._shutdown_pending
+            assert 2 <= backend.post_calls <= 3 and backend.unhook_calls == 0
+            assert hook._callback is backend.callback and worker.is_alive()
+            backend.post_result = True
+            app.shutdown()
+        assert app._shutdown_complete and hook.state is HookLifecycleState.STOPPED
+        assert hook._hook_handle is hook._callback is None and not worker.is_alive()
+        app.shutdown()
+        assert backend.unhook_calls == (2 if fault == "unhook" else 1)
+        assert len(store.saved) == 1
+    finally:
+        backend.post_result = True
+        backend.quit_requested.set()
+        worker.join(2)
+        hook.stop()
+        app.shutdown()
+
+
+def test_v20_late_worker_drain_rechecks_without_repeating_final_save(qapp, monkeypatch):
+    app, store, _, hooks, _ = _controller(qapp)
+    wait = app.render_resources.wait_for_workers
+    deadlines = []
+
+    def blocked(deadline):
+        deadlines.append(deadline)
+        return False if len(deadlines) == 1 else wait(deadline)
+
+    monkeypatch.setattr(app.render_resources, "wait_for_workers", blocked)
+    app.shutdown()
+    assert hooks[0].stopped and not app._shutdown_complete
+    app.shutdown()
+    assert app._shutdown_complete and len(deadlines) == 2 and len(store.saved) == 1
+
+
+
+@pytest.mark.parametrize("stage", ["voice", "preloader"])
+def test_v17_incomplete_pet_cleanup_stops_timers_and_retries_only_failed_part(qapp, monkeypatch, stage):
+    app, store, _, hooks, _ = _controller(qapp)
+    pet = app.primary_instance
+    app.start()
+    target, method = (pet.voice, "close") if stage == "voice" else (pet._preloader, "shutdown")
+    real = getattr(target, method)
+    attempts = []
+
+    def fail_once(*args, **kwargs):
+        attempts.append(stage)
+        if len(attempts) == 1:
+            raise RuntimeError(stage)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(target, method, fail_once)
+    clear = Mock(wraps=pet._audio_player.clear_cache)
+    monkeypatch.setattr(pet._audio_player, "clear_cache", clear)
+    try:
+        app.shutdown()
+        assert not app._shutdown_complete and hooks[0].stopped
+        assert not pet.animation_timer.isActive() and not pet.gaze_timer.isActive()
+        assert clear.call_count == 1
+        app.shutdown()
+        assert app._shutdown_complete and len(attempts) == 2 and clear.call_count == 1
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize("fault", ["slow-save", "first-post-exhausts-budget", "persistent"])
+def test_shutdown_hook_retries_with_slow_settings_save(qapp, monkeypatch, fault):
+    from time import monotonic, sleep
+    from shiyi_desktop_pet import app as app_module
+    from test_keyboard_hook import FakeKeyboardBackend, HookLifecycleState, LowLevelKeyboardHook
+
+    backend = FakeKeyboardBackend(post_results=(False, True) if fault != "persistent" else (False, False))
+    hook = LowLevelKeyboardHook(lambda: True, backend_factory=lambda: backend)
+    app, store, *_ = _controller(qapp, hook_factory=lambda *a, **kw: hook)
+    app.start()
+    worker = hook._thread
+    elapsed = 0.0
+    order = []
+    save = store.save
+    post = backend.post_quit
+
+    def post_quit(thread_id):
+        nonlocal elapsed
+        order.append("post")
+        assert not hook._input_snapshot.enabled and not hook._input_snapshot.routed_input.visible_hits
+        result = post(thread_id)
+        if fault == "first-post-exhausts-budget" and backend.post_calls == 1:
+            elapsed += 1.1
+        return result
+
+    def save_settings(settings):
+        nonlocal elapsed
+        order.append("save")
+        assert not app.window.isVisible()
+        if fault == "slow-save":
+            sleep(1.05)
+        else:
+            elapsed += 1.1  # Simulate a slow write for the other Hook outcomes.
+        save(settings)
+
+    monkeypatch.setattr(app_module, "monotonic", lambda: monotonic() + elapsed)
+    monkeypatch.setattr(backend, "post_quit", post_quit)
+    monkeypatch.setattr(store, "save", save_settings)
+    try:
+        start = monotonic()
+        app.shutdown()
+        assert monotonic() - start < 1.7
+        assert order == ["post", "post", "save"]
+        assert backend.post_calls == 2
+        assert len(store.saved) == 1
+        if fault == "persistent":
+            assert not app._shutdown_complete and "hook" in app._shutdown_pending
+            assert hook.state is HookLifecycleState.RUNNING and worker.is_alive() and not worker.daemon
+        else:
+            assert "hook" in app._shutdown_done and hook.state is HookLifecycleState.STOPPED
+            assert not worker.is_alive() and backend.unhook_calls == 1
+    finally:
+        backend.post_results = None
+        backend.quit_requested.set()
+        worker.join(2)
+        hook.stop()
+        app.shutdown()

@@ -74,7 +74,8 @@ class CompanionUIManager(QObject):
             page = "gallery"
         self.refresh()
         self.close_popover()
-        self.close_chat_input()
+        composer = self.chat_input
+        drafts = composer.drafts_for_hub() if composer is not None and page == "chat" else ()
         if self.hub is not None and self.hub.state.instance_id != instance_id:
             self.hub.select_instance(instance_id)
         if self.hub is None:
@@ -85,6 +86,10 @@ class CompanionUIManager(QObject):
             self.hub.show_page("display" if page == "about" else page)
             if page == "chat" and instance is not None:
                 self.hub.page.select_pet(instance.pet_id)
+            for draft in drafts:
+                self.hub.page.accept_quick_draft(*draft)
+        if self.chat_input is composer:
+            self.close_chat_input()
         if self.hub.isMinimized():
             self.hub.showNormal()
         self.hub.show()
@@ -195,6 +200,14 @@ class CompanionUIManager(QObject):
                 owner.activateWindow()
                 break
 
+    def pet_visibility_changed(self, instance_id):
+        if self._stopped:
+            return
+        if self.hub is not None and self.hub.page_key == "chat":
+            self.hub.page._sync_conversation()
+        if self.chat_input is not None and self.chat_input.state.instance_id == instance_id:
+            self.chat_input._update_controls()
+
     def is_pin_focus_transfer(self, panel):
         instance = panel.state.instance
         return (self._refocus_after_pin is panel and instance is not None
@@ -249,11 +262,12 @@ class CompanionUIManager(QObject):
         music = self.app.music
         music_sig = (
             state.has_music,
-            music.has_form_music,
+            state.music_config,
+            state.can_import_music,
             music.current_track.id if music.current_track else None,
             music.paused,
             music.playing,
-            len(music.tracks),
+            len(state.form_music_tracks),
         )
         revision = (
             instance.instance_id, id(state.catalog), id(state.snapshot), globals_only, state.form,

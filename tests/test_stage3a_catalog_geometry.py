@@ -23,12 +23,13 @@ from shiyi_desktop_pet import _qt_image_workers as native_images
 from shiyi_desktop_pet.addon_pack import apply_addon_pack
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.app import main
+from shiyi_desktop_pet.async_preloader import DecodeBudgetBusy, _surface_entry_bytes
 from shiyi_desktop_pet.geometry import Point, Rect, Size, clamp_position
 from shiyi_desktop_pet.instance_router import DigitIntent, InstanceRouter
 from shiyi_desktop_pet.pet_presentation import ScreenPlacement
 from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.pet_window import PetWindow
-from shiyi_desktop_pet.render_resources import PackRevision, SharedRenderResources
+from shiyi_desktop_pet.render_resources import DecodeBudgetExceeded, PackRevision, SharedRenderResources
 from shiyi_desktop_pet.settings import AppSettings
 from test_multi_pet_routing import two_pets
 
@@ -223,6 +224,188 @@ def test_startup_decode_and_warmup_run_off_gui_with_exact_idle(wide_pack, qapp, 
         app.start()
         assert app.window.current_frame.identity == app.catalog.frame_request_key("rest", 0)
         assert threads and gui not in threads
+    finally:
+        app.shutdown()
+
+
+@pytest.fixture
+def remapped_startup(qapp, tmp_path):
+    def create(mapping, *, window_factory=PetWindow, mirror=False):
+        manifest = dynamic_manifest("startup")
+        strips = [f"row{row}.webp" for row in range(4)]
+        manifest["atlases"]["character"] = dict(
+            path=strips[0], rowStrips=strips, cellWidth=8, cellHeight=8,
+        )
+        for action in manifest["actions"].values():
+            for layer in action["layers"]:
+                layer.update(anchorX=4, anchorY=8)
+        idle = manifest["actions"]["rest"]
+        idle["frameCount"] = len(mapping)
+        idle["layers"][0]["frameMap"] = mapping
+        if mirror:
+            manifest["actions"]["restSource"] = dict(idle)
+            idle["mirrorOf"] = "restSource"
+        directory = write_manifest(tmp_path, manifest)
+        for strip in strips:
+            image = QImage(64, 8, QImage.Format.Format_RGBA8888)
+            for col in range(8):
+                for y in range(8):
+                    for x in range(8):
+                        image.setPixelColor(col * 8 + x, y, QColor(100, col * 25, x * 20))
+                image.setPixelColor(col * 8, 0, Qt.GlobalColor.transparent)
+            assert image.save(str(directory / strip), "WEBP", 100)
+        return _controller(
+            qapp, pet_registry=PetRegistry(tmp_path, None), window_factory=window_factory,
+            settings=AppSettings(pet_id="startup", sound_enabled=False),
+        )[0]
+
+    return create
+
+
+@pytest.mark.parametrize("mapping", [[3] * 2400, [3, 2, 1, 0, 4, 5] * 2], ids=["2400-to-1", "12-to-6"])
+def test_v11_startup_scales_each_physical_cell_once(remapped_startup, monkeypatch, mapping):
+    scale = atlas_runtime._AtlasCache.scale_strip_cell
+    surfaces = []
+
+    def record(*args, **kwargs):
+        surface = scale(*args, **kwargs)
+        surfaces.append(surface.cacheKey())
+        return surface
+
+    monkeypatch.setattr(atlas_runtime._AtlasCache, "scale_strip_cell", staticmethod(record))
+    app = remapped_startup(mapping)
+    try:
+        assert len(surfaces) == len(set(surfaces)) == len(set(mapping))
+        assert app.window.current_frame.identity == app.catalog.frame_request_key("rest", 0)
+        assert app.render_resources.surface_cache.planned_stream_bytes == 0
+        for index in range(len(mapping)):
+            key = app.catalog.strip_surface_key("rest", index)
+            assert app._preloader.is_frame_cached(key, app.scale_percent, app.window.devicePixelRatioF())
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize("mask_required", [False, True], ids=["win32-default", "mask-backend"])
+def test_v12_startup_creates_only_required_canonical_masks(remapped_startup, monkeypatch, mask_required):
+    from shiyi_desktop_pet import pet_instance
+
+    if not mask_required and sys.platform != "win32":
+        pytest.skip("Windows default window has no mask")
+    masks = []
+    mask_image = pet_instance.window_mask_image
+
+    def record(*args, **kwargs):
+        masks.append(get_ident())
+        return mask_image(*args, **kwargs)
+
+    monkeypatch.setattr(pet_instance, "window_mask_image", record)
+    factory = (lambda catalog: PetWindow(catalog, use_window_mask=True)) if mask_required else PetWindow
+    app = remapped_startup([3] * 12, window_factory=factory)
+    try:
+        assert app.window.uses_window_mask == mask_required
+        assert len(masks) == int(mask_required)
+        assert get_ident() not in masks
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize("remaining", [1055, 1056], ids=["mask-over-budget", "one-frame"])
+def test_startup_warmup_accounts_for_dpr_and_mask_before_scaling(remapped_startup, monkeypatch, remaining):
+    def factory(catalog):
+        return PetWindow(catalog, use_window_mask=True)
+    # The first logical frame refers to a nonzero column even when only one surface fits.
+    app = remapped_startup([3, 0, 1, 2, 4, 5] * 2, window_factory=factory)
+    reservation = object()
+    cache = app.render_resources.surface_cache
+    try:
+        available = cache.available_planning_bytes(reservation)
+        assert cache.reserve_stream_plan(reservation, {"other-opening": available - remaining}, 100, 1.0)
+        assert cache.available_planning_bytes(object()) == remaining
+        scaled_columns = []
+        scale = atlas_runtime._AtlasCache.scale_strip_cell
+
+        def record(strip, atlas, row, col, *args, **kwargs):
+            scaled_columns.append(col)
+            return scale(strip, atlas, row, col, *args, **kwargs)
+
+        monkeypatch.setattr(atlas_runtime._AtlasCache, "scale_strip_cell", staticmethod(record))
+        instance = app.primary_instance
+        prepared = app._startup_media(lambda: instance._prepare_pet_media(
+            instance.definition, app.settings, catalog=app.catalog, opening_dpr=2.0,
+        ))
+        assert prepared.idle_frame.identity == app.catalog.frame_request_key("rest", 0)
+        assert prepared.idle_frame.image == app.window.current_frame.image
+        if remaining == 1055:
+            assert prepared.idle_surfaces is None
+            assert scaled_columns == []
+        else:
+            warmed = prepared.idle_surfaces
+            assert (warmed.scale, warmed.dpr, warmed.quality) == (100, 2.0, "full")
+            assert scaled_columns == [3]
+            (key, frame, surface, mask), = warmed.entries
+            assert key == app.catalog.strip_surface_key("rest", 0)
+            assert _surface_entry_bytes(surface, frame, mask) == remaining
+    finally:
+        cache.release_stream_plan(reservation)
+        app.shutdown()
+
+
+@pytest.mark.parametrize("error", [DecodeBudgetExceeded, DecodeBudgetBusy])
+def test_startup_native_first_frame_survives_optional_decode_budget_failure(remapped_startup, monkeypatch, error):
+    def reject(*args, **kwargs):
+        raise error("optional warmup decode budget unavailable")
+
+    monkeypatch.setattr(AnimationCatalog, "decode_strip_batch", reject)
+    app = remapped_startup([3, 1, 2])
+    try:
+        first = app.window.current_frame
+        assert first.identity == app.catalog.frame_request_key("rest", 0)
+        assert first.image.pixelColor(7, 0) == QColor(100, 75, 140)
+        assert app.render_resources.surface_cache.planned_stream_bytes == 0
+    finally:
+        app.shutdown()
+
+
+def test_two_held_startup_preparations_share_one_surface_allowance(remapped_startup):
+    def factory(catalog):
+        return PetWindow(catalog, use_window_mask=True)
+
+    app = remapped_startup([3, 1, 2] * 4, window_factory=factory)
+    cache = app.render_resources.surface_cache
+    reservation = object()
+    remaining = 1056  # One 16 x 16 color surface and its 8 x 8 mono mask.
+    try:
+        available = cache.available_planning_bytes(reservation)
+        assert cache.reserve_stream_plan(reservation, {"other-opening": available - remaining}, 100, 1.0)
+        pet = app.primary_instance
+
+        def prepare():
+            return pet._prepare_pet_media(pet.definition, app.settings, catalog=app.catalog, opening_dpr=2.0)
+
+        first, second = app._startup_media(lambda: (prepare(), prepare()))
+        assert first.idle_surfaces is not None
+        assert second.idle_surfaces is None
+        assert first.idle_frame.image == second.idle_frame.image
+        assert cache.available_planning_bytes(object()) == 0
+        del first
+        assert cache.available_planning_bytes(object()) == remaining
+        retry = app._startup_media(prepare)
+        assert retry.idle_surfaces is not None
+    finally:
+        cache.release_stream_plan(reservation)
+        app.shutdown()
+
+
+def test_startup_keeps_mirrored_idle_and_caches_unmirrored_physical_pixels(remapped_startup):
+    app = remapped_startup([3, 1, 2] * 4, mirror=True)
+    try:
+        frame = app.window.current_frame
+        assert frame.identity == app.catalog.frame_request_key("rest", 0)
+        assert frame.canonical_x_flipped
+        key = app.catalog.strip_surface_key("rest", 0)
+        assert key == app.catalog.strip_surface_key("restSource", 0)
+        surface = app._preloader.surface_cache.get(key, 100, app.window.devicePixelRatioF())
+        assert surface.flipped(Qt.Orientation.Horizontal) == frame.image
     finally:
         app.shutdown()
 

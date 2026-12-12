@@ -8,7 +8,7 @@ import sys
 import time
 from collections.abc import Callable
 
-from PySide6.QtCore import QCoreApplication, QEventLoop, QObject, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QEventLoop, QMetaObject, QObject, QTimer, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 
@@ -16,6 +16,8 @@ MUTEX_NAME = r"Local\DesktopCompanion.Singleton.v2"
 SERVER_NAME = "DesktopCompanion.IPC.v2"
 ERROR_ALREADY_EXISTS = 183
 _VALID_COMMANDS = frozenset({"activate", "quit"})
+_MAX_BUFFER_BYTES = 4_096
+_MAX_OPEN_SOCKETS = 64
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -83,6 +85,7 @@ class SingleInstanceGuard(QObject):
         self._server: QLocalServer | None = None
         self._sockets: dict[int, QLocalSocket] = {}
         self._buffers: dict[int, bytearray] = {}
+        self._socket_connections: dict[int, tuple[QMetaObject.Connection, ...]] = {}
         self._owner = False
         self.last_delivery_succeeded: bool | None = None
 
@@ -109,14 +112,21 @@ class SingleInstanceGuard(QObject):
             return False
 
         server = QLocalServer(self)
-        QLocalServer.removeServer(self.server_name)
-        if not server.listen(self.server_name):
-            error = server.errorString()
-            mutex.close()
-            self._mutex = None
-            raise OSError(f"could not listen on local IPC server: {error}")
-        server.newConnection.connect(self._accept_connections)
         self._server = server
+        try:
+            server.newConnection.connect(self._accept_connections)
+            QLocalServer.removeServer(self.server_name)
+            if not server.listen(self.server_name):
+                raise OSError(f"could not listen on local IPC server: {server.errorString()}")
+        except BaseException:
+            self._server = None
+            self._mutex = None
+            try:
+                server.close()
+                server.deleteLater()
+            finally:
+                mutex.close()
+            raise
         self._owner = True
         return True
 
@@ -203,15 +213,22 @@ class SingleInstanceGuard(QObject):
         server = self._server
         if server is None:
             return
-        while server.hasPendingConnections():
+        while self._server is server and server.hasPendingConnections():
             socket = server.nextPendingConnection()
             if socket is None:
-                continue
+                break
             key = id(socket)
             self._sockets[key] = socket
+            if len(self._sockets) > _MAX_OPEN_SOCKETS:
+                self._drop_socket(socket, abort=True)
+                continue
             self._buffers[key] = bytearray()
-            socket.readyRead.connect(lambda current=socket: self._read_socket(current))
-            socket.disconnected.connect(lambda current=socket: self._drop_socket(current))
+            socket.setReadBufferSize(_MAX_BUFFER_BYTES + 1)
+            self._socket_connections[key] = (
+                socket.readyRead.connect(lambda current=socket: self._read_socket(current)),
+                socket.disconnected.connect(lambda current=socket: self._finish_socket(current)),
+                socket.errorOccurred.connect(lambda error, current=socket: self._socket_error(current, error)),
+            )
             self._read_socket(socket)
 
     def _read_socket(self, socket: QLocalSocket) -> None:
@@ -219,11 +236,10 @@ class SingleInstanceGuard(QObject):
         buffer = self._buffers.get(key)
         if buffer is None:
             return
-        buffer.extend(bytes(socket.readAll()))
-        if len(buffer) > 4_096:
-            socket.abort()
-            self._drop_socket(socket)
+        if len(buffer) + socket.bytesAvailable() > _MAX_BUFFER_BYTES:
+            self._drop_socket(socket, abort=True)
             return
+        buffer.extend(bytes(socket.readAll()))
         while b"\n" in buffer:
             raw, _, remainder = buffer.partition(b"\n")
             buffer[:] = remainder
@@ -233,35 +249,50 @@ class SingleInstanceGuard(QObject):
                 continue
             if command in _VALID_COMMANDS:
                 self.command_received.emit(command)
+                if self._buffers.get(key) is not buffer:
+                    return  # A command handler can synchronously close the server.
 
-    def _drop_socket(self, socket: QLocalSocket) -> None:
+    def _socket_error(self, socket: QLocalSocket, error: QLocalSocket.LocalSocketError) -> None:
+        if error == QLocalSocket.LocalSocketError.PeerClosedError:
+            self._finish_socket(socket)
+        else:
+            self._drop_socket(socket, abort=True)
+
+    def _finish_socket(self, socket: QLocalSocket) -> None:
+        try:
+            self._read_socket(socket)
+        finally:
+            self._drop_socket(socket)
+
+    def _drop_socket(self, socket: QLocalSocket, *, abort: bool = False) -> None:
         key = id(socket)
+        if self._sockets.pop(key, None) is None:
+            return
         self._buffers.pop(key, None)
-        self._sockets.pop(key, None)
+        for connection in self._socket_connections.pop(key, ()):
+            QObject.disconnect(connection)
+        try:
+            if abort:
+                socket.abort()
+        finally:
+            socket.deleteLater()
 
     def close(self) -> None:
-        for socket in tuple(self._sockets.values()):
-            try:
-                socket.readyRead.disconnect()
-                socket.disconnected.disconnect()
-            except RuntimeError:
-                pass
-            socket.abort()
-        self._sockets.clear()
-        self._buffers.clear()
-
         server = self._server
         self._server = None
-        if server is not None:
-            try:
-                server.newConnection.disconnect()
-            except RuntimeError:
-                pass
-            server.close()
-            QLocalServer.removeServer(self.server_name)
-
         mutex = self._mutex
         self._mutex = None
-        if mutex is not None:
-            mutex.close()
         self._owner = False
+        try:
+            for socket in tuple(self._sockets.values()):
+                self._drop_socket(socket, abort=True)
+        finally:
+            try:
+                if server is not None:
+                    server.newConnection.disconnect(self._accept_connections)
+                    server.close()
+                    QLocalServer.removeServer(self.server_name)
+                    server.deleteLater()
+            finally:
+                if mutex is not None:
+                    mutex.close()

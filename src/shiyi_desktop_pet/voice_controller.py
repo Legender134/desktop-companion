@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 from time import monotonic_ns
 from typing import TYPE_CHECKING
@@ -20,6 +21,9 @@ from .voice_player import VoicePlayer
 if TYPE_CHECKING:
     from .settings import AppSettings
     from .speech_bubble import SpeechBubbleWindow
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -104,8 +108,8 @@ class VoiceController(QObject):
         self.voice_volume = max(0.0, min(1.0, settings.voice_volume))
         self.voice_subtitles_enabled = settings.voice_subtitles_enabled
         self.voice_autoplay_enabled = settings.voice_autoplay_enabled
-        if not self.voice_autoplay_enabled and self._is_registered():
-            self._arbitrator.cancel_automatic(self._instance_id)
+        if not self.voice_autoplay_enabled:
+            self.cancel_automatic()
         if self._theme != settings.ui_theme:
             self._theme = settings.ui_theme
             if self._bubble is not None:
@@ -151,7 +155,7 @@ class VoiceController(QObject):
             return False
         if self._arbitrator is not None and not self._is_registered():
             return False
-        if autoplay and not self._can_autoplay():
+        if autoplay and (not self._can_autoplay() or (is_valid is not None and not is_valid())):
             return False
         generation = self._generation()
 
@@ -191,6 +195,11 @@ class VoiceController(QObject):
 
     def _can_autoplay(self) -> bool:
         return self.voice_autoplay_enabled and not self.busy and self._now_ms() >= self._next_autoplay_ms
+
+    def cancel_automatic(self) -> None:
+        """Drop this endpoint's queued automatic requests."""
+        if self._is_registered():
+            self._arbitrator.cancel_automatic(self._instance_id)
 
     def _start_clip(
         self,
@@ -311,11 +320,11 @@ class VoiceController(QObject):
         ))
 
     def update_ai_stream(self, grant: SpeechGrant, text: str) -> None:
-        if self._owns_ai_stream(grant):
+        if self.owns_ai_stream(grant):
             self._bubble.update_stream(text)
 
     def end_ai_stream(self, grant: SpeechGrant, text: str, *, duration_ms: int) -> None:
-        if self._owns_ai_stream(grant):
+        if self.owns_ai_stream(grant):
             self._bubble.end_stream(text)
             utterance = self._utterance
             utterance.started_ms = self._now_ms()
@@ -327,7 +336,7 @@ class VoiceController(QObject):
             if self._utterance.grant == grant:
                 self._clear_utterance(fade=False)
 
-    def _owns_ai_stream(self, grant: SpeechGrant) -> bool:
+    def owns_ai_stream(self, grant: SpeechGrant) -> bool:
         utterance = self._utterance
         return (
             grant.priority is SpeechPriority.USER_CHAT and utterance is not None
@@ -420,15 +429,18 @@ class VoiceController(QObject):
         self._path_blocked = path_blocked
         utterance = self._utterance
         if (
-            utterance is None or utterance.clip is None or not self._media_busy(utterance)
-            or not path_in_pack(utterance.clip.file, directory)
+            utterance is not None and utterance.clip is not None and self._media_busy(utterance)
+            and path_in_pack(utterance.clip.file, directory)
         ):
-            return
-        utterance.suspended = True
-        utterance.media_attempt += 1
-        self._speech_timer.stop()
-        self._cancel_fallback()
-        self._stop_media(utterance)
+            utterance.suspended = True
+            utterance.media_attempt += 1
+            self._speech_timer.stop()
+            self._cancel_fallback()
+            self._stop_media(utterance, strict=True)
+        if issubclass(type(self._player), VoicePlayer):
+            self._player.release_pending_pack_media(directory)
+        if self._arbitrator is not None:
+            self._arbitrator.release_pending_pack_media(directory)
 
     def resume_pack_media(self, path_blocked: Callable[[Path], bool]) -> None:
         utterance = self._utterance
@@ -437,16 +449,36 @@ class VoiceController(QObject):
             or not self._owns_utterance(utterance) or path_blocked(utterance.clip.file)
         ):
             return
+
+        def is_current() -> bool:
+            return self._utterance is utterance and not utterance.suspended and self._owns_utterance(utterance)
+
+        previous_timing = utterance.started_ms, utterance.requested_ms
         utterance.suspended = False
         utterance.started_ms = None
         utterance.requested_ms = self._now_ms()
-        if utterance.envelope_job is None or utterance.envelope_job.cancelled():
-            utterance.envelope_job = request_speech_envelope(utterance.clip.file)
-        audio_id = self._play_clip(utterance)
-        if self._utterance is not utterance:
+        try:
+            if utterance.envelope_job is None or utterance.envelope_job.cancelled():
+                utterance.envelope_job = request_speech_envelope(utterance.clip.file)
+            if not is_current():
+                return
+            audio_id = self._play_clip(utterance)
+        except Exception:
+            _LOGGER.exception("Could not resume voice after pack change")
+            if not is_current():
+                return
+            utterance.media_attempt += 1
+            try:
+                if self._media_busy(utterance):
+                    self._stop_media(utterance)
+            except Exception:
+                _LOGGER.exception("Could not stop failed voice resume")
+            audio_id = None
+        if not is_current():
             return
         if audio_id is None:
             if self.voice_subtitles_enabled:
+                utterance.started_ms, utterance.requested_ms = previous_timing
                 self._arm_fallback(utterance)
             else:
                 self._clear_utterance(fade=False)
@@ -489,9 +521,11 @@ class VoiceController(QObject):
         else:
             self._player.set_volume(volume)
 
-    def _stop_media(self, utterance: _Utterance) -> None:
+    def _stop_media(self, utterance: _Utterance, *, strict: bool = False) -> None:
         if utterance.grant is not None:
-            self._arbitrator.stop_media(utterance.grant)
+            self._arbitrator.stop_media(utterance.grant, strict=strict)
+        elif strict and issubclass(type(self._player), VoicePlayer):
+            self._player.release_media(strict=True)
         else:
             self._player.release_media()
 

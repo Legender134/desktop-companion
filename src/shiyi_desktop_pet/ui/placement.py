@@ -23,11 +23,16 @@ def work_area_for(body: QRect, point: QPoint, areas: list[QRect]) -> QRect:
     return QRect(max(available, key=proximity))
 
 
-def place_popover_near_pet(body: QRect, point: QPoint, size: QSize, areas: list[QRect]) -> QRect:
+def place_popover_near_pet(
+    body: QRect, point: QPoint, size: QSize, areas: list[QRect], *, minimum_size: QSize | None = None,
+) -> QRect:
     screen = work_area_for(body, point, areas)
     margin = min(6, (screen.width() - 1) // 2, (screen.height() - 1) // 2)
     work = screen.adjusted(margin, margin, -margin, -margin)
-    width, height = min(work.width(), size.width()), min(work.height(), size.height())
+    requested = size.expandedTo(minimum_size) if minimum_size is not None else size
+    width, height = min(work.width(), requested.width()), min(work.height(), requested.height())
+    min_width = min(width, minimum_size.width() if minimum_size is not None else 240)
+    min_height = min(height, minimum_size.height() if minimum_size is not None else 110)
 
     def fit(x, y):
         return QRect(max(work.left(), min(x, work.right() - width + 1)),
@@ -57,7 +62,7 @@ def place_popover_near_pet(body: QRect, point: QPoint, size: QSize, areas: list[
         candidates = []
         for slot in slots:
             w, h = min(width, slot.width()), min(height, slot.height())
-            if w >= min(width, 240) and h >= min(height, 110):
+            if w >= min_width and h >= min_height:
                 candidates.append(QRect(max(slot.left(), min(x, slot.right()-w+1)),
                                         max(slot.top(), min(y, slot.bottom()-h+1)), w, h))
         if candidates:

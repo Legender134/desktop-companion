@@ -1,5 +1,6 @@
 """Shared Qt controls for the compact panel and the companion library."""
 
+from html import escape
 from math import ceil
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, Signal, QTimer, QVariantAnimation
@@ -26,6 +27,13 @@ def label(text, role="", *, wrap=False):
     return item
 
 
+def _plain_tooltip(text):
+    # Qt auto-detects rich text in tooltips, including remote names and track titles.
+    if "<" in text:
+        return "<qt>" + escape(text).replace("\n", "<br>") + "</qt>"
+    return text
+
+
 class ElidedLabel(QLabel):
     """Keep a label on one line and retain its full text for accessibility."""
 
@@ -33,7 +41,11 @@ class ElidedLabel(QLabel):
         super().__init__(text)
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setProperty("role", role)
-        self.setToolTip(text)
+        self.setToolTip(_plain_tooltip(text))
+
+    def setText(self, text):
+        super().setText(text)
+        self.setToolTip(_plain_tooltip(text))
 
     def minimumSizeHint(self):
         return QSize(0, self.sizeHint().height())
@@ -251,13 +263,18 @@ def draw_action_note(painter, area, theme, *, muted, sound_enabled, hovered=Fals
 class SpiritPillButton(QPushButton):
     hinted = Signal(str, str)
 
+    def setToolTip(self, text):
+        super().setToolTip(_plain_tooltip(text))
+
     def __init__(self, text, callback=None, *, name="", role="", hint="", detail="",
                  checked=None, symbol="", theme=None, badge="", audio=False, elide=False,
                  audio_callback=None):
         super().__init__(text)
         self.badge = badge
         self.audio = audio
-        self.theme = theme
+        self.theme = None
+        self._symbol = symbol
+        self._icon_role = role
         self._audio_callback = audio_callback if audio else None
         self._audio_muted = False
         self._sound_enabled = True
@@ -265,9 +282,9 @@ class SpiritPillButton(QPushButton):
         self._audio_hovered = False
         self._pointer_inside = False
         if self._audio_callback is not None:
-            if self.theme is None:
-                self.theme = make_theme("system", "", "default")
             self.setMouseTracking(True)
+        if theme is None and (self._audio_callback is not None or self._symbol):
+            theme = make_theme("system", "", "default")
         self.elide = elide
         if elide:
             self.setSizePolicy(QSizePolicy.Policy.Preferred, self.sizePolicy().verticalPolicy())
@@ -282,11 +299,20 @@ class SpiritPillButton(QPushButton):
         if checked is not None:
             self.setCheckable(True)
             self.setChecked(checked)
-        if symbol:
-            self.setIcon(icon(symbol, self.theme.on_accent if role == "primary" else self.theme.accent))
+        if self._symbol:
             self.setIconSize(QSize(16, 16))
+        self.set_theme(theme)
         if callback:
             self.clicked.connect(lambda _=False: callback())
+
+    def set_theme(self, theme):
+        if theme == self.theme:
+            return
+        self.theme = theme
+        if self._symbol and theme is not None:
+            color = theme.on_accent if self._icon_role == "primary" else theme.accent
+            self.setIcon(icon(self._symbol, color))
+        self.update()
 
     def event(self, event):
         if hasattr(self, "hint"):
@@ -603,10 +629,10 @@ class WhisperBar(QWidget):
         self.pet_name = pet_name
         self._hint = ("灵犀低语", "指向控件可查看作用与参数。")
         layout = column(self, gap=3)
-        toolbar = QWidget()
-        toolbar.setFixedHeight(26)
-        top = row(toolbar, gap=6)
-        layout.addWidget(toolbar)
+        self.toolbar = QWidget()
+        self.toolbar.setFixedHeight(26)
+        top = row(self.toolbar, gap=6)
+        layout.addWidget(self.toolbar)
         message = row(gap=3)
         self.sparkle = QLabel()
         self.sparkle.setPixmap(glyph("transform", theme.accent, 11, self.devicePixelRatioF()))
@@ -633,10 +659,20 @@ class WhisperBar(QWidget):
         self.details_area = QScrollArea()
         self.details_area.setWidgetResizable(True)
         self.details_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.details_area.setFixedHeight(self.technical.fontMetrics().lineSpacing() * 4 + 4)
         self.details_area.setWidget(self.technical)
         layout.addWidget(self.details_area)
+        self.set_compact(False)
         self._render_hint()
+
+    def _details_height(self, compact):
+        return self.technical.fontMetrics().lineSpacing() * (2 if compact else 4) + 4
+
+    def preferred_height(self, *, compact=False):
+        details = self.layout().spacing() + self._details_height(compact) if self.expanded else 0
+        return self.toolbar.height() + details
+
+    def set_compact(self, compact):
+        self.details_area.setFixedHeight(self._details_height(compact))
 
     def set_hint(self, summary, detail):
         self._hint = summary, detail
@@ -656,7 +692,6 @@ class WhisperBar(QWidget):
         else:
             self.summary.setStyleSheet("")
         self.summary.setText(summary)
-        self.summary.setToolTip(summary)
         self.technical.setText(detail or summary)
         self.details_area.setVisible(self.expanded)
         self.details_area.verticalScrollBar().setValue(0)
@@ -813,6 +848,7 @@ class ScaleControl(QWidget):
         self._geometry_connection = None
         self._preview_active = False
         self._cancelled_slider_drag = False
+        self._retired = False
         self._minimum = minimum
         self._maximum = maximum
         self._compact = compact
@@ -915,11 +951,13 @@ class ScaleControl(QWidget):
         self.quality_hint.setVisible(is_4k and value >= 200 and self._instance.catalog.pack_tier != "uhd")
 
     def _on_slider_moved(self, value: int) -> None:
+        if self._retired:
+            return
         with QSignalBlocker(self.spinbox):
             self.spinbox.setValue(value)
         self._update_readout(value)
         self.hinted.emit(f"缩放至 {value}%", f"当前形态 {self._scale_label(value)} 像素。")
-        if self._on_preview is not None:
+        if self._on_preview is not None and not self._retired:
             self._preview_active = True
             self._on_preview(value)
 
@@ -941,6 +979,8 @@ class ScaleControl(QWidget):
         self._commit(value)
 
     def _commit(self, value: int) -> None:
+        if self._retired:
+            return
         clamped = min(self._maximum, max(self._minimum, int(value)))
         was_previewing = self._preview_active
         self._preview_active = False
@@ -956,18 +996,26 @@ class ScaleControl(QWidget):
         self._last_committed = clamped
         self._on_commit(clamped)
 
-    def _cancel_preview(self) -> None:
-        if not self._preview_active:
-            return
+    def retire(self) -> None:
+        """Deactivate the control while it is still attached to its surface."""
+        self._retired = True
+        self._cancel_preview()
+
+    def _cancel_preview(self) -> bool:
+        was_previewing = self._preview_active
+        was_dragging = self.slider.isSliderDown()
+        if not (was_previewing or was_dragging):
+            return False
         self._preview_active = False
-        self._cancelled_slider_drag = self.slider.isSliderDown()
+        self._cancelled_slider_drag = was_dragging
         with QSignalBlocker(self.slider), QSignalBlocker(self.spinbox):
             self.slider.setSliderDown(False)
             self.slider.setValue(self._last_committed)
             self.spinbox.setValue(self._last_committed)
         self._update_readout(self._last_committed)
-        if self._on_cancel is not None:
+        if was_previewing and self._on_cancel is not None:
             self._on_cancel()
+        return True
 
     def hideEvent(self, event):
         self._cancel_preview()

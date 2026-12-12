@@ -104,12 +104,36 @@ class UIState:
         return self.catalog.has_voice
 
     @property
+    def _initial_global_music(self):
+        # The hub may open before the first window has registered its form.
+        music = self.app.music
+        return (not self.app._host_started and self.instance is self.app.primary_instance
+                and self.instance is not None and music.owner is None and music.has_music)
+
+    @property
     def has_music(self) -> bool:
-        return self.instance is not None and self.app.music.has_music_for(self.instance.instance_id)
+        return self._initial_global_music or (
+            self.instance is not None and self.app.music.has_music_for(self.instance.instance_id)
+        )
+
+    @property
+    def music_config(self):
+        if self._initial_global_music:
+            return self.app.music.active_config
+        instance = self.instance
+        return None if instance is None else self.app.music.config_for(instance.instance_id)
+
+    @property
+    def can_import_music(self) -> bool:
+        if self._initial_global_music:
+            return self.app.music.allow_custom_import
+        instance = self.instance
+        return instance is not None and self.app.music.can_import_for(instance.instance_id, instance.generation)
 
     @property
     def has_form_music(self) -> bool:
-        return self.app.music.has_form_music
+        config = self.music_config
+        return config is not None and config.form_key == self.form
 
     @property
     def form_music_mode(self) -> str:
@@ -117,12 +141,15 @@ class UIState:
 
     @property
     def form_music_label(self) -> str:
-        cfg = self.app.music.active_config
+        cfg = self.music_config
         return cfg.label if cfg is not None else "凡人音乐"
 
     @property
     def form_music_tracks(self):
-        return self.app.music.tracks
+        if self._initial_global_music:
+            return self.app.music.tracks
+        instance = self.instance
+        return () if instance is None else self.app.music.tracks_for(instance.instance_id)
 
     @property
     def current_music_track(self):
@@ -259,7 +286,22 @@ class UIState:
         return " · ".join(parts)
 
     def shortcut(self, action):
-        return next((str(n) for n in range(10) if self.catalog.hotkey_action(n) == action), "")
+        instance = self.instance
+        if instance is None:
+            return ""
+        shortcuts = instance.effective_digit_shortcuts()
+        return next((
+            str(digit) for digit in range(1, 10) if shortcuts.get(digit) == action
+        ), "")
+
+    def digit_shortcut_labels(self):
+        instance = self.instance
+        return instance.effective_digit_shortcut_labels() if instance is not None else ()
+
+    def double_click_label(self):
+        instance = self.instance
+        action = instance.double_click_action() if instance is not None else None
+        return self.catalog.definition(action).label if action is not None else None
 
     def command_help(self):
         descriptions = {}

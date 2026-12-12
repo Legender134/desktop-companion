@@ -119,20 +119,18 @@ def cleanup_modular_pack_staging(
     """Clean interrupted modular installs while retaining their only rollback copy."""
     blocked: set[Path] = set()
 
-    def cleanup(root: Path, manifest_name: str) -> None:
-        def can_retire(backup: Path, target: Path) -> bool:
-            for directory in (backup, target):
-                info = path_info(directory / manifest_name)
-                if info is None or not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
-                    return False
+    def cleanup(root: Path, manifest_name: str, *, vault: Path | None = None) -> None:
+        def validate_successor(target: Path) -> bool:
+            info = path_info(target / manifest_name)
+            if info is None or not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                return False
             if manifest_name == ADDON_MANIFEST_NAME:
                 _validate_addon_candidate(target, root.name, target.name)
-                previous = read_addon_metadata(backup)
-                return previous.get("petId") == root.name and previous.get("addonId") == target.name
+                return True
             return bool(load_builtin_music_library(target))
 
         unresolved = recover_pack_install_journals(
-            root, settings=settings, can_retire=can_retire, busy=_pack_swap_busy,
+            root, settings=settings, validate_successor=validate_successor, busy=_pack_swap_busy, vault=vault,
         )
         blocked.update(unresolved)
         if remove_temp and not unresolved:
@@ -148,7 +146,7 @@ def cleanup_modular_pack_staging(
         return frozenset(blocked | {addon_root})
     for pet_dir in pet_dirs:
         if is_valid_pet_id(pet_dir.name):
-            cleanup(pet_dir, ADDON_MANIFEST_NAME)
+            cleanup(pet_dir, ADDON_MANIFEST_NAME, vault=addon_root.parent / ".desktop-companion-preserved")
     return frozenset(blocked)
 
 
@@ -210,6 +208,7 @@ def _download_verify_and_swap(
     installing_pet: str | None = None,
     large_addon: bool = False,
     expanded_size_bytes: int | None = None,
+    vault: Path | None = None,
 ) -> Path | PackInstallTransaction:
     if not _is_valid_sha256(sha256):
         raise ValueError(f"{pack_name}校验值格式无效。")
@@ -288,11 +287,12 @@ def _download_verify_and_swap(
             if file_access is not None
             else nullcontext()
         )
-        with access as change, _PACK_INSTALL_LOCK:
+        with access as change:
             check_cancelled()
             target_dir = contained_path(parent, expected_root_name)
             transaction = PackInstallTransaction.swap(
                 target_dir, staged_pack, receipt_data, file_access, change, content_sha256=content_sha256,
+                vault=vault, check_cancelled=check_cancelled,
             )
             if defer_commit:
                 return transaction
@@ -473,6 +473,7 @@ def download_and_install_addon_pack(
         installing_pet=entry.pet_id if defer_commit else None,
         large_addon=entry.archive_version == 2,
         expanded_size_bytes=entry.expanded_size_bytes,
+        vault=addon_root.parent / ".desktop-companion-preserved",
     )
 
 
@@ -548,6 +549,7 @@ class AddonPackController(QObject):
         self._logger = logger or _LOGGER
 
         self._catalog: tuple[AddonPackEntry, ...] = ()
+        self._active_entries: dict[str, AddonPackEntry] = {}
         self._catalog_loading = False
         self._catalog_loaded = False
         self._catalog_error = ""
@@ -624,6 +626,8 @@ class AddonPackController(QObject):
     def all_known_entries(self) -> tuple[AddonPackEntry, ...]:
         """Union of cloud catalog entries + locally installed addons (works offline too)."""
         by_key: dict[str, AddonPackEntry] = {e.key: e for e in self._catalog}
+        # An in-flight download can outlive the catalog that offered it.
+        by_key.update(self._active_entries)
         if self.addon_root.is_dir():
             try:
                 pet_dirs = sorted(self.addon_root.iterdir(), key=lambda p: p.name.lower())
@@ -718,6 +722,7 @@ class AddonPackController(QObject):
         root, entry, is_update = request.root, request.entry, request.is_update
         cancel_ev = threading.Event()
         self._cancels[key] = cancel_ev
+        self._active_entries[key] = entry
         self._tasks[key] = HdPackTaskState(
             phase="downloading",
             bytes_total=entry.size_bytes,
@@ -848,6 +853,7 @@ class AddonPackController(QObject):
     def _on_task_finished(self, key: str, ok: bool, error: str, cancelled: bool) -> None:
         if self._stopped or self._cancels.pop(key, None) is None:
             return
+        self._active_entries.pop(key, None)
         pet_id, _, addon_id = key.partition("/")
         if ok:
             self._tasks.pop(key, None)
@@ -871,6 +877,7 @@ class AddonPackController(QObject):
             ev.set()
             self._tasks.pop(key, None)
         self._cancels.clear()
+        self._active_entries.clear()
         self._catalog_loading = False
         self._progress_key = None
 
@@ -913,6 +920,7 @@ class MusicPackController(QObject):
         self._logger = logger or _LOGGER
 
         self._catalog: tuple[MusicPackEntry, ...] = ()
+        self._active_entries: dict[str, MusicPackEntry] = {}
         self._catalog_loading = False
         self._catalog_loaded = False
         self._catalog_error = ""
@@ -986,6 +994,7 @@ class MusicPackController(QObject):
     def all_known_entries(self) -> tuple[MusicPackEntry, ...]:
         """Union of cloud catalog entries + locally installed music packs (works offline too)."""
         by_id: dict[str, MusicPackEntry] = {e.pack_id: e for e in self._catalog}
+        by_id.update(self._active_entries)
         if self.music_packs_root.is_dir():
             try:
                 dirs = sorted(self.music_packs_root.iterdir(), key=lambda p: p.name.lower())
@@ -1074,6 +1083,7 @@ class MusicPackController(QObject):
         root, entry, is_update = request.root, request.entry, request.is_update
         cancel_ev = threading.Event()
         self._cancels[pack_id] = cancel_ev
+        self._active_entries[pack_id] = entry
         self._tasks[pack_id] = HdPackTaskState(
             phase="downloading",
             bytes_total=entry.size_bytes,
@@ -1135,8 +1145,8 @@ class MusicPackController(QObject):
         file_access = self.file_access
 
         def remove() -> str:
-            access = file_access.changing(target, cancel) if file_access is not None else nullcontext()
             try:
+                access = file_access.changing(target, cancel) if file_access is not None else nullcontext()
                 with access as change, _PACK_INSTALL_LOCK:
                     if cancel.is_set() or _pack_swap_busy(target):
                         raise OSError("资源包正在更新或已取消删除。")
@@ -1144,18 +1154,22 @@ class MusicPackController(QObject):
                         pass
                     if change is not None:
                         change.committed = True
-            except (OSError, ValueError, DownloadCancelledError) as error:
+            except Exception as error:
                 return str(error) or type(error).__name__
             return ""
 
         if file_access is None:
             return self._finish_removal(pack_id, remove())
+
         def worker() -> None:
             error = remove()
             if not self._stopped:
                 self._removalFinished.emit(pack_id, error)
 
-        threading.Thread(target=worker, name=f"music-remove-{pack_id}", daemon=True).start()
+        try:
+            threading.Thread(target=worker, name=f"music-remove-{pack_id}", daemon=True).start()
+        except Exception as error:
+            return self._finish_removal(pack_id, str(error) or type(error).__name__)
         return True
 
     def _finish_removal(self, pack_id: str, error: str) -> bool:
@@ -1212,6 +1226,7 @@ class MusicPackController(QObject):
     def _on_task_finished(self, pack_id: str, ok: bool, error: str, cancelled: bool) -> None:
         if self._stopped or self._cancels.pop(pack_id, None) is None:
             return
+        self._active_entries.pop(pack_id, None)
         if ok:
             self._tasks.pop(pack_id, None)
             self.packInstalled.emit(pack_id)
@@ -1228,6 +1243,7 @@ class MusicPackController(QObject):
             ev.set()
             self._tasks.pop(key, None)
         self._cancels.clear()
+        self._active_entries.clear()
         self._catalog_loading = False
         self._progress_key = None
 

@@ -217,11 +217,44 @@ def test_controller_refreshes_release_after_expired_delta(tmp_path, monkeypatch)
     monkeypatch.setattr(update_service, "download_delta_update", expired_delta)
     monkeypatch.setattr(update_service, "fetch_latest_release", checked_fetch)
     controller = update_service.UpdateController(
-        server_url="https://example.test", current_version="3.9.1", updates_dir=tmp_path,
+        server_url="https://example.test", current_version="3.9.2", updates_dir=tmp_path,
         downloader=download_installer, public_keys=keys, require_signature=True,
     )
     try:
         controller._run_download(release, plan, threading.Event())
         assert downloads == [latest]
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.parametrize("scenario", ["missing", "exception", "threshold", "cached", "valid"])
+def test_v09_only_a_valid_economical_candidate_reaches_ui(tmp_path, qtbot, monkeypatch, scenario):
+    release, plan, _ = _signed_delta(tmp_path, {"DesktopCompanion.exe": b"new"})
+    payload = b"verified installer"
+    release = replace(release, download_url="https://example.test/setup.exe",
+                      sha256=hashlib.sha256(payload).hexdigest(), size_bytes=100)
+    if scenario == "missing":
+        plan = replace(plan, files_manifest=({"path": "assets/data.bin"},))
+    elif scenario == "exception":
+        plan = replace(plan, files_manifest=({"path": None},))
+    elif scenario == "threshold":
+        plan = replace(plan, download_bytes=85)
+    elif scenario == "cached":
+        (tmp_path / release.filename).write_bytes(payload)
+    controller = update_service.UpdateController(
+        current_version="3.9.2", install_dir=plan.install_dir, updates_dir=tmp_path,
+    )
+    monkeypatch.setattr(controller, "_fetch_verified_manifest", lambda: release)
+    monkeypatch.setattr(update_service, "fetch_release_files", lambda *a, **kw: plan.files_manifest)
+    monkeypatch.setattr(update_service, "compute_delta_plan", lambda *a, **kw: plan)
+    try:
+        with qtbot.waitSignal(controller._checkFinished) as signal:
+            assert controller.check_for_updates()
+        qtbot.waitUntil(lambda: controller.snapshot.phase != "checking")
+        expected = plan if scenario == "valid" else tmp_path / release.filename if scenario == "cached" else None
+        assert signal.args[2] == expected
+        assert controller.snapshot.update_mode == ("delta" if scenario == "valid" else "full")
+        assert controller.snapshot.phase == ("ready" if scenario == "cached" else "available")
+        assert controller._delta_plan is (plan if scenario == "valid" else None)
     finally:
         controller.shutdown()

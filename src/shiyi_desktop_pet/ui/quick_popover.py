@@ -3,7 +3,7 @@
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, Signal, QTimer
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
-    QAbstractButton, QApplication, QGridLayout, QScrollArea, QScroller, QSizePolicy, QWidget,
+    QAbstractButton, QApplication, QGridLayout, QLayout, QScrollArea, QScroller, QSizePolicy, QWidget,
 )
 
 from ..menu_controller import SHOWCASE_DESCRIPTION, MenuCommand
@@ -21,7 +21,7 @@ from .widgets import (
 class BurstAudioButton(SpiritPillButton):
     def __init__(self, theme, callback):
         super().__init__("遁光音", callback, name="burst_audio", role="subtle", theme=theme,
-                         detail="同时切换当前形态向左和向右的遁光音效。")
+                         detail="同时切换当前形态向左和向右的遁光音效，适用于当前角色的所有实例。")
         self.setFixedSize(64, 22)
         self.setStyleSheet("font-size: 11px; text-align: left; padding-left: 5px;")
         self.set_audio_state(muted=False, sound_enabled=True)
@@ -45,6 +45,71 @@ class BurstAudioButton(SpiritPillButton):
         painter = QPainter(self)
         draw_action_note(painter, QRectF(self.width()-24, 0, 22, self.height()), self.theme,
                          muted=self._audio_muted, sound_enabled=self._sound_enabled)
+
+
+class _PrimaryActionLayout(QLayout):
+    """Keep the main actions in one row whenever their controls fit."""
+
+    def __init__(self):
+        super().__init__()
+        self._items = []
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(4)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):
+        return self._items[index] if 0 <= index < self.count() else None
+
+    def takeAt(self, index):
+        return self._items.pop(index) if 0 <= index < self.count() else None
+
+    def _row_width(self, items):
+        return sum(item.minimumSize().width() for item in items) + max(0, len(items) - 1) * self.spacing()
+
+    def _rows(self, width):
+        if width >= self._row_width(self._items):
+            return [self._items]
+        return [items for items in (self._items[:2], self._items[2:]) if items]
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._arrange(QRect(0, 0, width, 0), apply=False)
+
+    def sizeHint(self):
+        width = self._row_width(self._items)
+        return QSize(width, self.heightForWidth(width))
+
+    def minimumSize(self):
+        width = max(self._row_width(self._items[:2]), self._row_width(self._items[2:]))
+        return QSize(width, self.sizeHint().height())
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._arrange(rect, apply=True)
+
+    def _arrange(self, rect, *, apply):
+        y = rect.y()
+        gap = self.spacing()
+        for items in self._rows(rect.width()):
+            if not items:
+                continue
+            height = max(item.sizeHint().height() for item in items)
+            extra = max(0, rect.width() - self._row_width(items))
+            x = rect.x()
+            for i, item in enumerate(items):
+                width = item.minimumSize().width() + extra // len(items) + (i < extra % len(items))
+                if apply:
+                    item.setGeometry(QRect(x, y, width, height))
+                x += width + gap
+            y += height + gap
+        return max(0, y - rect.y() - gap)
 
 
 class PetQuickPopover(GlassPanel):
@@ -82,16 +147,21 @@ class PetQuickPopover(GlassPanel):
         self._first_release = False
         self._point = QPoint()
         self._body = QRect()
+        self._rebuilding = False
+        self._refresh_pending = False
+        self._pending_body = None
         self._last_hint = ("灵犀低语", "指向控件可查看作用与参数。")
         self._layout = column(self, self.shadow_margin + 12, 5)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         if not reduced_motion():
             QScroller.grabGesture(self.scroll.viewport(), QScroller.ScrollerGestureType.TouchGesture)
         self._layout.addWidget(self.scroll, 1)
-        self._layout.addWidget(rule())
+        self._rule = rule()
+        self._layout.addWidget(self._rule)
         self.whisper = None
 
     def open_at(self, body: QRect, point: QPoint):
@@ -106,14 +176,20 @@ class PetQuickPopover(GlassPanel):
         self.setFocus(Qt.FocusReason.PopupFocusReason)
 
     def reanchor(self, body):
+        if self._rebuilding:
+            self._pending_body = QRect(body)
+            return
+        self._set_anchor(body)
+        self._resize_to_contents()
+
+    def _set_anchor(self, body):
         offset = self._point - self._body.topLeft()
         x = min(1., max(0., offset.x() / max(1, self._body.width())))
         y = min(1., max(0., offset.y() / max(1, self._body.height())))
         self._body = QRect(body)
         self._point = body.topLeft() + QPoint(round(x*body.width()), round(y*body.height()))
-        self._resize_to_contents()
 
-    def _button(self, text, command=None, *, callback=None, **kwargs):
+    def _button(self, text, command=None, *, callback=None, scope="", **kwargs):
         if callback is None:
             callback = lambda: self.run(command)
         if command is not None:
@@ -122,6 +198,8 @@ class PetQuickPopover(GlassPanel):
             if full:
                 detail = kwargs.get("detail", "") if command.kind == "action" else ""
                 kwargs["detail"] = (detail + "\n" + full).strip()
+        if scope:
+            kwargs["detail"] = (kwargs.get("detail", "") + "\n" + scope).strip()
         def activate():
             self._disarm_quit()
             callback()
@@ -139,15 +217,41 @@ class PetQuickPopover(GlassPanel):
         return self._button(text, self.state.toggle_command(key), checked=enabled, **kwargs)
 
     def refresh(self):
+        if self._rebuilding:
+            self._refresh_pending = True
+            return
+        self._refresh_pending = False
+        self._rebuilding = True
+        try:
+            self._rebuild_contents()
+        finally:
+            self._rebuilding = False
+            if self._refresh_pending:
+                QTimer.singleShot(0, self, self._finish_refresh)
+        body, self._pending_body = self._pending_body, None
+        if body is not None:
+            self.reanchor(body)
+
+    def _finish_refresh(self):
+        if self._refresh_pending and self.isVisible():
+            self.refresh()
+
+    def _rebuild_contents(self):
         state = self.state
+        focus = self.focusWidget()
+        focus_name = focus.objectName() if focus else ""
+        previous_scroll = self.scroll.verticalScrollBar().value()
+        previous = self.scroll.widget()
+        if previous is not None:
+            scale = previous.findChild(ScaleControl)
+            if scale is not None:
+                # Cancelling a preview can synchronously reanchor the popover.
+                scale.retire()
         self._descriptions = state.command_help()
         if self._pet != state.pet_id:
             self._pet, self._expanded_actions = state.pet_id, False
             self._all_forms = False
             self._last_hint = ("灵犀低语", "指向控件可查看作用与参数。")
-        focus = self.focusWidget()
-        focus_name = focus.objectName() if focus else ""
-        previous_scroll = self.scroll.verticalScrollBar().value()
         theme = state.theme()
         if theme != getattr(self, "theme", None):
             self.set_theme(theme)
@@ -197,12 +301,20 @@ class PetQuickPopover(GlassPanel):
         for button in content.findChildren(SpiritPillButton):
             button.hinted.connect(self._hint)
         self._sync_audio()
+        focus_target = None
+        if focus_name:
+            current = self.whisper.findChild(QWidget, focus_name) or content.findChild(QWidget, focus_name)
+            if (current is not None and current.isVisibleTo(self) and current.isEnabled()
+                    and current.focusPolicy() != Qt.FocusPolicy.NoFocus):
+                current.setFocus(Qt.FocusReason.OtherFocusReason)
+                focus_target = current
+        body, self._pending_body = self._pending_body, None
+        if body is not None:
+            self._set_anchor(body)
         self._resize_to_contents()
         self.scroll.verticalScrollBar().setValue(previous_scroll)
-        if focus_name:
-            current = self.whisper.findChild(SpiritPillButton, focus_name) or content.findChild(SpiritPillButton, focus_name)
-            if current:
-                current.setFocus(Qt.FocusReason.OtherFocusReason)
+        if focus_target is not None and content.isAncestorOf(focus_target):
+            self.scroll.ensureWidgetVisible(focus_target, 6, 6)
 
     def _toggle_details(self):
         self._disarm_quit()
@@ -214,32 +326,65 @@ class PetQuickPopover(GlassPanel):
 
     def _hint(self, summary, detail):
         self._last_hint = summary, detail
+        if self.whisper is None:
+            return
         self.whisper.set_hint(summary, detail)
-        if self.whisper.expanded:
+        if self.whisper.expanded and not self._rebuilding:
             self._resize_to_contents()
 
     def set_status(self, message):
+        if self.whisper is None:
+            return
         if message:
             self.whisper.set_hint(message, message)
         else:
             self.whisper.set_hint(*self._last_hint)
 
     def _resize_to_contents(self):
+        content = self.scroll.widget()
+        if content is None or content.layout() is None or self.whisper is None:
+            return
         areas = [s.availableGeometry() for s in QApplication.screens()]
         if not areas:
             return
         area = work_area_for(self._body, self._point, areas)
-        width = max(1, min(self.preferred_width, area.width()-12))
-        margin = self._layout.contentsMargins().left()
-        usable = max(1, width-2*margin)
-        content = self.scroll.widget()
         content.ensurePolished()
-        content.layout().activate()
-        height = content.layout().heightForWidth(usable)
-        if height < 0:
-            height = content.sizeHint().height()
-        footer = max(self.whisper.heightForWidth(usable), self.whisper.sizeHint().height())
-        rect = place_popover_near_pet(self._body, self._point, QSize(width, height + footer + 2*margin + 13), areas)
+        self.scroll.ensurePolished()
+        body_layout = content.layout()
+        margins = self._layout.contentsMargins()
+        sides = margins.left() + margins.right()
+        borders = margins.top() + margins.bottom() + self._rule.height()
+        normal_gap, compact_gap = 5, 3
+        scrollbar = self.scroll.verticalScrollBar().sizeHint().width()
+        min_width = sides + max(body_layout.minimumSize().width() + scrollbar,
+                                self.whisper.minimumSizeHint().width())
+
+        def non_scroll_height(compact):
+            gap = compact_gap if compact else normal_gap
+            return borders + 2*gap + self.whisper.preferred_height(compact=compact)
+
+        min_height = non_scroll_height(True) + self.scroll.minimumSizeHint().height()
+
+        def natural_height(width, *, compact=False, scrolling=False):
+            viewport = max(1, width - sides - (scrollbar if scrolling else 0))
+            content_height = body_layout.heightForWidth(viewport)
+            if content_height < 0:
+                content_height = content.sizeHint().height()
+            return non_scroll_height(compact) + content_height
+
+        width = min(area.width(), max(self.preferred_width, min_width))
+        rect = place_popover_near_pet(self._body, self._point, QSize(width, natural_height(width)), areas,
+                                      minimum_size=QSize(min_width, min_height))
+        # A side slot can narrow the panel. Reflow at its viewport width before
+        # testing the remaining height with the compact footer and scrollbar.
+        width = rect.width()
+        compact = rect.height() < natural_height(width)
+        scrolling = rect.height() < natural_height(width, compact=compact)
+        height = natural_height(width, compact=compact, scrolling=scrolling)
+        self._layout.setSpacing(compact_gap if compact else normal_gap)
+        self.whisper.set_compact(compact)
+        rect = place_popover_near_pet(self._body, self._point, QSize(width, height), areas,
+                                      minimum_size=QSize(width, min_height))
         self.setGeometry(rect)
 
     def _header(self, layout):
@@ -257,13 +402,13 @@ class PetQuickPopover(GlassPanel):
         if s.catalog.has_audio:
             self._sound_button = self._toggle("", "sound_enabled", name="sound", role="quiet",
                                               symbol="volume" if s.settings.sound_enabled else "mute",
-                                              hint="切换动作音效", detail="只影响灵伴自己的动作录音。")
+                                              hint="切换全局动作音效", scope="适用于全部灵伴的动作音效。")
             tools.append(self._sound_button)
         tools.extend((
             self._toggle("", "always_on_top", name="pin", role="quiet", symbol="pin",
-                         hint="切换始终置顶", detail="让灵伴显示在普通窗口上方。"),
+                         hint="切换始终置顶", scope="仅改变当前桌面实例的置顶状态。"),
             self._button("", MenuCommand("center"), name="center", role="quiet", symbol="center",
-                         hint="回到屏幕中央", detail="将灵伴移到鼠标所在显示器的工作区中央。"),
+                         hint="回到屏幕中央", scope="仅移动当前桌面实例。"),
             self._button("主控台", callback=self.open_hub, name="hub", role="quiet", symbol="hub",
                          hint="打开灵伴主控台", detail="浏览灵伴、选择动作和调整行为。"),
         ))
@@ -299,7 +444,8 @@ class PetQuickPopover(GlassPanel):
         bar.addWidget(self._toggle("自动" if auto else "锁定", "auto_form_switch_enabled",
                                    symbol="unlock" if auto else "lock", name="form_lock",
                                    hint="锁定当前形态" if auto else "允许自动切换形态",
-                                   detail="锁定后仍可手动切换形态。"))
+                                   detail="锁定后仍可手动切换形态。",
+                                   scope="自动换形偏好适用于全部灵伴。"))
         mode = s.settings.form_switch_mode
         next_mode = "instant" if mode == "transition" else "transition"
         labels = dict(FORM_SWITCH_MODES)
@@ -307,6 +453,7 @@ class PetQuickPopover(GlassPanel):
             labels[mode], MenuCommand("form_switch_mode", next_mode), name="form_switch_mode",
             checked=mode == "transition", hint=f"改用{labels[next_mode]}",
             detail="完整过渡播放换形动画，直接切换立即显示目标形态。",
+            scope="换形方式适用于全部灵伴。",
         ))
         content.addLayout(bar)
         flow = FlowLayout()
@@ -366,7 +513,7 @@ class PetQuickPopover(GlassPanel):
             "换一首", MenuCommand("music_next"), name="music_next", symbol="random",
             hint="随机切换下一首曲目", detail="从《凡人修仙传》内置曲库与已导入曲目中随机切歌。",
         ))
-        if s.app.music.allow_custom_import:
+        if s.can_import_music:
             flow.addWidget(self._button(
                 "导入曲目", MenuCommand("music_import"), name="music_import", symbol="folder",
                 hint="导入本地音频文件（mp3/wav/ogg/flac/m4a）",
@@ -384,26 +531,28 @@ class PetQuickPopover(GlassPanel):
 
     def _primary_actions(self, layout):
         s = self.state
-        primary = row(gap=4)
+        primary = _PrimaryActionLayout()
         primary.addWidget(self._button("随机动作", s.random_command, name="random", role="primary",
                                        symbol="random", hint="让灵伴自己挑一个动作",
-                                       detail="按当前形态的动作权重抽取，并遵守冷却时间。"), 1)
+                                       detail="按当前形态的动作权重抽取，并遵守冷却时间。"))
         showcase = self._button("动作展示", MenuCommand("showcase"), name="showcase",
                                 symbol="showcase", hint="依次播放各形态的动作")
         showcase.setToolTip(SHOWCASE_DESCRIPTION)
-        primary.addWidget(showcase, 1)
+        primary.addWidget(showcase)
         layout.addLayout(primary)
         if s.has_voice:
             speak = self._button("说句话", MenuCommand("speak"), name="speak")
             speak.setEnabled(s.settings.voice_enabled or s.settings.voice_subtitles_enabled)
-            primary.addWidget(speak, 1)
+            primary.addWidget(speak)
             voice = row(gap=4)
-            voice.addWidget(self._toggle("角色语音", "voice_enabled", name="voice_enabled"), 1)
+            voice.addWidget(self._toggle("角色语音", "voice_enabled", name="voice_enabled",
+                                         scope="语音播放设置适用于全部灵伴。"), 1)
             voice.addWidget(self._toggle("语音字幕", "voice_subtitles_enabled",
-                                         name="voice_subtitles_enabled"), 1)
+                                         name="voice_subtitles_enabled",
+                                         scope="语音字幕设置适用于全部灵伴。"), 1)
             layout.addLayout(voice)
         primary.addWidget(self._button("聊天", callback=lambda: self.manager.open_chat_input(s.instance_id),
-                                       name="chat", hint="与当前灵伴聊天"), 1)
+                                       name="chat", hint="与当前灵伴聊天"))
 
     def _actions(self, layout):
         s = self.state
@@ -482,7 +631,8 @@ class PetQuickPopover(GlassPanel):
                              badge=s.shortcut(action), audio=has_audio, elide=True,
                              audio_callback=(lambda action_id=action: self._toggle_audio((action_id,)))
                              if has_audio and self.tuning is not None else None,
-                             hint=f"播放「{d.label}」", detail=s.action_detail(action))
+                             hint=f"播放「{d.label}」", detail=s.action_detail(action),
+                             scope="单独静音适用于当前角色的所有实例。" if has_audio and self.tuning else "")
             b.setAccessibleName(d.label)
             b.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             b.setFixedHeight(30)
@@ -538,15 +688,18 @@ class PetQuickPopover(GlassPanel):
         dock = row(gap=4)
         reason = s.wander_reason
         wander = self._toggle("闲逛", "wander_enabled", name="wander", symbol="wander",
-                              hint=reason or "允许灵伴在桌面闲逛", detail="偏好会保留，回到可漫游形态后生效。")
+                              hint=reason or "允许灵伴在桌面闲逛", detail="偏好会保留，回到可漫游形态后生效。",
+                              scope="闲逛偏好适用于全部灵伴。")
         dock.addWidget(wander, 1)
         if s.any_gaze:
             gaze = self._toggle("注视" if s.gaze_here else "注视暂挂", "gaze_enabled", name="gaze",
-                                symbol="gaze", hint="跟随鼠标目光" if s.gaze_here else "当前形态暂停注视")
+                                symbol="gaze", hint="跟随鼠标目光" if s.gaze_here else "当前形态暂停注视",
+                                scope="注视偏好适用于全部灵伴。")
             gaze.setEnabled(s.gaze_here)
             dock.addWidget(gaze, 1)
         dock.addWidget(self._toggle("自主", "autonomous_actions_enabled", name="autonomous",
-                                    symbol="leaf", hint="让灵伴空闲时自己做小动作"), 1)
+                                    symbol="leaf", hint="让灵伴空闲时自己做小动作",
+                                    scope="自主行为偏好适用于全部灵伴。"), 1)
         layout.addLayout(dock)
         if reason:
             layout.addWidget(label(f"闲逛 · {reason}", "caption"))
@@ -562,7 +715,10 @@ class PetQuickPopover(GlassPanel):
             maximum=SCALE_MAX,
             compact=True,
         )
-        scale_control.hinted.connect(self._hint)
+        scale_scope = "桌宠大小仅影响当前桌面实例。"
+        scale_control.slider.setAccessibleDescription(scale_scope)
+        scale_control.spinbox.setAccessibleDescription(scale_scope)
+        scale_control.hinted.connect(lambda hint, detail: self._hint(hint, f"{detail}\n{scale_scope}"))
         layout.addWidget(scale_control)
 
     def _pets(self, layout):
@@ -576,6 +732,8 @@ class PetQuickPopover(GlassPanel):
         for pet in pets:
             b = PetChoiceButton(pet, s.preview(pet.pet_id), self.theme, pet.pet_id == s.pet_id,
                                 lambda key=pet.pet_id: self.run(MenuCommand("pet", key)), compact=True)
+            # The portrait is 25 px and the caption already elides.
+            b.setMinimumWidth(34)
             strip.addWidget(b, 1)
         layout.addLayout(strip)
         desktop = row(gap=4)
@@ -611,11 +769,17 @@ class PetQuickPopover(GlassPanel):
                 self.close()
             elif self.whisper is not None and watched is not self.whisper.quit_button:
                 self._disarm_quit()
-        elif kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+        elif (kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape
+              and isinstance(watched, QWidget) and watched.window() is self):
+            content = self.scroll.widget()
+            scale = content.findChild(ScaleControl) if content is not None else None
+            if scale is not None and scale.isAncestorOf(watched) and scale._cancel_preview():
+                event.accept()
+                return True
             self.close()
             return True
         elif (kind == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Enter, Qt.Key.Key_Return)
-              and isinstance(watched, QAbstractButton) and self.whisper is not None
+              and isinstance(watched, QAbstractButton) and watched.window() is self and self.whisper is not None
               and watched is not self.whisper.quit_button):
             self._disarm_quit()
         elif kind == QEvent.Type.WindowDeactivate and watched is self and not self.manager.in_command:

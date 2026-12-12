@@ -297,32 +297,74 @@ class SettingsStore:
     def read_install_state(self, *, require_readable: bool = False) -> InstallSettingsState | None:
         """Read the exact settings commit evidence without loading pet resources."""
         try:
+            state, _ = self._parse_install_state(self._read_for_commit())
+            return state
+        except OSError:
+            if require_readable:
+                raise
+            return None
+
+    def _read_for_commit(self) -> bytes | None:
+        try:
             with self.path.open("rb") as stream:
                 raw = stream.read(2 * 1024 * 1024 + 1)
         except FileNotFoundError:
-            return InstallSettingsState("", "")
+            return None
         except OSError as error:
-            if require_readable:
-                raise OSError("无法确认当前设置文件的资源包安装事务。") from error
-            return None
+            raise OSError("无法确认当前设置文件的资源包安装事务。") from error
         if len(raw) > 2 * 1024 * 1024:
-            return None
+            raise OSError("设置文件过大，无法确认当前设置文件的资源包安装事务。")
+        return raw
+
+    def _parse_install_state(
+        self, raw: bytes | None, *, for_save: bool = False,
+    ) -> tuple[InstallSettingsState | None, bool]:
+        """Read install evidence and independently detect malformed wallpaper bindings."""
+        if raw is None:
+            return InstallSettingsState("", ""), False
         parser = configparser.ConfigParser(interpolation=None)
         try:
-            lines, _ = self._split_wallpaper_bindings(raw.decode("utf-8").splitlines(True))
+            lines, _, damaged_bindings = self._split_wallpaper_bindings(raw.decode("utf-8").splitlines(True))
             parser.read_file(lines)
             section = parser["settings"]
-            if not 0 <= self._read_schema_version(section) <= CURRENT_SCHEMA_VERSION:
-                return None
+            version = self._read_schema_version(section)
+            if for_save and version > CURRENT_SCHEMA_VERSION:
+                raise OSError("设置文件来自更新版本，已保留原件。请使用新版程序保存。")
+            if not 0 <= version <= CURRENT_SCHEMA_VERSION:
+                return None, damaged_bindings
             transaction_id = section.get("pack_install_transaction", "")
             previous_ids = section.get("pack_install_previous_transactions", "")
         except (KeyError, UnicodeError, ValueError, configparser.Error):
-            return None
+            return None, False
         previous_transaction_ids = frozenset(previous_ids.split(",")) if previous_ids else frozenset()
         if (transaction_id and not valid_install_transaction_id(transaction_id)
                 or not all(valid_install_transaction_id(value) for value in previous_transaction_ids)):
-            return None
-        return InstallSettingsState(transaction_id, hashlib.sha256(raw).hexdigest(), previous_transaction_ids)
+            return None, damaged_bindings
+        state = InstallSettingsState(transaction_id, hashlib.sha256(raw).hexdigest(), previous_transaction_ids)
+        return state, damaged_bindings
+
+    def _preserve_damaged(self, raw: bytes) -> None:
+        # Even an incomplete INI can contain a newer schema or installation proof.
+        # Never turn either into an ordinary legacy repair.
+        text = raw.decode("utf-8-sig", errors="replace")
+        for match in re.finditer(r"(?im)^[ \t]*schema_version[ \t]*[=:][ \t]*\+?(\d[\d_]*)", text):
+            digits = match[1].replace("_", "")
+            if len(digits) > 10 or int(digits) > CURRENT_SCHEMA_VERSION:
+                raise OSError("设置文件来自更新版本，已保留原件。请使用新版程序保存。")
+        if re.search(r"(?im)^[ \t]*pack_install_(?:transaction|previous_transactions)\b", text):
+            raise OSError("无法确认当前设置文件的资源包安装事务。")
+        self._backup_damaged_settings(raw)
+
+    def _backup_damaged_settings(self, raw: bytes) -> None:
+        with NamedTemporaryFile(dir=self.path.parent, prefix=f"{self.path.name}.damaged-",
+                                suffix=".bak", delete=False) as backup:
+            backup.write(raw)
+            backup.flush()
+            os.fsync(backup.fileno())
+        path = Path(backup.name)
+        if path.read_bytes() != raw:
+            raise OSError("损坏设置文件的备份校验失败，已保留原件。")
+        self._logger.warning("Preserved damaged settings in %s", path)
 
     def _installed_catalog(self, pet_id: str, settings: AppSettings | None = None) -> TuningCatalog | None:
         # Standalone stores have no published registry. Prefer the selected tier.
@@ -373,7 +415,7 @@ class SettingsStore:
 
         parser = configparser.ConfigParser(interpolation=None)
         try:
-            lines, bindings = self._split_wallpaper_bindings(self.path.read_text(encoding="utf-8").splitlines(True))
+            lines, bindings, _ = self._split_wallpaper_bindings(self.path.read_text(encoding="utf-8").splitlines(True))
             try:
                 parser.read_file(lines)
             except configparser.Error:
@@ -397,7 +439,7 @@ class SettingsStore:
             return AppSettings()
 
     @staticmethod
-    def _split_wallpaper_bindings(lines: list[str]) -> tuple[list[str], dict[str, str]]:
+    def _split_wallpaper_bindings(lines: list[str]) -> tuple[list[str], dict[str, str], bool]:
         # Binding IDs preserve case (e.g. whiteForm) and use ':' inside the key.
         # All existing INI sections retain their case-insensitive keys and delimiters.
         settings_lines, binding_lines = [], []
@@ -405,14 +447,16 @@ class SettingsStore:
             target = binding_lines if name == "wallpaper.bindings" else settings_lines
             target.extend(lines[start:end])
         if not binding_lines:
-            return settings_lines, {}
+            return settings_lines, {}, False
         parser = configparser.ConfigParser(delimiters=("=",), interpolation=None)
         parser.optionxform = str
         try:
             parser.read_file(binding_lines)
         except configparser.Error:
-            return settings_lines, {}
-        return settings_lines, SettingsStore._valid_wallpaper_bindings(parser["wallpaper.bindings"])
+            return settings_lines, {}, True
+        section = parser["wallpaper.bindings"]
+        valid = SettingsStore._valid_wallpaper_bindings(section)
+        return settings_lines, valid, len(valid) != len(section)
 
     @staticmethod
     def _valid_wallpaper_bindings(bindings: Mapping[str, str]) -> dict[str, str]:
@@ -482,7 +526,8 @@ class SettingsStore:
         normalized = self._normalize(settings)
         parser = configparser.ConfigParser(interpolation=None)
         global_values = {name: str(getattr(normalized, name)) for name in _GLOBAL_SETTING_FIELDS}
-        previous_settings = self.read_install_state(require_readable=True)
+        original = self._read_for_commit()
+        previous_settings, damaged_bindings = self._parse_install_state(original, for_save=True)
         install_commit = self._install_commit
         previous_id = previous_settings.transaction_id if previous_settings is not None else ""
         previous_ids = previous_settings.previous_transaction_ids | {previous_id} if previous_settings else frozenset()
@@ -490,6 +535,14 @@ class SettingsStore:
         pending_ids = self._install_retirements.keys() - retired_ids
         if (install_commit is not None and previous_settings is None) or not pending_ids <= previous_ids:
             raise OSError("无法确认当前设置文件的资源包安装事务。")
+        if previous_settings is None:
+            assert original is not None
+            self._preserve_damaged(original)
+        elif damaged_bindings:
+            assert original is not None
+            # Valid install evidence remains usable even when another section
+            # needs repair. Back up the original INI before preparing a commit.
+            self._backup_damaged_settings(original)
         install_id = install_commit[0] if install_commit is not None else previous_id
         if install_id:
             global_values["pack_install_transaction"] = install_id
@@ -551,6 +604,8 @@ class SettingsStore:
                 os.fsync(settings_file.fileno())
             if install_commit is not None and previous_settings is not None:
                 retirement = install_commit[1](previous_settings.digest)
+            if self._read_for_commit() != original:
+                raise OSError("保存期间设置文件已变化，已保留原件。")
             expected = temporary_path.stat()
             try:
                 _pack_archive_io.durable_pack_replace(temporary_path, self.path)

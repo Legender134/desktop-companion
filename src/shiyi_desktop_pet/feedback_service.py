@@ -130,6 +130,14 @@ def submit_feedback(
     return data
 
 
+def _ticket_id(value: object) -> int | None:
+    # Ticket numbers are optional and submitted(int) is a signed Qt int.
+    # Bound the string before conversion (Unicode isdigit includes e.g. ²).
+    if isinstance(value, str) and 1 <= len(value) <= 10 and value.isascii() and value.isdecimal():
+        value = int(value)
+    return value if type(value) is int and 0 < value <= 2**31 - 1 else None
+
+
 @dataclass(frozen=True, slots=True)
 class FeedbackSnapshot:
     submitting: bool = False
@@ -260,7 +268,7 @@ class FeedbackController(QObject):
                 )
             )
             return
-        ticket_id = int(result["id"]) if str(result.get("id", "")).isdigit() else None
+        ticket_id = _ticket_id(result.get("id"))
         suffix = f"（反馈编号 #{ticket_id}）" if ticket_id is not None else ""
         self._set_snapshot(
             FeedbackSnapshot(

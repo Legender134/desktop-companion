@@ -392,22 +392,29 @@ class SurfaceCache:
     def _protected_bytes_locked(self, planned: dict[_SurfaceKey, int]) -> int:
         size = self._resident_bytes
         for key, estimate in planned.items():
-            if key not in self._resident:
-                entry = self._stream.get(key)
-                size += entry.size if entry is not None else estimate
+            entry = self._entry_locked(key)
+            if entry is not None and key not in self._resident:
+                size += entry.size
+            size += self._missing_bytes(entry, estimate)
         return size
+
+    @staticmethod
+    def _missing_bytes(entry: _CacheEntry | None, estimate: int) -> int:
+        # A scale-preview image is usable for painting but not a ready frame.
+        # Its bytes can be reused when the complete replacement is published.
+        if entry is None:
+            return estimate
+        return max(0, estimate - entry.size) if entry.frame is None else 0
 
     def _set_planned_keys_locked(self, planned: dict[_SurfaceKey, int]) -> None:
         self._planned_keys = planned
         self._planned_missing_bytes = 0
         self._planned_stream_bytes = 0
         for key, size in planned.items():
-            if key not in self._resident:
-                entry = self._stream.get(key)
-                if entry is not None:
-                    self._planned_stream_bytes += entry.size
-                else:
-                    self._planned_missing_bytes += size
+            entry = self._entry_locked(key)
+            if entry is not None and key not in self._resident:
+                self._planned_stream_bytes += entry.size
+            self._planned_missing_bytes += self._missing_bytes(entry, size)
         for key in self._orphaned_planned_keys.difference(planned):
             _discard_pixels(self._remove_locked(key, resident=key in self._resident))
 
@@ -462,7 +469,8 @@ class SurfaceCache:
             self._stream_bytes += entry.size
             usage = self._stream_usage
         if key in self._planned_keys:
-            self._planned_missing_bytes -= self._planned_keys[key]
+            estimate = self._planned_keys[key]
+            self._planned_missing_bytes -= estimate - self._missing_bytes(entry, estimate)
             if not resident:
                 self._planned_stream_bytes += entry.size
         self._bytes_used += entry.size
@@ -482,7 +490,8 @@ class SurfaceCache:
             self._stream_bytes -= entry.size
             usage = self._stream_usage
         if key in self._planned_keys:
-            self._planned_missing_bytes += self._planned_keys[key]
+            estimate = self._planned_keys[key]
+            self._planned_missing_bytes += estimate - self._missing_bytes(entry, estimate)
             if not resident:
                 self._planned_stream_bytes -= entry.size
         self._bytes_used -= entry.size
@@ -536,7 +545,7 @@ class SurfaceCache:
             if entry is None:
                 return None
             if (not in_resident and resident and entry.frame is not None
-                    and self._reserve_resident_room_locked(entry.size, priority, owner, owner_quota)):
+                    and self._reserve_resident_room_locked(key, entry.size, priority, owner, owner_quota)):
                 self._remove_locked(key, resident=False)
                 entry = replace(entry, priority=priority, tag=tag if tag is not None else entry.tag)
                 self._add_locked(key, entry, resident=True)
@@ -624,13 +633,21 @@ class SurfaceCache:
         self._stream.move_to_end(key, last=False)
 
     def _reserve_resident_room_locked(
-        self, size: int, priority: int, owner: object = None, owner_quota: int | None = None,
+        self, key: _SurfaceKey, size: int, priority: int, owner: object = None, owner_quota: int | None = None,
     ) -> bool:
         demotions = self._resident_demotions_locked(size, priority, owner, owner_quota)
         if demotions is None:
             return False
-        for key in demotions:
-            self._demote_locked(key, clear_claims=True)
+        # A planned key is protected in either tier. Simulate the entire move
+        # before changing claims, including victims that remain pinned as streams.
+        protected = self._resident_bytes + self._planned_stream_bytes + self._planned_missing_bytes
+        if key not in self._planned_keys:
+            protected += size
+        protected -= sum(self._resident[k].size for k in demotions if k not in self._planned_keys)
+        if protected > self._max_bytes:
+            return False
+        for victim in demotions:
+            self._demote_locked(victim, clear_claims=True)
         return True
 
     def demote_resident_except(
@@ -712,10 +729,16 @@ class SurfaceCache:
             if resident or old_resident:
                 demotions = self._resident_demotions_locked(size, priority, owner, owner_quota, exclude=key)
                 if demotions is None and old_resident and owner is not None:
-                    return False
+                    if existing.frame is not None or frame is None or key not in self._planned_keys:
+                        return False
+                    # A larger planned frame can replace its preview in the stream tier.
+                    claims = {who: (p, t, False) for who, (p, t, _) in claims.items()}
             keep_resident = demotions is not None
             old_size = existing.size if existing is not None else 0
-            missing = self._planned_missing_bytes - (self._planned_keys.get(key, 0) if existing is None else 0)
+            estimate = self._planned_keys.get(key, 0)
+            missing = self._planned_missing_bytes - self._missing_bytes(existing, estimate)
+            if frame is None:
+                missing += max(0, estimate - size)
             needed = self._bytes_used - old_size + size + missing - self._max_bytes
             evictable = self._stream_bytes - self._planned_stream_bytes
             if existing is not None and not old_resident and key not in self._planned_keys:
@@ -851,6 +874,10 @@ class PreloadCancelled(Exception):
     """The requested opening frame could not be published for the current target."""
 
 
+class OpeningBudgetExceeded(PreloadCancelled):
+    """The complete opening cannot fit. Unlike a retarget, this is diagnostic."""
+
+
 class DecodeBudgetBusy(PreloadCancelled):
     """Another composition holds bytes needed to complete this request."""
 
@@ -911,6 +938,7 @@ class AsyncAtlasPreloader(QObject):
     preloadFinished = Signal(int, object, object)
     frameFailed = Signal(int, object, object)
     frameReady = Signal(int, object)
+    _stripStartFailed = Signal(object, object, object)
 
     def __init__(
         self,
@@ -954,9 +982,12 @@ class AsyncAtlasPreloader(QObject):
         self._target_version = 0
         self._transient: tuple[_SurfaceKey, int, _ReadyFrame] | None = None
         self._watched_frame: tuple[_SurfaceKey, int] | None = None
+        self._watch_owner: object | None = None
+        self._watch_delivery: tuple[int, _SurfaceKey, int, _ReadyFrame] | None = None
         self._frame_errors: OrderedDict[object, Exception] = OrderedDict()
         self._unstoreable: set[_SurfaceKey] = set()
         self._valid_strip_keys: set[object] | None = None
+        self._stripStartFailed.connect(self._on_strip_start_failed, Qt.ConnectionType.QueuedConnection)
 
     @property
     def generation(self) -> int:
@@ -994,39 +1025,74 @@ class AsyncAtlasPreloader(QObject):
         return min(8, max(6, 2 + math.ceil(recent_p90_ms / row_duration_ms)))
 
     def _wake_worker(self) -> None:
-        if self._decode_session is not None:
-            if self._opening or self._urgent or self._lookahead:
-                priority = 0 if self._opening is not None else (1 if self._urgent else 2)
-                self._decode_session.resources.schedule(self, self._run_shared_ordinary, strip=False, priority=priority)
+        session = self._decode_session
+        try:
+            if session is not None:
+                if self._opening or self._urgent or self._lookahead:
+                    priority = 0 if self._opening is not None else (1 if self._urgent else 2)
+                    session.resources.schedule(self, self._run_shared_ordinary, strip=False, priority=priority)
+            elif self._thread is None or not self._thread.is_alive():
+                thread = threading.Thread(
+                    target=self._worker_loop, name="DesktopCompanionAtlasPreloader", daemon=True,
+                )
+                thread.start()
+                self._thread = thread
+        except Exception as exc:
+            self._fail_unscheduled_frames(self._strip_error(exc))
+            if session is None:
+                # The local ordinary worker also owns urgent and opening strips.
+                for job in tuple(self._strip_queue.values()):
+                    if job.opening is not None or job.urgent:
+                        self._fail_unscheduled_strip(job, exc)
+        if session is not None:
             self._wake_strip_workers()
-            self._condition.notify_all()
-            return
-        if self._thread is None or not self._thread.is_alive():
-            self._thread = threading.Thread(
-                target=self._worker_loop,
-                name="DesktopCompanionAtlasPreloader",
-                daemon=True,
-            )
-            self._thread.start()
         self._condition.notify_all()
+
+    def _fail_unscheduled_frames(self, error: Exception) -> None:
+        generation = self._generation
+        opening, self._opening = self._opening, None
+        urgent = tuple(self._urgent)
+        self._urgent.clear()
+        self._lookahead.clear()
+        if opening is not None:
+            self._notify_preload(generation, opening.payload, error)
+        for key in urgent:
+            try:
+                self.frameFailed.emit(generation, key, error)
+            except RuntimeError:
+                break
 
     def _wake_strip_workers(self) -> None:
         if self._decode_session is not None:
             session = self._decode_session
-            job = self._next_priority_strip() or self._next_lookahead_strip()
-            if self._closed or job is None:
-                if self._shared_strip_submission is not None:
-                    self._shared_strip_submission = None
-                    session.resources.cancel_scheduled_strip(self)
-            else:
-                priority = 0 if job.opening is not None or job.opening_group is not None else (1 if job.urgent else 2)
+            while True:
+                job = None if self._closed else self._next_priority_strip() or self._next_lookahead_strip()
                 previous = self._shared_strip_submission
-                if previous is None or previous[0] is not job or previous[1] != priority:
-                    self._shared_strip_submission = job, priority
+                if job is None:
+                    if previous is not None:
+                        self._shared_strip_submission = None
+                        session.resources.cancel_scheduled_strip(self)
+                    break
+                priority = 0 if job.opening is not None or job.opening_group is not None else (1 if job.urgent else 2)
+                if previous is not None and previous[0] is job and previous[1] == priority:
+                    break
+                submission = self._shared_strip_submission = (job, priority)
+                try:
                     session.resources.schedule_strip(
-                        self, lambda: self._run_shared_strip(job, session),
+                        self, lambda submitted=submission: self._run_shared_strip(submitted, session),
                         priority=priority, amount=job.decode_bytes,
+                        queue_failure=lambda error, submitted=submission: self._queue_strip_start_failure(
+                            session, submitted, error,
+                        ),
                     )
+                except Exception as exc:
+                    self._shared_strip_submission = previous
+                    if previous is None or previous[0] is not job:
+                        self._fail_unscheduled_strip(job, self._strip_error(exc))
+                    if previous is not None and self._strip_queue.get(previous[0].key) is previous[0]:
+                        break
+                else:
+                    break
             self._condition.notify_all()
             return
         self._strip_threads = [t for t in self._strip_threads if t.is_alive()]
@@ -1038,9 +1104,48 @@ class AsyncAtlasPreloader(QObject):
                 name=f"DesktopCompanionStripDecoder-{idx}",
                 daemon=True,
             )
+            try:
+                thread.start()
+            except Exception as exc:
+                # A successfully started sibling can consume remaining lookahead.
+                if not self._strip_threads:
+                    error = self._strip_error(exc)
+                    for job in tuple(self._strip_queue.values()):
+                        if job.opening is None and not job.urgent:
+                            self._fail_unscheduled_strip(job, error)
+                break
             self._strip_threads.append(thread)
-            thread.start()
         self._condition.notify_all()
+
+    def _queue_strip_start_failure(
+        self, session: DecodeSession, submission: tuple[_StripJob, int], error: Exception,
+    ) -> None:
+        # The resource condition is held. Take the preloader condition only
+        # from the queued receiver to preserve the normal lock ordering.
+        try:
+            self._stripStartFailed.emit(session, submission, self._strip_error(error))
+        except RuntimeError:
+            pass
+
+    def _on_strip_start_failed(
+        self, session: DecodeSession, submission: tuple[_StripJob, int], error: Exception,
+    ) -> None:
+        with defer_image_disposal(), self._condition:
+            if self._decode_session is session and self._shared_strip_submission is submission:
+                self._shared_strip_submission = None
+                self._fail_unscheduled_strip(submission[0], error)
+                self._wake_strip_workers()
+
+    def _fail_unscheduled_strip(self, job: _StripJob, error: Exception) -> None:
+        if self._strip_queue.get(job.key) is not job:
+            return
+        del self._strip_queue[job.key]
+        if job.opening is not None:
+            self._complete_opening_strip(job, error)
+        elif job.opening_group is self._opening_group and self._opening_group is not None:
+            self._cancel_opening_group(error)
+        elif job.frame is not None:
+            self._record_strip_error(job, error, retryable=True)
 
     def request(
         self,
@@ -1146,7 +1251,7 @@ class AsyncAtlasPreloader(QObject):
             return queued
         return next((job for job, _ in self._active_strips.values() if matches(job)), None)
 
-    def _record_strip_error(self, job: _StripJob, error: Exception) -> None:
+    def _record_strip_error(self, job: _StripJob, error: Exception, *, retryable: bool = False) -> None:
         request = job.frame
         assert request is not None
         with defer_image_disposal(), self._condition:
@@ -1156,7 +1261,7 @@ class AsyncAtlasPreloader(QObject):
                 _surface_key(ident, request.scale_percent, request.screen_dpr, request.cap_to_native)
                 for ident in job.frame_identities
             )
-            if not isinstance(error, DecodeBudgetBusy):
+            if not retryable and not isinstance(error, DecodeBudgetBusy):
                 for key in keys:
                     self._frame_errors[key] = error
                     if len(self._frame_errors) > _MAX_LOOKAHEAD * 2:
@@ -1197,7 +1302,7 @@ class AsyncAtlasPreloader(QObject):
                 elif not stored and self._permanently_oversized(surface, compact, mask):
                     self._unstoreable.add(key)
             self._frame_errors.pop(key, None)
-            self._notify_watched_frame(key, request.epoch)
+            self._notify_watched_frame(key, request.epoch, (compact, surface, mask))
             return True
 
     def _complete_opening_strip(self, job: _StripJob, error: Exception | None) -> None:
@@ -1364,7 +1469,7 @@ class AsyncAtlasPreloader(QObject):
                     return False
                 if job.opening is not None and job.opening.identity == identity:
                     self._replace_transient((key, request.epoch, ready))
-                self._notify_watched_frame(key, request.epoch)
+                self._notify_watched_frame(key, request.epoch, ready)
         return True
 
     def _new_strip_job(
@@ -1497,7 +1602,7 @@ class AsyncAtlasPreloader(QObject):
             if not group.cache.reserve_stream_plan(
                 group.reservation, plan, scale_percent, screen_dpr, cap_to_native=cap_to_native
             ):
-                self._cancel_opening_group(PreloadCancelled("Opening runway exceeds the available surface budget"))
+                self._cancel_opening_group(OpeningBudgetExceeded("Opening runway exceeds the available surface budget"))
                 self._wake_strip_workers()
                 return self._generation
             for job in jobs:
@@ -1506,7 +1611,7 @@ class AsyncAtlasPreloader(QObject):
                 if group.cache.are_frames_cached(row):
                     continue
                 if job.decode_bytes > self.decode_budget_bytes:
-                    self._cancel_opening_group(PreloadCancelled("Opening strip exceeds the available decode budget"))
+                    self._cancel_opening_group(OpeningBudgetExceeded("Opening strip exceeds the available decode budget"))
                     self._wake_strip_workers()
                     return self._generation
                 job.opening_group = group
@@ -1618,7 +1723,7 @@ class AsyncAtlasPreloader(QObject):
         self._target = target
         self._target_version += 1
         self._reset_strip_stagger()
-        self._watched_frame = None
+        self._reset_watch()
         for jobs in (self._urgent, self._lookahead):
             for key in tuple(jobs):
                 if jobs[key].frame is not None:
@@ -1714,10 +1819,12 @@ class AsyncAtlasPreloader(QObject):
             if self._closed:
                 return
             self._retarget(scale_percent, screen_dpr, cap_to_native=cap_to_native)
-            if self.surface_cache.contains_ready_key(key):
-                return
             epoch = self.surface_cache.epoch
+            if self.surface_cache.contains_ready_key(key):
+                self._notify_watched_frame(key, epoch)
+                return
             if self._transient is not None and self._transient[:2] == (key, epoch):
+                self._notify_watched_frame(key, epoch)
                 return
             if key in self._frame_errors or key in self._unstoreable:
                 return
@@ -1798,7 +1905,8 @@ class AsyncAtlasPreloader(QObject):
         return self.surface_cache.cached_frame(_surface_key(identity, scale_percent, screen_dpr, cap_to_native))
 
     def watch_frame(
-        self, identity: object, scale_percent: int, screen_dpr: float, *, cap_to_native: bool = False
+        self, identity: object, scale_percent: int, screen_dpr: float, *, cap_to_native: bool = False,
+        retain_for: object | None = None,
     ) -> None:
         """Notify once when the latest requested surface is ready for presentation."""
         key = _surface_key(identity, scale_percent, screen_dpr, cap_to_native)
@@ -1806,16 +1914,44 @@ class AsyncAtlasPreloader(QObject):
             if self._closed:
                 return
             epoch = self.surface_cache.epoch
+            self._reset_watch()
+            self._watch_owner = retain_for
             self._watched_frame = key, epoch
             self._notify_watched_frame(key, epoch)
 
-    def _notify_watched_frame(self, key: _SurfaceKey, epoch: int) -> None:
+    def _reset_watch(self) -> None:
+        self._watched_frame = self._watch_owner = None
+        if self._watch_delivery is not None:
+            _discard_pixels(self._watch_delivery)
+            self._watch_delivery = None
+
+    def take_watched_frame(self, owner: object, key: _SurfaceKey, *, cancel: bool = False) -> _ReadyFrame | None:
+        """Consume one display refresh. A late consumer cannot clear a newer watch."""
+        with defer_image_disposal(), self._condition:
+            if self._watch_owner is not owner:
+                return None
+            delivery = self._watch_delivery
+            if delivery is None and not cancel:
+                return None
+            self._reset_watch()
+            if delivery is not None and delivery[:3] == (self._generation, key, self.surface_cache.epoch):
+                if self._transient is not None and self._transient[:2] == delivery[1:3]:
+                    self._replace_transient(None)
+                if not cancel:
+                    return delivery[3]
+            return None
+
+    def _notify_watched_frame(self, key: _SurfaceKey, epoch: int, ready: _ReadyFrame | None = None) -> None:
         if self._watched_frame != (key, epoch) or self.surface_cache.epoch != epoch:
             return
-        if not self.surface_cache.contains_ready_key(key) and (
-            self._transient is None or self._transient[:2] != (key, epoch)
-        ):
+        if ready is None or self._watch_owner is None:
+            ready = self.surface_cache.cached_frame(key)
+            if ready is None and self._transient is not None and self._transient[:2] == (key, epoch):
+                ready = self._transient[2]
+        if ready is None:
             return
+        if self._watch_owner is not None:
+            self._watch_delivery = self._generation, key, epoch, ready
         self._watched_frame = None
         try:
             self.frameReady.emit(self._generation, key)
@@ -1884,7 +2020,7 @@ class AsyncAtlasPreloader(QObject):
         self._strip_queue.clear()
         self._reset_strip_stagger()
         self._replace_transient(None)
-        self._watched_frame = None
+        self._reset_watch()
         self._frame_errors.clear()
         self._unstoreable.clear()
         self._valid_strip_keys = None
@@ -1935,17 +2071,22 @@ class AsyncAtlasPreloader(QObject):
             if not self._closed and (self._opening or self._urgent or self._lookahead):
                 self._wake_worker()
 
-    def _run_shared_strip(self, job: _StripJob, session: DecodeSession) -> None:
-        with defer_image_disposal(), self._condition:
-            submission = self._shared_strip_submission
-            if submission is None or submission[0] is not job or self._decode_session is not session:
-                return
-            self._shared_strip_submission = None
-            if self._closed or self._strip_queue.get(job.key) is not job:
-                return
-            self._claim_strip_job(job)
-            self._wake_strip_workers()
-        self._run_strip_job(job, session)
+    def _run_shared_strip(self, submission: tuple[_StripJob, int], session: DecodeSession) -> None:
+        job = submission[0]
+        claimed = False
+        try:
+            with defer_image_disposal(), self._condition:
+                if self._shared_strip_submission is not submission or self._decode_session is not session:
+                    return
+                self._shared_strip_submission = None
+                if self._closed or self._strip_queue.get(job.key) is not job:
+                    return
+                self._claim_strip_job(job)
+                claimed = True
+                self._wake_strip_workers()
+        finally:
+            if claimed:
+                self._run_strip_job(job, session)
 
     def _worker_loop(self) -> None:
         while True:
@@ -2117,7 +2258,7 @@ class AsyncAtlasPreloader(QObject):
                 self._replace_transient((key, request.epoch, ready))
             elif self._permanently_oversized(surface, frame, mask):
                 self._unstoreable.add(key)
-        self._notify_watched_frame(key, request.epoch)
+        self._notify_watched_frame(key, request.epoch, ready)
 
     def _permanently_oversized(self, surface: QImage, frame: RenderedFrame, mask: QImage | None) -> bool:
         return self._decode_session is None or _surface_entry_bytes(surface, frame, mask) > self.surface_cache.max_bytes

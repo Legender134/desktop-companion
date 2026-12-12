@@ -85,6 +85,78 @@ def test_settings_failure_preserves_live_chat_and_grant(desktop, monkeypatch, qt
     assert app.ai_conversation.snapshot("shiyi").messages[-1].content == "Still streaming"
 
 
+@pytest.mark.parametrize("hidden", [False, True])
+def test_reloaded_context_waits_for_the_new_generations_pixels(desktop, qtbot, hidden):
+    start, _, _ = desktop
+    app = start(AppSettings(gaze_enabled=False, wander_enabled=False))
+    pet = app.primary_instance
+    qtbot.waitUntil(lambda: pet.committed_context is not None)
+    previous = pet.committed_context
+    published = []
+    pet.contextCommitted.connect(
+        lambda _id, *context: published.append((context, pet.window.frame_presented))
+    )
+    if hidden:
+        pet.window.hide()
+    assert app._refresh_pets(notify=False)
+    expected = (pet.pet_id, pet.stable_form_id, previous[2] + 1)
+    if hidden:
+        assert not published and pet.committed_context == previous
+        pet.window.show()
+    qtbot.waitUntil(lambda: pet.committed_context == expected)
+    assert published == [(expected, True)]
+
+
+@pytest.mark.parametrize("superseded", [False, True])
+def test_failed_hidden_reload_publishes_after_show_hide_show(desktop, qtbot, monkeypatch, superseded):
+    start, _, root = desktop
+    _install_test_pet(root / "pets", "otherPet", "Other")
+    app = start(AppSettings())
+    pet = app.primary_instance
+    qtbot.waitUntil(lambda: pet.committed_context is not None)
+    previous = pet.committed_context
+    contexts = []
+    pet.contextCommitted.connect(
+        lambda _id, *context: contexts.append((context, pet.window.frame_presented))
+    )
+
+    def fail_restart(*_):
+        raise OSError("injected restart failure")
+
+    window = pet.window
+    window.hide()
+    with monkeypatch.context() as patch:
+        patch.setattr(pet, "_resume_reload", fail_restart)
+        pet._switch_pet("otherPet")
+    assert pet.pet_id == "otherPet"
+    assert pet.generation == previous[2] + 1
+    assert window.current_frame is pet._paused_idle_frame
+    assert not pet.animation_timer.isActive()
+
+    window.show()
+    assert not window.frame_presented
+    window.hide()
+    assert not contexts and pet.committed_context == previous
+    assert not app._wallpaper_context_is_current(pet.instance_id, *previous)
+    if superseded:
+        pet._switch_pet("shiyi")
+        assert pet.generation == previous[2] + 2
+        assert pet._paused_idle_frame is None
+    expected = (pet.pet_id, pet.stable_form_id, pet.generation)
+    assert not app._wallpaper_context_is_current(pet.instance_id, *expected)
+    assert not contexts
+
+    window.show()
+    qtbot.waitUntil(lambda: pet.committed_context == expected)
+    assert contexts == [(expected, True)]
+    assert app._wallpaper_context_is_current(pet.instance_id, *expected)
+
+    window.hide()
+    window.show()
+    qtbot.waitUntil(lambda: window.frame_presented)
+    assert contexts == [(expected, True)]
+
+
 @pytest.mark.parametrize("operation", ["reload", "switch"])
 def test_restart_failure_keeps_the_committed_idle_and_allows_retry(desktop, monkeypatch, operation):
     start, store, root = desktop
@@ -443,6 +515,7 @@ def test_pack_install_retries_when_another_pet_persists_an_automatic_form(
                 deadline = sibling.multiform.idle_exit_deadline_ms
                 assert deadline is not None and sibling._try_due_form_switch(deadline)
                 assert sibling.stable_form_id == "bell"
+                sibling.window.repaint()
                 app._flush_settings()
                 form_saved.append(store.load().instances[SECOND].form_id)
             finally:
@@ -701,6 +774,35 @@ def test_startup_recovers_crash_after_only_the_backup_rename(desktop, tmp_path):
     assert not journal.path.exists() and not journal.backup.exists()
 
 
+@pytest.mark.parametrize("phase", ["pending", "retiring"])
+def test_startup_uses_proven_legacy_successor_without_retiring_old_pack(desktop, tmp_path, phase):
+    start, store, root = desktop
+    target = _install_test_pet(root / "pets", "journalPet", "Previous")
+    (target / "private").write_bytes(b"keep me")
+    staged = _install_test_pet(tmp_path / "staging", "journalPet", "Verified")
+    transaction = _swap(target, staged)
+    with store.committing_install(transaction.transaction_id, transaction.prepare_commit):
+        store.save(AppSettings(pet_id="journalPet"))
+    _simulate_exit(transaction)
+    journal = transaction._journal
+    legacy = _pack_archive_io.read_pack_record(journal.path)
+    for name in ("predecessor_proof", "rejected_phase", "rejected_proof"):
+        legacy.pop(name, None)
+    legacy.update(version=1, phase=phase)
+    _pack_archive_io.write_pack_record(journal.path, legacy)
+    previous = journal.backup
+    if phase == "retiring":
+        previous = journal.retirement
+        journal.backup.rename(previous)
+
+    app = start()
+    assert target not in app._pack_recovery_pending
+    assert app.primary_instance.pet_id == "journalPet"
+    assert app.primary_instance.catalog.display_name == "Verified"
+    assert _pack_archive_io.read_pack_record(journal.path) == legacy
+    assert (previous / "private").read_bytes() == b"keep me"
+
+
 def test_unresolved_startup_candidate_keeps_the_saved_pet_selection(desktop, tmp_path):
     start, store, root = desktop
     target = _install_test_pet(root / "pets", "journalPet", "Original")
@@ -842,3 +944,153 @@ def test_shutdown_deadline_bounds_both_shared_lanes_and_retains_active_reads(des
         assert resources.wait_for_workers(monotonic() + 2)
     assert all(item.is_set() for item in exited)
     assert resources.metrics()["inflight_reads"] == 0
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_v05_failed_second_release_never_swaps_and_recovers_other_pets(
+    desktop, qtbot, monkeypatch, background,
+):
+    start, _, _ = desktop
+    app = start(AppSettings())
+    first = app.primary_instance
+    second = app.spawn_pet(first.pet_id, instance_id=SECOND)
+    third = app.spawn_pet(first.pet_id, instance_id="p_a3")
+    target = first.catalog.manifest_path.parent
+    releases, restores, swaps = [], [], []
+    gui = get_ident()
+
+    for pet in (first, second, third):
+        def release(*args, pet=pet, original=pet.release_pack_media, **kwargs):
+            releases.append((pet, get_ident()))
+            original(*args, **kwargs)
+            if pet is second:
+                raise OSError("injected release")
+
+        def restore(*args, pet=pet, original=pet.resume_pack_media, **kwargs):
+            restores.append(pet)
+            original(*args, **kwargs)
+            if pet is second:
+                raise RuntimeError("injected recovery")
+
+        monkeypatch.setattr(pet, "release_pack_media", release)
+        monkeypatch.setattr(pet, "resume_pack_media", restore)
+    monkeypatch.setattr(PackInstallTransaction, "swap", lambda *a, **kw: swaps.append(True))
+
+    def install():
+        with app._voice_files.changing(target, Event(), installing_pet=first.pet_id):
+            PackInstallTransaction.swap()
+
+    if background:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(install)
+            qtbot.waitUntil(job.done)
+            with pytest.raises(OSError, match="injected release"):
+                job.result()
+    else:
+        with pytest.raises(OSError, match="injected release"):
+            install()
+    qtbot.waitUntil(lambda: not app._pack_changes)
+    assert not swaps and releases == [(pet, gui) for pet in (first, second, third)]
+    assert restores == [first, second, third]
+    assert app._prepare_directory_media(first.definition, lambda: "open") == "open"
+    assert all(pet.animation_timer.isActive() for pet in (first, second, third))
+
+
+@pytest.mark.parametrize("when", ["queued", "running", "barrier"])
+def test_v05_cancel_release_never_overtakes_gui_or_readers(qtbot, tmp_path, when):
+    owner = QObject()
+    started, cancel, barrier = Event(), Event(), Event()
+    order = []
+
+    def release(change):
+        order.append("started")
+        change.release_barriers += (barrier,)
+        if when == "running":
+            cancel.set()
+            assert not change.finished.wait(0.12)
+        order.append("released")
+
+    access = PackFileAccess(owner, release=release)
+    access.releaseRequested.connect(lambda _: order.append("observed"))
+    access.changeFinished.connect(lambda _: order.append("finished"))
+
+    def swap():
+        started.set()
+        with access.changing(tmp_path / "pack", cancel):
+            order.append("swap")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(swap)
+        try:
+            assert started.wait(2)
+            if when == "queued":
+                cancel.set()
+                with pytest.raises(DownloadCancelledError):
+                    job.result(timeout=2)
+            elif when == "barrier":
+                qtbot.waitUntil(lambda: "observed" in order)
+                assert not job.done()
+                barrier.set()
+            qtbot.waitUntil(job.done)
+        finally:
+            cancel.set()
+            barrier.set()
+    qtbot.waitUntil(lambda: "finished" in order)
+    if when == "barrier":
+        job.result()
+        assert order == ["started", "released", "observed", "swap", "finished"]
+    else:
+        with pytest.raises(DownloadCancelledError):
+            job.result()
+        assert order == (["finished"] if when == "queued" else ["started", "released", "observed", "finished"])
+
+
+def test_v05_storage_release_failure_reopens_readers_and_restores_timers(desktop, qtbot, tmp_path, monkeypatch):
+    start, store, root = desktop
+    app = start(AppSettings())
+    qtbot.waitUntil(lambda: not app._storage_downloads_active())
+    initial = store.path.read_bytes()
+    pet = app.primary_instance
+    release = pet.release_pack_media
+    app._preview_warmup.start(10000)
+
+    def fail(*args, **kwargs):
+        release(*args, **kwargs)
+        raise RuntimeError("storage media failure")
+
+    monkeypatch.setattr(pet, "release_pack_media", fail)
+    with qtbot.waitSignal(app.storage_migration.migrationCompleted) as result:
+        app.switch_pack_storage(tmp_path / "new-root", migrate_existing=False)
+    assert result.args[0] is False and "storage media failure" in result.args[1]
+    assert app.active_storage_root() == root and not app._pack_changes
+    assert app._preview_warmup.isActive() and store.path.read_bytes() == initial
+
+
+def test_v03_host_tracks_inflight_retirement_to_its_shutdown_deadline(desktop, tmp_path, monkeypatch):
+    from time import monotonic
+
+    start, _, root = desktop
+    target = _install_test_pet(root / "pets", "journalPet", "Previous")
+    staged = _install_test_pet(tmp_path / "staging", "journalPet", "Candidate")
+    app = start(AppSettings())
+    access = app._voice_files
+    entered, release = Event(), Event()
+    transaction = _swap(target, staged, access)
+    original = _pack_archive_io.PackSwapJournal.finish
+
+    def gated_finish(journal, *args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        original(journal, *args, **kwargs)
+
+    monkeypatch.setattr(_pack_archive_io.PackSwapJournal, "finish", gated_finish)
+    try:
+        transaction.commit()
+        assert entered.wait(2)
+        assert not access.wait_for_retirements(monotonic())
+        assert transaction.committed and transaction._journal.path.is_file()
+    finally:
+        release.set()
+        app.shutdown()
+    assert access.wait_for_retirements(monotonic())
+    assert not transaction._journal.path.exists() and not transaction._journal.backup.exists()

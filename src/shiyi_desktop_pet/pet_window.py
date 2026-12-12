@@ -257,6 +257,7 @@ class PetWindow(QWidget):
 
     action_requested = Signal(object)
     body_pressed = Signal()
+    body_released = Signal()
     body_clicked = Signal(object)
     menu_requested = Signal(QPoint)
     drag_started = Signal()
@@ -295,6 +296,8 @@ class PetWindow(QWidget):
         self._current_frame: RenderedFrame | None = None
         self._tick_geometry: QRect | None = None
         self._tick_needs_present = False
+        self._frame_presented = False
+        self._after_frame: Callable[[], None] | None = None
         self._suppress_resize_present = False
         self._force_next_repaint = False
         self._scaled_image = QImage()
@@ -381,6 +384,26 @@ class PetWindow(QWidget):
     def dispatching_single_click(self) -> bool:
         """True while delivering the confirmed left click's random action."""
         return self._dispatching_single_click
+
+    @property
+    def body_press_active(self) -> bool:
+        return self._pressed_body_hit is not None and not self._drag_active
+
+    @property
+    def body_click_pending(self) -> bool:
+        """A real body press or a released click still waiting for a possible double click."""
+        return (
+            self.body_press_active
+            or (self._pending_body_hit is not None and self._single_click_timer.isActive())
+        )
+
+    @property
+    def click_retry_delay_ms(self) -> int:
+        if self.body_press_active:
+            return 80
+        if self.body_click_pending:
+            return max(25, self._single_click_timer.remainingTime() + 1)
+        return 0
 
     @property
     def active_drag_press(self) -> QPointF | None:
@@ -511,6 +534,7 @@ class PetWindow(QWidget):
         ):
             if presenter.present(self._scaled_image, mirrored=self._current_frame.mirrored):
                 self._dcomp_presented_key = self._dcomp_frame_key()
+                self._finish_frame_presentation()
                 return
             self._teardown_dcomp(permanent=True)
         if self._actor_footprint or self._raster_transparent_hwnd or self._dcomp_hit_timer.isActive():
@@ -583,6 +607,7 @@ class PetWindow(QWidget):
     def begin_close(self) -> None:
         """Retire pointer interactions and release any live scale preview."""
         self._closing = True
+        self._discard_frame_presentation()
         self.cancel_pending_click()
         self._clear_drag_state()
         self._scale_preview = False
@@ -590,6 +615,7 @@ class PetWindow(QWidget):
 
     def release_render_buffers(self) -> None:
         """Release the hidden window's composited pixels without scheduling a paint."""
+        self._discard_frame_presentation()
         self.cancel_pending_click()
         self._teardown_dcomp(permanent=False)
         self._scaled_image = QImage()
@@ -815,6 +841,7 @@ class PetWindow(QWidget):
         if scale_percent <= 0:
             raise ValueError("scale_percent must be positive")
 
+        self._discard_frame_presentation()
         self._surface_serial += 1
         previous = self._current_frame
         form_key = self.body_hit_context()[1] if self.body_hit_context is not None else self._last_form_key
@@ -925,6 +952,30 @@ class PetWindow(QWidget):
     @property
     def presentation_active(self) -> bool:
         return self._tick_geometry is not None
+
+    @property
+    def frame_pending(self) -> bool:
+        return self._tick_needs_present
+
+    @property
+    def frame_presented(self) -> bool:
+        return self._frame_presented
+
+    def after_frame_presented(self, callback: Callable[[], None]) -> None:
+        """Run once after the current surface is drawn, unless it is discarded first."""
+        self._after_frame = callback
+
+    def _discard_frame_presentation(self) -> None:
+        self._frame_presented = False
+        self._after_frame = None
+
+    def _finish_frame_presentation(self) -> None:
+        if self._closing or not self.isVisible() or self.isMinimized() or self.frame_pending:
+            return
+        self._frame_presented = True
+        callback, self._after_frame = self._after_frame, None
+        if callback is not None:
+            callback()
 
     def _commit_presentation(self, rect: QRect, needs_present: bool) -> None:
         old_geometry = self.geometry()
@@ -1124,6 +1175,7 @@ class PetWindow(QWidget):
     def set_catalog(self, catalog: AnimationCatalog) -> None:
         """Replace the active catalog without recreating the window."""
         self.cancel_pending_click()
+        self._discard_frame_presentation()
         self._surface_serial += 1
         session = self._render_session
         if session is None:
@@ -1166,6 +1218,7 @@ class PetWindow(QWidget):
         self.visual_visibility_changed.emit(not self.isMinimized())
 
     def hideEvent(self, event: QEvent) -> None:
+        self._discard_frame_presentation()
         self._surface_serial += 1
         self._restore_raster_input()
         self.cancel_pending_click()
@@ -1250,6 +1303,8 @@ class PetWindow(QWidget):
         elif event.type() == QEvent.Type.WindowStateChange:
             visible = self.isVisible() and not self.isMinimized()
             if self.isMinimized():
+                self._discard_frame_presentation()
+                self.cancel_pending_click()
                 self._cancel_pointer_capture()
             if self._render_session is not None:
                 self._render_session.set_visible(visible)
@@ -1277,7 +1332,7 @@ class PetWindow(QWidget):
 
     def paintEvent(self, event: QPaintEvent) -> None:
         del event
-        if self._current_frame is None:
+        if self._current_frame is None or self._scaled_image.isNull():
             return
         if self.hardware_accelerated:
             key = self._dcomp_frame_key()
@@ -1285,6 +1340,8 @@ class PetWindow(QWidget):
                 self._present_current_frame()
             return
         painter = QPainter(self)
+        if not painter.isActive():
+            return
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
         mirrored = bool(getattr(self._current_frame, "mirrored", False))
         surface_size = self._scaled_image.deviceIndependentSize()
@@ -1302,6 +1359,8 @@ class PetWindow(QWidget):
                 painter.scale(-1.0, 1.0)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             painter.drawImage(QRectF(self.rect()), self._scaled_image)
+        if painter.end():
+            self._finish_frame_presentation()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1319,7 +1378,7 @@ class PetWindow(QWidget):
             pixel = self._body_display_pixel(position)
             if pixel is not None:
                 self._pressed_body_hit = self._capture_body_hit(position, pixel)
-                self._pending_press_position = QPointF(position)
+                self._pending_press_position = QPointF(event.globalPosition())
                 self._pending_press_offset = position - self._scaled_body_rect.topLeft()
                 self._drag_active = False
                 self.body_pressed.emit()
@@ -1352,7 +1411,8 @@ class PetWindow(QWidget):
                 super().mouseMoveEvent(event)
                 return
             if not self._drag_active:
-                movement = event.position() - press_position
+                # The window itself can move under a stationary pointer.
+                movement = event.globalPosition() - press_position
                 threshold = QGuiApplication.styleHints().startDragDistance()
                 if movement.manhattanLength() < threshold:
                     event.accept()
@@ -1389,6 +1449,7 @@ class PetWindow(QWidget):
                 self._single_click_timer.start(
                     QGuiApplication.styleHints().mouseDoubleClickInterval()
                 )
+                self.body_released.emit()
             event.accept()
             return
         super().mouseReleaseEvent(event)

@@ -383,3 +383,136 @@ def test_eviction_disposes_pixels_outside_cache_and_preloader_locks(qtbot, tmp_p
         preloader.shutdown()
         resources.shutdown()
         resources.wait_for_workers()
+
+
+@pytest.mark.parametrize("prior_resident", [False, True])
+def test_v10_promotions_must_leave_the_entire_sibling_reservation_publishable(tmp_path, prior_resident):
+    resources = SharedRenderResources(surface_cache_bytes=128)
+    revision = _revision(tmp_path)
+    first = resources.open_session("first", revision)
+    second = resources.open_session("second", revision)
+    a, b = first.surface_cache, second.surface_cache
+    try:
+        if prior_resident:
+            pose = _frame("idle")
+            assert a.put("idle", 100, 1.0, pose.image, frame=pose, resident=True)
+        pixels = QImage(8, 2, QImage.Format.Format_ARGB32_Premultiplied)
+        large = RenderedFrame(pixels, pixels, pixels.rect(), QPoint(), "large")
+        assert a.put("large", 100, 1.0, pixels, frame=large)
+        assert b.reserve_stream_plan("opening", {i: 32 for i in range(3)}, 100, 1.0)
+        key = ("large", 100, 1000, False)
+        assert a.get_ready(key, resident=True, priority=10)[0] is large
+        assert resources.surface_cache.resident_bytes == (32 if prior_resident else 0)
+
+        def publish(i):
+            frame = _frame(i)
+            return b.put(i, 100, 1.0, frame.image, frame=frame)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            assert all(pool.map(publish, range(3)))
+        assert b.are_frames_cached(tuple((i, 100, 1000, False) for i in range(3)))
+        assert resources.surface_cache.bytes_used <= 128
+        if prior_resident:
+            assert a.get("idle", 100, 1.0) is pose.image
+        b.release_stream_plan("opening")
+        assert a.put("large", 100, 1.0, pixels, frame=large)
+        assert a.get_ready(key, resident=True, priority=10)[0] is large
+        assert resources.surface_cache.resident_bytes == 64
+    finally:
+        resources.shutdown()
+
+
+def test_v10_shared_planned_promotion_and_mask_replacement_are_atomic(tmp_path):
+    resources = SharedRenderResources(surface_cache_bytes=128)
+    revision = _revision(tmp_path)
+    a = resources.open_session("first", revision).surface_cache
+    b = resources.open_session("second", revision).surface_cache
+    try:
+        assert a.reserve_stream_plan("a", {"one": 16}, 100, 1.0)
+        assert b.reserve_stream_plan("b", {"one": 32, "two": 96}, 100, 1.0)
+        assert resources.metrics()["planned_surface_bytes"] == 128
+        frame = _frame("one")
+        key = ("one", 100, 1000, False)
+        assert a.put("one", 100, 1.0, frame.image, frame=frame)
+        assert b.get_ready(key, resident=True)[0] is frame
+        assert resources.surface_cache.resident_bytes == 32
+        mask = _image()
+        assert not b.put("one", 100, 1.0, frame.image, frame=frame, mask=mask)
+        assert a.get_ready(key) == (frame, frame.image, None)
+        b.clear()
+        assert resources.metrics()["planned_surface_bytes"] == 16
+        assert a.put("one", 100, 1.0, frame.image, frame=frame, mask=mask)
+        assert a.get_ready(key)[2] is mask
+        a.clear()
+        assert resources.metrics()["planned_surface_bytes"] == resources.surface_cache.bytes_used == 0
+    finally:
+        resources.shutdown()
+
+
+
+def test_v15_reused_and_already_ready_frames_survive_1000_queued_evictions(qtbot, tmp_path):
+    from PySide6.QtCore import QCoreApplication, QEvent, Qt
+
+    shared = SharedRenderResources(surface_cache_bytes=32)
+    revision = _revision(tmp_path)
+    session = shared.open_session("viewer", revision)
+    sibling = shared.open_session("sibling", revision)
+    loader = AsyncAtlasPreloader(decode_session=session)
+    frame = _frame("exact")
+    received = []
+    loader.frameReady.connect(lambda *args: received.append(args), Qt.ConnectionType.QueuedConnection)
+    try:
+        loader.retarget(100, 1.0)
+        key = ("exact", 100, 1000, False)
+        for i in range(1000):
+            ticket = object()
+            if i % 2:
+                loader.watch_frame("exact", 100, 1.0, retain_for=ticket)
+            assert sibling.surface_cache.put("exact", 100, 1.0, frame.image, frame=frame)
+            if i % 2:
+                job = loader._new_strip_job(
+                    i, lambda: pytest.fail("shared result must be reused"), 100, 1.0,
+                    resident=False, priority=0, tag=None, decode_bytes=32, surface_bytes=32,
+                    frame_identities=("exact",), stream_publish=True, cap_to_native=False,
+                )
+                assert loader._reuse_shared_strip(job)
+            else:
+                loader.watch_frame("exact", 100, 1.0, retain_for=ticket)
+            assert sibling.surface_cache.put("evict", 100, 1.0, _image())
+            assert loader.surface_cache.get_ready(key) is None
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.MetaCall)
+            assert len(received) == i + 1
+            assert loader.take_watched_frame(object(), key, cancel=True) is None
+            assert loader.take_watched_frame(ticket, key)[0] is frame
+            assert loader.take_watched_frame(ticket, key) is None
+        qtbot.waitUntil(lambda: len(received) == 1000)
+        assert received == [(loader.generation, key)] * 1000
+    finally:
+        loader.shutdown()
+        shared.shutdown()
+        shared.wait_for_workers()
+
+
+@pytest.mark.parametrize("resident", [True, False])
+def test_v10_preview_only_surface_cannot_consume_the_missing_frame_allowance(tmp_path, resident):
+    resources = SharedRenderResources(surface_cache_bytes=128)
+    session = resources.open_session("owner", _revision(tmp_path))
+    cache = session.surface_cache
+    try:
+        preview = _image()
+        assert preview.sizeInBytes() == 32
+        assert cache.put("a", 100, 1.0, preview, resident=resident)
+        assert not cache.reserve_stream_plan("opening", {"a": 96, "b": 96}, 100, 1.0)
+        assert cache.get("a", 100, 1.0) is preview
+        assert cache.reserve_stream_plan("opening", {"a": 96, "b": 32}, 100, 1.0)
+        assert cache.available_planning_bytes("other") == 0
+        assert not cache.reserve_stream_plan("other", {"c": 1}, 100, 1.0)
+        second = _frame("b")
+        assert cache.put("b", 100, 1.0, second.image, frame=second)
+        pixels = QImage(12, 2, QImage.Format.Format_ARGB32_Premultiplied)
+        frame = RenderedFrame(pixels, pixels, pixels.rect(), QPoint(), "a")
+        assert cache.put("a", 100, 1.0, pixels, frame=frame)
+        assert cache.get_ready(("a", 100, 1000, False))[0] is frame
+        assert resources.surface_cache.bytes_used == 128
+    finally:
+        resources.shutdown()

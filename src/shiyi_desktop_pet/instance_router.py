@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QPointF, Qt
 
+from .models import ActionId, ActionKey
+
 if TYPE_CHECKING:
     from .pet_instance import PetInstance
 
@@ -16,6 +18,8 @@ class DigitIntent:
     instance_id: str
     generation: int
     digit: int
+    form_id: str | None = None
+    action: ActionKey | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +27,8 @@ class InstanceHit:
     instance_id: str
     generation: int
     body_hit: bool
+    form_id: str
+    digit_actions: tuple[tuple[int, ActionKey], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +46,11 @@ class InputSnapshot:
             return None
         for hit in self.visible_hits:
             if hit.body_hit:
-                return DigitIntent(hit.instance_id, hit.generation, digit)
+                for number, action in hit.digit_actions:
+                    if number == digit:
+                        return DigitIntent(hit.instance_id, hit.generation, digit, hit.form_id, action)
+                # The first solid pet owns the hit even when its slot is empty.
+                return None
         return None
 
 
@@ -158,20 +168,26 @@ class InstanceRouter(PetInstanceRegistry):
     def publish_snapshot(
         self, point: QPointF, *, panel_blocks_digits: bool = False
     ) -> InputSnapshot:
-        return InputSnapshot(
-            panel_blocks_digits,
-            tuple(
-                InstanceHit(
-                    instance.instance_id,
-                    instance.generation,
-                    instance.window.body_hit_test(instance.window.mapFromGlobal(point)),
-                )
-                for instance in self.visible_instances()
-            ),
-        )
+        if panel_blocks_digits:
+            return InputSnapshot(panel_blocks_digits=True)
+        hits = []
+        for instance in self.visible_instances():
+            body_hit = instance.window.body_hit_test(instance.window.mapFromGlobal(point))
+            digits = (
+                tuple(instance.effective_digit_shortcuts().items())
+                if body_hit and instance.digit_input_available() else ()
+            )
+            hits.append(InstanceHit(instance.instance_id, instance.generation, body_hit, instance.stable_form_id, digits))
+        return InputSnapshot(visible_hits=tuple(hits))
 
     def resolve_digit_intent(self, intent: DigitIntent) -> PetInstance | None:
         instance = self.get(intent.instance_id)
-        if instance is None or instance.is_stale(intent.generation):
+        if (instance is None or instance.is_stale(intent.generation)
+                or instance.stable_form_id != intent.form_id
+                or not instance.window.isVisible() or instance.window.isMinimized()
+                or not instance.digit_input_available()):
+            return None
+        action = instance.effective_digit_shortcuts().get(intent.digit)
+        if action is None or action != intent.action or (action is ActionId.RANDOM) != (intent.action is ActionId.RANDOM):
             return None
         return instance

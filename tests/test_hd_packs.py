@@ -684,3 +684,68 @@ def test_hd_progress_throttles_and_preserves_large_counters(qapp, tmp_path, monk
     hd._run_download(HdPackEntry("cat", "Cat"), tmp_path, threading.Event())
     assert samples == [(0, total), (100, total), (200, total), (total, total)]
     hd.shutdown()
+
+
+
+def _assert_download_reinstall_preserves_predecessor(qtbot, storage, install, asset_name, archive_sha):
+    from shiyi_desktop_pet.hd_pack_service import _pack_swap_busy
+
+    def hashes(root):
+        return {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in root.rglob("*") if path.is_file()}
+
+    installed = install()
+    assert read_installed_pack_sha256(installed) == archive_sha
+    asset = installed / asset_name
+    original = asset.read_bytes()
+    edited = bytes((original[0] ^ 1,)) + original[1:]
+    asset.write_bytes(edited)
+    personal = installed / "custom"
+    (personal / "empty").mkdir(parents=True)
+    (personal / "notes.txt").write_bytes(b"user-owned notes")
+    independent = installed.parent / "independent.txt"
+    independent.write_bytes(b"independent user file")
+    predecessor_hashes = hashes(installed)
+    # The receipt still describes the original download despite the local edits.
+    assert read_installed_pack_sha256(installed) == archive_sha
+
+    assert install() == installed
+    qtbot.waitUntil(lambda: not _pack_swap_busy(installed))
+    assert asset.read_bytes() == original and not personal.exists()
+    assert read_installed_pack_sha256(installed) == archive_sha
+    assert independent.read_bytes() == b"independent user file"
+    assert set(installed.parent.iterdir()) == {installed, independent}
+
+    vault = storage / ".desktop-companion-preserved"
+    [manifest] = vault.rglob("manifest.json")
+    assert not manifest.is_relative_to(installed.parent)
+    record = json.loads(manifest.read_bytes())
+    assert Path(record["original"]) == installed
+    assert record["verified"]
+    assert {name: sha for name, sha in record["inventory"].items() if sha is not None} == predecessor_hashes
+    backup = manifest.parent / "original"
+    assert hashes(backup) == predecessor_hashes
+    assert (backup / "custom" / "empty").is_dir()
+
+
+def test_v01_hd_download_preserves_modified_predecessor(qtbot, tmp_path, local_hd_backend):
+    base_url, server = local_hd_backend
+    pet_id = "songyu"
+    manifest = dynamic_manifest(pet_id)
+    manifest["pixelRatio"] = 2.0
+    directory = write_manifest(tmp_path / "source", manifest)
+    write_fixture_atlases(directory, manifest)
+    archive_path = server.hd_packs.hd_dir / "songyu-hd.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        for asset in sorted(directory.iterdir()):
+            archive.write(asset, f"{pet_id}/{asset.name}")
+    sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    [published] = server.hd_packs.upsert_pack({
+        "pet_id": pet_id, "display_name": "宋玉", "filename": archive_path.name, "sha256": sha,
+    }, base_url)
+    entry = HdPackEntry.from_dict(published, base_url)
+    storage = tmp_path / "storage"
+    _assert_download_reinstall_preserves_predecessor(
+        qtbot, storage, lambda: download_and_install_hd_pack(entry, storage / "hd-packs"),
+        "spritesheet.webp", sha,
+    )

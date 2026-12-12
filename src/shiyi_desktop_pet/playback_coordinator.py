@@ -228,6 +228,7 @@ class PlaybackCoordinator(QObject):
         self, app: PetRuntime, command: RuntimeCommand, *, finished_action: ActionKey | None = None,
         manual: bool | None = None,
     ) -> None:
+        self._preview_clip = False
         transition, voice_token = self.click_transition or (None, None)
         self.click_transition = None
         if transition and finished_action == transition.enter_action and app._current_form() == transition.to_form:
@@ -308,6 +309,9 @@ class PlaybackCoordinator(QObject):
                 app.music.ensure_playing_for_action(
                     action, instance_id=app.instance_id, generation=app.generation,
                     explicit=explicit,
+                    music_resume_token=(
+                        command.music_resume_token if command is not None and not self.showcase_active else None
+                    ),
                 )
             self.start(authored, now_ms, manual=explicit, performed_action=action)
             self.last_action_played_ms[action] = now_ms
@@ -357,10 +361,12 @@ class PlaybackCoordinator(QObject):
         self._show_wander_idle(app, now_ms)
         self.schedule_wander(app)
         self.schedule_autonomous(app)
+        app._retry_form_track_restore()
 
     def play_action(
         self, app: PetRuntime, action: ActionKey, *, defer_autonomous: bool, manual: bool = False,
         preview: bool = False, interaction_voice: bool = True, visual_only: bool = False,
+        music_resume_token: int | None = None,
     ) -> None:
         if action not in app.catalog.action_ids:
             raise ValueError(f"unsupported action: {action}")
@@ -405,6 +411,7 @@ class PlaybackCoordinator(QObject):
                 app.music.ensure_playing_for_action(
                     action, instance_id=app.instance_id, generation=app.generation,
                     explicit=explicit,
+                    music_resume_token=music_resume_token if explicit else None,
                 )
             self.start(action, now_ms, manual=explicit, visual_only=visual_only)
             self.last_action_played_ms[action] = now_ms
@@ -432,6 +439,7 @@ class PlaybackCoordinator(QObject):
 
     def start_showcase(self, app: PetRuntime) -> None:
         self.cancel_showcase(app)
+        self._preview_clip = False
         app.window.cancel_pending_click()
         app.voice.release_media()
         app._interrupt_wander(reschedule=False)
@@ -589,7 +597,8 @@ class PlaybackCoordinator(QObject):
         else:
             action = self.behavior.current_action
             if app._runtime_hold_until_ms is not None:
-                return max(1, app._runtime_hold_until_ms - now_ms)
+                remaining = app._runtime_hold_until_ms - now_ms
+                return max(1, remaining) if remaining > 0 else max(1, self._form_boundary_click_delay(app))
             if action is None:
                 return 16
             if app.multiform.transition_overlay is None:
@@ -602,6 +611,8 @@ class PlaybackCoordinator(QObject):
             # During a clip's hold the last pose is stationary.
             finish = animation_end + spec.hold_ms
             if elapsed >= finish:
+                if owner is PlaybackOwner.SCRIPTED:
+                    return max(16, self._form_boundary_click_delay(app))
                 return 16
             return self._delay_to_source_time(app, now_ms, finish)
 
@@ -832,6 +843,10 @@ class PlaybackCoordinator(QObject):
         app._motion.reset()
         self._prefetched_wander_phase_action = None
         self._show_wander_idle(app, now_ms)
+        if app.window.body_click_pending:
+            self.schedule_wander(app)
+            self.schedule_autonomous(app)
+            return
         offer = self.try_due_form_switch(app, now_ms)
         if offer is not None:
             if not offer:
@@ -943,7 +958,6 @@ class PlaybackCoordinator(QObject):
                 app._show_action_frame(action, last_index, overlay=controller.transition_overlay, loop=False)
             if now_ms < app._runtime_hold_until_ms:
                 return
-            app._runtime_hold_until_ms = None
             self.finish_runtime_clip(app, now_ms)
             return
 
@@ -1019,7 +1033,22 @@ class PlaybackCoordinator(QObject):
             index = performed.frame_index_at(performed_elapsed)
         return PlaybackStep(index, step.finished), performed_elapsed
 
+    @staticmethod
+    def _form_boundary_click_delay(app: PetRuntime) -> int:
+        if app.multiform.natural_form_boundary and not (
+            app.multiform.playing_resident and app.holding_form_for_song
+        ):
+            return app.window.click_retry_delay_ms
+        return 0
+
     def finish_runtime_clip(self, app: PetRuntime, now_ms: int) -> None:
+        # The captured hit still belongs to this form. Leave the completed
+        # clip and its residence deadline intact until the click is resolved.
+        if self._form_boundary_click_delay(app):
+            return
+        if app.multiform.playing_resident:
+            app._retry_form_track_restore(resident_boundary=True)
+        app._runtime_hold_until_ms = None
         speed = self.speed_multiplier(app)
 
         def duration(action: ActionKey) -> int:
@@ -1076,9 +1105,9 @@ class PlaybackCoordinator(QObject):
         if cursor_moved:
             self.last_cursor_position = QPoint(cursor)
             self.last_cursor_move_ms = now_ms
-            if self.gaze_delays_autonomous(app):
+            if not self.showcase_active and self.gaze_delays_autonomous(app):
                 self.schedule_autonomous(app)
-        if self.fixed_look_degrees is not None:
+        if self.showcase_active or self.fixed_look_degrees is not None:
             return
         if (
             not app.catalog.supports_gaze_for(app._current_form())
@@ -1227,6 +1256,7 @@ class PlaybackCoordinator(QObject):
             self.render_base(app, now_ms)
 
     def resume_base(self, app: PetRuntime) -> None:
+        self._preview_clip = False
         now = app._now_ms()
         self.start(app.catalog.idle_action_for(app._current_form()), now)
         self.render_base(app, now, synchronous=True)
@@ -1234,6 +1264,7 @@ class PlaybackCoordinator(QObject):
             app._schedule_wander()
         self.schedule_autonomous(app)
         app._sync_animation_timer_pacing()
+        app._retry_form_track_restore()
 
     def autonomous_eligible(self, app: PetRuntime) -> bool:
         return (
@@ -1284,7 +1315,8 @@ class PlaybackCoordinator(QObject):
 
     def try_due_form_switch(self, app: PetRuntime, now_ms: int) -> bool | None:
         """Return whether an offer started, or None when nothing was offered."""
-        if app.voice.busy or app.holding_form_for_song or not self.form_switch_eligible(app):
+        if (app.window.body_click_pending or app.voice.busy or app.holding_form_for_song
+                or not self.form_switch_eligible(app)):
             return None
         controller = app.multiform
         if app.wander_target is None:
@@ -1376,12 +1408,13 @@ class PlaybackCoordinator(QObject):
         if not delays:
             app.autonomous_timer.stop()
             return
-        app.autonomous_timer.start(min(delays))
+        app.autonomous_timer.start(max(min(delays), app.window.click_retry_delay_ms))
 
     def autonomous_timeout(self, app: PetRuntime) -> None:
-        if app.voice.busy:
+        click_delay = app.window.click_retry_delay_ms
+        if click_delay or app.voice.busy:
             if self.autonomous_eligible(app) or self.form_switch_eligible(app):
-                app.autonomous_timer.start(_VOICE_RETRY_MS)
+                app.autonomous_timer.start(click_delay or _VOICE_RETRY_MS)
             return
         now_ms = app._now_ms()
         if self.try_due_form_switch(app, now_ms) is not None:

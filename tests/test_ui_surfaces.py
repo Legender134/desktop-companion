@@ -14,8 +14,9 @@ from PySide6.QtWidgets import QAbstractButton, QLabel, QProgressBar, QWidget
 from app_support import _controller
 from shiyi_desktop_pet import _animation_atlas, pet_store_service
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
-from shiyi_desktop_pet.hd_pack_service import HdPackEntry, _RECEIPT_NAME
+from shiyi_desktop_pet.hd_pack_service import HdPackEntry, HdPackTaskState, _RECEIPT_NAME
 from shiyi_desktop_pet.menu_controller import MenuCommand
+from shiyi_desktop_pet.modular_pack_service import AddonPackEntry, MusicPackEntry
 from shiyi_desktop_pet.pet_registry import PetLoadIssue, PetRegistry
 from shiyi_desktop_pet.pet_store_service import CloudPackVariant, CloudPetEntry, PetStoreTaskState
 from shiyi_desktop_pet.resource_locator import resource_root
@@ -72,6 +73,49 @@ def quick(c):
     c.window.menu_requested.emit(c.window.body_global_rect().center().toPoint())
     assert c.ui.popover.isVisible()
     return c.ui.popover
+
+
+@pytest.mark.parametrize("failure", ["mkdir", "open", None])
+def test_ui_r05_open_updates_folder_is_recoverable(make_app, tmp_path, monkeypatch, qapp, failure):
+    from PySide6.QtGui import QDesktopServices
+
+    app = make_app()
+    app._auto_check_updates = False
+    page = app.ui.open_hub("updates_feedback").page
+    app.updater.updates_dir = directory = tmp_path / "updates"
+    cached = tmp_path / "local-install-fixture.exe"
+    cached.write_bytes(b"MZ-test")
+    app.updater._on_check_finished(True, ReleaseManifest("99.0.0"), cached, "", False)
+    page.hub.scroll.ensureWidgetVisible(page.open_folder_btn)
+    qapp.processEvents()
+    assert page.open_folder_btn.isVisible() and page.open_folder_btn.isEnabled()
+    viewport = page.hub.scroll.viewport()
+    assert viewport.rect().contains(page.open_folder_btn.mapTo(viewport, page.open_folder_btn.rect().center()))
+    opened = []
+
+    def open_url(url):
+        opened.append(Path(url.toLocalFile()))
+        return failure != "open"
+
+    mkdir = Path.mkdir
+
+    def create(path, *args, **kwargs):
+        if path == directory and failure == "mkdir":
+            raise PermissionError("private path")
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", create)
+    monkeypatch.setattr(QDesktopServices, "openUrl", open_url)
+    page.open_folder_btn.click()
+    page.sync()
+    assert opened == ([] if failure == "mkdir" else [directory])
+    assert page.folder_error.isVisible() == bool(failure)
+    if failure:
+        assert "无法打开更新目录" in page.folder_error.text()
+        failure = None
+        page.open_folder_btn.click()
+        assert opened[-1] == directory and page.folder_error.isHidden()
+    assert directory.is_dir()
 
 
 def test_popover_rebind_cancels_scale_and_routes_to_clicked_instance(make_app):
@@ -461,6 +505,183 @@ def _record_pack_receipt(directory, variant):
     )
 
 
+def test_ui_r26_resource_and_software_percentages_update_in_place(make_app, qapp):
+    app = make_app(ui_theme="light")
+    app._auto_check_updates = False
+    store = app.pet_store
+    pid = "ziling"
+    store.catalog = (CloudPetEntry(pid, "紫灵", variants={"uhd": CloudPackVariant("uhd")}),)
+    store._cancels[pid] = Event()
+    store.tasks[pid] = PetStoreTaskState(phase="downloading", tier="uhd")
+    page = app.ui.open_hub("updates_feedback").page
+    updater = app.updater
+    updater._set_snapshot(replace(updater.snapshot, phase="downloading", release=ReleaseManifest("99.0.0")))
+    bars = {}
+    for name in ("uhdPackProgress_ziling", "downloadProgress"):
+        bar = page.findChild(QProgressBar, name)
+        percent = page.findChild(QLabel, name + "Percent")
+        assert not bar.isTextVisible() and bar.minimum() == bar.maximum() == 0
+        assert percent.isHidden() and not percent.text()
+        bars[name] = bar, percent
+    for value in (25, 50, 75, 100):
+        total = 2**36
+        done = total * value // 100
+        store._on_task_progress(pid, done, total)
+        updater._set_snapshot(replace(updater.snapshot, bytes_downloaded=done, bytes_total=total))
+        if value == 50:
+            app.dispatch_menu(MenuCommand("ui_theme", "dark"))
+        if value == 75:
+            app.hd_packs._catalog_loading = True
+            app.hd_packs.stateChanged.emit()
+            app.hd_packs._on_catalog_finished(False, None, "模拟列表刷新失败", True)
+        qapp.processEvents()
+        for name, (bar, percent) in bars.items():
+            assert page.findChild(QProgressBar, name) is bar
+            assert page.findChild(QLabel, name + "Percent") is percent
+            assert bar.value() == value and (bar.minimum(), bar.maximum()) == (0, 100)
+            assert percent.isVisible() and percent.text() == f"{value}%"
+            assert not percent.geometry().intersects(bar.geometry())
+    updater._set_snapshot(replace(updater.snapshot, bytes_total=None))
+    store._on_task_phase(pid, "extracting")
+    for name in bars:
+        bar = page.findChild(QProgressBar, name)
+        percent = page.findChild(QLabel, name + "Percent")
+        assert bar.minimum() == bar.maximum() == 0
+        assert not bar.isTextVisible() and percent.isHidden() and not percent.text()
+    updater._downloading = True
+    updater._set_snapshot(replace(updater.snapshot, update_mode="delta"))
+    updater._on_download_progress(0, 0)
+    assert page.update_message.isVisible() and "校验增量" in page.update_message.text()
+    updater._on_download_fallback(updater.snapshot.release)
+    assert page.update_message.isVisible() and "完整安装包" in page.update_message.text()
+
+
+@pytest.fixture(params=["addon", "music"])
+def modular_download(request, make_app, monkeypatch):
+    app = make_app("ziling")
+    app._auto_check_updates = False
+    kind = request.param
+    if kind == "addon":
+        ctrl = app.addon_packs
+        original = AddonPackEntry("ziling", "current", "扩展包", "ultimate", "1.0.0", "",
+                                  "addon.zip", "https://example.invalid/addon.zip", "a" * 64, 1000)
+        installed = replace(original, addon_id="installed")
+        added = replace(original, addon_id="added")
+        key = lambda entry: entry.key
+        suffix = lambda entry: f"{entry.pet_id}_{entry.addon_id}"
+        monkeypatch.setattr(ctrl, "is_installed", lambda pet_id, addon_id: addon_id == "installed")
+        page, page_prefix = "gallery", "galleryAddon"
+    else:
+        ctrl = app.music_packs
+        original = MusicPackEntry("current", "音乐包", "1.0.0", "", 1, "music.zip",
+                                  "https://example.invalid/music.zip", "a" * 64, 1000)
+        installed = replace(original, pack_id="installed")
+        added = replace(original, pack_id="added")
+        key = lambda entry: entry.pack_id
+        suffix = key
+        monkeypatch.setattr(ctrl, "is_installed", lambda pack_id: pack_id == "installed")
+        page, page_prefix = "actions", "actionsMusicPack"
+    monkeypatch.setattr(ctrl, "has_update", lambda entry: False)
+    ctrl._on_catalog_finished(True, (original, installed), "", False)
+    ctrl._cancels[key(original)] = Event()
+    ctrl._tasks[key(original)] = HdPackTaskState(phase="downloading", bytes_total=1000)
+    return app, ctrl, original, installed, added, key, suffix, kind, page, page_prefix
+
+
+def test_ui_fix_modular_updates_keep_progress_and_unrelated_confirmation(modular_download, qapp):
+    app, ctrl, original, installed, added, key, suffix, kind, _, _ = modular_download
+    hub = app.ui.open_hub("updates_feedback")
+    page = hub.page
+    prefix = f"{kind}Pack"
+    progress_name = f"{prefix}Progress_{suffix(original)}"
+    percent_name = f"{progress_name}Percent"
+    remove_name = f"{prefix}Remove_{suffix(installed)}"
+    bar = page.findChild(QProgressBar, progress_name)
+    percent = page.findChild(QLabel, percent_name)
+    assert bar is not None and percent is not None
+    remove = button(page, remove_name)
+    card = remove.parentWidget()
+    remove.click()
+    assert remove.text() == "确认删除？"
+
+    ctrl._on_task_progress(key(original), 500, 1000)
+    ctrl._on_catalog_finished(True, (added, original, installed), "", False)
+    qapp.processEvents()
+    assert button(page, f"{prefix}Download_{suffix(added)}").isVisible()
+    ctrl._cancels[key(added)] = Event()
+    ctrl._tasks[key(added)] = HdPackTaskState(phase="downloading", bytes_total=1000)
+    ctrl.stateChanged.emit()
+    collect_qt(qapp)
+    assert button(page, f"{prefix}Cancel_{suffix(added)}").isVisible()
+    assert page.findChild(QProgressBar, progress_name) is bar and bar.value() == 50
+    assert page.findChild(QLabel, percent_name) is percent and percent.text() == "50%"
+    assert button(page, remove_name) is remove and remove.parentWidget() is card
+    assert remove.text() == "确认删除？"
+
+    ctrl._on_task_progress(key(original), 750, 1000)
+    assert bar.value() == 75 and percent.text() == "75%"
+    ctrl._on_task_phase(key(original), "extracting")
+    collect_qt(qapp)
+    assert page.findChild(QProgressBar, progress_name) is bar and bar.minimum() == bar.maximum() == 0
+    assert page.findChild(QLabel, percent_name) is percent and percent.isHidden()
+    assert page.findChild(QAbstractButton, f"{prefix}Cancel_{suffix(original)}") is None
+    assert button(page, remove_name) is remove and remove.text() == "确认删除？"
+
+
+def test_ui_fix_modular_browse_pages_keep_progress_across_catalog_refresh(modular_download, qapp):
+    app, ctrl, original, installed, added, key, suffix, _, page_key, prefix = modular_download
+    hub = app.ui.open_hub(page_key)
+    progress_name = f"{prefix}Progress_{suffix(original)}"
+    percent_name = f"{progress_name}Percent"
+    bar = hub.page.findChild(QProgressBar, progress_name)
+    percent = hub.page.findChild(QLabel, percent_name)
+    assert bar is not None and percent is not None
+    ctrl._on_task_progress(key(original), 500, 1000)
+    assert bar.value() == 50 and percent.text() == "50%"
+    previous = hub.page
+    unrelated = app.music_packs if page_key == "gallery" else app.addon_packs
+    unrelated.stateChanged.emit()
+    assert hub.page is previous
+    ctrl._on_catalog_finished(True, (added, original, installed), "", False)
+    collect_qt(qapp)
+    assert hub.page.findChild(QProgressBar, progress_name) is bar and bar.value() == 50
+    assert hub.page.findChild(QLabel, percent_name) is percent and percent.text() == "50%"
+    cancel = button(hub.page, f"{prefix}Cancel_{suffix(original)}")
+    assert cancel.isVisible() and cancel.isEnabled()
+    ctrl._on_task_progress(key(original), 750, 1000)
+    assert bar.value() == 75 and percent.text() == "75%"
+
+
+def test_ui_fix_modular_worker_keeps_cancel_after_delisting(modular_download, qtbot, monkeypatch):
+    app, ctrl, original, installed, added, key, suffix, kind, _, _ = modular_download
+    cancelled = Event()
+
+    def install(*_args, cancel_event, progress_cb, **_kwargs):
+        progress_cb(500, 1000)
+        if cancel_event.wait(10):
+            cancelled.set()
+        raise pet_store_service.DownloadCancelledError()
+
+    monkeypatch.setattr(ctrl, "_install_pack", install)
+    ctrl._on_catalog_finished(True, (added, original, installed), "", False)
+    page = app.ui.open_hub("updates_feedback").page
+    prefix, item = f"{kind}Pack", suffix(added)
+    button(page, f"{prefix}Download_{item}").click()
+    bar = page.findChild(QProgressBar, f"{prefix}Progress_{item}")
+    try:
+        qtbot.waitUntil(lambda: bar.value() == 50)
+        ctrl._on_catalog_finished(True, (installed,), "", False)
+        assert page.findChild(QProgressBar, f"{prefix}Progress_{item}") is bar
+        button(page, f"{prefix}Cancel_{item}").click()
+        qtbot.waitUntil(lambda: ctrl.task_for_key(key(added)).phase == "idle")
+        assert cancelled.is_set()
+        assert added not in ctrl.all_known_entries()
+        assert page.findChild(QProgressBar, f"{prefix}Progress_{item}") is None
+    finally:
+        if key(added) in ctrl._cancels:
+            ctrl._cancels[key(added)].set()
+
+
 def test_gallery_store_updates_clear_independently_and_updates_page_tracks_hd_progress(
     make_app, library, tmp_path, qapp, qtbot, monkeypatch,
 ):
@@ -616,6 +837,29 @@ def test_compass_dispatches_real_atlas_steps_and_releases_gaze(make_app, qtbot, 
     assert c._fixed_look_degrees == 180 + 360/count
     click(hub.page, "freeLook", qtbot)
     assert c._fixed_look_degrees is None
+
+
+def test_music_catalog_completion_preserves_the_active_compass(make_app, qtbot, monkeypatch):
+    app = make_app("shiyi")
+    hub = app.ui.open_hub("actions")
+    dial = hub.page.findChild(GazeCompassWidget)
+    pet = app.primary_instance
+    render = pet._nearest_rendered_look_frame
+    entry = MusicPackEntry("test", "曲库", "1.0.0", "", 1, "test.zip",
+                           "https://example.invalid/test.zip", "a" * 64, 1000)
+
+    def finish_catalog_during_render(angle):
+        app.music_packs._on_catalog_finished(True, (entry,), "", False)
+        return render(angle)
+
+    monkeypatch.setattr(pet, "_nearest_rendered_look_frame", finish_catalog_during_render)
+    point = QPoint(dial.width() - 8, dial.rect().center().y())
+    qtbot.mousePress(dial, Qt.MouseButton.LeftButton, pos=point)
+    assert hub.page.findChild(GazeCompassWidget) is dial and pet._fixed_look_degrees == 90
+    assert button(hub.page, "actionsMusicPackDownload_test").isEnabled()
+    qtbot.mouseRelease(dial, Qt.MouseButton.LeftButton, pos=point)
+    qtbot.keyClick(dial, Qt.Key.Key_Right)
+    assert pet._fixed_look_degrees == 112.5
 
 
 def test_form_completion_changes_controls_without_a_ui_timer(make_app, qtbot, qapp):

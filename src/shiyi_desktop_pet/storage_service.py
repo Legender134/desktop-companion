@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import logging
 import os
@@ -17,9 +17,10 @@ from uuid import uuid4
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
-from ._migration_retirement import file_identity, retire_verified_file
-from ._pack_archive_io import inspect_pack_recovery_artifacts
+from ._migration_retirement import file_identity, reject_named_streams, retire_verified_file
+from ._pack_archive_io import inspect_pack_recovery_artifacts, valid_install_transaction_id
 from ._pet_pack_files import _MANIFEST_NAME, is_valid_pet_id
+from ._predecessor import prepare_predecessor, retire_predecessor, verify_predecessor, verify_predecessor_identity
 from .hd_pack_service import PackFileAccess, PackFileChange, _PACK_INSTALL_LOCK
 
 
@@ -29,6 +30,7 @@ from .music_pack import BUILTIN_MUSIC_CATALOG_NAME
 _LOGGER = logging.getLogger(__name__)
 STORAGE_SUBDIRS = ("pets", "hd-packs", "uhd-packs", "addon-packs", "music-packs")
 _WALLPAPER_SUBDIR = "wallpapers"
+_PRESERVED_SUBDIR = ".desktop-companion-preserved"
 _WALLPAPER_OBJECT_NAME = re.compile(r"([0-9a-f]{64})\.(?:png|jpg|jpeg|webp)")
 _COPY_CHUNK_BYTES = 256 * 1024
 _FREE_SPACE_MARGIN_BYTES = 64 * 1024 * 1024
@@ -596,6 +598,7 @@ def _migration_inventory(root: Path) -> _MigrationInventory:
     def directory(path: Path):
         if path != root and path.relative_to(root) not in directories:
             info = _ordinary_stat(path)
+            reject_named_streams(path)
             directories[path.relative_to(root)] = info.st_dev, info.st_ino
             directory(path.parent)
 
@@ -608,9 +611,11 @@ def _migration_inventory(root: Path) -> _MigrationInventory:
                     if stat.S_ISDIR(info.st_mode):
                         directory(path)
                     else:
+                        reject_named_streams(path)
                         files[path.relative_to(root)] = info
     for path, _, _ in _wallpaper_cache_files(root / _WALLPAPER_SUBDIR):
         files[path.relative_to(root)] = _ordinary_stat(path)
+        reject_named_streams(path)
         directory(path.parent)
     return _MigrationInventory(packs, files, directories)
 
@@ -636,6 +641,59 @@ def _verify_staging(source: Path, staging: Path, inventory: _MigrationInventory,
                     raise OSError(f"迁移校验失败，文件已更改：{relative}")
 
 
+def _directory_identity(path: Path) -> tuple[int, int, int]:
+    _check_existing_ancestors(path)
+    info = path.stat()
+    if not stat.S_ISDIR(info.st_mode) or not info.st_ino:
+        raise OSError(f"无法确认迁移目录身份：{path}")
+    return info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", 0)
+
+
+def _migration_candidate_identity(path: Path) -> tuple[int, int]:
+    _check_existing_ancestors(path)
+    info = path.stat(follow_symlinks=False)
+    if (not info.st_ino or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError(f"无法确认迁移资源身份：{path}")
+    # Content edits change size and mtime. NTFS can also inherit the previous
+    # occupant's creation time when a file is renamed into its old name.
+    return info.st_dev, info.st_ino
+
+
+@dataclass(frozen=True, slots=True)
+class _MigrationDestinations:
+    staging_identity: tuple[int, int, int]
+    predecessors: dict[Path, dict | None]
+    copies: _StagedCopies
+
+
+@dataclass(slots=True)
+class _StagedCopies:
+    directories: dict[Path, tuple[int, int, int]] = field(default_factory=dict)
+    files: dict[Path, tuple[os.stat_result, str]] = field(default_factory=dict)
+
+    def mkdir(self, staging: Path, relative: Path) -> None:
+        for parent in (*reversed(relative.parents), relative):
+            if parent == Path("."):
+                continue
+            path = staging / parent
+            if parent in self.directories:
+                if _directory_identity(path) != self.directories[parent]:
+                    raise OSError(f"迁移暂存目录已被替换：{path}")
+            else:
+                path.mkdir()
+                self.directories[parent] = _directory_identity(path)
+
+
+@dataclass(frozen=True, slots=True)
+class _MigrationMove:
+    destination: Path
+    staged: Path
+    backup: Path | None
+    predecessor: dict | None
+    staged_identity: tuple[int, int]
+
+
 class StorageMigrationController(QObject):
     """Non-blocking background copier + rollback-safe commit coordinator for pack storage."""
 
@@ -643,7 +701,7 @@ class StorageMigrationController(QObject):
     migrationCompleted = Signal(bool, str)
 
     _progressUpdated = Signal(object, object, str)
-    _stagingReady = Signal(object, object, object, object, object)
+    _stagingReady = Signal(object, object, object, object, object, object)
     _readersReady = Signal(object, object)
     _workerFailed = Signal(str)
     _cleanupFinished = Signal(object, str, int)
@@ -736,6 +794,8 @@ class StorageMigrationController(QObject):
 
     def _run_stage_copy(self, source: Path, target: Path) -> None:
         staging: Path | None = None
+        staging_identity: tuple[int, int, int] | None = None
+        copies = _StagedCopies()
         try:
             _ensure_no_unresolved_installs(source)
             _ensure_no_unresolved_installs(target)
@@ -743,7 +803,7 @@ class StorageMigrationController(QObject):
             digests: dict[Path, str] = {}
             if not inventory.files:
                 if not self._stopped:
-                    self._stagingReady.emit(source, target, inventory, None, digests)
+                    self._stagingReady.emit(source, target, inventory, None, digests, None)
                 return
 
             total_bytes = sum(info.st_size for info in inventory.files.values())
@@ -751,8 +811,9 @@ class StorageMigrationController(QObject):
             candidate = target / f".migrate-staging-{uuid4().hex}"
             candidate.mkdir()
             staging = candidate
+            staging_identity = _directory_identity(staging)
             for relative in inventory.directories:
-                (staging / relative).mkdir(parents=True, exist_ok=True)
+                copies.mkdir(staging, relative)
 
             copied = 0
             last_emit = 0.0
@@ -774,25 +835,110 @@ class StorageMigrationController(QObject):
                                 copied, total_bytes,
                                 f"正在迁移资源包：{format_storage_size(copied)} / {format_storage_size(total_bytes)}",
                             )
-                digest = digests[relative] = hasher.hexdigest()
+                    fout.flush()
+                    digest = hasher.hexdigest()
+                    copies.files[relative] = os.fstat(fout.fileno()), digest
+                digests[relative] = digest
                 if relative.parts[:2] == (_WALLPAPER_SUBDIR, "objects") and digest != relative.stem:
                     raise OSError(f"迁移校验失败，壁纸缓存摘要不一致：{relative}")
             _verify_staging(source, staging, inventory, digests)
+            destinations = self._preserve_destinations(target, staging, inventory.packs, copies=copies)
+            if destinations.staging_identity != staging_identity:
+                raise OSError(f"迁移暂存目录已被替换：{staging}")
 
             if self._stopped:
-                shutil.rmtree(staging, ignore_errors=True)
+                self._discard_staging(source, staging, staging_identity, copies)
             else:
                 self._progressUpdated.emit(
                     total_bytes,
                     total_bytes,
                     f"复制完成（{format_storage_size(total_bytes)}），正在安全切换目录…",
                 )
-                self._stagingReady.emit(source, target, inventory, staging, digests)
+                self._stagingReady.emit(source, target, inventory, staging, digests, destinations)
         except Exception as exc:
-            if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
+            if staging is not None and staging_identity is not None:
+                self._discard_staging(source, staging, staging_identity, copies)
             if not self._stopped:
                 self._workerFailed.emit(str(exc) or "迁移资源包失败。")
+
+    def _check_cancelled(self) -> None:
+        if self._stopped:
+            raise RuntimeError("应用正在退出，已中止迁移。")
+
+    def _preserve_destinations(
+        self, target: Path, staging: Path, packs: list[tuple[str, str, Path]],
+        *, copies: _StagedCopies | None = None,
+    ) -> _MigrationDestinations:
+        staging_identity = _directory_identity(staging)
+        transaction_id = staging.name.removeprefix(".migrate-staging-")
+        if not valid_install_transaction_id(transaction_id):
+            transaction_id = uuid4().hex
+        paths = [Path(tier) / key for tier, key, _ in packs]
+        paths.extend(Path(_WALLPAPER_SUBDIR) / relative
+                     for _, relative, _ in _wallpaper_cache_files(staging / _WALLPAPER_SUBDIR))
+        if copies is None:
+            # A pre-staged migration has no copy receipts. Record only the
+            # container identities and retain any rejected payloads.
+            copies = _StagedCopies()
+            for relative in paths:
+                for parent in relative.parents:
+                    if parent != Path(".") and parent not in copies.directories:
+                        copies.directories[parent] = _directory_identity(staging / parent)
+        vault = target / _PRESERVED_SUBDIR
+        predecessors = {}
+        for relative in paths:
+            self._check_cancelled()
+            predecessors[relative] = prepare_predecessor(
+                target / relative, staging / relative, transaction_id, vault=vault,
+                check_cancelled=self._check_cancelled,
+            )
+        return _MigrationDestinations(staging_identity, predecessors, copies)
+
+    def _discard_staging(
+        self, source: Path, staging: Path, identity: tuple[int, int, int], copies: _StagedCopies,
+    ) -> None:
+        try:
+            self._retire_staged_copies(source, staging, identity, copies)
+        except OSError:
+            self._logger.exception("Kept migration staging directory %s", staging)
+
+    def _retire_staged_copies(
+        self, source: Path, staging: Path, identity: tuple[int, int, int], copies: _StagedCopies,
+    ) -> None:
+        for relative, (staged_file, digest) in copies.files.items():
+            self._verify_staging_identity(staging, identity)
+            path = staging / relative
+            _check_existing_ancestors(path)
+            try:
+                _ordinary_stat(path)
+            except FileNotFoundError:
+                continue  # The candidate may already have been moved out of staging.
+            for parent in relative.parents:
+                if parent != Path(".") and _directory_identity(staging / parent) != copies.directories[parent]:
+                    raise OSError(f"迁移暂存目录已被替换：{staging / parent}")
+            original = source / relative
+            _check_existing_ancestors(original)
+            retire_verified_file(path, original, staged_file, digest)
+        self._prune_staging(staging, identity, copies)
+
+    def _prune_staging(self, staging: Path, identity: tuple[int, int, int], copies: _StagedCopies) -> None:
+        directories = sorted(copies.directories, key=lambda path: -len(path.parts))
+        for relative in (*directories, Path(".")):
+            self._verify_staging_identity(staging, identity)
+            path = staging / relative
+            expected = identity if relative == Path(".") else copies.directories[relative]
+            try:
+                if _directory_identity(path) != expected:
+                    raise OSError(f"迁移暂存目录已被替换：{path}")
+                reject_named_streams(path)
+                path.rmdir()  # The kernel checks emptiness at deletion.
+            except FileNotFoundError:
+                continue
+
+    @staticmethod
+    def _verify_staging_identity(staging: Path, identity: tuple[int, int, int]) -> None:
+        if _directory_identity(staging) != identity:
+            raise OSError(f"迁移暂存目录已被替换：{staging}")
 
     def _on_progress(self, copied: int, total: int, message: str) -> None:
         if self._stopped or self.state.phase != "copying":
@@ -814,10 +960,11 @@ class StorageMigrationController(QObject):
         inventory: _MigrationInventory,
         staging: Path | None,
         digests: dict[Path, str],
+        destinations: _MigrationDestinations | None,
     ) -> None:
         if self._stopped:
-            if staging is not None:
-                self._start_cleanup(target, "", [staging])
+            if staging is not None and destinations is not None:
+                self._start_cleanup(target, "", staging, destinations, source)
             return
         self.state = StorageMigrationState(
             phase="switching",
@@ -828,7 +975,7 @@ class StorageMigrationController(QObject):
             migrate_existing=True,
         )
         self.stateChanged.emit()
-        self._prepare_commit(source, target, True, inventory.packs, staging, inventory, digests)
+        self._prepare_commit(source, target, True, inventory.packs, staging, inventory, digests, destinations)
 
     def _prepare_commit(
         self,
@@ -839,32 +986,47 @@ class StorageMigrationController(QObject):
         staging: Path | None,
         inventory: _MigrationInventory | None = None,
         digests: dict[Path, str] | None = None,
+        destinations: _MigrationDestinations | None = None,
     ) -> None:
         def finish(error: Exception | None = None) -> None:
             self._finalize_commit(source, target, migrate_existing, packs, staging, preparation_error=error,
-                                  inventory=inventory, digests=digests)
+                                  inventory=inventory, digests=digests, destinations=destinations)
+
+        def verify_destinations() -> None:
+            if destinations is None or staging is None:
+                return
+            self._verify_staging_identity(staging, destinations.staging_identity)
+            for relative, proof in destinations.predecessors.items():
+                self._check_cancelled()
+                verify_predecessor(target / relative, proof, successor=staging / relative)
 
         try:
             changes = self._prepare_callback(source, target) if self._prepare_callback is not None else ()
-            if any(not barrier.is_set() for change in changes for barrier in change.release_barriers):
+            if destinations is not None or any(
+                not barrier.is_set() for change in changes for barrier in change.release_barriers
+            ):
                 worker = threading.Thread(
-                    target=self._wait_for_readers, args=(changes, finish),
+                    target=self._wait_for_readers, args=(changes, verify_destinations, finish),
                     name="DesktopCompanionStorageDrain", daemon=True,
                 )
                 worker.start()
                 return
+            for change in changes:
+                change.wait_for_release(self._cancel_drain)
         except Exception as error:
             finish(error)
         else:
             finish()
 
     def _wait_for_readers(
-        self, changes: tuple[PackFileChange, ...], finish: Callable[[Exception | None], None],
+        self, changes: tuple[PackFileChange, ...], verify: Callable[[], None],
+        finish: Callable[[Exception | None], None],
     ) -> None:
         error = None
         try:
             for change in changes:
                 change.wait_for_release(self._cancel_drain)
+            verify()
         except Exception as exc:
             error = exc
         self._readersReady.emit(finish, error)
@@ -883,24 +1045,34 @@ class StorageMigrationController(QObject):
         preparation_error: Exception | None = None,
         inventory: _MigrationInventory | None = None,
         digests: dict[Path, str] | None = None,
+        destinations: _MigrationDestinations | None = None,
     ) -> None:
-        moved_pairs: list[tuple[Path, Path, Path | None]] = []
+        moved_pairs: list[_MigrationMove] = []
         wallpaper_rel_paths: list[Path] = []
 
-        def swap(src_staged: Path, dst_final: Path, backup: Path, *, is_directory: bool) -> None:
-            if _has_reparse_ancestor(dst_final):
-                raise ValueError(f"目标资源不能包含符号链接或目录联接：{dst_final}")
+        def swap(relative: Path) -> None:
+            assert staging is not None and destinations is not None
+            self._verify_staging_identity(staging, destinations.staging_identity)
+            src_staged, dst_final = staging / relative, target / relative
+            proof = destinations.predecessors[relative]
+            verify_predecessor_identity(dst_final, proof)
             dst_final.parent.mkdir(parents=True, exist_ok=True)
-            previous: Path | None = None
-            if dst_final.exists():
-                if not (dst_final.is_dir() if is_directory else dst_final.is_file()):
-                    raise ValueError(f"目标资源路径类型无效：{dst_final}")
+            staged_identity = _migration_candidate_identity(src_staged)
+            backup = None
+            if proof is not None:
                 # Root setters may clean up completed installer backups during rebinding.
-                backup.parent.mkdir(parents=True, exist_ok=True)
+                backup = staging / ".destination-backups" / relative
+                _check_existing_ancestors(backup)
+                destinations.copies.mkdir(staging, backup.parent.relative_to(staging))
+            # Record intent first. Either rename can fail after moving the entry.
+            moved_pairs.append(_MigrationMove(dst_final, src_staged, backup, proof, staged_identity))
+            if backup is not None:
                 dst_final.rename(backup)
-                previous = backup
-            moved_pairs.append((dst_final, src_staged, previous))
+                verify_predecessor_identity(backup, proof)
+            verify_predecessor_identity(dst_final, None)
             src_staged.rename(dst_final)
+            if _migration_candidate_identity(dst_final) != staged_identity:
+                raise OSError(f"迁移资源已被替换：{dst_final}")
 
         try:
             if preparation_error is not None:
@@ -919,16 +1091,14 @@ class StorageMigrationController(QObject):
                 if migrate_existing:
                     _ensure_no_unresolved_installs(source)
                 if staging is not None:
+                    if destinations is None:
+                        destinations = self._preserve_destinations(target, staging, packs)
                     for sub, pack_key, _ in packs:
-                        relative = Path(sub) / pack_key
-                        swap(staging / relative, target / relative,
-                             staging / ".destination-backups" / relative, is_directory=True)
-                    wallpaper_files = _wallpaper_cache_files(staging / _WALLPAPER_SUBDIR)
-                    for staged_file, rel_path, _ in wallpaper_files:
-                        relative = Path(_WALLPAPER_SUBDIR) / rel_path
-                        swap(staged_file, target / relative,
-                             staging / ".destination-backups" / relative, is_directory=False)
-                        wallpaper_rel_paths.append(relative)
+                        swap(Path(sub) / pack_key)
+                    for relative in destinations.predecessors:
+                        if relative.parts[0] == _WALLPAPER_SUBDIR:
+                            swap(relative)
+                            wallpaper_rel_paths.append(relative)
 
             # Rebind and save on the GUI thread after readers release the old paths.
             self._commit_callback(source, target, migrate_existing, packs, staging)
@@ -936,30 +1106,65 @@ class StorageMigrationController(QObject):
         except Exception as exc:
             self._logger.exception("Pack storage switch failed; rolling back")
             rollback_failed = False
+            rejected_root = None
+
+            def quarantine_directory() -> Path:
+                nonlocal rejected_root
+                if rejected_root is None:
+                    directory = target / f".migrate-rejected-{uuid4().hex}"
+                    _check_existing_ancestors(directory)
+                    directory.mkdir()
+                    rejected_root = directory
+                return rejected_root
+
+            def quarantine(move: _MigrationMove) -> None:
+                # The candidate was visible at the final path. It may contain files
+                # added after the swap, so keep it outside the staging cleanup tree.
+                rejected = quarantine_directory() / move.destination.relative_to(target)
+                verify_predecessor_identity(rejected, None)
+                rejected.parent.mkdir(parents=True, exist_ok=True)
+                move.destination.rename(rejected)
+                if _migration_candidate_identity(rejected) != move.staged_identity:
+                    raise OSError(f"待退回资源的身份已变化，保留原件：{rejected}")
+
             with _PACK_INSTALL_LOCK:
-                for dst_final, src_staged, backup in reversed(moved_pairs):
+                for move in reversed(moved_pairs):
                     try:
-                        if not src_staged.exists() and dst_final.exists():
-                            dst_final.rename(src_staged)
-                        if backup is not None:
-                            backup.rename(dst_final)
-                    except OSError:
+                        assert staging is not None and destinations is not None
+                        self._verify_staging_identity(staging, destinations.staging_identity)
+                        self._restore_destination(move, quarantine)
+                    except (OSError, ValueError):
                         rollback_failed = True
-                        self._logger.exception("Could not restore %s from %s", dst_final, backup)
+                        self._logger.exception("Could not restore %s from %s", move.destination, move.backup)
             if self._rollback_callback is not None:
                 try:
                     self._rollback_callback()
                 except Exception:
                     rollback_failed = True
                     self._logger.exception("Could not restore application storage bindings")
-            if staging is not None and not rollback_failed:
-                self._start_cleanup(target, "", [staging])
+            if staging is not None and destinations is not None and not rollback_failed:
+                if inventory is not None:
+                    self._start_cleanup(target, "", staging, destinations, source)
+                else:
+                    # The caller supplied this staging tree without copy receipts.
+                    # Isolate it intact, including any content added during rollback.
+                    try:
+                        self._verify_staging_identity(staging, destinations.staging_identity)
+                        retained = quarantine_directory() / "staging"
+                        verify_predecessor_identity(retained, None)
+                        staging.rename(retained)
+                    except OSError:
+                        self._logger.exception("Kept migration staging directory %s", staging)
             if self._stopped:
                 return
             err_msg = (
                 f"切换存储路径失败，部分目标目录未能回滚：{exc}" if rollback_failed
                 else f"切换存储路径失败，已自动回滚：{exc}"
             )
+            if rejected_root is not None:
+                err_msg += f"换入的内容已保留至「{rejected_root}」。"
+            if rollback_failed and staging is not None:
+                err_msg += f"迁移暂存内容已保留至「{staging}」。"
             self.state = StorageMigrationState(phase="error", message=err_msg)
             self.stateChanged.emit()
             self.migrationCompleted.emit(False, err_msg)
@@ -971,34 +1176,73 @@ class StorageMigrationController(QObject):
         if wallpaper_rel_paths:
             migrated.append("壁纸缓存")
         done_msg = f"已切换存储路径并迁移{'和'.join(migrated)}。" if migrated else "已切换灵宠资源存储路径。"
-        obsolete = [staging] if staging is not None else []
-        if obsolete:
+        if staging is not None and destinations is not None:
+            if any(proof is not None and proof["backup"] is not None
+                   for proof in destinations.predecessors.values()):
+                done_msg += f"冲突原件已保全至「{target / _PRESERVED_SUBDIR}」。"
             self.state = StorageMigrationState(
                 phase="cleaning", message="正在后台清理旧资源目录…", target_root=target,
                 migrate_existing=migrate_existing,
             )
             self.stateChanged.emit()
             self._start_cleanup(
-                target, done_msg, obsolete, source, inventory, digests,
+                target, done_msg, staging, destinations, source, inventory, digests, committed=True,
             )
         else:
             self._on_cleanup_finished(target, done_msg, 0)
 
+    @staticmethod
+    def _restore_destination(move: _MigrationMove, quarantine: Callable[[_MigrationMove], None]) -> None:
+        for path in (move.destination, move.staged, move.backup):
+            if path is not None:
+                _check_existing_ancestors(path)
+        if move.backup is not None:
+            if not move.backup.exists():
+                # The first rename may have failed before moving the predecessor.
+                verify_predecessor_identity(move.destination, move.predecessor)
+                return
+            verify_predecessor_identity(move.backup, move.predecessor)
+        if not move.staged.exists():
+            if _migration_candidate_identity(move.destination) != move.staged_identity:
+                raise OSError(f"迁移结果身份已变化，保留原件：{move.destination}")
+            quarantine(move)
+        verify_predecessor_identity(move.destination, None)
+        if move.backup is not None:
+            verify_predecessor_identity(move.backup, move.predecessor)
+            move.backup.rename(move.destination)
+            verify_predecessor_identity(move.destination, move.predecessor)
+
+    def _retire_destinations(self, target: Path, staging: Path, plan: _MigrationDestinations) -> None:
+        backup_root = staging / ".destination-backups"
+        for relative, proof in plan.predecessors.items():
+            self._verify_staging_identity(staging, plan.staging_identity)
+            previous = backup_root / relative
+            entries = verify_predecessor(previous, proof, successor=target / relative)
+            if proof is not None:
+                retire_predecessor(previous, proof, successor=target / relative, entries=entries)
+        self._prune_staging(staging, plan.staging_identity, plan.copies)
+
     def _start_cleanup(
-        self, target: Path, message: str, obsolete: list[Path], source: Path | None = None,
+        self, target: Path, message: str, staging: Path, destinations: _MigrationDestinations,
+        source: Path | None = None,
         inventory: _MigrationInventory | None = None, digests: dict[Path, str] | None = None,
+        *, committed: bool = False,
     ) -> None:
         def cleanup() -> None:
             warnings = 0
-            for directory in obsolete:
-                try:
-                    shutil.rmtree(directory)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    warnings += 1
-                    self._logger.exception("Could not remove migration directory %s", directory)
-            if source is not None and inventory is not None and digests is not None:
+            status_message = message
+            try:
+                self._verify_staging_identity(staging, destinations.staging_identity)
+                if committed:
+                    self._retire_destinations(target, staging, destinations)
+                else:
+                    assert source is not None
+                    self._retire_staged_copies(source, staging, destinations.staging_identity, destinations.copies)
+            except (OSError, ValueError):
+                warnings += 1
+                self._logger.exception("Kept migration staging directory %s", staging)
+                status_message += f"迁移清理未完成，已保留「{staging}」。"
+            if committed and source is not None and inventory is not None and digests is not None:
                 for relative, original in inventory.files.items():
                     try:
                         _check_existing_ancestors(source)
@@ -1018,21 +1262,22 @@ class StorageMigrationController(QObject):
                         _check_existing_ancestors(directory)
                         info = _ordinary_stat(directory)
                         if info.st_ino and (info.st_dev, info.st_ino) == identity:
+                            reject_named_streams(directory)
                             directory.rmdir()  # Only an inventoried, still-empty directory.
                     except FileNotFoundError:
                         pass
                     except OSError:
                         warnings += 1
             if message and not self._stopped:
-                self._cleanupFinished.emit(target, message, warnings)
+                self._cleanupFinished.emit(target, status_message, warnings)
 
         worker = threading.Thread(target=cleanup, name="DesktopCompanionStorageCleanup", daemon=True)
         try:
             worker.start()
         except RuntimeError:
-            self._logger.exception("Could not start storage cleanup for %s", obsolete)
+            self._logger.exception("Could not start storage cleanup for %s", staging)
             if message:
-                self._on_cleanup_finished(target, message, len(obsolete))
+                self._on_cleanup_finished(target, message, 1)
 
     def _on_cleanup_finished(self, target: Path, message: str, warnings: int) -> None:
         if self._stopped:

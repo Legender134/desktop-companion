@@ -286,6 +286,36 @@ class PetDefinition:
         return {key: tuple(forms) for key, forms in owners.items()}
 
     @property
+    def auxiliary_action_ids(self) -> frozenset[ActionKey]:
+        """Animation phases and reserved speech that are part of another operation."""
+        helpers = set(self.speaking_action_ids)
+        if self.form_transition_effect is not None:
+            helpers.add(self.form_transition_effect.action)
+        for transformation in self.transformations:
+            helpers.update((transformation.enter_action, transformation.exit_action))
+        for action in self.actions:
+            helpers.update(phase for phase in (action.takeoff_action, action.land_action) if phase is not None)
+        return frozenset(helpers)
+
+    def chat_actions_by_form(self) -> dict[str, tuple[ActionKey, ...]]:
+        """Resolve chat motions from the definition without loading animation frames."""
+        helpers = self.auxiliary_action_ids
+        finite_interactions = {
+            action.action_id for action in self.actions
+            if action.role is ActionRole.INTERACTION
+            and action.spec is not None
+            and action.spec.loops is not None
+            and action.action_id not in helpers
+        }
+        return {
+            form.key: tuple(dict.fromkeys(
+                action for action in form.interaction_actions
+                if action != form.idle_action and action in finite_interactions
+            ))
+            for form in self.forms
+        }
+
+    @property
     def spritesheet_path(self) -> Path:
         return self.atlases[0].path
 

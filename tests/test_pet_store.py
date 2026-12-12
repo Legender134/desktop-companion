@@ -1066,3 +1066,27 @@ def test_cleanup_user_pack_staging_preserves_installed_pets(tmp_path):
     cleanup_update_artifacts(tmp_path / "updates", user_pets_dir=user_pets)
     assert list(user_pets.iterdir()) == [installed]
     assert (installed / "pet.json").is_file()
+
+
+
+@pytest.mark.parametrize("tier", ["standard", "uhd"])
+def test_v01_store_download_preserves_modified_predecessor(qtbot, tmp_path, backend, published_pet, tier):
+    from test_hd_packs import _assert_download_reinstall_preserves_predecessor
+
+    base_url, _ = backend
+    pet_id, admin, _, _, metadata = published_pet
+    if tier == "uhd":
+        filename = "nangongwan-uhd.zip"
+        payload = _archive(_write_pack(tmp_path / "uhd-source", pet_id, hd=True))
+        _json(base_url, f"/admin/api/pet-store/upload/{filename}", body=payload, method="PUT", opener=admin)
+        variants = {**metadata["variants"], "uhd": {"filename": filename, "fps": 60, "pixel_ratio": 2.0}}
+        assert _json(base_url, "/admin/api/pet-store/upsert",
+                     body={**metadata, "variants": variants}, opener=admin)["ok"]
+    [entry] = fetch_pet_store_catalog(base_url)
+    variant = entry.variants[tier]
+    storage = tmp_path / "storage"
+    root = storage / ("pets" if tier == "standard" else "uhd-packs")
+    _assert_download_reinstall_preserves_predecessor(
+        qtbot, storage, lambda: download_and_install_store_pack(pet_id, variant, root),
+        "spritesheet.webp", variant.sha256,
+    )

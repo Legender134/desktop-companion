@@ -715,14 +715,16 @@ class _WallpaperWorker:
 
     def _run(self) -> None:
         with ExitStack() as lifetime:
+            apartment_error = None
             try:
                 lifetime.enter_context(desktop_wallpaper_apartment())
             except OSError as error:
-                self._drain(error)
-            else:
-                self._drain(None)
+                apartment_error = type(error).__name__
+                _LOGGER.warning("Wallpaper COM initialization failed (%s)", apartment_error)
+            # Leave the exception handler before entering the long-lived loop.
+            self._drain(apartment_error)
 
-    def _drain(self, apartment_error: OSError | None) -> None:
+    def _drain(self, apartment_error: str | None) -> None:
         while True:
             with self._lock:
                 self._lock.wait_for(lambda: bool(self._pending) or self._closing)
@@ -739,14 +741,14 @@ class _WallpaperWorker:
                 except RuntimeError:
                     pass  # Qt owner has been disposed
 
-    def _execute(self, work: _Work, apartment_error: OSError | None) -> _Result:
+    def _execute(self, work: _Work, apartment_error: str | None) -> _Result:
         transaction = self._transaction
         try:
             if work.kind == "validate":
                 validate_local_wallpaper(work.paths[0])
                 return _Result(valid_binding=True)
             if apartment_error is not None:
-                raise apartment_error
+                return self._failure_result(work)
             transaction.recover_claims()
             if work.kind in ("reconcile", "restore"):
                 record = transaction.load()
@@ -770,11 +772,15 @@ class _WallpaperWorker:
             return _Result("当前 Windows 背景模式无法安全恢复，已保留桌面设置。")
         except (OSError, ValueError) as error:
             _LOGGER.warning("Wallpaper sync operation failed (%s)", type(error).__name__)
-            if work.kind in ("reconcile", "restore"):
-                return _Result("原壁纸恢复失败。备份已保留，可重试。")
-            if work.kind == "validate":
-                return _Result("无法使用绑定的本地壁纸。")
-            return _Result("壁纸备份或应用失败，可重新尝试。")
+            return self._failure_result(work)
+
+    @staticmethod
+    def _failure_result(work: _Work) -> _Result:
+        if work.kind in ("reconcile", "restore"):
+            return _Result("原壁纸恢复失败。备份已保留，可重试。")
+        if work.kind == "validate":
+            return _Result("无法使用绑定的本地壁纸。")
+        return _Result("壁纸备份或应用失败，可重新尝试。")
 
     def _set_wallpaper(self, work: _Work) -> _Result:
         transaction = self._transaction

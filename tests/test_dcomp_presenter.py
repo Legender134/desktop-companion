@@ -91,6 +91,36 @@ def test_unmasked_window_uses_qt_painter_by_default(qtbot):
     disabled.close()
 
 
+@pytest.mark.parametrize("hardware_succeeds", [True, False])
+def test_frame_is_confirmed_by_hardware_success_or_raster_paint(qtbot, hardware_succeeds):
+    window = PetWindow(AnimationCatalog.load_default(), use_window_mask=False)
+    qtbot.addWidget(window)
+    window.set_frame(_asymmetric_frame(), 100)
+    window.show()
+    qtbot.waitUntil(lambda: window.frame_presented)
+    requests = []
+    confirmed = []
+
+    def present(image, *, mirrored):
+        requests.append((mirrored, window.frame_presented))
+        return hardware_succeeds
+
+    # Keep the real Qt backing store and substitute only the GPU driver's result.
+    window._dcomp = SimpleNamespace(active=True, present=present, close=lambda: None, hide=lambda: None)
+    with window.presentation_tick():
+        window.set_frame(_asymmetric_frame(mirrored=True), 100)
+        window.after_frame_presented(lambda: confirmed.append(window.presentation_backend))
+        assert not window.frame_presented and not confirmed
+    assert requests == [(True, False)]
+    if hardware_succeeds:
+        assert window.frame_presented and confirmed == ["dcomp"]
+    else:
+        assert not window.frame_presented and not confirmed
+        qtbot.waitUntil(lambda: window.frame_presented)
+        assert confirmed == ["raster"]
+    window.close()
+
+
 def test_dcomp_init_failure_falls_back_silently_to_cpu_painter(qtbot, monkeypatch):
     catalog = AnimationCatalog.load_default()
     calls = []

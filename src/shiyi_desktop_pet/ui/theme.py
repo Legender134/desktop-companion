@@ -179,6 +179,20 @@ def apply_native_frame(widget, theme: Theme) -> None:
         pass
 
 
+def combo_box_stylesheet(t: Theme) -> str:
+    return f"""
+    QComboBox {{ color: {t.text}; background-color: {t.canvas}; border: 1px solid {t.line};
+        border-radius: 6px; padding: 4px 6px; selection-background-color: {t.accent};
+        selection-color: {t.on_accent}; }}
+    QComboBox:hover {{ border-color: {t.muted}; }}
+    QComboBox:focus {{ border-color: {t.accent}; }}
+    QComboBox:disabled {{ color: {t.muted}; background-color: {t.elevated}; border-color: {t.line}; }}
+    QComboBox QAbstractItemView {{ color: {t.text}; background-color: {t.panel};
+        border: 1px solid {t.line}; selection-background-color: {t.accent};
+        selection-color: {t.on_accent}; }}
+    """
+
+
 def stylesheet(t: Theme) -> str:
     # System font family fallback is intentional for systems without YaHei.
     return f"""
@@ -219,6 +233,7 @@ def stylesheet(t: Theme) -> str:
     QMenu::item:selected {{ background: {t.tint}; color: {t.accent}; }}
     QMenu::item:disabled {{ color: {t.muted}; }}
     QMenu::separator {{ height: 1px; background: {t.line}; margin: 4px 8px; }}
+    {combo_box_stylesheet(t)}
     QLineEdit, QPlainTextEdit, QSpinBox {{ background: {t.canvas}; color: {t.text}; border: 1px solid {t.line};
         border-radius: 6px; padding: 6px 8px; selection-background-color: {t.accent};
         selection-color: {t.on_accent}; }}

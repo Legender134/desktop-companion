@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 
 from ..menu_controller import SHOWCASE_DESCRIPTION, MenuCommand
 from ..models import ActionRole
+from ..pet_store_service import CloudPetEntry
 from ..product import PRODUCT_NAME, PRODUCT_VERSION
 from ..resource_locator import resource_path
 from ..storage_service import format_storage_size, format_usage_total
@@ -21,8 +22,53 @@ from .state import FORM_SWITCH_MODES, INTENSITIES, SCALE_MAX, SCALE_MIN, SCALES,
 from .theme import THEME_OPTIONS
 from .widgets import (
     CENTER, LEFT, TIER_NAMES, ElidedLabel, FigurePlate, FlowLayout, PetChoiceButton, ScaleControl, SegmentedPill,
-    SpiritPillButton, StorageBar, ToggleSwitch, column, label, row, surface, tier_tooltip,
+    SpiritPillButton, StorageBar, ToggleSwitch, _plain_tooltip, column, label, row, surface, tier_tooltip,
 )
+
+
+class DownloadProgress(QWidget):
+    """Keep status and percentage readable on the card, outside the filled track."""
+
+    def __init__(self, name):
+        super().__init__()
+        layout = column(self, gap=3)
+        header = row()
+        self.title = label("", wrap=True)
+        self.percent = label("")
+        self.percent.setObjectName(f"{name}Percent")
+        header.addWidget(self.title, 1)
+        header.addWidget(self.percent)
+        layout.addLayout(header)
+        self.bar = QProgressBar()
+        self.bar.setObjectName(name)
+        self.bar.setTextVisible(False)
+        layout.addWidget(self.bar)
+        self.details = label("", "caption", wrap=True)
+        layout.addWidget(self.details)
+
+    def sync(self, task, subject):
+        downloading = task.phase == "downloading"
+        known = downloading and (task.bytes_total or 0) > 0
+        operation = "正在更新" if getattr(task, "is_update", False) else "正在下载"
+        self.title.setText(f"{operation}{subject}" if downloading else f"正在安装{subject}")
+        self.bar.setAccessibleName(self.title.text())
+        if known:
+            value = max(0, min(100, task.bytes_downloaded * 100 // task.bytes_total))
+            self.bar.setRange(0, 100)
+            self.bar.setValue(value)
+            self.percent.setText(f"{value}%")
+        else:
+            self.bar.setRange(0, 0)
+            self.percent.clear()
+        self.percent.setVisible(known)
+        if downloading:
+            details = f"已下载 {format_size(task.bytes_downloaded) or '0 B'}"
+            if known:
+                details += f" / {format_size(task.bytes_total)}"
+        else:
+            details = task.message
+        self.details.setText(details)
+        self.details.setVisible(bool(details))
 
 
 class HubPage(QWidget):
@@ -80,8 +126,21 @@ class HubPage(QWidget):
         else:
             controller.cancel_download(pet_id)
 
-    def track_progress(self, controller, pet_id, tier, bar, message):
-        self._progress_widgets[controller, pet_id, tier] = bar, message
+    def track_progress(self, controller, pet_id, tier, layout, name):
+        key = controller, pet_id, tier
+        progress = self._progress_widgets.get(key)
+        previous = self.hub.page
+        if progress is None and previous is not self and type(previous) is type(self):
+            # Same page rebuilt on a structural change. Move only matching
+            # tasks before deferred deletion of the previous page.
+            progress = previous._progress_widgets.pop(key, None)
+        if progress is None:
+            progress = DownloadProgress(name)
+        else:
+            progress.bar.setObjectName(name)
+            progress.percent.setObjectName(f"{name}Percent")
+        layout.addWidget(progress)
+        self._progress_widgets[key] = progress
         self.update_progress(controller, pet_id)
 
     def update_progress(self, controller, pet_id):
@@ -92,15 +151,13 @@ class HubPage(QWidget):
         else:
             task = controller.task_for(pet_id)
             tier = getattr(task, "tier", "hd")
-        widgets = self._progress_widgets.get((controller, pet_id, tier))
-        if widgets is not None:
-            bar, message = widgets
-            if task.phase == "downloading" and task.bytes_total:
-                bar.setRange(0, 100)
-                bar.setValue(min(100, task.bytes_downloaded * 100 // task.bytes_total))
+        progress = self._progress_widgets.get((controller, pet_id, tier))
+        if progress is not None:
+            if tier == "modular":
+                subject = "音乐包" if controller is self.hub.music_packs else "扩展包"
             else:
-                bar.setRange(0, 0)
-            message.setText(task.message)
+                subject = f"{TIER_NAMES[tier]}资源包"
+            progress.sync(task, subject)
 
     def add_wallpaper_buttons(self, layout, pet_id, page):
         wallpapers = self.hub.wallpapers
@@ -138,7 +195,7 @@ class HubPage(QWidget):
         frame = surface()
         layout = column(frame, 11, gap)
         heading = row()
-        heading.addWidget(label(title, "heading"), 1)
+        heading.addWidget(ElidedLabel(title, "heading"), 1)
         if accessory is not None:
             heading.addWidget(accessory)
         layout.addLayout(heading)
@@ -186,6 +243,10 @@ class GalleryPage(HubPage):
 
         pet = s.snapshot.by_id(hub.browsing)
         entry = self.store.entry_for(hub.browsing) if self.store is not None and pet is None else None
+        if self.store is not None and pet is None and entry is None:
+            task = self.store.task_for(hub.browsing)
+            if task.phase in {"downloading", "extracting"}:
+                entry = CloudPetEntry(hub.browsing, task.display_name or hub.browsing)
         if entry is not None:
             self._add_cloud_exhibit(entry)
         elif pet or s.snapshot.pets:
@@ -460,9 +521,8 @@ class GalleryPage(HubPage):
             task = addon_ctrl.task_for(pet_id, entry.addon_id)
             if task.phase in {"downloading", "extracting"}:
                 dl_row = row(gap=6)
-                bar = QProgressBar()
-                bar.setObjectName(f"galleryAddonProgress_{pet_id}_{entry.addon_id}")
-                dl_row.addWidget(bar, 1)
+                self.track_progress(addon_ctrl, entry.key, "modular", dl_row,
+                                    f"galleryAddonProgress_{pet_id}_{entry.addon_id}")
                 if task.phase == "downloading":
                     dl_row.addWidget(self.button(
                         "取消",
@@ -471,9 +531,6 @@ class GalleryPage(HubPage):
                         role="quiet",
                     ))
                 bio.addLayout(dl_row)
-                msg = label(task.message, "caption", wrap=True)
-                bio.addWidget(msg)
-                self.track_progress(addon_ctrl, entry.key, "modular", bar, msg)
                 continue
             installed = addon_ctrl.is_installed(pet_id, entry.addon_id)
             size_text = format_size(entry.size_bytes) if entry.size_bytes else ""
@@ -613,16 +670,10 @@ class GalleryPage(HubPage):
         if task is None or task.phase not in {"downloading", "extracting"}:
             return False
         dl_row = row(gap=6)
-        bar = QProgressBar()
-        bar.setObjectName(f"{prefix}Progress")
-        bar.setAccessibleName("灵伴下载进度")
-        dl_row.addWidget(bar, 1)
+        self.track_progress(controller, pet_id, getattr(task, "tier", "hd"), dl_row, f"{prefix}Progress")
         dl_row.addWidget(self.button("取消", lambda: self.cancel_task(controller, pet_id, getattr(task, "tier", "hd")),
                                      name=f"{prefix}Cancel", role="quiet"))
         bio.addLayout(dl_row)
-        message = label(task.message, "caption", wrap=True)
-        bio.addWidget(message)
-        self.track_progress(controller, pet_id, getattr(task, "tier", "hd"), bar, message)
         return True
 
     def _add_download_error(self, bio, task):
@@ -706,10 +757,9 @@ class ActionsPage(HubPage):
             self.add_wallpaper_buttons(downloads, s.pet_id, "actions")
         if s.has_multiple_forms:
             self._form_controls()
-        if s.has_music:
-            self._form_music_controls()
-        elif getattr(hub, "music_packs", None) is not None and hub.music_packs.all_known_entries():
-            self._music_pack_download_prompt()
+        self._music_index = self.body.count()
+        self._music_panel = None
+        self.sync_music_catalog()
 
         main = row(gap=10)
         self.body.addLayout(main)
@@ -805,9 +855,28 @@ class ActionsPage(HubPage):
         line.addLayout(flow, 1)
         self.body.addWidget(section)
 
+    def sync_music_catalog(self):
+        # A catalog reply can arrive while the compass is waiting for a rendered pose.
+        # Replace only the music section so the active pointer gesture keeps its target.
+        if self.state.instance is None:
+            return
+        previous = self._music_panel
+        self._music_panel = self._form_music_controls() if self.state.has_music else self._music_pack_download_prompt()
+        if previous is not None:
+            # Reused download widgets have already moved into the new section.
+            for key, widget in tuple(self._progress_widgets.items()):
+                if previous.isAncestorOf(widget):
+                    del self._progress_widgets[key]
+            self.body.removeWidget(previous)
+            previous.hide()
+            previous.setParent(None)
+            previous.deleteLater()
+        if self._music_panel is not None:
+            self.body.insertWidget(self._music_index, self._music_panel)
+
     def _form_music_controls(self):
         s = self.state
-        cfg = s.app.music.active_config
+        cfg = s.music_config
         if cfg is None:
             return
         tracks = s.form_music_tracks
@@ -819,7 +888,10 @@ class ActionsPage(HubPage):
             now_playing = f"已暂停：《{track.title}》"
         else:
             now_playing = f"共 {len(tracks)} 首 · 点击点播或随机播放"
-        panel, group = self.group(f"{s.form_music_label}　·　{now_playing}")
+        panel, group = self.group(s.form_music_label)
+        track_label = ElidedLabel(now_playing, "caption")
+        track_label.setObjectName("hubMusicNowPlaying")
+        group.addWidget(track_label)
         if s.has_form_music:
             mode_row = FlowLayout(spacing=6)
             mode_row.addWidget(self.button(
@@ -847,7 +919,7 @@ class ActionsPage(HubPage):
             "换一首", MenuCommand("music_next"), name="hubMusicNext", symbol="random",
             role="primary" if s.music_playing else "",
         ))
-        if cfg.allow_custom_import:
+        if s.can_import_music:
             controls.addWidget(self.button("导入本地曲目", MenuCommand("music_import"), name="hubMusicImport", symbol="folder"))
         music_ctrl = getattr(self.hub, "music_packs", None)
         if music_ctrl is not None:
@@ -883,9 +955,8 @@ class ActionsPage(HubPage):
                 task = music_ctrl.task_for(entry.pack_id)
                 if task.phase in {"downloading", "extracting"}:
                     dl_row = row(gap=6)
-                    bar = QProgressBar()
-                    bar.setObjectName(f"actionsMusicPackProgress_{entry.pack_id}")
-                    dl_row.addWidget(bar, 1)
+                    self.track_progress(music_ctrl, entry.pack_id, "modular", dl_row,
+                                        f"actionsMusicPackProgress_{entry.pack_id}")
                     if task.phase == "downloading":
                         dl_row.addWidget(self.button(
                             "取消",
@@ -894,9 +965,6 @@ class ActionsPage(HubPage):
                             role="quiet",
                         ))
                     group.addLayout(dl_row)
-                    msg = label(task.message, "caption", wrap=True)
-                    group.addWidget(msg)
-                    self.track_progress(music_ctrl, entry.pack_id, "modular", bar, msg)
                 elif task.phase == "error" and task.message:
                     group.addWidget(label(task.message, "warning", wrap=True))
 
@@ -988,25 +1056,25 @@ class ActionsPage(HubPage):
                     rm.setToolTip(f"移除自定义曲目《{item.title}》")
                     tracks_flow.addWidget(rm)
             group.addLayout(tracks_flow)
-        self.body.addWidget(panel)
+        return panel
 
     def _music_pack_download_prompt(self):
         music_ctrl = getattr(self.hub, "music_packs", None)
-        if music_ctrl is None:
+        entries = music_ctrl.all_known_entries() if music_ctrl is not None else ()
+        can_import = self.state.can_import_music
+        if not entries and not can_import:
             return
-        entries = music_ctrl.all_known_entries()
-        if not entries:
-            return
-        panel, group = self.group("凡人音乐　·　按需下载官方原声曲库")
-        group.addWidget(label("官方原声曲库已拆分为独立音乐包，下载后可随时点播或供宋玉古筝形态自动奏乐；也可直接导入本地音乐。", "caption", wrap=True))
+        title = "凡人音乐　·　按需下载官方原声曲库" if entries else "凡人音乐"
+        panel, group = self.group(title)
+        if entries:
+            group.addWidget(label("官方原声曲库已拆分为独立音乐包，下载后可随时点播或供宋玉古筝形态自动奏乐；也可直接导入本地音乐。", "caption", wrap=True))
         controls = FlowLayout(spacing=6)
         for entry in entries:
             task = music_ctrl.task_for(entry.pack_id)
             if task.phase in {"downloading", "extracting"}:
                 dl_row = row(gap=6)
-                bar = QProgressBar()
-                bar.setObjectName(f"actionsMusicPackProgress_{entry.pack_id}")
-                dl_row.addWidget(bar, 1)
+                self.track_progress(music_ctrl, entry.pack_id, "modular", dl_row,
+                                    f"actionsMusicPackProgress_{entry.pack_id}")
                 if task.phase == "downloading":
                     dl_row.addWidget(self.button(
                         "取消",
@@ -1015,9 +1083,6 @@ class ActionsPage(HubPage):
                         role="quiet",
                     ))
                 group.addLayout(dl_row)
-                msg = label(task.message, "caption", wrap=True)
-                group.addWidget(msg)
-                self.track_progress(music_ctrl, entry.pack_id, "modular", bar, msg)
                 continue
             if entry.download_url:
                 size_s = f" · {format_size(entry.size_bytes)}" if entry.size_bytes else ""
@@ -1033,9 +1098,10 @@ class ActionsPage(HubPage):
                 controls.addWidget(btn)
             if task.phase == "error" and task.message:
                 group.addWidget(label(task.message, "warning", wrap=True))
-        controls.addWidget(self.button("导入本地曲目", MenuCommand("music_import"), name="hubMusicImport", symbol="folder"))
+        if can_import:
+            controls.addWidget(self.button("导入本地曲目", MenuCommand("music_import"), name="hubMusicImport", symbol="folder"))
         group.addLayout(controls)
-        self.body.addWidget(panel)
+        return panel
 
     def _select(self, index):
         item = self.action_list.item(index)
@@ -1121,6 +1187,7 @@ class BehaviorPage(HubPage):
         grid.setSpacing(9)
         self.body.addLayout(grid)
         wander, w = self.group("漫游与移动")
+        w.addWidget(label("闲逛偏好适用于全部灵伴。", "caption", wrap=True))
         reason = s.wander_reason
         self.setting(w, "自动闲逛", reason or "空闲时在屏幕内走动。", "wander_enabled")
         self.segments(w, "wander_intensity", INTENSITIES, cfg.wander_intensity, enabled=cfg.wander_enabled and not reason)
@@ -1129,6 +1196,7 @@ class BehaviorPage(HubPage):
         w.addStretch()
         grid.addWidget(wander, 0, 0)
         mind, m = self.group("目光与自主")
+        m.addWidget(label("注视、自主行为、自动换形和动作音效适用于全部灵伴。", "caption", wrap=True))
         if s.any_gaze:
             gaze = self.setting(m, "鼠标注视", "目光随鼠标移动。" if s.gaze_here else "驻留形态暂停注视。", "gaze_enabled")
             gaze.setEnabled(s.gaze_here)
@@ -1150,7 +1218,8 @@ class BehaviorPage(HubPage):
         keys, k = self.group("悬停数字快捷键")
         self.hook_status = label("", "accent")
         self.hook_status.setObjectName("hookStatus")
-        self.setting(k, "启用数字键", "鼠标指向灵伴实体时，按数字键触发对应动作。", "hover_digits_enabled",
+        self.setting(k, "启用数字键", "鼠标指向灵伴实体时，按已分配的数字键触发动作。组合键和未分配的数字键交给前台应用。",
+                     "hover_digits_enabled",
                      enabled=s.app._settings.hover_digits_enabled,
                      callback=lambda: hub.run(MenuCommand("toggle", not s.app._settings.hover_digits_enabled,
                                                                   "hover_digits_enabled")))
@@ -1159,7 +1228,7 @@ class BehaviorPage(HubPage):
         matrix = QGridLayout()
         matrix.setContentsMargins(0, 0, 0, 0)
         matrix.setSpacing(3)
-        mapping = dict(s.catalog.digit_shortcut_labels())
+        mapping = dict(s.digit_shortcut_labels())
         for digit in range(10):
             cap = QFrame()
             cap.setObjectName(f"keycap{digit}")
@@ -1175,6 +1244,13 @@ class BehaviorPage(HubPage):
             matrix.addWidget(cap, digit//5, digit%5)
             matrix.setColumnStretch(digit%5, 1)
         k.addLayout(matrix)
+        double_click = s.double_click_label()
+        double_click_hint = label(
+            f"左键双击播放{double_click}。" if double_click else "当前形态没有可双击播放的互动。",
+            "caption", wrap=True,
+        )
+        double_click_hint.setObjectName("doubleClickActionHint")
+        k.addWidget(double_click_hint)
         self.body.addWidget(keys)
         self.body.addStretch()
 
@@ -1183,6 +1259,7 @@ class BehaviorPage(HubPage):
         preview = self.button("试听一句", MenuCommand("speak"), name="voice_preview", role="quiet")
         preview.setEnabled(cfg.voice_enabled or cfg.voice_subtitles_enabled)
         panel, layout = self.group("角色语音", accessory=preview)
+        layout.addWidget(label("语音、音量和字幕设置适用于全部灵伴。", "caption", wrap=True))
         self.setting(layout, "播放语音", "", "voice_enabled")
         self.setting(layout, "左键点击说话", "轻点桌面灵伴时说一句话。", "voice_on_click_enabled")
         self.setting(layout, "语音字幕", "在灵伴上方显示对白。", "voice_subtitles_enabled")
@@ -1260,7 +1337,7 @@ class DisplayPage(HubPage):
         brand.addWidget(label(f"{PRODUCT_NAME} v{PRODUCT_VERSION}", "heading"))
         badges = FlowLayout()
         for pet in s.snapshot.pets:
-            badges.addWidget(label(pet.display_name, "tag"))
+            badges.addWidget(ElidedLabel(pet.display_name, "tag"))
         brand.addLayout(badges)
         identity.addLayout(brand, 1)
         about_layout.addLayout(identity)
@@ -1286,7 +1363,11 @@ class DisplayPage(HubPage):
             minimum=SCALE_MIN,
             maximum=SCALE_MAX,
         ))
-        layout.addWidget(label(f"{s.catalog.display_name} · {s.form_label} · 支持 50%–300% 滑动或输入数字", "caption"))
+        dimensions = row()
+        dimensions.addWidget(ElidedLabel(f"{s.catalog.display_name} · {s.form_label}", "caption"), 1)
+        dimensions.addWidget(label("支持 50%–300% 滑动或输入数字", "caption"))
+        layout.addLayout(dimensions)
+        layout.addWidget(label("桌宠尺寸仅影响当前桌面实例。", "caption"))
         self.body.addWidget(scales)
         display, d = self.group("动画与窗口")
         d.addWidget(label("动画速度", "caption"))
@@ -1294,8 +1375,11 @@ class DisplayPage(HubPage):
         if s.catalog.has_optional_effects:
             d.addWidget(label("特效质量", "caption"))
             self.segments(d, "effects_quality", (("full", "完整"), ("simplified", "精简")), cfg.effects_quality)
-        self.setting(d, "始终置顶", "显示在其他普通窗口上方。", "always_on_top")
-        d.addWidget(self.button("回到屏幕中央", MenuCommand("center"), name="center", symbol="center"))
+        self.setting(d, "始终置顶", "仅影响当前桌面实例，使其显示在其他普通窗口上方。", "always_on_top")
+        center = self.button("回到屏幕中央", MenuCommand("center"), name="center", symbol="center")
+        center.setToolTip("仅移动当前桌面实例。")
+        center.setAccessibleDescription(center.toolTip())
+        d.addWidget(center)
         d.addStretch()
         pair.addWidget(display, 1)
 
@@ -1314,6 +1398,8 @@ class DisplayPage(HubPage):
                          callback=lambda k=key, v=enabled: self.hub.run(MenuCommand(k, not v)))
         owners = QComboBox()
         owners.setAccessibleName("跟随的灵伴实例")
+        owners.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        owners.setMinimumContentsLength(8)
         owners.addItem("跟随主灵伴", "")
         for instance_id, instance in app.instances.items():
             owners.addItem(f"{instance.catalog.display_name} · {instance_id}", instance_id)
@@ -1321,6 +1407,10 @@ class DisplayPage(HubPage):
         if owner and owners.findData(owner) < 0:
             owners.addItem(f"已收回 · {owner}", owner)
         owners.setCurrentIndex(owners.findData(owner))
+        for index in range(owners.count()):
+            owners.setItemData(index, _plain_tooltip(owners.itemText(index)), Qt.ItemDataRole.ToolTipRole)
+        owners.setToolTip(_plain_tooltip(owners.currentText()))
+        owners.currentTextChanged.connect(lambda text: owners.setToolTip(_plain_tooltip(text)))
         owners.activated.connect(lambda i: self.hub.run(MenuCommand("wallpaper_owner_instance_id", owners.itemData(i))))
         layout.addWidget(owners)
         layout.addWidget(self.button("立即恢复原壁纸", MenuCommand("restore_wallpaper"), name="restoreWallpaper"))
@@ -1331,8 +1421,10 @@ class DisplayPage(HubPage):
         for scope, name, key in bindings:
             binding = settings.wallpaper_bindings.get(key)
             controls = row(gap=6)
-            controls.addWidget(self.button(f"绑定本地图片 · {name}", MenuCommand("wallpaper_binding", scope),
-                                           name=f"bindWallpaper_{scope}"))
+            bind = self.button(f"绑定本地图片 · {name}", MenuCommand("wallpaper_binding", scope),
+                               name=f"bindWallpaper_{scope}", elide=True)
+            bind.setToolTip(bind.text())
+            controls.addWidget(bind)
             if binding:
                 controls.addWidget(self.button("清除绑定", MenuCommand("wallpaper_binding", scope, "clear")))
                 layout.addWidget(ElidedLabel(binding, "caption"))

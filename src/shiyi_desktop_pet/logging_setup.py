@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import sys
@@ -93,7 +94,11 @@ def install_exception_hook(
         except Exception:
             logger.exception("Could not hide tray icon during exception cleanup")
         if QApplication.instance() is not None:
-            QTimer.singleShot(0, QApplication.quit)
+            def quit_current_host() -> None:
+                if sys.excepthook is exception_hook:
+                    QApplication.quit()
+
+            QTimer.singleShot(0, quit_current_host)
 
     def thread_exception_hook(args: threading.ExceptHookArgs) -> None:
         if args.exc_type is not SystemExit:
@@ -106,3 +111,22 @@ def install_exception_hook(
     sys.excepthook = exception_hook
     threading.excepthook = thread_exception_hook
     return exception_hook
+
+
+@contextmanager
+def scoped_exception_hooks(
+    logger: logging.Logger,
+    *,
+    hook_supplier: Callable[[], object | None],
+    tray_supplier: Callable[[], object | None],
+) -> Iterator[None]:
+    previous = sys.excepthook, threading.excepthook
+    exception_hook = install_exception_hook(logger, hook_supplier=hook_supplier, tray_supplier=tray_supplier)
+    thread_hook = threading.excepthook
+    try:
+        yield
+    finally:
+        if sys.excepthook is exception_hook:
+            sys.excepthook = previous[0]
+        if threading.excepthook is thread_hook:
+            threading.excepthook = previous[1]

@@ -142,14 +142,14 @@ class _FormRow(QFrame):
         title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         contents.addWidget(title)
         self.weight = _WeightInput(f"tuningForm_{key}", f"{name}轮换权重",
-                                   lambda value, defer: page.change_form(key, value, defer), page.tuning.flush)
+                                   page.bind_target(page.change_form, key), page.bind_target(page.tuning.flush))
         contents.addWidget(self.weight, 1)
         self.percent = label("", "caption")
         self.percent.setObjectName(f"tuningForm_{key}_percent")
         self.percent.setFixedWidth(66)
         self.percent.setAlignment(CENTER)
         contents.addWidget(self.percent)
-        self.reset = page.small_button("restore", lambda: page.change_form(key, None, False),
+        self.reset = page.small_button("restore", page.bind_target(page.change_form, key, None, False),
                                        f"tuningForm_{key}_reset", f"重置{name}轮换权重")
         policy = self.reset.sizePolicy()
         policy.setRetainSizeWhenHidden(True)
@@ -194,7 +194,7 @@ class _ColorDot(QWidget):
 
 class _AudioButton(SpiritPillButton):
     def __init__(self, page, entry):
-        super().__init__("", lambda: page.toggle_audio(entry), name=f"tuningAction_{entry.ids[0]}_audio",
+        super().__init__("", page.bind_target(page.toggle_audio, entry), name=f"tuningAction_{entry.ids[0]}_audio",
                          checked=False, role="quiet")
         self.setFixedSize(28, 28)
         self._sound_enabled = True
@@ -287,8 +287,8 @@ class _ActionRow(_MatrixLine):
 
         if entry.bucket is not None and not entry.fixed_label:
             self.weight = _WeightInput(f"tuningAction_{key}", f"{entry.label}触发权重",
-                                       lambda val, defer: page.change_weight(entry, val, defer),
-                                       page.tuning.flush)
+                                       page.bind_target(page.change_weight, entry),
+                                       page.bind_target(page.tuning.flush))
             weight = self.weight
         else:
             self.weight = None
@@ -304,9 +304,9 @@ class _ActionRow(_MatrixLine):
         operations = QWidget()
         actions = row(operations, 2)
         actions.setAlignment(CENTER)
-        self.preview = page.small_button("actions", lambda: page.preview(entry),
+        self.preview = page.small_button("actions", page.bind_target(page.preview, entry),
                                          f"tuningAction_{key}_preview", f"试播{entry.label}")
-        self.reset = page.small_button("restore", lambda: page.reset_action(entry),
+        self.reset = page.small_button("restore", page.bind_target(page.reset_action, entry),
                                        f"tuningAction_{key}_reset", f"恢复{entry.label}默认")
         policy = self.reset.sizePolicy()
         policy.setRetainSizeWhenHidden(True)

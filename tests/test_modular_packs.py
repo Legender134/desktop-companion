@@ -38,6 +38,7 @@ from shiyi_desktop_pet.music_pack import (
 from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.storage_service import measure_storage_usage
 
+from test_pet_store import backend
 from desktop_companion_server.app import CompanionServerApp, ServerConfig, create_server
 
 
@@ -511,3 +512,31 @@ def test_server_and_client_end_to_end_addon_and_music_packs(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+
+@pytest.mark.parametrize("kind", ["addon", "music"])
+def test_v01_modular_download_preserves_modified_predecessor(qtbot, tmp_path, backend, kind):
+    from test_hd_packs import _assert_download_reinstall_preserves_predecessor
+
+    base_url, server = backend
+    storage = tmp_path / "storage"
+    if kind == "addon":
+        archive, sha, _ = _make_wide_addon_zip(tmp_path)
+        (server.addon_packs.addon_dir / archive.name).write_bytes(archive.read_bytes())
+        server.addon_packs.upsert_pack({
+            "pet_id": "demo", "addon_id": "wide-spells", "filename": archive.name, "sha256": sha,
+        }, base_url)
+        [entry] = fetch_addon_pack_catalog(base_url)
+        install = lambda: download_and_install_addon_pack(entry, storage / "addon-packs", server_url=base_url)
+        asset = "wide_r0.webp"
+    else:
+        archive, sha, _ = _make_music_pack_zip(tmp_path)
+        (server.music_packs.music_dir / archive.name).write_bytes(archive.read_bytes())
+        server.music_packs.upsert_pack({
+            "pack_id": "rmji-ost", "filename": archive.name, "sha256": sha,
+        }, base_url)
+        [entry] = fetch_music_pack_catalog(base_url)
+        install = lambda: download_and_install_music_pack(entry, storage / "music-packs", server_url=base_url)
+        asset = "track01.m4a"
+    _assert_download_reinstall_preserves_predecessor(qtbot, storage, install, asset, sha)

@@ -259,39 +259,58 @@ class VoiceArbitrator(QObject):
         active = _Speech(grant, request.on_revoked)
         self._active = active
         self._timer.stop()
-        if previous is not None:
-            if previous.playback is not None:
-                previous.playback.player.release_media()
-            previous.on_revoked(previous.grant)
-        if self._active is not active:
-            return None
-        if not self._is_current(instance_id, request.generation):
-            self.release(grant)
-            return None
         try:
-            started = start(grant)
-        except Exception:
-            self.release(grant)
+            if previous is not None:
+                self._dispose_speech(previous, notify=True)
+            if self._active is not active:
+                return None
+            if not self._is_current(instance_id, request.generation) or not start(grant):
+                if self._active is active:
+                    self._retire_speech(active, notify=True)
+                return None
+        except Exception as error:
+            if self._active is active:
+                try:
+                    self._retire_speech(active, notify=True)
+                except Exception as cleanup_error:
+                    error.add_note(f"Voice grant cleanup failed: {cleanup_error}")
             raise
-        if not started:
-            self.release(grant)
-            return None
-        self._publish_activity()
+        finally:
+            self._publish_activity()
+            self._schedule()
         return grant if self._active is active else None
 
     def release(self, grant: SpeechGrant, *, notify: bool = True) -> bool:
         active = self._active
         if active is None or active.grant != grant:
             return False
+        try:
+            self._retire_speech(active, notify=notify)
+        finally:
+            self._publish_activity()
+            self._schedule()
+        return True
+
+    def _retire_speech(self, active: _Speech, *, notify: bool) -> None:
         self._active = None
         self._next_automatic_ms = self._now_ms() + self._silence_gap_ms
-        if active.playback is not None:
-            active.playback.player.release_media()
+        self._dispose_speech(active, notify=notify)
+
+    @staticmethod
+    def _dispose_speech(active: _Speech, *, notify: bool) -> None:
+        playback, active.playback = active.playback, None
+        try:
+            if playback is not None:
+                playback.player.release_media()
+        except Exception as error:
+            if notify:
+                try:
+                    active.on_revoked(active.grant)
+                except Exception as revoke_error:
+                    error.add_note(f"Voice revoke callback failed: {revoke_error}")
+            raise
         if notify:
-            active.on_revoked(grant)
-        self._publish_activity()
-        self._schedule()
-        return True
+            active.on_revoked(active.grant)
 
     def _publish_activity(self) -> None:
         active = self.active_audio
@@ -353,12 +372,20 @@ class VoiceArbitrator(QObject):
         active = self._owned(grant)
         return active is not None and active.playback is not None
 
-    def stop_media(self, grant: SpeechGrant) -> None:
+    def stop_media(self, grant: SpeechGrant, *, strict: bool = False) -> None:
         active = self._owned(grant)
         if active is not None and active.playback is not None:
             playback = active.playback
             active.playback = None
-            playback.player.release_media()
+            # Injected players still implement the original no-argument interface.
+            if strict and issubclass(type(playback.player), VoicePlayer):
+                playback.player.release_media(strict=True)
+            else:
+                playback.player.release_media()
+
+    def release_pending_pack_media(self, directory: Path) -> None:
+        if issubclass(type(self._player), VoicePlayer):
+            self._player.release_pending_pack_media(directory)
 
     def set_volume(self, grant: SpeechGrant, volume: float) -> None:
         active = self._owned(grant)

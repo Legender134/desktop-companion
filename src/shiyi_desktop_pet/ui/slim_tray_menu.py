@@ -94,14 +94,6 @@ class SlimTrayMenu(QMenu):
 
     def refresh(self):
         s = self.state
-        self._sync_desktop()
-        available = s.instance is not None
-        for action in (self.pet_menu.menuAction(), self.center, *self.switches.values()):
-            action.setEnabled(available)
-        if not available:
-            self.header.setText("桌面灵伴")
-            self.speak.setVisible(False)
-            return
         theme = s.theme()
         if self._theme != theme:
             self._theme = theme
@@ -109,6 +101,19 @@ class SlimTrayMenu(QMenu):
             self.open_hub.setIcon(icon("hub", theme.accent))
             self.center.setIcon(icon("center", theme.accent))
             self.quit.setIcon(icon("exit", theme.muted))
+        self._sync_desktop()
+        available = s.instance is not None
+        for action in (self.pet_menu.menuAction(), self.center, *self.switches.values()):
+            action.setEnabled(available)
+        if not available:
+            self.header.setText("桌面灵伴")
+            self.speak.setVisible(False)
+            self.speak.setEnabled(False)
+            for action in (*self.switches.values(), *self.pet_menu.actions()):
+                action.setChecked(False)
+            self.switches["sound_enabled"].setVisible(False)
+            self.switches["voice_enabled"].setVisible(False)
+            return
         self.header.setText(f"{s.catalog.display_name} · {s.form_label}")
         if self._choices != s.snapshot.choices:
             self._choices = s.snapshot.choices

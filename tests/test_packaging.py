@@ -31,11 +31,11 @@ def test_product_and_installer_versions_are_3_9_0():
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     installer = (root / "packaging" / "installer.iss").read_text(encoding="utf-8")
 
-    assert __version__ == "3.9.1"
-    assert PRODUCT_VERSION == "3.9.1"
-    assert project["project"]["version"] == "3.9.1"
-    assert "AppVersion=3.9.1" in installer
-    assert "VersionInfoVersion=3.9.1.0" in installer
+    assert __version__ == "3.9.2"
+    assert PRODUCT_VERSION == "3.9.2"
+    assert project["project"]["version"] == "3.9.2"
+    assert "AppVersion=3.9.2" in installer
+    assert "VersionInfoVersion=3.9.2.0" in installer
 
 
 def test_installer_removes_only_the_old_internal_directory_on_upgrade(repo_root):

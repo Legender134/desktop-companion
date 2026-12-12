@@ -27,7 +27,7 @@ from shiyi_desktop_pet.settings import AppSettings, SettingsStore
 from shiyi_desktop_pet.speech_bubble import SpeechBubbleWindow
 from shiyi_desktop_pet.ui.state import capabilities
 from shiyi_desktop_pet.voice_controller import VoiceController
-from shiyi_desktop_pet.voice_pack import VoiceClipSelector, load_voice_pack
+from shiyi_desktop_pet.voice_pack import VoiceClipDefinition, VoiceClipSelector, VoicePackDefinition, load_voice_pack
 from shiyi_desktop_pet.voice_player import VoicePlayer
 
 
@@ -227,6 +227,53 @@ def test_click_prefers_positive_click_tags_and_falls_back_within_form(voice_asse
     disabled = replace(pack.clips[0], weight=0)
     fallback = replace(pack, clips=(disabled, *pack.clips[1:]))
     assert {click(fallback), click(fallback)} == {"second", "third"}
+
+
+def test_click_fallback_rotates_through_matching_and_other_lines_before_repeating(voice_assets):
+    directory, pet = voice_assets
+    _write_voice(directory, [
+        _clip(actions=["hello"], triggers=["interaction"]),
+        _clip("second", actions=["hello"], triggers=["interaction"]),
+        _clip("third", actions=["talkAlert"], triggers=["interaction"], weight=100),
+        _clip("fourth", weight=0, actions=["hello"], triggers=["interaction"]),
+    ])
+    pack = load_voice_pack(directory, pet)
+    selector = VoiceClipSelector(rng=Random(7))
+    choices = [
+        selector.select(pack, form_id="default", action_id="hello", trigger="click").id for _ in range(5)
+    ]
+    assert set(choices[:2]) == {"first", "second"}
+    assert choices[2] == "third"
+    assert choices[3] in {"first", "second"} and choices[4] == "third"
+    assert selector.select(pack, form_id="default", clip_id="fourth", action_id="hello").id == "fourth"
+
+
+def test_click_fallback_gives_the_full_pool_a_turn_when_matches_outnumber_history(tmp_path):
+    matches = tuple(
+        VoiceClipDefinition(f"match{i}", tmp_path / f"match{i}.wav", f"Match {i}", "click", 1000,
+                            actions=("smile",), triggers=("interaction",))
+        for i in range(5)
+    )
+    other = replace(matches[0], id="unmatched", text="Unmatched", actions=("wave",), weight=100)
+    pack = VoicePackDefinition(tmp_path / "voice.json", (other, *matches))
+    selector = VoiceClipSelector(rng=Random(7))
+
+    assert selector.select(pack, form_id="default", action_id="smile", trigger="click") in matches
+    assert selector.select(pack, form_id="default", action_id="smile", trigger="click") == other
+    assert selector.select(pack, form_id="default", action_id="smile", trigger="click") in matches
+
+
+@pytest.mark.parametrize("action_id", [None, "unknown"])
+def test_click_without_action_match_keeps_form_category_and_weight_filters(tmp_path, action_id):
+    line = VoiceClipDefinition("line", tmp_path / "line.wav", "Here", "alert", 1000, forms=("current",))
+    pack = VoicePackDefinition(tmp_path / "voice.json", (
+        replace(line, id="wrong_form", forms=("other",), weight=100),
+        replace(line, id="wrong_category", category="click", weight=100),
+        replace(line, id="disabled", weight=0),
+        line,
+    ))
+    selector = VoiceClipSelector(rng=Random(7))
+    assert selector.select(pack, form_id="current", category="alert", trigger="click", action_id=action_id) == line
 
 
 def test_speaking_mapping_priority_and_reference_validation(voice_assets):
@@ -537,6 +584,68 @@ def test_wav_player_reuses_effect_and_ignores_interrupted_callbacks(qapp, tmp_pa
     assert not player.busy and completed == [(second, True)]
     assert effect.url.isEmpty() and not effect.playingChanged.slots and not effect.statusChanged.slots
     second_file.unlink()
+
+
+@pytest.mark.parametrize("failed_step", ["volume", "source"])
+def test_v06_unopened_new_voice_source_keeps_the_previous_uncleared_path(
+    qapp, tmp_path, monkeypatch, wav_effects, failed_step,
+):
+    previous, candidate = tmp_path / "previous" / "voice.wav", tmp_path / "candidate" / "voice.wav"
+    for path in (previous, candidate):
+        path.parent.mkdir()
+        _write_wav(path)
+    player = VoicePlayer()
+
+    def play(path):
+        return player.play(path, volume=1, duration_ms=1_000, on_finished=lambda *_: None)
+
+    assert play(previous) is not None
+    effect, = wav_effects
+    set_source = effect.setSource
+
+    def reject_source(url):
+        if url.isEmpty() or Path(url.toLocalFile()) == candidate:
+            raise OSError("injected voice source failure")
+        return set_source(url)
+
+    def reject_volume(_volume):
+        raise OSError("injected voice volume failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(effect, "setSource", reject_source)
+        player.release_media()
+        if failed_step == "volume":
+            patch.setattr(effect, "setVolume", reject_volume)
+        assert play(candidate) is None
+        assert Path(effect.source().toLocalFile()) == previous
+        with pytest.raises(OSError, match="injected voice source failure"):
+            player.release_pending_pack_media(previous.parent)
+
+    player.release_pending_pack_media(previous.parent)
+    assert effect.source().isEmpty()
+
+
+def test_v06_voice_start_superseded_during_volume_change_keeps_new_source(qapp, tmp_path, monkeypatch, wav_effects):
+    first, superseded, replacement = (tmp_path / f"{name}.wav" for name in ("first", "old", "replacement"))
+    for file in (first, superseded, replacement):
+        _write_wav(file)
+    player = VoicePlayer()
+
+    def play(file):
+        return player.play(file, volume=1, duration_ms=1_000, on_finished=lambda *_: None)
+
+    assert play(first) is not None
+    effect, = wav_effects
+    set_volume = effect.setVolume
+
+    def reenter(_value):
+        monkeypatch.setattr(effect, "setVolume", set_volume)
+        assert play(replacement) is not None
+
+    monkeypatch.setattr(effect, "setVolume", reenter)
+    assert play(superseded) is None
+    assert player.busy and Path(effect.source().toLocalFile()) == replacement
+    player.release_media()
 
 
 def test_wav_load_failure_and_watchdog_release_the_source(qapp, tmp_path, wav_effects, monkeypatch):

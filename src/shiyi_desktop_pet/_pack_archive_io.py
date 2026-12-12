@@ -22,6 +22,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 import zipfile
 
+from ._migration_retirement import reject_named_streams
+
 
 _LOGGER = logging.getLogger(__name__)
 _DEVICE_NAME = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]", re.I)
@@ -589,8 +591,19 @@ class PackRemovalJournal:
         sync_pack_directory(self.directory.parent)
 
 
-def pack_content_digest(root: Path, check_cancelled: Callable[[], None] | None = None) -> tuple[str, int]:
-    """Hash the complete inventory without reading untrusted reparse targets."""
+class PackInventory(dict[str, str | None]):
+    """Keep file identities from the hash pass local to the retirement attempt."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.identities: dict[str, os.stat_result] = {}
+
+
+def pack_content_digest(
+    root: Path, check_cancelled: Callable[[], None] | None = None, *,
+    inventory: dict[str, str | None] | None = None,
+) -> tuple[str, int]:
+    """Collect even the receipt for preservation. Install digests omit the receipt."""
     root = checked_directory(root)
     digest = hashlib.sha256()
     total = 0
@@ -617,19 +630,29 @@ def pack_content_digest(root: Path, check_cancelled: Callable[[], None] | None =
         directory = checked_directory(Path(directory_name))
         directories.append((directory, directory.stat()))
         add_path(directory, b"D")
+        if inventory is not None:
+            reject_named_streams(directory)
+            relative = directory.relative_to(root).as_posix()
+            inventory[relative] = None
+            if isinstance(inventory, PackInventory):
+                inventory.identities[relative] = directories[-1][1]
         children.sort()
         for child in children:
             checked_directory(directory / child)
         for name in sorted(names):
             if check_cancelled is not None:
                 check_cancelled()
-            if directory == root and name == PACK_RECEIPT_NAME:
+            if inventory is None and directory == root and name == PACK_RECEIPT_NAME:
                 continue
             path = directory / name
             info = path_info(path)
             if info is None or not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"Unexpected file while verifying installed pack: {path}")
-            add_path(path, b"F")
+            if inventory is not None:
+                reject_named_streams(path)
+            receipt = directory == root and name == PACK_RECEIPT_NAME
+            if not receipt:
+                add_path(path, b"F")
             file_digest = hashlib.sha256()
             size = 0
             with os.fdopen(os.open(path, flags), "rb") as stream:
@@ -651,7 +674,13 @@ def pack_content_digest(root: Path, check_cancelled: Callable[[], None] | None =
             current = path_info(path)
             if current is None or not unchanged(info, current):
                 raise ValueError(f"Pack file was replaced during verification: {path}")
-            digest.update(size.to_bytes(8, "big") + file_digest.digest())
+            if not receipt:
+                digest.update(size.to_bytes(8, "big") + file_digest.digest())
+            if inventory is not None:
+                relative = path.relative_to(root).as_posix()
+                inventory[relative] = file_digest.hexdigest()
+                if isinstance(inventory, PackInventory):
+                    inventory.identities[relative] = current
     for directory, before in directories:
         checked_directory(directory)
         if not unchanged(before, directory.stat()):
@@ -684,6 +713,17 @@ class PackSwapJournal:
     previous_settings_digest: str | None = None
     standalone_commit: bool = False
     phase: str = "pending"
+    predecessor_proof: dict | None = None
+    vault: Path | None = None
+    rejected_phase: str = "pending"
+    rejected_proof: dict | None = None
+
+    @staticmethod
+    def preservation_root(directory: Path) -> Path:
+        namespace = directory.parent.parent
+        if namespace.name.casefold() == "addon-packs":
+            namespace = namespace.parent
+        return namespace / ".desktop-companion-preserved"
 
     @property
     def path(self) -> Path:
@@ -704,21 +744,35 @@ class PackSwapJournal:
     @classmethod
     def begin(
         cls, directory: Path, staged: Path, receipt: dict[str, str | int], content_sha256: str,
+        *, vault: Path | None = None, check_cancelled: Callable[[], None] | None = None,
     ) -> PackSwapJournal:
+        from ._predecessor import prepare_predecessor
+
+        checked_directory(directory.parent)
         if any(journal_target == directory for journal_target, _, _ in _pack_install_journals(directory.parent)):
             raise OSError("资源包仍需恢复，请稍后重试。")
         candidate = _directory_identity(staged)
         if candidate is None:
             raise FileNotFoundError(staged)
         transaction_id = uuid4().hex
-        journal = cls(directory, transaction_id, candidate, _directory_identity(directory),
-                      {**receipt, "transaction_id": transaction_id}, content_sha256)
+        predecessor = _directory_identity(directory)
+        proof = prepare_predecessor(
+            directory, staged, transaction_id,
+            vault=vault if vault is not None else cls.preservation_root(directory),
+            check_cancelled=check_cancelled,
+        )
+        if (None if proof is None else tuple(proof["identity"])) != predecessor:
+            raise OSError("Pack predecessor changed while preparing its preservation copy")
+        journal = cls(
+            directory, transaction_id, candidate, predecessor,
+            {**receipt, "transaction_id": transaction_id}, content_sha256, predecessor_proof=proof, vault=vault,
+        )
         journal.write()
         return journal
 
     def write(self) -> None:
         write_pack_record(self.path, {
-            "version": 1,
+            "version": 2 if self.predecessor is None or self.predecessor_proof is not None else 1,
             "candidate": self.candidate,
             "predecessor": self.predecessor,
             "receipt": self.receipt,
@@ -726,11 +780,19 @@ class PackSwapJournal:
             "previous_settings_digest": self.previous_settings_digest,
             "standalone_commit": self.standalone_commit,
             "phase": self.phase,
+            "predecessor_proof": self.predecessor_proof,
+            "rejected_phase": self.rejected_phase,
+            "rejected_proof": self.rejected_proof,
         })
 
     @classmethod
-    def load(cls, directory: Path, transaction_id: str, path: Path) -> PackSwapJournal:
+    def load(
+        cls, directory: Path, transaction_id: str, path: Path, *, vault: Path | None = None,
+    ) -> PackSwapJournal:
+        from ._predecessor import preservation_directory
+
         payload = read_pack_record(path)
+        version = payload.get("version")
         receipt = payload.get("receipt")
         content_sha256 = payload.get("content_sha256")
         previous_settings_digest = payload.get("previous_settings_digest")
@@ -738,7 +800,7 @@ class PackSwapJournal:
         phase = payload.get("phase", "pending")
 
         predecessor = payload.get("predecessor")
-        if (payload.get("version") != 1 or "previous_settings_digest" not in payload or not isinstance(receipt, dict)
+        if (version not in (1, 2) or "previous_settings_digest" not in payload or not isinstance(receipt, dict)
                 or receipt.get("transaction_id") != transaction_id
                 or not isinstance(receipt.get("sha256"), str)
                 or re.fullmatch(r"[0-9a-f]{64}", receipt["sha256"]) is None
@@ -754,9 +816,46 @@ class PackSwapJournal:
                 or (phase == "retiring" and predecessor is None)
                 or (phase == "rolled_back" and standalone_commit)):
             raise ValueError("Invalid pack install journal")
-        return cls(directory, transaction_id, _recorded_identity(payload.get("candidate")),
-                   None if predecessor is None else _recorded_identity(predecessor),
-                   receipt, content_sha256, previous_settings_digest, standalone_commit, phase)
+        candidate = _recorded_identity(payload.get("candidate"))
+        predecessor = None if predecessor is None else _recorded_identity(predecessor)
+        root = vault if vault is not None else cls.preservation_root(directory)
+
+        def validate_proof(proof, path, identity, *, rejected=False):
+            if (not isinstance(proof, dict)
+                    or set(proof) != {"original", "transaction_id", "identity", "digest", "backup"}
+                    or _recorded_identity(proof["identity"]) != identity
+                    or proof["original"] != str(path.absolute())
+                    or proof["transaction_id"] != transaction_id
+                    or not isinstance(proof["digest"], str)
+                    or re.fullmatch(r"[0-9a-f]{64}", proof["digest"]) is None):
+                raise ValueError("Invalid pack preservation proof")
+            expected = str(preservation_directory(root, path, transaction_id))
+            backup = proof["backup"]
+            if rejected:
+                if not isinstance(backup, str) or not re.fullmatch(re.escape(expected) + r"(?:-[0-9a-f]{32})?", backup):
+                    raise ValueError("Invalid rejected pack preservation path")
+            elif backup not in (None, expected):
+                raise ValueError("Invalid predecessor preservation path")
+
+        proof = payload.get("predecessor_proof") if version == 2 else None
+        if version == 2:
+            if predecessor is None:
+                if proof is not None:
+                    raise ValueError("Unexpected predecessor preservation proof")
+            else:
+                validate_proof(proof, directory, predecessor)
+        rejected_phase = payload.get("rejected_phase", "pending")
+        rejected_proof = payload.get("rejected_proof")
+        journal = cls(directory, transaction_id, candidate, predecessor, receipt, content_sha256,
+                      previous_settings_digest, standalone_commit, phase, proof, vault, rejected_phase, rejected_proof)
+        if rejected_phase == "pending":
+            if rejected_proof is not None:
+                raise ValueError("Unexpected rejected preservation proof")
+        elif phase == "rolled_back" and rejected_phase in ("copying", "retiring"):
+            validate_proof(rejected_proof, journal.rejected, candidate, rejected=True)
+        else:
+            raise ValueError("Invalid rejected preservation phase")
+        return journal
 
     def with_settings(self, previous_digest: str) -> PackSwapJournal:
         bound = replace(self, previous_settings_digest=previous_digest)
@@ -777,37 +876,67 @@ class PackSwapJournal:
             ))
         )
 
-    def finish(self, can_retire: Callable[[Path, Path], bool], *, verify_content: bool = True) -> None:
+    def finish(self, validate_successor: Callable[[Path], bool], *, verify_content: bool = True) -> None:
+        from ._predecessor import retire_predecessor, verify_predecessor
+
         if self.phase == "rolled_back":
             raise ValueError("Cannot finish a rolled-back pack install")
-        backup = _directory_identity(self.backup)
+        checked_directory(self.directory.parent)
         if (_directory_identity(self.directory) != self.candidate
-                or read_pack_record(self.directory / PACK_RECEIPT_NAME) != self.receipt
-                or _directory_identity(self.rejected) is not None
-                or (backup is not None and backup != self.predecessor)):
-            raise ValueError("Cannot confirm the installed pack and its rollback copy")
-        if self.phase == "pending" and (
-            _directory_identity(self.retirement) is not None
-            or (backup is not None and not can_retire(self.backup, self.directory))
-        ):
-            raise ValueError("Cannot verify the predecessor for retirement")
-        if verify_content:
+                or read_pack_record(self.directory / PACK_RECEIPT_NAME) != self.receipt):
+            raise ValueError("Cannot confirm the installed pack")
+        legacy = self.predecessor is not None and self.predecessor_proof is None
+        backup = retirement = None
+        if not legacy:
+            backup = _directory_identity(self.backup)
+            retirement = _directory_identity(self.retirement)
+            if (_directory_identity(self.rejected) is not None
+                    or (backup is not None and backup != self.predecessor)
+                    or (retirement is not None and (
+                        self.phase != "retiring" or backup is not None or retirement != self.predecessor
+                    ))):
+                raise ValueError("Cannot confirm the installed pack and its rollback copy")
+        if (legacy or backup is not None or retirement is not None) and not validate_successor(self.directory):
+            raise ValueError("Cannot verify installed successor")
+        if verify_content or legacy:
             content = pack_content_digest(self.directory)
             if (content != (self.content_sha256, self.receipt["installed_size_bytes"])
                     or _directory_identity(self.directory) != self.candidate
-                    or _directory_identity(self.backup) != backup
+                    or (not legacy and _directory_identity(self.backup) != backup)
                     or read_pack_record(self.directory / PACK_RECEIPT_NAME) != self.receipt):
                 raise ValueError("Installed pack bytes changed after validation")
+        if legacy:
+            # An older writer may have retired the last directory before it
+            # could unlink the journal. Never retire any remaining legacy data.
+            try:
+                complete = all(path_info(path) is None for path in (self.backup, self.retirement, self.rejected))
+            except (OSError, ValueError) as error:
+                _LOGGER.warning("Keeping unverifiable legacy install evidence %s: %s", self.path, error)
+                return
+            if complete:
+                self.remove_record()
+            else:
+                _LOGGER.warning("Keeping legacy predecessor and install evidence %s", self.path)
+            return
         if self.phase == "pending" and backup is not None:
-            # Both directories were verified. Record permission to finish
-            # deletion before changing or deleting the predecessor's files.
+            verify_predecessor(
+                self.backup, self.predecessor_proof, successor=self.directory, ignore_successor_receipt=True,
+            )
+            # Persist the evidence before changing the predecessor's location.
             replace(self, phase="retiring").write()
         if backup is not None:
             if _directory_identity(self.backup) != backup or _directory_identity(self.retirement) is not None:
                 raise ValueError("Pack retirement directories changed")
             durable_pack_replace(self.backup, self.retirement)
-        if self.phase == "retiring" or backup is not None:
-            _delete_owned_directory(self.retirement, self.predecessor)
+        if retirement is not None or backup is not None:
+            entries = verify_predecessor(
+                self.retirement, self.predecessor_proof, successor=self.directory,
+                ignore_successor_receipt=True, allow_partial=retirement is not None,
+            )
+            assert self.predecessor_proof is not None
+            retire_predecessor(
+                self.retirement, self.predecessor_proof, successor=self.directory, entries=entries,
+            )
         self.remove_record()
 
     def rollback(self) -> PackSwapJournal | None:
@@ -834,11 +963,58 @@ class PackSwapJournal:
         return rolled_back
 
     def finish_rollback(self) -> None:
+        from ._predecessor import retire_pack_entries
+
         if (self.phase != "rolled_back" or _directory_identity(self.backup) is not None
                 or _directory_identity(self.retirement) is not None):
             raise ValueError("Cannot confirm the rolled-back pack")
-        _delete_owned_directory(self.rejected, self.candidate)
+        rejected = _directory_identity(self.rejected)
+        if rejected is not None:
+            if rejected != self.candidate:
+                raise ValueError("Rejected pack path is occupied")
+            # A candidate may have been visible to the user before rollback.
+            # Its directory ID alone cannot authorize discarding later edits.
+            if self.rejected_phase == "pending":
+                entries = PackInventory()
+                digest, _ = pack_content_digest(self.rejected, inventory=entries)
+                receipt_digest = hashlib.sha256(json.dumps(self.receipt).encode("utf-8")).hexdigest()
+                if digest == self.content_sha256 and entries.get(PACK_RECEIPT_NAME, receipt_digest) == receipt_digest:
+                    retire_pack_entries(self.rejected, list(self.candidate), entries, preserved=None)
+                else:
+                    self._retire_modified_candidate()
+            else:
+                self._retire_modified_candidate()
         self.remove_record()
+
+    def _retire_modified_candidate(self) -> None:
+        from ._predecessor import prepare_predecessor, retire_predecessor, verify_predecessor
+
+        def record_copy(proof: dict) -> None:
+            if tuple(proof["identity"]) != self.candidate:
+                raise OSError("Rejected pack changed during preservation")
+            replace(self, rejected_phase="copying", rejected_proof=proof).write()
+
+        proof = self.rejected_proof
+        if proof is not None:
+            try:
+                entries = verify_predecessor(self.rejected, proof, allow_partial=self.rejected_phase == "retiring")
+            except (OSError, ValueError):
+                # Once any file could have been retired, its original full
+                # copy is indispensable. Never rebase on the remainder.
+                if self.rejected_phase == "retiring":
+                    raise
+                proof = None
+        if proof is None:
+            proof = prepare_predecessor(
+                self.rejected, None, self.transaction_id, vault=self.vault or self.preservation_root(self.directory),
+                before_copy=record_copy,
+            )
+            if proof is None:
+                raise OSError("Rejected pack disappeared during preservation")
+            entries = verify_predecessor(self.rejected, proof)
+        if self.rejected_phase != "retiring":
+            replace(self, rejected_phase="retiring", rejected_proof=proof).write()
+        retire_predecessor(self.rejected, proof, successor=self.directory, entries=entries)
 
     def remove_record(self) -> None:
         self.path.unlink(missing_ok=True)
@@ -915,8 +1091,9 @@ def _recover_pack_removals(
 
 def recover_pack_install_journals(
     root: Path, *, settings: InstallSettingsState | None,
-    can_retire: Callable[[Path, Path], bool],
+    validate_successor: Callable[[Path], bool],
     busy: Callable[[Path], bool],
+    vault: Path | None = None,
 ) -> frozenset[Path]:
     """Reconcile removals and installs before the registry can read their targets."""
     try:
@@ -942,12 +1119,12 @@ def recover_pack_install_journals(
             continue
         try:
             checked_directory(target.parent)
-            journal = PackSwapJournal.load(target, transaction_id, path)
+            journal = PackSwapJournal.load(target, transaction_id, path, vault=vault)
             if journal.phase == "rolled_back":
                 journal.finish_rollback()
-            elif (journal.phase == "retiring" or journal.standalone_commit
+            elif ((journal.phase == "retiring" and journal.predecessor_proof is not None) or journal.standalone_commit
                   or (settings is not None and settings.proves_commit(transaction_id))):
-                journal.finish(can_retire)
+                journal.finish(validate_successor)
             elif journal.can_rollback(settings):
                 rolled_back = journal.rollback()
                 if rolled_back is not None:

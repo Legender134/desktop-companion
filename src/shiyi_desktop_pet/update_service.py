@@ -26,7 +26,7 @@ import urllib.request
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 from ._delta_apply import APPLY_SCRIPT, INSTALLER_SCRIPT
 from ._pack_archive_io import catalog_http_url, download_size, open_http, read_bounded, response_http_url, stream_download, validate_http_url
@@ -168,7 +168,7 @@ class ReleaseManifest:
 
 @dataclass(frozen=True, slots=True)
 class UpdateSnapshot:
-    phase: str = "idle"  # idle | checking | up_to_date | available | downloading | ready | error
+    phase: str = "idle"  # idle | checking | up_to_date | available | downloading | ready | installing | error
     current_version: str = PRODUCT_VERSION
     release: ReleaseManifest | None = None
     downloaded_path: Path | None = None
@@ -547,7 +547,7 @@ def download_delta_update(
         raise
 
 
-def _launch_powershell_script(source: str, arguments: list[str]) -> Path:
+def _launch_powershell_script(source: str, arguments: list[str], *, on_started=None) -> Path:
     if sys.platform != "win32":
         raise RuntimeError("此更新助手仅支持 Windows。")
     powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -556,7 +556,7 @@ def _launch_powershell_script(source: str, arguments: list[str]) -> Path:
         script = Path(file.name)
         file.write(source)
     try:
-        subprocess.Popen(
+        process = subprocess.Popen(
             [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
              "-File", str(script), *arguments],
             cwd=str(powershell.parent), close_fds=True,
@@ -567,6 +567,8 @@ def _launch_powershell_script(source: str, arguments: list[str]) -> Path:
     except BaseException:
         script.unlink(missing_ok=True)
         raise
+    if on_started is not None:
+        on_started(process)
     return script
 
 
@@ -785,14 +787,16 @@ def download_and_verify_installer(
         raise
 
 
-def launch_installer(installer_path: Path, *, sha256: str) -> Path:
+def launch_installer(installer_path: Path, *, sha256: str, on_started=None) -> Path:
     path = _directory(installer_path.parent) / installer_path.name
     info = _path_info(path)
     if info is None or not stat.S_ISREG(info.st_mode):
         raise FileNotFoundError("找不到已下载的安装包文件。")
     if path.suffix.lower() != ".exe" or not _SHA256_RE.fullmatch(sha256.lower()):
         raise ValueError("安装包文件名或 SHA-256 无效。")
-    return _launch_powershell_script(INSTALLER_SCRIPT, ["-Installer", str(path), "-Sha256", sha256])
+    return _launch_powershell_script(
+        INSTALLER_SCRIPT, ["-Installer", str(path), "-Sha256", sha256], on_started=on_started,
+    )
 
 
 class UpdateController(QObject):
@@ -818,7 +822,7 @@ class UpdateController(QObject):
         public_keys: Mapping[str, str] | None = None,
         require_signature: bool | None = None,
         downloader: Callable[..., Path] | None = None,
-        installer_launcher: Callable[[Path], None] | None = None,
+        installer_launcher: Callable[[Path], subprocess.Popen | None] | None = None,
         logger: logging.Logger | None = None,
         parent: QObject | None = None,
     ) -> None:
@@ -840,6 +844,7 @@ class UpdateController(QObject):
         self._checking = False
         self._downloading = False
         self._applying = False
+        self._installer_process = None
         self._delta_plan: DeltaUpdatePlan | None = None
         self._stopped = False
         self._cancel_event = threading.Event()
@@ -856,7 +861,9 @@ class UpdateController(QObject):
 
     @property
     def has_update(self) -> bool:
-        return self._snapshot.phase in {"available", "downloading", "ready"} and self._snapshot.release is not None
+        snap = self._snapshot
+        return (snap.phase in {"available", "downloading", "ready", "installing", "error"}
+                and snap.release is not None and is_newer_version(snap.release.version, snap.current_version))
 
     def _set_snapshot(self, snapshot: UpdateSnapshot) -> None:
         self._snapshot = snapshot
@@ -910,16 +917,17 @@ class UpdateController(QObject):
                     raise ValueError("安装目录无效。")
                 with tempfile.TemporaryFile(dir=install_dir):
                     pass  # os.access on Windows does not check directory ACLs.
-                plan = compute_delta_plan(
+                candidate = compute_delta_plan(
                     install_dir, fetch_release_files(
                         manifest, public_keys=self._public_keys, require_signature=self._require_signature,
                     ), target_version=manifest.version,
                     staging_dir=self.updates_dir / f"delta-{uuid4().hex}",
                 )
-                if not any(entry["path"].casefold() == _APP_EXE.casefold() for entry in plan.files_manifest):
+                if not any(entry["path"].casefold() == _APP_EXE.casefold() for entry in candidate.files_manifest):
                     raise ValueError("增量文件清单缺少程序入口。")
-                if manifest.download_url and manifest.size_bytes and plan.download_bytes * 100 >= manifest.size_bytes * 85:
-                    plan = None
+                if (not manifest.download_url or not manifest.size_bytes
+                        or candidate.download_bytes * 100 < manifest.size_bytes * 85):
+                    plan = candidate
             except Exception as error:
                 self._logger.info("Delta update planning failed, using installer: %s", error)
         if not self._stopped:
@@ -1019,7 +1027,7 @@ class UpdateController(QObject):
         plan = self._delta_plan if self._snapshot.update_mode == "delta" else None
         if self._stopped or self._checking or self._downloading or self._applying or release is None:
             return False
-        if self._snapshot.phase == "ready":
+        if self._snapshot.phase not in {"available", "error"} or not self.has_update:
             return False
         if plan is None and not release.download_url:
             self._set_snapshot(
@@ -1179,51 +1187,67 @@ class UpdateController(QObject):
             self._cancel_event.set()
 
     def install_downloaded(self) -> bool:
-        path = self._snapshot.downloaded_path
-        if self._stopped or self._applying or self._snapshot.phase != "ready":
+        snap = self._snapshot
+        if (self._stopped or self._checking or self._applying or snap.phase != "ready"
+                or not self.has_update):
             return False
-        if path is not None and self._snapshot.update_mode == "delta" and self._delta_plan is not None:
-            try:
-                launch_delta_apply_helper(path, current_pid=os.getpid(), relaunch_exe=self._delta_plan.install_dir / _APP_EXE)
-            except Exception as error:
-                self._logger.exception("Failed to start delta update helper")
-                self._set_snapshot(replace(self._snapshot, message=f"无法启动增量更新助手：{error}"))
-                return False
-            self._applying = True
-            self.deltaApplyStarted.emit()
-            return True
-        if path is None or not path.is_file():
-            self._set_snapshot(
-                replace(
-                    self._snapshot,
-                    phase="error",
-                    message="安装包文件不存在，请重新下载。",
-                )
-            )
-            return False
+        path = snap.downloaded_path
+        delta = snap.update_mode == "delta"
+        # Both stateChanged handlers and an injected launcher may re-enter here.
+        self._applying = True
+        self._set_snapshot(replace(snap, phase="installing", message="正在启动更新助手…"))
         try:
-            if self._launch_installer is not None:
-                self._launch_installer(path)
+            if delta:
+                if self._delta_plan is None or path is None or not (path / "apply_plan.json").is_file():
+                    raise FileNotFoundError("增量更新文件不存在。")
+                launch_delta_apply_helper(path, current_pid=os.getpid(), relaunch_exe=self._delta_plan.install_dir / _APP_EXE)
+            elif path is None or not path.is_file():
+                raise FileNotFoundError("安装包文件不存在。")
+            elif self._launch_installer is not None:
+                self._installer_process = self._launch_installer(path)
             else:
-                release = self._snapshot.release
-                launch_installer(path, sha256=release.sha256 if release is not None else "")
+                launch_installer(path, sha256=snap.release.sha256, on_started=self._installer_started)
         except Exception as error:
-            self._logger.exception("Failed to launch installer")
-            self._set_snapshot(
-                replace(
-                    self._snapshot,
-                    phase="error",
-                    message=f"无法启动安装程序：{error}",
-                )
-            )
+            self._applying = False
+            self._installer_process = None
+            self._logger.exception("Failed to start update helper")
+            if delta and self._delta_plan is not None:
+                # The failed helper may leave its stage behind. A verified retry
+                # must create a new directory, never reuse the old payload.
+                self._delta_plan = replace(self._delta_plan, staging_dir=self.updates_dir / f"delta-{uuid4().hex}")
+            reason = "更新文件不存在" if isinstance(error, FileNotFoundError) else "无法启动更新助手"
+            self._set_snapshot(replace(snap, phase="error", downloaded_path=None,
+                                       message=f"{reason}，请重新检查更新或下载。"))
             return False
-        self._set_snapshot(
-            replace(
-                self._snapshot,
-                message="已启动安装程序，请按引导完成覆盖升级。",
-            )
-        )
+        if delta:
+            self.deltaApplyStarted.emit()
+        else:
+            self._set_snapshot(replace(self._snapshot, message="已启动安装程序，请按引导完成覆盖升级。"))
+            self._poll_installer()
         return True
+
+    def _installer_started(self, process: subprocess.Popen) -> None:
+        self._installer_process = process
+
+    def _poll_installer(self) -> None:
+        if self._stopped:
+            return
+        process = self._installer_process
+        exit_code = process.poll() if process is not None else None
+        if process is not None and exit_code is None:
+            QTimer.singleShot(500, self, self._poll_installer)
+            return
+        # A launcher without a handle has handed off the task. Retire this
+        # download either way, without inferring installation success.
+        self._installer_process = None
+        self._applying = False
+        if exit_code is None:
+            message = "已请求启动安装程序，可重新检查更新。"
+        elif exit_code:
+            message = f"安装助手异常退出（退出码 {exit_code}），请重新检查更新。"
+        else:
+            message = "安装助手已退出，可重新检查更新。"
+        self._set_snapshot(replace(self._snapshot, phase="idle", downloaded_path=None, message=message))
 
     def shutdown(self) -> None:
         self._stopped = True

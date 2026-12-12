@@ -1,7 +1,8 @@
-"""Retire an individual source file only while its verified copy is available."""
+"""Retire one verified file while holding its identity and any required copy."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import os
 from pathlib import Path
@@ -22,6 +23,34 @@ def _verify(stream, digest: str, identity: tuple[int, ...] | None = None) -> Non
         raise OSError("迁移后的文件已发生变化，保留原件。")
 
 
+def reject_named_streams(path: Path) -> None:
+    """Reject data that cannot be represented by copying or hashing the default stream."""
+    if os.name != "nt":
+        return
+    path_text = os.path.abspath(path)
+    if not path_text.startswith("\\\\?\\"):
+        path_text = "\\\\?\\UNC\\" + path_text[2:] if path_text.startswith("\\\\") else "\\\\?\\" + path_text
+    info = _FindStreamData()
+    handle = _find_first_stream(path_text, 0, ctypes.byref(info), 0)
+    if handle == wintypes.HANDLE(-1).value:
+        error = ctypes.get_last_error()
+        # No streams (e.g. an ordinary directory), or a filesystem without stream support.
+        if error in (38, 87):
+            return
+        raise ctypes.WinError(error)
+    try:
+        while True:
+            if info.name != "::$DATA":
+                raise OSError(f"资源包含不受支持的 NTFS 命名数据流：{path}")
+            if not _find_next_stream(handle, ctypes.byref(info)):
+                error = ctypes.get_last_error()
+                if error != 38:  # ERROR_HANDLE_EOF
+                    raise ctypes.WinError(error)
+                return
+    finally:
+        _find_close(handle)
+
+
 if os.name == "nt":
     import ctypes
     from ctypes import wintypes
@@ -39,6 +68,21 @@ if os.name == "nt":
     _close.argtypes = (wintypes.HANDLE,)
     _close.restype = wintypes.BOOL
 
+    class _FindStreamData(ctypes.Structure):
+        _fields_ = (("size", ctypes.c_longlong), ("name", wintypes.WCHAR * 296))
+
+    _find_first_stream = _kernel.FindFirstStreamW
+    _find_first_stream.argtypes = (
+        wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(_FindStreamData), wintypes.DWORD,
+    )
+    _find_first_stream.restype = wintypes.HANDLE
+    _find_next_stream = _kernel.FindNextStreamW
+    _find_next_stream.argtypes = (wintypes.HANDLE, ctypes.POINTER(_FindStreamData))
+    _find_next_stream.restype = wintypes.BOOL
+    _find_close = _kernel.FindClose
+    _find_close.argtypes = (wintypes.HANDLE,)
+    _find_close.restype = wintypes.BOOL
+
     def _locked_reader(path: Path, *, delete_access: bool = False):
         # GENERIC_READ, optional DELETE, FILE_SHARE_READ, OPEN_EXISTING,
         # FILE_FLAG_OPEN_REPARSE_POINT. Keep writers and renames out until close.
@@ -54,12 +98,16 @@ if os.name == "nt":
         return os.fdopen(fd, "rb")
 
 
-def retire_verified_file(source: Path, committed: Path, original: os.stat_result, digest: str) -> None:
+def retire_verified_file(source: Path, committed: Path | None, original: os.stat_result, digest: str) -> None:
+    """Only known disposable staging or rejected install bytes may omit a copy."""
     identity = file_identity(original)
     if os.name == "nt":
-        with _locked_reader(committed) as copy, _locked_reader(source, delete_access=True) as old:
-            _verify(copy, digest)
+        reader = _locked_reader(committed) if committed is not None else nullcontext()
+        with reader as copy, _locked_reader(source, delete_access=True) as old:
+            if copy is not None:
+                _verify(copy, digest)
             _verify(old, digest, identity)
+            reject_named_streams(source)
             # FileDispositionInfo deletes the opened object, never a replacement by name.
             delete = wintypes.BOOLEAN(1)
             if not _dispose(msvcrt.get_osfhandle(old.fileno()), 4, ctypes.byref(delete), ctypes.sizeof(delete)):
@@ -69,15 +117,18 @@ def retire_verified_file(source: Path, committed: Path, original: os.stat_result
     # POSIX has no unlink-by-file-descriptor. Atomically claim the name before
     # verifying it a final time. Restore a raced replacement without clobbering
     # any newer file at the original name.
-    with committed.open("rb") as copy, source.open("rb") as old:
-        _verify(copy, digest)
+    reader = committed.open("rb") if committed is not None else nullcontext()
+    with reader as copy, source.open("rb") as old:
+        if copy is not None:
+            _verify(copy, digest)
         if file_identity(source.lstat()) != identity:
             raise OSError("迁移后的文件已被替换，保留原件。")
         claimed = source.with_name(f".dc-retire-{uuid4().hex}")
         source.rename(claimed)
         try:
             if (file_identity(claimed.lstat()) != identity
-                    or file_identity(committed.lstat()) != file_identity(os.fstat(copy.fileno()))):
+                    or (committed is not None
+                        and file_identity(committed.lstat()) != file_identity(os.fstat(copy.fileno())))):
                 raise OSError("迁移后的文件已发生变化，保留原件。")
             _verify(old, digest, identity)
         except BaseException:

@@ -2,9 +2,12 @@ from io import StringIO
 import json
 import sys
 import threading
+from uuid import uuid4
 
 import pytest
+from PySide6.QtCore import QEventLoop, QTimer, SIGNAL
 
+from shiyi_desktop_pet import app_cli
 from shiyi_desktop_pet.app import main, parse_args, run_self_test, _write_stdout
 from shiyi_desktop_pet.logging_setup import configure_logging, install_exception_hook
 from shiyi_desktop_pet.single_instance import SingleInstanceGuard
@@ -222,6 +225,193 @@ def test_main_closes_guard_even_when_controller_shutdown_raises(
         sys.excepthook = previous
 
     assert guard.close_calls == 1
+
+
+@pytest.mark.parametrize("initialization", ["create_default_secret_store", "configure_logging"])
+def test_host_closes_guard_on_early_initialization_failure(qapp, monkeypatch, initialization):
+    guard = GuardSpy()
+    fault = RuntimeError(initialization)
+
+    def fail(*args, **kwargs):
+        raise fault
+
+    monkeypatch.setattr(app_cli, initialization, fail)
+    with pytest.raises(RuntimeError) as failure:
+        main([], qapp=qapp, guard_factory=lambda: guard, run_event_loop=False)
+    assert failure.value is fault
+    assert guard.close_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("commands", "expected"),
+    [
+        (("activate", "activate"), ["start", "activate", "shutdown"]),
+        (("activate", "quit", "activate", "quit"), ["quit", "shutdown"]),
+    ],
+    ids=["activate", "quit"],
+)
+def test_v21_real_ipc_during_nested_startup(qapp, monkeypatch, commands, expected):
+    calls = []
+    instance_name = f"DesktopCompanion.Startup.Test.{uuid4().hex}"
+    owner = SingleInstanceGuard(instance_name)
+
+    class Controller:
+        def __init__(self, *_args, **_kwargs):
+            loop = QEventLoop()
+            received = []
+
+            def on_receive(command):
+                received.append(command)
+                if len(received) == len(commands):
+                    loop.quit()
+
+            def send():
+                for command in commands:
+                    peer = SingleInstanceGuard(instance_name)
+                    try:
+                        peer.acquire(command=command)
+                    finally:
+                        peer.close()
+
+            connection = owner.command_received.connect(on_receive)
+            deadline = QTimer()
+            deadline.setSingleShot(True)
+            deadline.timeout.connect(loop.quit)
+            try:
+                QTimer.singleShot(0, send)
+                deadline.start(2000)
+                loop.exec()
+                assert received == list(commands)
+            finally:
+                deadline.stop()
+                owner.command_received.disconnect(connection)
+
+        def handle_ipc_command(self, command):
+            calls.append(command)
+
+        def start(self, *, startup=False):
+            calls.append("start")
+
+        def shutdown(self):
+            calls.append("shutdown")
+
+    monkeypatch.setattr("shiyi_desktop_pet.app.DesktopPetApplication", Controller)
+    monkeypatch.setattr(qapp, "exec", lambda: calls.append("event-loop") or 0)
+    assert main(
+        [], qapp=qapp, guard_factory=lambda: owner, settings_store_factory=MemorySettingsStore,
+        startup_manager_factory=FakeStartup, run_event_loop="quit" in commands,
+    ) == 0
+    assert calls == expected
+    assert not owner.is_owner
+
+
+def test_reusing_qapplication_restores_hooks_and_disconnects_exit_callbacks(qapp, monkeypatch):
+    events = []
+    previous = sys.excepthook, threading.excepthook
+    signal = SIGNAL("aboutToQuit()")
+    baseline = qapp.receivers(signal)
+
+    class Controller:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def handle_ipc_command(self, command):
+            events.append(command)
+
+        def start(self, *, startup=False):
+            assert sys.excepthook is not previous[0]
+            assert threading.excepthook is not previous[1]
+
+        def shutdown(self):
+            events.append("shutdown")
+
+    monkeypatch.setattr("shiyi_desktop_pet.app.DesktopPetApplication", Controller)
+    try:
+        for _ in range(100):
+            guard = GuardSpy()
+            assert main(
+                [], qapp=qapp, guard_factory=lambda: guard, settings_store_factory=MemorySettingsStore,
+                startup_manager_factory=FakeStartup, run_event_loop=False,
+            ) == 0
+            assert guard.close_calls == 1
+            guard.command_received.emit("activate")
+            callback_count = qapp.receivers(signal)
+            if callback_count != baseline:
+                pytest.fail(f"aboutToQuit retained {callback_count - baseline} extra connection(s)")
+            assert (sys.excepthook, threading.excepthook) == previous
+        assert events == ["shutdown"] * 100
+    finally:
+        sys.excepthook, threading.excepthook = previous
+
+
+def test_running_host_dispatches_ipc_directly_and_propagates_exit_failure(qapp, monkeypatch):
+    guard = GuardSpy()
+    fault = RuntimeError("event-loop shutdown failed")
+    events = []
+    signal = SIGNAL("aboutToQuit()")
+    baseline = qapp.receivers(signal)
+
+    class Controller:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def handle_ipc_command(self, command):
+            events.append(command)
+
+        def start(self, *, startup=False):
+            events.append("start")
+
+        def shutdown(self):
+            events.append("shutdown")
+            raise fault
+
+    def run_loop():
+        guard.command_received.emit("activate")
+        guard.command_received.emit("quit")
+        assert events == ["start", "activate", "quit"]
+        qapp.aboutToQuit.emit()
+        qapp.aboutToQuit.emit()
+        return 0
+
+    monkeypatch.setattr("shiyi_desktop_pet.app.DesktopPetApplication", Controller)
+    monkeypatch.setattr(qapp, "exec", run_loop)
+    with pytest.raises(RuntimeError) as failure:
+        main(
+            [], qapp=qapp, guard_factory=lambda: guard, settings_store_factory=MemorySettingsStore,
+            startup_manager_factory=FakeStartup,
+        )
+    assert failure.value is fault
+    assert events == ["start", "activate", "quit", "shutdown"]
+    assert guard.close_calls == 1
+    assert qapp.receivers(signal) == baseline
+
+
+def test_stale_exception_quit_callback_cannot_quit_a_reused_qapplication(qapp, monkeypatch):
+    class Controller:
+        hook = tray = None
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def handle_ipc_command(self, command):
+            pass
+
+        def start(self, *, startup=False):
+            error = RuntimeError("exception before returning from host")
+            sys.excepthook(type(error), error, error.__traceback__)
+
+        def shutdown(self):
+            pass
+
+    quit_calls = []
+    monkeypatch.setattr("shiyi_desktop_pet.app.DesktopPetApplication", Controller)
+    monkeypatch.setattr(app_cli.QApplication, "quit", lambda: quit_calls.append(True))
+    assert main(
+        [], qapp=qapp, guard_factory=GuardSpy, settings_store_factory=MemorySettingsStore,
+        startup_manager_factory=FakeStartup, run_event_loop=False,
+    ) == 0
+    qapp.processEvents()
+    assert quit_calls == []
 
 
 def test_self_test_failure_and_owner_quit_cli_paths(qapp):

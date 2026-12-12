@@ -8,9 +8,11 @@ import struct
 import wave
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QUrl
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QUrl, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtMultimedia import QMediaPlayer, QSoundEffect
 from shiboken6 import isValid
@@ -19,6 +21,7 @@ import shiyi_desktop_pet.audio_player as audio_module
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.animation_player import AnimationTimeline
 from shiyi_desktop_pet.app import DesktopPetApplication
+from shiyi_desktop_pet.audio_arbitration import SfxArbitrator
 from shiyi_desktop_pet.audio_player import ActionAudioPlayer
 from shiyi_desktop_pet.menu_controller import MenuCommand, MenuController
 from shiyi_desktop_pet.pet_registry import PetRegistry
@@ -407,6 +410,189 @@ def test_optional_audio_skips_synchronous_warming_when_unavailable(
     assert not recording_effect.instances
 
 
+def test_device_probe_retries_at_deadline_and_on_enable(qapp, monkeypatch):
+    clock = [0.0]
+    probe = Mock(side_effect=[False, False, True, False, True])
+    monkeypatch.setattr(audio_module, "monotonic", lambda: clock[0], raising=False)
+    monkeypatch.setattr(ActionAudioPlayer, "_detect_backend", staticmethod(probe))
+    player = ActionAudioPlayer()
+
+    for _ in range(100):
+        assert not player._has_backend()
+    probe.assert_called_once()
+    clock[0] += 60
+    for _ in range(100):
+        assert not player._has_backend()
+    assert probe.call_count == 2
+    clock[0] += 60
+    assert player._has_backend() and player._has_backend()
+    assert probe.call_count == 3
+    player = ActionAudioPlayer()
+    assert not player._has_backend()
+    player.clear_cache()
+    assert player._has_backend()
+    probe.side_effect = [False, True]
+    player = ActionAudioPlayer()
+    assert not player._has_backend()
+    player.set_enabled(False)
+    player.set_enabled(True)
+    assert player._has_backend()
+    assert probe.call_count == 7
+
+
+def test_device_change_signal_invalidates_probe_without_waiting(qapp, monkeypatch):
+    class Devices(QObject):
+        audioOutputsChanged = Signal()
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "windows")
+    monkeypatch.setattr(audio_module, "QMediaDevices", Devices)
+    probe = Mock(side_effect=[False, True])
+    monkeypatch.setattr(ActionAudioPlayer, "_detect_backend", staticmethod(probe))
+    player = ActionAudioPlayer()
+    assert not player._has_backend()
+    devices = player._media_devices
+    devices.audioOutputsChanged.emit()
+    assert player._has_backend()
+    assert player._media_devices is devices and probe.call_count == 2
+
+
+@pytest.fixture
+def loading_effect(qapp, monkeypatch, recording_effect):
+    class LoadingEffect(recording_effect):
+        Status = QSoundEffect.Status
+        playingChanged = Signal()
+        statusChanged = Signal()
+
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.current_status = self.Status.Loading
+
+        def status(self):
+            return self.current_status
+
+        def isPlaying(self):
+            return self.playing
+
+        def play(self):
+            super().play()
+            self.playingChanged.emit()
+
+        def stop(self):
+            super().stop()
+            self.playingChanged.emit()
+
+        def ready(self):
+            self.current_status = self.Status.Ready
+            self.statusChanged.emit()
+
+    monkeypatch.setattr(audio_module, "QSoundEffect", LoadingEffect)
+    return LoadingEffect
+
+
+def test_v23_loading_wav_releases_both_slots_and_music_ducking(qtbot, tmp_path, monkeypatch, loading_effect):
+    monkeypatch.setattr(audio_module, "_START_TIMEOUT_MS", 25, raising=False)
+    file = tmp_path / "loading.wav"
+    file.touch()
+    arbiter = SfxArbitrator()
+    music = Mock()
+    host = SimpleNamespace(voice_arbitrator=SimpleNamespace(active_audio=False), sfx_arbitrator=arbiter, music=music)
+    arbiter.activityChanged.connect(lambda: DesktopPetApplication._sync_music_ducking(host))
+    players = [ActionAudioPlayer() for _ in range(3)]
+    finished = [Mock() for _ in players]
+
+    def start(slot):
+        return arbiter.play_sfx(
+            str(slot), 0, players[slot], file, volume=1, loop=True, manual=True, on_finished=finished[slot],
+        )
+
+    assert start(0) is not None and start(1) is not None
+    assert start(2) is None
+    music.set_ducked.assert_called_once_with(True)
+    effects = loading_effect.instances[-2:]
+    assert all(effect.status() == loading_effect.Status.Loading and effect.isPlaying() for effect in effects)
+    qtbot.waitUntil(lambda: not arbiter.has_active_sfx(), timeout=1_000)
+    assert all(not effect.isPlaying() for effect in effects)
+    for callback in finished[:2]:
+        callback.assert_called_once()
+    music.set_ducked.assert_called_with(False)
+    handle = start(2)
+    assert handle is not None and arbiter.stop(handle)
+
+
+@pytest.mark.parametrize("replace_playback", ["stop", "pet-change"])
+def test_v24_old_timeout_cannot_stop_a_new_wav_and_ready_loop_keeps_playing(
+    tmp_path, loading_effect, replace_playback,
+):
+    file = tmp_path / "loading.wav"
+    file.touch()
+    player = ActionAudioPlayer()
+    first_finished, current_finished = Mock(), Mock()
+    player.set_finished_callback(first_finished)
+    assert player.play(file, loop=True)
+    old_timeout = player._start_timeout
+    assert old_timeout is not None
+    if replace_playback == "stop":
+        player.stop()
+    else:
+        player.install_wav_cache(player.prepare_wav_cache((file,)))
+    first_finished.assert_called_once()
+
+    player.set_finished_callback(current_finished)
+    assert player.play(file, loop=True)
+    effect = player._active_wav
+    current_timeout = player._start_timeout
+    assert current_timeout is not None
+    old_timeout()
+    assert player._active_wav is effect and effect.isPlaying()
+    effect.ready()
+    current_timeout()
+    current_finished.assert_not_called()
+    assert player._active_wav is effect and effect.isPlaying()
+    player.clear_cache()
+    current_finished.assert_called_once()
+
+
+@pytest.mark.parametrize("playback", ["loading", "loaded-quiet", "playing"])
+def test_v23_media_timeout_releases_only_playback_without_a_playing_state(
+    qapp, qtbot, tmp_path, monkeypatch, playback,
+):
+    monkeypatch.setattr(audio_module, "_START_TIMEOUT_MS", 25)
+    file = tmp_path / "clip.ogg"
+    file.touch()
+    backend = Mock(spec=QMediaPlayer)
+    state, status = QMediaPlayer.PlaybackState, QMediaPlayer.MediaStatus
+    backend.mediaStatus.return_value = status.LoadingMedia if playback == "loading" else status.LoadedMedia
+    backend.playbackState.return_value = state.StoppedState
+    player = ActionAudioPlayer()
+    monkeypatch.setattr(player, "_has_backend", lambda: True)
+    monkeypatch.setattr(player, "_ensure_media_player", lambda: (backend, Mock()))
+    finished = Mock()
+    player.set_finished_callback(finished)
+
+    def set_source(url):
+        assert player._start_timeout is not None and player._start_timer.isActive()
+        backend.source.return_value = url
+
+    def begin():
+        assert player._start_timeout is not None and player._start_timer.isActive()
+        if playback == "playing":
+            backend.playbackState.return_value = state.PlayingState
+            backend.playbackStateChanged.connect.call_args.args[0](state.PlayingState)
+
+    backend.setSource.side_effect = set_source
+    backend.play.side_effect = begin
+    assert player.play(file, loop=True)
+    if playback == "playing":
+        assert player._start_timeout is None and player._active_media is backend
+        finished.assert_not_called()
+        player.stop()
+    else:
+        qtbot.waitUntil(lambda: player._active_media is None, timeout=1_000)
+        backend.stop.assert_called_once()
+        assert backend.play.call_count == int(playback == "loaded-quiet")
+    finished.assert_called_once()
+
+
 @pytest.mark.parametrize("failure", ("window", "tray", "settings"))
 def test_pet_menu_failure_discards_staged_audio_and_continues_old_clip(
     qapp, qtbot, tmp_path, monkeypatch, recording_effect, failure
@@ -599,3 +785,25 @@ def test_bundled_songyu_sequences_and_transformations_route_action_audio(
         assert controller.multiform.current_form == "default"
     finally:
         controller.shutdown()
+
+
+def test_v23_timeout_detaches_source_when_native_stop_raises(tmp_path, loading_effect, monkeypatch):
+    file = tmp_path / "stuck.wav"
+    file.touch()
+    player = ActionAudioPlayer()
+    completion = Mock()
+    player.set_finished_callback(completion)
+    assert player.play(file, loop=True)
+    effect = player._active_wav
+    calls = []
+
+    def clear(url):
+        calls.append(url)
+        effect.playing = False
+
+    monkeypatch.setattr(effect, "setSource", clear)
+    monkeypatch.setattr(effect, "stop", Mock(side_effect=OSError("stop failed")))
+    player._start_timeout()
+    assert len(calls) == 1 and calls[0].isEmpty()
+    assert not effect.isPlaying() and player._active_wav is None
+    completion.assert_called_once()

@@ -53,7 +53,7 @@ from .hit_zones import BodyHit
 from .instance_pack_reload import (
     ReloadPlan, ReloadPreparationStale, ReloadUnavailable, commit_reload, prepare_reload, rollback_reload,
 )
-from .instance_router import DigitIntent, InstanceRouter
+from .instance_router import DigitIntent, InputSnapshot, InstanceRouter
 from .keyboard_hook import LowLevelKeyboardHook
 from .large_install_gate import DEFAULT_LARGE_INSTALL_BYTES, DeferredInstall, is_c_drive
 from .llm_provider import LLMProvider, OpenAICompatibleProvider
@@ -210,6 +210,9 @@ class DesktopPetApplication:
         self._startup_loops: set[QEventLoop] = set()
         self._shut_down = False
         self._shutdown_complete = False
+        self._shutdown_running = False
+        self._shutdown_done: set[str] = set()
+        self._shutdown_pending: set[str] = set()
         self._large_install_threshold_bytes = large_install_threshold_bytes
         self._large_install_prompt_open = False
         self._install_after_storage_switch: tuple[Path, Callable[[], object]] | None = None
@@ -380,9 +383,8 @@ class DesktopPetApplication:
         self.sfx_arbitrator = SfxArbitrator(self._host_root, is_current=self._instance_generation_is_current)
         self.voice_arbitrator.activityChanged.connect(self._sync_music_ducking)
         self.sfx_arbitrator.activityChanged.connect(self._sync_music_ducking)
-        self._voice_files = PackFileAccess(self._host_root)
+        self._voice_files = PackFileAccess(self._host_root, release=self._release_pack_media)
         self._pack_changes: set[PackFileChange] = set()
-        self._voice_files.releaseRequested.connect(self._release_pack_media)
         self._voice_files.changeFinished.connect(self._pack_change_finished)
         self._voice_files.recoveryRequired.connect(self._block_unresolved_install, Qt.ConnectionType.QueuedConnection)
         self._screens = ScreenPlacement(qapp, lambda point: QGuiApplication.screenAt(point))
@@ -527,8 +529,10 @@ class DesktopPetApplication:
         else:
             self.hook.digit_pressed.connect(self._digit_pressed)
         self.hook.hook_failed.connect(self._hook_failed)
-        self.qapp.screenAdded.connect(self._screen_added)
-        self.qapp.screenRemoved.connect(self._screen_removed)
+        self._screen_connections = [
+            self.qapp.screenAdded.connect(self._screen_added),
+            self.qapp.screenRemoved.connect(self._screen_removed),
+        ]
         for screen in self.qapp.screens():
             self._connect_screen(screen)
 
@@ -603,7 +607,11 @@ class DesktopPetApplication:
         if persona is None:
             overrides.pop(pet_id, None)
         else:
-            overrides[pet_id] = parse_persona(persona.to_dict(), {a.action_id for a in definition.actions})
+            chat_actions = {action for actions in definition.chat_actions_by_form().values() for action in actions}
+            overrides[pet_id] = parse_persona(
+                persona.to_dict(), chat_actions,
+                reserved_action_ids={action.action_id for action in definition.actions},
+            )
         updated = replace(self._settings, ai_persona_overrides=overrides)
         self._save_settings(updated)
         self._settings = updated
@@ -880,6 +888,13 @@ class DesktopPetApplication:
             self.instances[instance.instance_id] = self.instances.pop(instance.instance_id)
         return restored
 
+    def _sync_primary_pin(self) -> None:
+        # The router may promote a different window after settings were saved.
+        pet = self.primary_instance
+        if pet is not None:
+            pet.always_on_top = self._settings.always_on_top
+            pet._apply_pin()  # checks the actual Qt flag before changing it
+
     def set_primary(self, instance_id: str) -> bool:
         self._require_gui_thread()
         pet = self.instance_router.get(instance_id)
@@ -890,9 +905,12 @@ class DesktopPetApplication:
             updated = replace(updated, primary_instance_id=instance_id)
             self._save_settings(updated, preserve_deferred=False)
         elif self.instance_router.primary_instance_id == instance_id:
+            self._sync_primary_pin()
+            self.ui.refresh()
             return True
         self.instance_router.primary_instance_id = instance_id
         self._settings = updated
+        self._sync_primary_pin()
         self._configure_wallpaper_sync()
         self.tray.set_companion_icon(pet._pet_icon, pet.catalog.display_name)
         self.ui.refresh()
@@ -934,6 +952,8 @@ class DesktopPetApplication:
         self.ui.instance_removed(instance_id)
         instance.begin_close()
         self.instance_router.unregister(instance_id)
+        if was_primary:
+            self._sync_primary_pin()
         self._configure_wallpaper_sync()
         self._publish_input_snapshot()
         instance.finish_close()
@@ -1065,7 +1085,10 @@ class DesktopPetApplication:
         pet = self.instance_router.get(owner.instance_id)
         if (pet is not None and pet.generation == owner.generation and pet.stable_form_id == owner.form_id
                 and self.music.is_finished_track(owner, token)):
-            pet._on_form_track_finished()
+            if delay := pet.window.click_retry_delay_ms:
+                QTimer.singleShot(delay, pet, partial(self._form_track_finished, owner, token))
+            else:
+                pet._retry_form_track_restore(owner)
 
     def _music_state_changed(self) -> None:
         owner = self.music.owner
@@ -1104,7 +1127,7 @@ class DesktopPetApplication:
 
     def _digit_pressed(self, digit: int) -> None:
         pet = self.primary_instance
-        if pet is not None and not self.ui.focus_blocks_digits:
+        if not self._shut_down and pet is not None and not self.ui.focus_blocks_digits:
             pet._digit_pressed(digit)
 
     def _animation_tick(self, *, surface_arrived: bool = False) -> None:
@@ -1135,6 +1158,9 @@ class DesktopPetApplication:
         self._snapshot_cursor = None
         hook = vars(self).get("hook")
         if hook is not None and hasattr(hook, "set_input_snapshot"):
+            if self._shut_down:
+                hook.set_input_snapshot(InputSnapshot())
+                return
             point = cursor if cursor is not None else self._cursor_position()
             hook.set_input_snapshot(self.instance_router.publish_snapshot(
                 QPointF(point), panel_blocks_digits=self.ui.focus_blocks_digits
@@ -1389,10 +1415,22 @@ class DesktopPetApplication:
                 preview_drained = Event()
                 future.add_done_callback(lambda _: preview_drained.set())
                 change.release_barriers += (preview_drained,)
-        self.music.suspend_pack_media(change.directory, self._pack_audio_blocked)
-        for pet in self.instance_router.instances.values():
-            pet.release_pack_media(change, suspend_rendering=pet in affected)
+        failure = None
+        try:
+            self.music.suspend_pack_media(change.directory, self._pack_audio_blocked)
+        except Exception as error:
+            failure = error
+        for pet in tuple(self.instance_router.instances.values()):
+            try:
+                pet.release_pack_media(change, suspend_rendering=pet in affected)
+            except Exception as error:
+                failure = failure or error
+        # Invalidate detached sessions even on failure so rollback can rebind them.
         change.release_barriers += self.render_resources.invalidate_directory(change.directory)
+        if affected:
+            self._publish_input_snapshot()
+        if failure is not None:
+            raise failure
 
     def _pack_change_finished(self, change: PackFileChange) -> None:
         if change not in self._pack_changes:
@@ -1420,13 +1458,21 @@ class DesktopPetApplication:
         self._pack_changes.difference_update(changes)
 
     def _restore_pack_changes(self, changes: set[PackFileChange]) -> None:
-        affected = {pet for change in changes for pet in self._pets_using_pack(change.directory)}
         self._unblock_pack_changes(changes)
-        self.music.resume_pack_media()
-        for pet in self.instance_router.instances.values():
-            pet.resume_pack_media(
-                resume_rendering=pet in affected and not self._pack_media_blocked(pet.catalog.manifest_path),
-            )
+        affected = {pet for change in changes for pet in self._pets_using_pack(change.directory)}
+        try:
+            self.music.resume_pack_media()
+        except Exception:
+            self.logger.exception("Could not resume pack music")
+        for pet in tuple(self.instance_router.instances.values()):
+            try:
+                pet.resume_pack_media(
+                    resume_rendering=pet in affected and not self._pack_media_blocked(pet.catalog.manifest_path),
+                )
+            except Exception:
+                self.logger.exception("Could not resume pack media for %s", pet.instance_id)
+        if affected:
+            self._publish_input_snapshot()
 
     def _pack_audio_blocked(self, path: Path) -> bool:
         return any(path_in_pack(path, change.directory) for change in self._pack_changes)
@@ -1621,62 +1667,108 @@ class DesktopPetApplication:
             self.logger.exception("Keyboard hook startup failed")
             self._disable_hook_for_session(error)
 
-    def _hide_for_shutdown(self, close_ui: Callable[[], None]) -> None:
-        self._shut_down = True
-        for loop in tuple(self._startup_loops):
-            loop.quit()
-        self._settings_save_timer.stop()
-        for pet in self.instance_router.instances.values():
-            pet.begin_close()
-        self.music.release_media()
-        self._preview_warmup.stop()
-        self._update_check_timer.stop()
-        close_ui()
-        if self.ui.hub is not None:
-            self.ui.hub.hide()
+    def _shutdown_step(self, name: str, action: Callable[[], object], *, check_result: bool = False) -> bool:
+        if name in self._shutdown_done:
+            return True
+        self._shutdown_pending.add(name)
         try:
-            self.tray.hide()
+            result = action()
         except Exception:
-            self.logger.exception("Could not hide tray icon")
+            self.logger.exception("Shutdown step failed: %s", name)
+            return False
+        if check_result and result is False:
+            return False
+        self._shutdown_pending.discard(name)
+        self._shutdown_done.add(name)
+        return True
+
+    def _hide_for_shutdown(self, *, hook_deadline: float | None = None) -> None:
+        self._shut_down = True
+        step = self._shutdown_step
+        step("disable input", lambda: self.hook.set_enabled(False))
+        step("input snapshot", self._publish_input_snapshot)
+        if hook_deadline is not None:
+            step("hook", partial(self._stop_hook, hook_deadline))
+        for loop in tuple(self._startup_loops):
+            step(f"startup loop {id(loop)}", loop.quit)
+        step("save timer", self._settings_save_timer.stop)
+        step("preview timer", self._preview_warmup.stop)
+        step("update timer", self._update_check_timer.stop)
+        for pet in tuple(self.instance_router.instances.values()):
+            if not step(f"begin {pet.instance_id}", pet.begin_close):
+                step(f"hide {pet.instance_id}", pet.window.hide)
+        step("music", self.music.release_media)
+        if self.ui.hub is not None:
+            step("hub", self.ui.hub.hide)
+        step("tray", self.tray.hide)
+
+    def _stop_hook(self, deadline: float) -> None:
+        # A failed post can leave a running hook. A failed unhook can leave a
+        # handle and callback even after the thread has exited. stop owns both.
+        retry_window = 0.1
+        for attempt in range(2):
+            try:
+                if isinstance(self.hook, LowLevelKeyboardHook):
+                    remaining = deadline - monotonic()
+                    # Retain a short wait for a successful retry even if a
+                    # synchronous native call consumed the shared deadline.
+                    timeout = max(retry_window, remaining) if attempt else max(0.001, remaining - retry_window)
+                    self.hook.stop(timeout=timeout)
+                else:
+                    self.hook.stop()
+                return
+            except Exception:
+                if attempt:
+                    raise
+                self.logger.warning("Retrying keyboard hook shutdown", exc_info=True)
+
+    def _disconnect_screens(self) -> None:
+        while self._screen_connections:
+            QObject.disconnect(self._screen_connections.pop())
 
     def shutdown(self) -> None:
-        if self._shutdown_complete:
+        if self._shutdown_complete or self._shutdown_running:
             return
-        self._shutdown_complete = True
-        drain_deadline = monotonic() + 1.0
-        self.ai_conversation.shutdown()
-        self.wallpaper_sync.shutdown()
-        if self._shut_down:
-            self.ui.shutdown()
-        else:
-            self._hide_for_shutdown(self.ui.shutdown)
-        self._flush_settings()
-        for pet in self.instance_router.instances.values():
-            pet.finish_close(deadline=drain_deadline)
-        if self._preview_job is not None:
-            self._preview_job[2].cancel()
-        # Signal every download before joining a potentially blocked decoder
-        # or socket. Their workers can drain concurrently with hook teardown.
-        self.render_resources.shutdown()
-        self.updater.shutdown()
-        self.feedback_client.shutdown()
-        self.hd_packs.shutdown()
-        self.pet_store.shutdown()
-        self.wallpapers.cancel_download()
-        self.addon_packs.shutdown()
-        self.music_packs.shutdown()
-        self.storage_migration.stop()
-        self.storage_usage_cache.stop()
-        if isinstance(self.tray, TrayController):
-            self.tray.menu.deleteLater()
+        self._shutdown_running = True
+        deadline = monotonic() + 1.0
+        step = self._shutdown_step
         try:
-            self.hook.stop()
-        except Exception:
-            self.logger.exception("Could not stop keyboard hook")
-        self.wallpapers.shutdown()
-        if not self.render_resources.wait_for_workers(drain_deadline):
-            self.logger.warning("Render workers did not drain before shutdown")
-        self.wallpaper_sync.wait_for_shutdown(max(0.0, drain_deadline - monotonic()))
+            self._shut_down = True
+            self._hide_for_shutdown(hook_deadline=deadline)
+            step("screens", self._disconnect_screens)
+            step("ui", self.ui.shutdown)
+            step("settings", self._flush_settings)
+            if self._preview_job is not None:
+                step("preview", self._preview_job[2].cancel)
+            for name, cancel in (
+                ("conversation", self.ai_conversation.shutdown),
+                ("wallpaper sync", self.wallpaper_sync.shutdown),
+                ("updates", self.updater.shutdown),
+                ("feedback", self.feedback_client.shutdown),
+                ("hd packs", self.hd_packs.shutdown),
+                ("pet store", self.pet_store.shutdown),
+                ("wallpaper download", self.wallpapers.cancel_download),
+                ("add-ons", self.addon_packs.shutdown),
+                ("music packs", self.music_packs.shutdown),
+                ("storage migration", self.storage_migration.stop),
+                ("storage usage", self.storage_usage_cache.stop),
+            ):
+                step(name, cancel)
+            if isinstance(self.tray, TrayController):
+                step("tray menu", self.tray.menu.deleteLater)
+            for pet in tuple(self.instance_router.instances.values()):
+                step(f"finish {pet.instance_id}", partial(pet.finish_close, deadline=deadline))
+            step("render resources", self.render_resources.shutdown)
+            step("wallpapers", partial(self.wallpapers.shutdown, deadline=deadline), check_result=True)
+            step("render workers", partial(self.render_resources.wait_for_workers, deadline), check_result=True)
+            step("wallpaper worker", partial(self.wallpaper_sync.wait_for_shutdown,
+                                             max(0.0, deadline - monotonic())), check_result=True)
+            step("pack retirements", partial(self._voice_files.wait_for_retirements, deadline), check_result=True)
+            self._shutdown_complete = not self._shutdown_pending
+            if self._shutdown_pending:
+                self.logger.warning("Unfinished shutdown steps: %s", sorted(self._shutdown_pending))
+        finally:
+            self._shutdown_running = False
 
     def handle_ipc_command(self, command: str) -> None:
         if command == "activate":
@@ -1703,8 +1795,14 @@ class DesktopPetApplication:
     def request_quit(self) -> None:
         if self._shut_down:
             return
-        self._hide_for_shutdown(self.ui.close_popover)
-        self.qapp.quit()
+        self._shut_down = True
+        try:
+            self._hide_for_shutdown()
+            self.ui.close_popover()
+        except Exception:
+            self.logger.exception("Could not finish hiding the application")
+        finally:
+            self.qapp.quit()
 
     def _refresh_pets(
         self, *, notify: bool, tier_change: tuple[str, bool | str] | None = None, validate_all: bool = True,
@@ -2329,6 +2427,8 @@ class DesktopPetApplication:
             self.wallpapers.refresh_catalog()
 
     def _hook_failed(self, message: str) -> None:
+        if self._shut_down:
+            return
         error = getattr(self.hook, "last_error", None) or message
         self.logger.error("Keyboard hook failed: %s", error)
         self._disable_hook_for_session(error)
@@ -2370,7 +2470,7 @@ class DesktopPetApplication:
         QTimer.singleShot(0, self._screen_geometry_changed)
 
     def _connect_screen(self, screen: object) -> None:
-        screen.availableGeometryChanged.connect(self._screen_geometry_changed)
+        self._screen_connections.append(screen.availableGeometryChanged.connect(self._screen_geometry_changed))
 
     def _screen_geometry_changed(self, *args) -> None:
         for pet in self.instance_router.instances.values():
@@ -2408,7 +2508,12 @@ class DesktopPetApplication:
                     except Exception as error:
                         result.set_exception(error)
 
-            self.render_resources.schedule(result, load_preview, strip=False, priority=3)
+            try:
+                self.render_resources.schedule(result, load_preview, strip=False, priority=3)
+            except Exception:
+                result.cancel()
+                self._preview_job = None
+                self.logger.exception("Could not schedule preview for %s", pending.source.pet_id)
 
     @staticmethod
     def _preview_in_directory(pending: _PendingPreview, directory: Path) -> bool:

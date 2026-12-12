@@ -34,6 +34,7 @@ from ._pack_archive_io import (
 )
 from ._pet_manifest import _load_manifest
 from ._pet_pack_files import _MANIFEST_NAME, _read_manifest, is_valid_pet_id
+from ._predecessor import verify_predecessor, verify_predecessor_identity
 from .large_install_gate import ConfirmLargeInstall, InstallRequest, confirm_install_request
 from .product import PRODUCT_VERSION, resolve_server_url
 from .update_service import DownloadCancelledError, format_size
@@ -103,23 +104,22 @@ def read_installed_pack_sha256(pack_dir: Path | None) -> str:
 
 def cleanup_previous_packs(root: Path, *, settings: InstallSettingsState | None = None) -> frozenset[Path]:
     """Recover journaled installs. Older backups have no settings commit evidence."""
-    def can_retire(backup: Path, target: Path) -> bool:
+    def validate_successor(target: Path) -> bool:
         try:
-            if not _has_pack_manifest(target) or not _has_pack_manifest(backup):
+            if not _has_pack_manifest(target):
                 return False
             manifest_path, successor = _read_manifest(target)
             definition = _load_manifest(successor, manifest_path, is_bundled=False)
             if definition.pet_id != target.name:
                 return False
             _inspect_atlases(definition, definition.icon_atlas or definition.atlases[0].key)
-            _, manifest = _read_manifest(backup)
-            return manifest.get("id") == target.name
+            return True
         except (OSError, ValueError):
-            _LOGGER.warning("Could not retire previous pack %s", backup)
+            _LOGGER.warning("Could not validate installed pack %s", target)
             return False
 
     return recover_pack_install_journals(
-        root, settings=settings, can_retire=can_retire, busy=_pack_swap_busy,
+        root, settings=settings, validate_successor=validate_successor, busy=_pack_swap_busy,
     )
 
 
@@ -173,29 +173,60 @@ class PackInstallTransaction:
     def swap(
         cls, target: Path, staged: Path, receipt: dict[str, str | int],
         file_access: PackFileAccess | None, change: PackFileChange | None, *, content_sha256: str,
+        vault: Path | None = None, check_cancelled: Callable[[], None] | None = None,
     ) -> PackInstallTransaction:
-        """Publish a validated candidate under the install lock."""
-        if target in _PENDING_PACK_INSTALLS or target in _RETIRING_PACK_INSTALLS:
-            raise OSError("资源包正在验证，请稍后重试。")
-        checked_directory(staged)
-        journal = PackSwapJournal.begin(target, staged, receipt, content_sha256)
-        transaction = cls(target, journal, file_access, change)
+        """Reserve the target while the worker verifies and moves the predecessor."""
+        with _PACK_INSTALL_LOCK:
+            if target in _PENDING_PACK_INSTALLS or target in _RETIRING_PACK_INSTALLS:
+                raise OSError("资源包正在验证，请稍后重试。")
+            _PENDING_PACK_INSTALLS.add(target)
         try:
-            if journal.predecessor is not None:
+            checked_directory(staged)
+            journal = PackSwapJournal.begin(
+                target, staged, receipt, content_sha256, vault=vault, check_cancelled=check_cancelled,
+            )
+            transaction = cls(target, journal, file_access, change)
+            try:
+                transaction._publish(staged, check_cancelled)
+            except BaseException:
+                with _PACK_INSTALL_LOCK:
+                    rolled_back = journal.rollback()
+                    if rolled_back is not None:
+                        _RETIRING_PACK_INSTALLS.add(target)
+                        transaction._finish_cleanup(rolled_back.finish_rollback)
+                raise
+        except BaseException:
+            with _PACK_INSTALL_LOCK:
+                _PENDING_PACK_INSTALLS.discard(target)
+            raise
+        with _PACK_INSTALL_LOCK:
+            if change is not None:
+                transaction._install_release, change._install_release = change._install_release, None
+        return transaction
+
+    def _publish(self, staged: Path, check_cancelled: Callable[[], None] | None) -> None:
+        journal = self._journal
+        proof = journal.predecessor_proof
+        verify_predecessor(self.directory, proof)
+        with _PACK_INSTALL_LOCK:
+            if check_cancelled is not None:
+                check_cancelled()
+            checked_directory(staged.parent)
+            if _pack_archive_io._directory_identity(staged) != journal.candidate:
+                raise OSError("候选资源包已发生变化。")
+            verify_predecessor_identity(self.directory, proof)
+            if proof is not None:
                 if path_info(journal.backup) is not None:
                     raise OSError("资源包备份路径已被占用。")
-                _pack_archive_io.durable_pack_replace(target, journal.backup)
-            _pack_archive_io.durable_pack_replace(staged, target)
-        except BaseException:
-            rolled_back = journal.rollback()
-            if rolled_back is not None:
-                _RETIRING_PACK_INSTALLS.add(target)
-                transaction._finish_cleanup(rolled_back.finish_rollback)
-            raise
-        _PENDING_PACK_INSTALLS.add(target)
-        if change is not None:
-            transaction._install_release, change._install_release = change._install_release, None
-        return transaction
+                _pack_archive_io.durable_pack_replace(self.directory, journal.backup)
+            verify_predecessor_identity(self.directory, None)
+            _pack_archive_io.durable_pack_replace(staged, self.directory)
+        if proof is not None:
+            # Catch a same-directory write between verification and the rename.
+            # Rollback returns the modified original, including the late file.
+            verify_predecessor(journal.backup, proof)
+        if check_cancelled is not None:
+            check_cancelled()
 
     @property
     def committed(self) -> bool:
@@ -212,6 +243,9 @@ class PackInstallTransaction:
                 return None
             if not self._receipt_written:
                 target = checked_directory(self.directory)
+                if (_pack_archive_io._directory_identity(target) != self._journal.candidate
+                        or path_info(target / _RECEIPT_NAME) is not None):
+                    raise OSError("候选目录或安装收据已被替换。")
                 if previous_settings_digest is not None:
                     self._journal = self._journal.with_settings(previous_settings_digest)
                 write_pack_record(target / _RECEIPT_NAME, self._journal.receipt)
@@ -236,7 +270,7 @@ class PackInstallTransaction:
 
         try:
             self._finish_cleanup(
-                lambda: journal.finish(lambda _backup, _target: True, verify_content=journal.predecessor is not None),
+                lambda: journal.finish(lambda _target: True, verify_content=journal.predecessor is not None),
                 background=journal.predecessor is not None, notify_on_failure=True,
             )
         finally:
@@ -253,6 +287,14 @@ class PackInstallTransaction:
     def _finish_cleanup(
         self, cleanup: Callable[[], None], *, background: bool = True, notify_on_failure: bool = False,
     ) -> None:
+        access = self._file_access
+
+        def finished() -> None:
+            with _PACK_INSTALL_LOCK:
+                _RETIRING_PACK_INSTALLS.discard(self.directory)
+            if access is not None:
+                access._end_retirement(self.transaction_id)
+
         def retire() -> None:
             try:
                 cleanup()
@@ -266,18 +308,23 @@ class PackInstallTransaction:
             else:
                 self._retired.set()
             finally:
-                with _PACK_INSTALL_LOCK:
-                    _RETIRING_PACK_INSTALLS.discard(self.directory)
+                finished()
 
+        if access is not None:
+            access._begin_retirement(self.transaction_id)
         if not background:
             retire()
         else:
             try:
                 threading.Thread(target=retire, name="DesktopCompanionPackCleanup", daemon=True).start()
             except RuntimeError:
-                with _PACK_INSTALL_LOCK:
-                    _RETIRING_PACK_INSTALLS.discard(self.directory)
+                finished()
                 _LOGGER.exception("Could not schedule pack install cleanup for %s", self.directory)
+                if notify_on_failure and access is not None:
+                    try:
+                        access.recoveryRequired.emit(self.directory)
+                    except RuntimeError:
+                        pass
 
     def defer_rollback(self, barriers: tuple[threading.Event, ...]) -> None:
         with _PACK_INSTALL_LOCK:
@@ -329,6 +376,8 @@ class PackFileChange:
             while not barrier.wait(0.05):
                 if cancel.is_set():
                     raise DownloadCancelledError("已取消安装。")
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelledError("已取消安装。")
 
 
 class PackFileAccess(QObject):
@@ -340,14 +389,31 @@ class PackFileAccess(QObject):
     _handoff = Signal(object, object, object)
     _verify = Signal(object, object)
 
-    def __init__(self, parent: QObject) -> None:
+    def __init__(self, parent: QObject, *, release: Callable[[PackFileChange], None] | None = None) -> None:
         super().__init__(parent)
+        self._release = release
         self._verify_queue: deque[tuple[Callable[[], None], Future[None]]] = deque()
         self._verifying = False
         self._install_condition = threading.Condition()
         self._installing_pets: set[str] = set()
+        self._retiring: set[str] = set()
         self._handoff.connect(self._release_on_gui)
         self._verify.connect(self._verify_on_gui)
+
+    def _begin_retirement(self, transaction_id: str) -> None:
+        with self._install_condition:
+            self._retiring.add(transaction_id)
+
+    def _end_retirement(self, transaction_id: str) -> None:
+        with self._install_condition:
+            self._retiring.discard(transaction_id)
+            self._install_condition.notify_all()
+
+    def wait_for_retirements(self, deadline: float) -> bool:
+        with self._install_condition:
+            return self._install_condition.wait_for(
+                lambda: not self._retiring, timeout=max(0.0, deadline - time.monotonic()),
+            )
 
     @Slot(object, object)
     def _verify_on_gui(self, verify: Callable[[], None], result: Future[None]) -> None:
@@ -419,13 +485,23 @@ class PackFileAccess(QObject):
 
     @Slot(object, object, object)
     def _release_on_gui(
-        self, change: PackFileChange, ready: threading.Event, cancel: threading.Event | None,
+        self, change: PackFileChange, ready: Future[None], cancel: threading.Event | None,
     ) -> None:
+        if not ready.set_running_or_notify_cancel():
+            return
         try:
-            if cancel is None or not cancel.is_set():
+            if cancel is not None and cancel.is_set():
+                raise DownloadCancelledError("已取消安装。")
+            try:
+                if self._release is not None:
+                    self._release(change)
+            finally:
+                # Signals notify observers. Qt does not propagate slot exceptions.
                 self.releaseRequested.emit(change)
-        finally:
-            ready.set()
+        except BaseException as error:
+            ready.set_exception(error)
+        else:
+            ready.set_result(None)
 
     def _wait_for_install_turn(self, pet_id: str, cancel: threading.Event | None) -> Callable[[], None]:
         key = pet_id.casefold()
@@ -450,7 +526,7 @@ class PackFileAccess(QObject):
         self, target: Path, cancel: threading.Event | None, *, installing_pet: str | None = None,
     ) -> Iterator[PackFileChange]:
         change = PackFileChange(target.parent.resolve() / target.name)
-        ready = threading.Event()
+        ready: Future[None] = Future()
         if installing_pet is not None:
             # A tier and its add-ons share one registry selection. Reserve it
             # before any handoff can revoke the current installer’s readers.
@@ -459,9 +535,10 @@ class PackFileAccess(QObject):
             # AutoConnection runs directly for a GUI removal and queues a worker handoff.
             # Wait outside the install lock so GUI cancellation/shutdown can always proceed.
             self._handoff.emit(change, ready, cancel)
-            while not ready.wait(0.05):
-                if cancel is not None and cancel.is_set():
+            while not ready.done() and not wait((ready,), timeout=0.05).done:
+                if cancel is not None and cancel.is_set() and ready.cancel():
                     raise DownloadCancelledError("已取消安装。")
+            ready.result()
             change.wait_for_release(cancel)
             yield change
         except BaseException:
@@ -811,12 +888,12 @@ def _download_and_install_pet_pack(
         with access as change:
             for attempt in range(5):
                 try:
-                    with _PACK_INSTALL_LOCK:
-                        check_cancelled()
-                        target_dir = contained_path(target_root, pet_id)
-                        transaction = PackInstallTransaction.swap(
-                            target_dir, pet_stage, receipt, file_access, change, content_sha256=content_sha256,
-                        )
+                    check_cancelled()
+                    target_dir = contained_path(target_root, pet_id)
+                    transaction = PackInstallTransaction.swap(
+                        target_dir, pet_stage, receipt, file_access, change, content_sha256=content_sha256,
+                        check_cancelled=check_cancelled,
+                    )
                 except OSError as error:
                     # An old preloader may briefly hold a Windows file handle while it reads.
                     if getattr(error, "winerror", None) not in {32, 33} or attempt == 4:
@@ -928,6 +1005,9 @@ class HdPackController(QObject):
 
     def task_for(self, pet_id: str) -> HdPackTaskState:
         return self._tasks.get(pet_id, HdPackTaskState())
+
+    def active_pet_ids(self) -> tuple[str, ...]:
+        return tuple(pid for pid, task in self._tasks.items() if task.phase in {"downloading", "extracting"})
 
     def is_installed(self, pet_id: str) -> bool:
         if not is_valid_pet_id(pet_id):

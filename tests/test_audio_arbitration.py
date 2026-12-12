@@ -14,7 +14,7 @@ from PySide6.QtMultimedia import QMediaPlayer
 from app_support import FakeHook, FakeStartup, FakeTray, MemorySettingsStore, _StaticPetRegistry
 from multiform_app_support import _multiform_definition
 from shiyi_desktop_pet.app import DesktopPetApplication
-from shiyi_desktop_pet.audio_arbitration import SfxArbitrator, SpeechPriority, VoiceArbitrator
+from shiyi_desktop_pet.audio_arbitration import SfxArbitrator, SpeechPriority, SpeechRequest, VoiceArbitrator
 from shiyi_desktop_pet.audio_player import ActionAudioPlayer
 from shiyi_desktop_pet.multiform import RuntimeCommand, RuntimeCommandKind
 from shiyi_desktop_pet.menu_controller import MenuCommand
@@ -210,6 +210,128 @@ def test_recorded_audio_failure_keeps_subtitle_grant_for_remaining_duration(spee
     assert not f.arb.active_audio and f.arb.active_grant is None
 
 
+@pytest.mark.parametrize("fault", ["player-release", "revoke-callback", "new-playback"])
+def test_v25_voice_grant_exception_retires_only_the_failed_operation(speech_pair, fault):
+    f = speech_pair()
+    activity = []
+    f.arb.activityChanged.connect(lambda: activity.append(f.arb.active_audio))
+    assert f.alpha.speak(f.pack, form_id="idle")
+    if fault == "player-release":
+        f.player.release_media.side_effect = OSError("injected voice cleanup fault")
+    elif fault == "revoke-callback":
+        f.alpha._bubble.dismiss.side_effect = OSError("injected voice cleanup fault")
+    else:
+        f.player.play.side_effect = OSError("injected voice cleanup fault")
+
+    with pytest.raises(OSError, match="injected voice cleanup fault"):
+        f.beta.speak(f.pack, form_id="idle")
+    assert not f.alpha.busy and not f.beta.busy
+    assert f.arb.active_grant is None and not f.arb.active_audio
+    assert activity == [True, False]
+    f.player.release_media.side_effect = None
+    f.player.play.side_effect = None
+    assert f.beta.speak(f.pack, form_id="idle")
+
+
+def test_v25_release_failure_republishes_activity_and_schedules_pending(speech_pair):
+    f = speech_pair()
+    activity = []
+    f.arb.activityChanged.connect(lambda: activity.append(f.arb.active_audio))
+    assert f.alpha.speak(f.pack, form_id="idle")
+    assert not f.beta.speak(f.pack, form_id="idle", autoplay=True)
+    f.player.release_media.side_effect = OSError("injected voice cleanup fault")
+    with pytest.raises(OSError, match="injected voice cleanup fault"):
+        f.arb.release(f.arb.active_grant)
+    assert activity == [True, False] and not f.alpha.busy
+    assert f.arb.active_grant is None and f.arb._timer.isActive()
+    f.player.release_media.side_effect = None
+    f.now[0] += 2000
+    assert f.arb.dispatch_pending().instance_id == "beta"
+
+
+def test_v25_reentrant_revoke_preserves_new_grant_even_when_callback_raises(qapp):
+    arbiter = VoiceArbitrator()
+    start_new = Mock(return_value=True)
+    start_superseded = Mock(return_value=True)
+    newer = []
+
+    def revoke(_old):
+        grant = arbiter.request("new", SpeechRequest(0, "voice", SpeechPriority.EXPLICIT, lambda: start_new, Mock()))
+        newer.append(grant)
+        raise OSError("injected reentrant revoke fault")
+
+    assert arbiter.request("old", SpeechRequest(0, "voice", SpeechPriority.EXPLICIT, lambda: lambda _: True, revoke))
+    with pytest.raises(OSError, match="injected reentrant revoke fault"):
+        arbiter.request("superseded", SpeechRequest(0, "voice", SpeechPriority.EXPLICIT, lambda: start_superseded, Mock()))
+    assert len(newer) == 1 and newer[0] is arbiter.active_grant
+    assert arbiter.active_grant.instance_id == "new" and arbiter.active_audio
+    start_new.assert_called_once_with(newer[0])
+    start_superseded.assert_not_called()
+
+
+def test_voice_arbitration_repeated_grants_leave_no_stale_owner(qapp):
+    arbiter = VoiceArbitrator()
+    completed = []
+    previous = None
+    for index in range(500):
+        current = arbiter.request(str(index % 3), SpeechRequest(
+            0, "voice", SpeechPriority.EXPLICIT, lambda: lambda _: True, completed.append,
+        ))
+        assert current is not None and arbiter.owns(current)
+        if previous is not None:
+            assert not arbiter.release(previous)
+        previous = current
+    assert arbiter.release(previous)
+    assert arbiter.active_grant is None and not arbiter.active_audio
+    assert len(completed) == 500 and len(set(completed)) == 500
+
+
+@pytest.mark.parametrize("failure", ["envelope", "player"])
+@pytest.mark.parametrize("subtitles", [False, True])
+def test_v06_voice_resume_failure_finishes_the_suspended_grant(speech_pair, monkeypatch, failure, subtitles):
+    f = speech_pair()
+    f.alpha.voice_subtitles_enabled = subtitles
+    assert f.alpha.speak(f.pack, form_id="idle")
+    original = f.arb.active_grant
+    f.player.play.call_args.kwargs["on_started"](1)
+    f.now[0] += 750
+    f.alpha.release_pack_media(f.pack.manifest_path.parent, lambda _: True)
+    assert f.alpha._utterance.suspended
+
+    def fail(*args, **kwargs):
+        raise OSError("injected voice resume failure")
+
+    if failure == "envelope":
+        f.alpha._utterance.envelope_job = None
+        monkeypatch.setattr("shiyi_desktop_pet.voice_controller.request_speech_envelope", fail)
+    else:
+        f.player.play.side_effect = fail
+    f.alpha.resume_pack_media(lambda _: False)
+    if subtitles:
+        assert f.arb.owns(original) and f.alpha.busy and not f.arb.media_busy(original)
+        assert 0 < f.alpha._fallback_timer.remainingTime() <= 251
+        f.alpha._fallback_timer.timeout.emit()
+    assert not f.alpha.busy and f.arb.active_grant is None and not f.arb.active_audio
+
+
+def test_v06_failed_voice_resume_preserves_the_reentrant_grant(speech_pair):
+    f = speech_pair()
+    assert f.alpha.speak(f.pack, form_id="idle")
+    f.alpha.release_pack_media(f.pack.manifest_path.parent, lambda _: True)
+    original = f.arb.active_grant
+
+    def fail_after_preemption(*args, **kwargs):
+        f.player.play.side_effect = None
+        assert f.beta.speak(f.pack, form_id="idle")
+        raise OSError("old playback failed after preemption")
+
+    f.player.play.side_effect = fail_after_preemption
+    f.alpha.resume_pack_media(lambda _: False)
+    assert not f.alpha.busy and f.beta.busy
+    assert not f.arb.owns(original) and f.arb.owns(f.beta._utterance.grant)
+    assert f.arb.media_busy(f.beta._utterance.grant)
+
+
 class _Sound:
     def __init__(self, *, accepted=True):
         self.callback = None
@@ -327,6 +449,147 @@ def test_two_pet_host_keeps_other_pets_audio_on_idle_and_close(tmp_path, create_
     assert not second.voice.busy and app.music._ducked
     second._audio_player.set_finished_callback.call_args.args[0]()
     assert second._sfx_handle is None and not app.music._ducked
+
+
+def test_hide_cancels_only_that_pets_automatic_voice_and_pin_keeps_it(tmp_path, create_app, monkeypatch):
+    voice_fixture(tmp_path, talking=False)
+    app, player, _ = create_app(PetRegistry(tmp_path, None), autonomous_actions_enabled=False)
+    now = [1000]
+    monkeypatch.setattr(app, "_now_ms", lambda: now[0])
+    first = app.primary_instance
+    second = app.add_instance_for_testing("second", pet_id="speaker")
+    third = app.add_instance_for_testing("third", pet_id="speaker")
+    arb = app.voice_arbitrator
+
+    assert first._speak(clip_id="line")
+    grant = arb.active_grant
+    assert not second._speak(trigger="greeting", autoplay=True)
+    assert not third._speak(trigger="greeting", autoplay=True)
+    assert set(arb._pending) == {second.instance_id, third.instance_id}
+    hidden_request = arb._pending[second.instance_id].request
+
+    second.always_on_top = not second.always_on_top
+    second._apply_pin()
+    assert second.window.isVisible() and second.instance_id in arb._pending
+    player.release_media.assert_not_called()
+
+    ai_request = second.voice.begin_ai_request()
+    assert ai_request is not None
+    second.window.hide()
+    assert set(arb._pending) == {third.instance_id}
+    assert hidden_request.prepare() is None
+    assert not second._speak(trigger="greeting", autoplay=True)
+    assert set(arb._pending) == {third.instance_id}
+    assert arb.active_grant == grant
+    assert arb._ai_requests[second.instance_id] == ai_request
+    player.play.call_args.kwargs["on_finished"](7, True)
+    second.window.show()
+    now[0] += 3000
+    assert arb.dispatch_pending().instance_id == third.instance_id
+    assert player.play.call_count == 2
+    assert not second.voice.busy and not second.voice._selector._history
+
+
+def test_pinning_pet_keeps_the_current_explicit_action_audio(tmp_path, create_app):
+    directory = voice_fixture(tmp_path, talking=False)
+    manifest_path = directory / "pet.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["actions"]["hello"]["audio"] = "audio_hello.wav"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    (directory / "audio_hello.wav").write_bytes((directory / "voice_line.wav").read_bytes())
+    app, _, _ = create_app(PetRegistry(tmp_path, None), autonomous_actions_enabled=False)
+    pet = app.primary_instance
+    pet.behavior.trigger_manual("hello")
+    pet.playback.start("hello", pet._now_ms(), manual=True)
+    handle = pet._sfx_handle
+    assert handle is not None
+    pet._audio_player.play.assert_called_once()
+    pet._audio_player.stop.reset_mock()
+
+    pet.always_on_top = not pet.always_on_top
+    pet._apply_pin()
+    assert pet.window.isVisible() and pet._sfx_handle == handle
+    pet._audio_player.stop.assert_not_called()
+    pet._audio_player.play.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["ended", "different", "restarted", "elapsed", "still_running"])
+def test_queued_interaction_voice_requires_its_original_live_timeline(
+    tmp_path, create_app, monkeypatch, change,
+):
+    voice_fixture(tmp_path, talking=False)
+    app, player, _ = create_app(PetRegistry(tmp_path, None), autonomous_actions_enabled=False)
+    now = [1000]
+    monkeypatch.setattr(app, "_now_ms", lambda: now[0])
+    first = app.primary_instance
+    pet = app.add_instance_for_testing("second", pet_id="speaker")
+    arb = app.voice_arbitrator
+    monkeypatch.setattr(arb, "_stagger_ms", 0)
+    monkeypatch.setattr(arb, "_silence_gap_ms", 0)
+    select = Mock(wraps=pet.voice._selector.select)
+    monkeypatch.setattr(pet.voice._selector, "select", select)
+
+    assert first._speak(clip_id="line")
+    pet.behavior.trigger_manual("hello")
+    pet.timeline.start("hello", now[0])
+    assert not pet._speak(trigger="interaction", action="hello", autoplay=True)
+    assert pet.instance_id in arb._pending
+    if change == "ended":
+        pet.behavior.manual_finished()
+    elif change == "different":
+        pet.behavior.trigger_manual("manualShowcase")
+        pet.timeline.start("manualShowcase", now[0])
+    elif change == "restarted":
+        pet.timeline.start("hello", now[0])
+    elif change == "elapsed":
+        spec = pet.catalog.spec("hello")
+        now[0] += spec.cycle_ms * spec.loops + spec.hold_ms
+    player.play.call_args.kwargs["on_finished"](7, True)
+    dispatched = arb.dispatch_pending()
+    if change == "still_running":
+        assert dispatched.instance_id == pet.instance_id
+        assert player.play.call_count == 2
+    else:
+        assert dispatched is None
+        player.play.assert_called_once()
+        select.assert_not_called()
+        assert not pet.voice._selector._history and pet.voice._next_autoplay_ms == 0
+
+
+def test_form_change_voice_rejects_old_event_and_accepts_new_resident_timeline(
+    tmp_path, create_app, monkeypatch,
+):
+    definition = _multiform_definition(tmp_path)
+    pack = VoicePackDefinition(tmp_path / "voice.json", (
+        VoiceClipDefinition("manual", tmp_path / "manual.wav", "Manual", "general", 1000),
+        VoiceClipDefinition("fox", tmp_path / "fox.wav", "Fox", "general", 1000,
+                            forms=("whiteFox",), triggers=("form_change",)),
+    ))
+    definition = replace(definition, voice_pack=pack)
+    app, player, _ = create_app(_StaticPetRegistry(definition), pet_id=definition.pet_id,
+                                form_switch_mode="instant", autonomous_actions_enabled=False)
+    now = [1000]
+    monkeypatch.setattr(app, "_now_ms", lambda: now[0])
+    first = app.primary_instance
+    pet = app.add_instance_for_testing("second", pet_id=definition.pet_id)
+    arb = app.voice_arbitrator
+    monkeypatch.setattr(arb, "_stagger_ms", 0)
+    monkeypatch.setattr(arb, "_silence_gap_ms", 0)
+
+    assert first._speak(clip_id="manual")
+    pet._request_form("whiteFox", "foxResident")
+    assert pet.timeline.action == "foxResident"
+    old_request = arb._pending[pet.instance_id].request
+    pet._request_form("human")
+    pet._request_form("whiteFox", "foxResident")
+    assert pet.timeline.action == "foxResident" and pet.stable_form_id == "whiteFox"
+    assert arb._pending[pet.instance_id].request is not old_request
+    assert old_request.prepare() is None
+    assert not pet.voice._selector._history and pet.voice._next_autoplay_ms == 0
+
+    player.play.call_args.kwargs["on_finished"](7, True)
+    assert arb.dispatch_pending().instance_id == pet.instance_id
+    assert player.play.call_count == 2 and player.play.call_args.args[0] == tmp_path / "fox.wav"
 
 
 @pytest.mark.parametrize(("origin", "manual"), [
