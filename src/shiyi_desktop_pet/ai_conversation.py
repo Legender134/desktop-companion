@@ -106,6 +106,12 @@ class ConversationSnapshot:
     busy: bool = False
     error_code: str | None = None
     incomplete: IncompleteTurn | None = None
+    request_id: int | None = None
+    bubble_instance_id: str | None = None
+
+    @property
+    def bubble_active(self) -> bool:
+        return self.bubble_instance_id is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,12 +182,14 @@ class _Conversation:
     error_code: str | None = None
     request: _Request | None = None
     display: _Display | None = None
+    last_request_id: int | None = None
 
 
 def _action_tags(
     persona: PetPersonaDefinition, allowed: tuple[str, ...],
 ) -> tuple[dict[str, str], dict[str, str]]:
     actions = {action: action for action in allowed if _TAG_VALUE.fullmatch(action)}
+    # Existing personas can still have conflicting aliases. Keep direct IDs authoritative for those.
     hints = {name: action for name, action in persona.action_hints.items() if action in actions}
     moods = {name: action for name, action in persona.mood_actions.items() if action in actions}
     return hints | actions, moods
@@ -241,6 +249,7 @@ class AIConversationService(QObject):
     """Own chat requests, complete history and optional pet presentation on the GUI thread."""
 
     changed = Signal(str)
+    scopeChanged = Signal()
     _stream_ready = Signal(object)
 
     def __init__(
@@ -262,11 +271,21 @@ class AIConversationService(QObject):
         self._worker_slots = _TRANSPORT_SLOTS
         self._closed = False
         self._configuration = self._read_configuration()
+        self._credential_generations: dict[str, int] = {}
         self._stream_ready.connect(self._queue_flush, Qt.ConnectionType.QueuedConnection)
         self._flush_timer = QTimer(self)
         self._flush_timer.setSingleShot(True)
         self._flush_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._flush_timer.timeout.connect(self._flush)
+
+    def credential_generation(self, provider_id: str) -> int:
+        return self._credential_generations.get(provider_id, 0)
+
+    def draft_scope(self, pet_id: str) -> tuple[str, str, str, str, int]:
+        # Unsent messages need an account identity even before a session exists.
+        _, config = self._read_configuration()
+        return (pet_id, config.provider_id, config.base_url, config.model,
+                self.credential_generation(config.provider_id))
 
     def snapshot(self, pet_id: str) -> ConversationSnapshot:
         session = self._current_session(pet_id)
@@ -274,9 +293,17 @@ class AIConversationService(QObject):
             return ConversationSnapshot()
         request = session.request
         if request is not None:
-            return ConversationSnapshot(session.messages + (request.user,), request.partial, busy=True)
+            display = session.display
+            has_bubble = (display is not None and isValid(display.voice)
+                          and display.voice.owns_ai_stream(display.grant))
+            return ConversationSnapshot(
+                session.messages + (request.user,), request.partial, busy=True,
+                request_id=request.token.request_id,
+                bubble_instance_id=request.token.instance_id if has_bubble else None,
+            )
         return ConversationSnapshot(
             session.messages, error_code=session.error_code, incomplete=session.incomplete,
+            request_id=session.last_request_id,
         )
 
     def submit(self, pet_id: str, text: str, *, instance_id: str | None = None) -> bool:
@@ -378,6 +405,7 @@ class AIConversationService(QObject):
                 self._stop(session, "cancelled", notify=False)
             else:
                 self._remove_display(session)
+        self.scopeChanged.emit()
         for pet_id in pet_ids:
             self.changed.emit(pet_id)
 
@@ -399,12 +427,14 @@ class AIConversationService(QObject):
 
     def credentials_changed(self, provider_id: str) -> None:
         """Give every pet/model using this credential a fresh opaque session ID."""
+        self._credential_generations[provider_id] = self.credential_generation(provider_id) + 1
         changed = set()
         for key, session in tuple(self._sessions.items()):
             if key[1].provider_id == provider_id:
                 self._discard(session)
                 self._sessions[key] = _Conversation(next(self._ids), session.pet_id)
                 changed.add(session.pet_id)
+        self.scopeChanged.emit()
         for pet_id in changed:
             self.changed.emit(pet_id)
 
@@ -514,6 +544,7 @@ class AIConversationService(QObject):
 
     def _finish(self, session: _Conversation, request: _Request, update: _StreamUpdate) -> None:
         session.request = None
+        session.last_request_id = request.token.request_id
         history = session.messages + (request.user, ChatMessage("assistant", update.text))
         history = history[-2 * _MAX_HISTORY_TURNS:]
         while sum(len(message.content) for message in history) > _MAX_HISTORY_CHARS:
@@ -533,6 +564,7 @@ class AIConversationService(QObject):
         request, session.request = session.request, None
         if request is None:
             return
+        session.last_request_id = request.token.request_id
         request.cancel.set()
         update = request.mailbox.take()
         text = update.text if update is not None else request.partial

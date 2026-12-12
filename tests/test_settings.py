@@ -202,3 +202,172 @@ def test_missing_settings_section_warns_and_returns_defaults(tmp_path: Path):
     assert SettingsStore(path, logger).load() == AppSettings()
     assert len(logger.warnings) == 1
     assert path in logger.warnings[0][1]
+
+
+@pytest.mark.parametrize("phase", ["direct", "load", "external", "interrupted", "numeric"])
+def test_v07_future_settings_never_overwritten(tmp_path, phase):
+    store = SettingsStore(tmp_path / "settings.ini")
+    future = b"[settings]\r\nschema_version = 1000\r\nunknown_key = keep\r\n"
+    if phase == "external":
+        store.save(AppSettings())
+        store.load()
+    if phase == "interrupted":
+        future += b"[partial"
+    if phase == "numeric":
+        future = future.replace(b"1000", b"1_000")
+    store.path.write_bytes(future)
+    if phase == "load":
+        assert store.load() == AppSettings()
+    generation = store.save_generation
+    with pytest.raises(OSError):
+        store.save(AppSettings(wander_enabled=True))
+    assert store.save_generation == generation and store.path.read_bytes() == future
+    assert list(tmp_path.iterdir()) == [store.path]
+
+
+def test_v07_unreadable_settings_reject_save(tmp_path, exclusive_read_lock):
+    store = SettingsStore(tmp_path / "settings.ini")
+    store.save(AppSettings())
+    original = store.path.read_bytes()
+    with exclusive_read_lock(store.path), pytest.raises(OSError):
+        store.save(AppSettings(wander_enabled=True))
+    assert store.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("fault", ["rebuild", "backup", "proof", "legacy"])
+def test_v08_keep_damaged_settings_and_require_proof(tmp_path, monkeypatch, fault):
+    store = SettingsStore(tmp_path / "settings.ini")
+    data = b"[damaged\r\n\xff"
+    if fault == "proof":
+        data = b"[settings]\npack_install_transaction = uncertain\n"
+    elif fault == "legacy":
+        data = b"[settings]\nschema_version = 0\n"
+    store.path.write_bytes(data)
+    if fault == "backup":
+        def reject(*args, **kwargs):
+            raise PermissionError("backup failed")
+
+        monkeypatch.setattr(store, "_preserve_damaged", reject)
+    if fault in ("backup", "proof"):
+        with pytest.raises(OSError):
+            store.save(AppSettings())
+        assert store.path.read_bytes() == data and store.save_generation == 0
+    else:
+        store.save(AppSettings(wander_enabled=True))
+        assert store.load().wander_enabled and store.save_generation == 1
+        assert [path.read_bytes() for path in tmp_path.glob("*.bak")] == ([] if fault == "legacy" else [data])
+
+
+@pytest.mark.parametrize("bindings_damage", ["none", "invalid-line", "duplicate-section", "invalid-option"])
+@pytest.mark.parametrize("proof", ["absent", "retained", "new-install"])
+def test_wallpaper_bindings_parse_damage_is_backed_up_without_losing_settings(tmp_path, bindings_damage, proof):
+    from hashlib import sha256
+
+    store = SettingsStore(tmp_path / "settings.ini")
+    previous, history, candidate = "a" * 32, "b" * 32, "c" * 32
+    lines = "[settings]\r\nschema_version = 11\r\nwander_enabled = true\r\n"
+    if proof != "absent":
+        lines += f"pack_install_transaction = {previous}\r\npack_install_previous_transactions = {history}\r\n"
+    image_path = tmp_path / "wallpaper.png"
+    bindings = {"shiyi:whiteForm": str(image_path)}
+    lines += f"\r\n[wallpaper.bindings]\r\nshiyi:whiteForm = {image_path}\r\n"
+    if bindings_damage == "invalid-line":
+        lines += "truncated binding\r\n"
+    elif bindings_damage == "duplicate-section":
+        lines += "[wallpaper.bindings]\r\n"
+    elif bindings_damage == "invalid-option":
+        lines += "invalid:binding:id = image.png\r\nsecond =\r\n"
+    lines += "\r\n[instance.main]\r\npet_id = shiyi\r\nscale_percent = 125\r\n"
+    raw = lines.encode("utf-8")
+    store.path.write_bytes(raw)
+    loaded = store.load()
+    assert loaded.wander_enabled and loaded.scale_percent == 125
+    expected_bindings = bindings if bindings_damage in ("none", "invalid-option") else {}
+    assert loaded.wallpaper_bindings == expected_bindings
+    state = store.read_install_state()
+    assert state is not None and state.digest == sha256(raw).hexdigest()
+    assert state.transaction_id == (previous if proof != "absent" else "")
+    expected_backups = [] if bindings_damage == "none" else [raw]
+
+    def prepare_install(settings_digest):
+        assert settings_digest == state.digest
+        assert [path.read_bytes() for path in tmp_path.glob("*.bak")] == expected_backups
+        assert store.path.read_bytes() == raw
+
+    if proof == "new-install":
+        with store.committing_install(candidate, prepare_install):
+            store.save(loaded)
+    else:
+        store.save(loaded)
+    assert [path.read_bytes() for path in tmp_path.glob("*.bak")] == expected_backups
+    assert store.save_generation == 1
+    assert store.load() == loaded
+    new_state = store.read_install_state()
+    assert new_state is not None
+    assert new_state.transaction_id == {"absent": "", "retained": previous, "new-install": candidate}[proof]
+    assert new_state.previous_transaction_ids == {
+        "absent": frozenset(), "retained": {history}, "new-install": {history, previous},
+    }[proof]
+
+
+def test_wallpaper_bindings_backup_failure_preserves_original_before_install_prepare(tmp_path, monkeypatch):
+    from shiyi_desktop_pet import settings as settings_module
+
+    store = SettingsStore(tmp_path / "settings.ini")
+    previous, candidate = "a" * 32, "c" * 32
+    raw = (
+        f"[settings]\nschema_version = 11\npack_install_transaction = {previous}\n"
+        "[wallpaper.bindings]\ntruncated binding\n"
+    ).encode("utf-8")
+    store.path.write_bytes(raw)
+    open_temporary = settings_module.NamedTemporaryFile
+
+    def fail_backup(*args, **kwargs):
+        if kwargs.get("suffix") == ".bak":
+            raise PermissionError("backup write denied")
+        return open_temporary(*args, **kwargs)
+
+    def prepare_install(_):
+        pytest.fail("install prepare called before preserving settings")
+
+    monkeypatch.setattr(settings_module, "NamedTemporaryFile", fail_backup)
+    with store.committing_install(candidate, prepare_install), pytest.raises(PermissionError, match="backup write denied"):
+        store.save(store.load())
+    assert store.path.read_bytes() == raw and store.save_generation == 0
+    assert store.read_install_state().transaction_id == previous
+    assert list(tmp_path.iterdir()) == [store.path]
+
+
+@pytest.mark.parametrize("proof", ["pack_install_transaction", "pack_install_previous_transactions"])
+def test_wallpaper_bindings_damage_does_not_allow_invalid_install_proof_replacement(tmp_path, proof):
+    store = SettingsStore(tmp_path / "settings.ini")
+    raw = (
+        f"[settings]\nschema_version = 11\n{proof} = malformed\n"
+        "[wallpaper.bindings]\ntruncated binding\n"
+    ).encode("utf-8")
+    store.path.write_bytes(raw)
+    assert store.read_install_state() is None
+    with pytest.raises(OSError):
+        store.save(store.load())
+    with store.committing_install("c" * 32, lambda _: pytest.fail("invalid install proof replaced")):
+        with pytest.raises(OSError):
+            store.save(store.load())
+    assert store.path.read_bytes() == raw and store.save_generation == 0
+    assert list(tmp_path.iterdir()) == [store.path]
+
+
+def test_wallpaper_bindings_damage_does_not_discard_pending_retirement_proof(tmp_path):
+    from threading import Event
+
+    store = SettingsStore(tmp_path / "settings.ini")
+    transaction, retirement = "a" * 32, Event()
+    with store.committing_install(transaction, lambda _: retirement):
+        store.save(AppSettings(wander_enabled=True))
+    assert store.read_install_state().transaction_id == transaction
+    raw = b"[settings]\nschema_version = 11\n[wallpaper.bindings]\ntruncated binding\n"
+    store.path.write_bytes(raw)
+    assert store.read_install_state().transaction_id == ""
+    with pytest.raises(OSError):
+        store.save(store.load())
+    assert store.path.read_bytes() == raw and store.save_generation == 1
+    assert list(tmp_path.iterdir()) == [store.path]

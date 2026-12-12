@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from math import ceil, floor
 from threading import Lock
@@ -182,6 +182,8 @@ class AnimationCatalog(_LayeredAnimationFrames):
         self._action_definitions = definition.actions
         self._validate_transition_canvases()
         self._forms_by_action = definition.collect_action_forms()
+        self._auxiliary_actions = definition.auxiliary_action_ids
+        self._chat_actions_by_form = definition.chat_actions_by_form()
         self._rendered_actions: OrderedDict[
             tuple[ActionKey, str], tuple[RenderedFrame, ...]
         ] = OrderedDict()
@@ -217,6 +219,11 @@ class AnimationCatalog(_LayeredAnimationFrames):
             if action is not None and not self.is_speaking_action(action):
                 shortcuts.setdefault(digit, action)
         self.digit_shortcuts = MappingProxyType(shortcuts)
+        declared_shortcuts = dict(definition.digit_shortcuts)
+        self._effective_digits = {
+            form.key: MappingProxyType(self._resolve_digit_shortcuts(form, declared_shortcuts))
+            for form in self.forms
+        }
 
     @classmethod
     def load_default(cls) -> "AnimationCatalog":
@@ -457,6 +464,9 @@ class AnimationCatalog(_LayeredAnimationFrames):
             action for action in actions
             if action != self._overlay_action and not self.is_speaking_action(action)
         )
+
+    def chat_actions_for(self, form_key: str) -> tuple[ActionKey, ...]:
+        return self._chat_actions_by_form[form_key]
 
     def hit_zones_for(self, form_key: str) -> tuple[HitZoneDefinition, ...]:
         zones = self._form_definition(form_key).hit_zones
@@ -2063,14 +2073,83 @@ class AnimationCatalog(_LayeredAnimationFrames):
 
     def digit_shortcut_labels(self) -> tuple[tuple[int, str], ...]:
         """Return the current pet's labels for the supported numbered slots."""
+        return self._digit_labels(self.digit_shortcuts)
+
+    def effective_digit_shortcuts(self, form_key: str) -> Mapping[int, ActionKey]:
+        return self._effective_digits[form_key]
+
+    def effective_digit_shortcut_labels(self, form_key: str) -> tuple[tuple[int, str], ...]:
+        return self._digit_labels(self.effective_digit_shortcuts(form_key))
+
+    def _digit_labels(self, shortcuts: Mapping[int, ActionKey]) -> tuple[tuple[int, str], ...]:
         labels: list[tuple[int, str]] = []
         for digit in (*range(1, 10), 0):
-            action = self.hotkey_action(digit)
+            action = shortcuts.get(digit)
             if action is ActionId.RANDOM:
                 labels.append((digit, "按权重随机"))
             elif action is not None:
                 labels.append((digit, self.definition(action).label))
         return tuple(labels)
+
+    def _shortcut_interaction(self, form: PetFormDefinition, action: ActionKey) -> bool:
+        definition = self.definition(action)
+        return (
+            action != form.idle_action
+            and action not in self._auxiliary_actions
+            and definition.role is ActionRole.INTERACTION
+            and self.spec(action).loops is not None
+        )
+
+    @staticmethod
+    def _shortcut_move(definition: PetActionDefinition) -> bool:
+        # Static forms can contain invisible, zero-weight movement placeholders.
+        return definition.show_in_menu or definition.autoplay_weight > 0
+
+    def _resolve_digit_shortcuts(
+        self, form: PetFormDefinition, declared: Mapping[int, ActionKey],
+    ) -> dict[int, ActionKey]:
+        slots: dict[int, ActionKey] = {0: ActionId.RANDOM, 1: form.idle_action}
+        for digit, direction in ((2, 1), (3, -1)):
+            move = next((
+                definition.action_id
+                for definition in self.movement_actions_for(form.key, direction)
+                if self._shortcut_move(definition) and definition.action_id not in self._auxiliary_actions
+            ), None)
+            if move is not None:
+                slots[digit] = move
+        for digit in range(4, 10):
+            if digit not in declared:
+                continue
+            action = declared[digit]
+            owners = self.forms_for_action(action)
+            definition = self.definition(action)
+            if (owners and form.key not in owners) or action in self._auxiliary_actions:
+                continue
+            # An explicit shortcut can be the only manual entry point for a hidden move.
+            if (
+                action == form.idle_action
+                or self._shortcut_interaction(form, action)
+                or definition.role in {ActionRole.MOVE, ActionRole.BURST_MOVE}
+            ):
+                slots[digit] = action
+        used = {action for digit, action in slots.items() if digit != 0}
+        available = iter(dict.fromkeys(
+            action for action in form.interaction_actions
+            if action not in used and self._shortcut_interaction(form, action)
+        ))
+        for digit in range(4, 10):
+            if digit not in declared and (action := next(available, None)) is not None:
+                slots[digit] = action
+        return slots
+
+    def double_click_action(self, form_key: str) -> ActionKey | None:
+        form = self._form_definition(form_key)
+        if form_key in self.forms_for_action(ActionId.JUMP) and self._shortcut_interaction(form, ActionId.JUMP):
+            return self.definition(ActionId.JUMP).action_id
+        representative = self.representative_action_for(form_key)
+        if self._shortcut_interaction(form, representative):
+            return representative
+        return next((action for action in form.interaction_actions if self._shortcut_interaction(form, action)), None)
 
     def autoplay_actions(self) -> tuple[tuple[ActionKey, int], ...]:
         return tuple(

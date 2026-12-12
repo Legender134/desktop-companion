@@ -6,13 +6,16 @@ from dataclasses import replace
 from gc import collect
 from os import utime
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, QRect
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect
 from PySide6.QtGui import QColor, QImage
 
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog, AtlasFrameError
+from shiyi_desktop_pet.app import DesktopPetApplication
 from shiyi_desktop_pet._animation_atlas import _inspect_atlases
 from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader, DecodeBudgetBusy, PreloadCancelled
 from shiyi_desktop_pet.models import RenderedFrame
@@ -33,6 +36,234 @@ def _image(color: str, width: int = 4, height: int = 2) -> QImage:
 def _frame(identity, color="red") -> RenderedFrame:
     image = _image(color)
     return RenderedFrame(image, image, QRect(0, 0, 4, 2), QPoint(), identity)
+
+
+def _fail_start(monkeypatch, name, *, attempt=1):
+    original = Thread.start
+    count = 0
+
+    def start(thread):
+        nonlocal count
+        if thread.name == name:
+            count += 1
+            if count == attempt:
+                raise RuntimeError("injected thread start failure")
+        return original(thread)
+
+    monkeypatch.setattr(Thread, "start", start)
+
+
+@pytest.mark.parametrize("strip", [False, True])
+def test_v13_first_shared_worker_start_failure_rolls_back_and_recovers(tmp_path, monkeypatch, strip):
+    resources = SharedRenderResources(decode_budget_bytes=128)
+    owner, ran, failed = object(), Event(), Event()
+    _fail_start(monkeypatch, "DesktopCompanionSharedStrip" if strip else "DesktopCompanionSharedAtlas")
+
+    def schedule(callback):
+        if strip:
+            resources.schedule_strip(owner, callback, priority=0, amount=128)
+        else:
+            resources.schedule(owner, callback, strip=False, priority=0)
+
+    try:
+        with pytest.raises(RuntimeError, match="injected"):
+            schedule(failed.set)
+        assert not resources._ordinary._queued and not resources._strips._queued
+        assert not resources._ordinary._workers and not resources._strips._workers
+        assert resources.metrics()["decode_bytes"] == resources.metrics()["active_strip_rows"] == 0
+        schedule(ran.set)
+        assert ran.wait(2) and not failed.is_set()
+    finally:
+        resources.shutdown()
+        assert resources.wait_for_workers()
+    assert resources.metrics()["decode_bytes"] == 0
+
+
+def test_v14_claimed_opening_row_finishes_when_next_worker_start_fails(tmp_path, qtbot, monkeypatch):
+    resources = SharedRenderResources(decode_budget_bytes=128, strip_workers=2)
+    session = resources.open_session("pet", PackRevision(tmp_path / "pet.json", "standard", "overlay", 1))
+    preloader = AsyncAtlasPreloader(decode_session=session)
+    _fail_start(monkeypatch, "DesktopCompanionSharedStrip", attempt=2)
+    ran = []
+
+    def decode(identity):
+        def run(current, publish, decoded):
+            ran.append(identity)
+            frame = _frame(identity)
+            publish(identity, frame, frame.image)
+        return run
+
+    try:
+        batches = [(i, decode(i), {"frame_identities": (i,), "decode_bytes": 64, "surface_bytes": 32}) for i in range(2)]
+        with qtbot.waitSignal(preloader.preloadFinished, timeout=1000) as result:
+            preloader.request_opening_strip_batches(batches, "opening", 100, 1.0)
+        assert result.args[1] == "opening" and isinstance(result.args[2], RuntimeError)
+        qtbot.waitUntil(lambda: resources.metrics()["active_strip_rows"] == 0)
+        assert preloader.detach() is None
+        assert not preloader._active_strips and not preloader._strip_queue
+        assert preloader._shared_strip_submission is None
+        assert resources.metrics()["decode_bytes"] == 0
+        assert resources.metrics()["planned_surface_bytes"] == 0
+        with qtbot.waitSignal(preloader.preloadFinished, timeout=2000) as result:
+            preloader.request_opening_strip_batches(batches, "retry", 100, 1.0)
+        assert result.args[1:] == ["retry", None] and ran
+    finally:
+        preloader.shutdown()
+        resources.shutdown()
+        assert resources.wait_for_workers()
+
+
+@pytest.mark.parametrize("held_by_strip", [False, True])
+def test_v14_delayed_admission_start_failure_does_not_leak_revision_reads(
+    tmp_path, qtbot, monkeypatch, held_by_strip,
+):
+    resources = SharedRenderResources(decode_budget_bytes=64, strip_workers=2)
+    revision = PackRevision(tmp_path / "pet.json", "standard", "overlay", 1)
+    session = resources.open_session("pet", revision)
+    preloader = AsyncAtlasPreloader(decode_session=session)
+    entered, leave, drain = Event(), Event(), Event()
+    _fail_start(monkeypatch, "DesktopCompanionSharedStrip", attempt=2 if held_by_strip else 1)
+
+    def read():
+        entered.set()
+        assert leave.wait(3)
+        return _image("red")
+
+    def hold_budget():
+        with session.processing():
+            resources.read_image(revision, "source", 64, read, keep_for_composition=True, cache_raw=False)
+        drain.set()
+
+    if held_by_strip:
+        resources.schedule_strip(object(), hold_budget, priority=0, amount=64)
+    else:
+        resources.schedule(object(), hold_budget, strip=False, priority=0)
+    try:
+        assert entered.wait(2)
+        decode = lambda *_: pytest.fail("The failed strip must not run")
+        batches = [("row", decode, {"frame_identities": ("one",), "decode_bytes": 64, "surface_bytes": 32})]
+        with qtbot.waitSignal(preloader.preloadFinished, timeout=1000) as result:
+            preloader.request_opening_strip_batches(batches, "delayed", 100, 1.0)
+            assert resources.metrics()["queued_strip_rows"] == 1
+            leave.set()
+        assert result.args[1] == "delayed" and isinstance(result.args[2], RuntimeError)
+        assert drain.wait(2)
+        assert session.detach() is None
+        assert preloader.detach() is None
+        assert preloader._shared_strip_submission is None and not preloader._strip_queue
+        metrics = resources.metrics()
+        assert metrics["decode_bytes"] == metrics["active_strip_rows"] == metrics["queued_strip_rows"] == 0
+        assert metrics["inflight_reads"] == 0
+    finally:
+        leave.set()
+        preloader.shutdown()
+        resources.shutdown()
+        assert resources.wait_for_workers()
+
+
+def test_v13_startup_media_schedule_failure_leaves_no_loop_or_stale_load(qtbot, monkeypatch):
+    resources = SharedRenderResources()
+    host = SimpleNamespace(_host_root=QObject(), _startup_loops=set(), _shut_down=False, render_resources=resources)
+    _fail_start(monkeypatch, "DesktopCompanionSharedAtlas")
+    loads = []
+    try:
+        with pytest.raises(RuntimeError, match="injected"):
+            DesktopPetApplication._startup_media(host, lambda: loads.append("obsolete"))
+        assert not host._startup_loops and not resources._ordinary._queued
+        assert DesktopPetApplication._startup_media(host, lambda: "replacement") == "replacement"
+        assert not loads and not host._startup_loops
+    finally:
+        resources.shutdown()
+        assert resources.wait_for_workers()
+
+
+def test_v13_preview_schedule_failure_releases_future_for_next_warmup_tick(qtbot, monkeypatch):
+    resources = SharedRenderResources()
+    icon = _image("red")
+    pending = SimpleNamespace(load_icon=lambda: icon, source=SimpleNamespace(pet_id="preview"))
+    previews = SimpleNamespace(next_pending=Mock(side_effect=[pending, pending, None]), finish_pending=Mock())
+    host = SimpleNamespace(
+        _shut_down=False, _preview_job=None, _pet_snapshot=SimpleNamespace(previews=previews),
+        render_resources=resources, _preview_blocked=lambda _: False, logger=Mock(),
+        _preview_warmup=Mock(), ui=Mock(),
+    )
+    _fail_start(monkeypatch, "DesktopCompanionSharedAtlas")
+    try:
+        DesktopPetApplication._warm_next_preview(host)
+        assert host._preview_job is None
+        DesktopPetApplication._warm_next_preview(host)
+        qtbot.waitUntil(lambda: host._preview_job[2].done())
+        DesktopPetApplication._warm_next_preview(host)
+        previews.finish_pending.assert_called_once_with(pending, icon)
+        host.ui.refresh.assert_called_once_with(force=True)
+    finally:
+        resources.shutdown()
+        assert resources.wait_for_workers()
+
+
+def test_v14_start_failure_restores_replaced_same_owner_submission(monkeypatch):
+    resources = SharedRenderResources(decode_budget_bytes=128, strip_workers=2)
+    _fail_start(monkeypatch, "DesktopCompanionSharedStrip", attempt=2)
+    owner, held, release, ran, obsolete = object(), Event(), Event(), Event(), Event()
+
+    def hold():
+        held.set()
+        assert release.wait(3)
+
+    try:
+        resources.schedule_strip(object(), hold, priority=0, amount=64)
+        assert held.wait(2)
+        resources.schedule_strip(owner, ran.set, priority=1, amount=128)
+        with pytest.raises(RuntimeError, match="injected"):
+            resources.schedule_strip(owner, obsolete.set, priority=0, amount=32)
+        assert resources.metrics()["queued_strip_rows"] == resources.metrics()["active_strip_rows"] == 1
+        assert resources.metrics()["decode_bytes"] == 64
+        assert not ran.is_set() and not obsolete.is_set()
+        release.set()
+        assert ran.wait(2) and not obsolete.is_set()
+    finally:
+        release.set()
+        resources.shutdown()
+        assert resources.wait_for_workers()
+    metrics = resources.metrics()
+    assert metrics["decode_bytes"] == metrics["active_strip_rows"] == metrics["queued_strip_rows"] == 0
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("strip", [False, True])
+def test_v13_opening_failure_notifies_and_same_frame_can_retry(tmp_path, qtbot, monkeypatch, shared, strip):
+    resources = SharedRenderResources()
+    session = resources.open_session("pet", PackRevision(tmp_path / "pet.json", "standard", "overlay", 1))
+    preloader = AsyncAtlasPreloader(decode_session=session if shared else None)
+    name = ("DesktopCompanionSharedStrip" if strip else "DesktopCompanionSharedAtlas") if shared else (
+        "DesktopCompanionStripDecoder-0" if strip else "DesktopCompanionAtlasPreloader"
+    )
+    _fail_start(monkeypatch, name)
+    frame = _frame("one")
+
+    def request(payload):
+        if strip:
+            def decode(current, publish, decoded):
+                assert current()
+                publish("one", frame, frame.image)
+
+            options = {"frame_identities": ("one",), "decode_bytes": 64, "surface_bytes": 32}
+            preloader.request_opening_strip_batches([("row", decode, options)], payload, 100, 1.0)
+        else:
+            preloader.request(lambda: None, payload, prescale=("one", lambda: (frame, frame.image), 100, 1.0))
+
+    try:
+        with qtbot.waitSignal(preloader.preloadFinished, timeout=2000) as failed:
+            request("first")
+        assert failed.args[1] == "first" and isinstance(failed.args[2], RuntimeError)
+        assert preloader.detach() is None and preloader._shared_strip_submission is None
+        with qtbot.waitSignal(preloader.preloadFinished, timeout=2000) as retried:
+            request("retry")
+        assert retried.args[1:] == ["retry", None]
+    finally:
+        preloader.shutdown()
+        resources.shutdown()
+        assert resources.wait_for_workers()
 
 
 def _write_atlas(path: Path, color: str, height: int) -> None:

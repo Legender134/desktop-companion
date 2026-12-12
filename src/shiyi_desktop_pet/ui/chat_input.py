@@ -1,13 +1,14 @@
 """An IME-aware message input and a composer anchored beside a pet."""
 
-from PySide6.QtCore import QEvent, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QLineEdit, QWidget
 
 from ..ai_conversation import MAX_CHAT_INPUT_CHARS
+from ..diagnostic_redaction import redact_draft_credentials
 from .placement import place_popover_near_pet
 from .theme import stylesheet
-from .widgets import SpiritPillButton, column, label, row, surface
+from .widgets import ElidedLabel, SpiritPillButton, column, label, row, surface
 
 
 _ENTER = (Qt.Key.Key_Return, Qt.Key.Key_Enter)
@@ -20,9 +21,17 @@ class ChatMessageEdit(QLineEdit):
     def __init__(self):
         super().__init__()
         self._preedit = False
-        self.setMaxLength(MAX_CHAT_INPUT_CHARS * 2)  # Qt counts UTF-16 units.
+        # Validate the complete, stripped message in Python. A UTF-16 cutoff
+        # could silently drop a non-space suffix after a long run of spaces.
+        self.setMaxLength(2**31 - 1)
         self.setAccessibleName("聊天消息")
         self.setPlaceholderText("输入消息，按 Enter 发送")
+
+    def too_long(self):
+        return len(self.text().strip()) > MAX_CHAT_INPUT_CHARS
+
+    def length_error(self):
+        return f"消息过长，请缩短至 {MAX_CHAT_INPUT_CHARS} 个字符以内。" if self.too_long() else ""
 
     def inputMethodEvent(self, event):
         self._preedit = bool(event.preeditString())
@@ -65,6 +74,11 @@ class PetChatInput(QWidget):
         self._instance = state.instance
         self._pet_id = state.pet_id
         self._generation = self._instance.generation
+        self._scope = self.service.draft_scope(self._pet_id)
+        self._drafts = {}
+        self._pending = None
+        self._notice = ""
+        self._closed = False
         self._pet = self._instance.window
         self._body = None
         self._theme = None
@@ -78,7 +92,9 @@ class PetChatInput(QWidget):
         outer.addWidget(panel)
         body = column(panel, 9, 5)
         header = row(gap=5)
-        header.addWidget(label(self.windowTitle(), "heading"), 1)
+        title = ElidedLabel(self.windowTitle(), "heading")
+        title.setObjectName("petChatTitle")
+        header.addWidget(title, 1)
         header.addWidget(SpiritPillButton("对话记录", self._open_hub, name="petChatHistory", role="quiet"))
         header.addWidget(SpiritPillButton("关闭", self.close, name="petChatClose", role="quiet"))
         body.addLayout(header)
@@ -94,8 +110,10 @@ class PetChatInput(QWidget):
         self.status = label("", "warning", wrap=True)
         self.status.hide()
         body.addWidget(self.status)
+        self.edit.textChanged.connect(self._update_controls)
         self._pet.installEventFilter(self)
         self.service.changed.connect(self._conversation_changed)
+        self.service.scopeChanged.connect(self._scope_changed)
         self.refresh()
 
     def open(self):
@@ -106,8 +124,45 @@ class PetChatInput(QWidget):
         self.edit.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _is_current(self):
-        return (self.state.instance is self._instance and self._generation == self._instance.generation
+        return (not self._closed and self.state.instance is self._instance
+                and not self._instance.is_stale(self._generation)
                 and self.state.pet_id == self._pet_id)
+
+    def _scope_changed(self):
+        if self._closed:
+            return
+        if not self.state.app.settings.ai_enabled or not self._is_current():
+            self.close()
+            return
+        scope = self.service.draft_scope(self._pet_id)
+        for old in tuple(self._drafts):
+            if self.service.credential_generation(old[1]) != old[-1]:
+                del self._drafts[old]
+        if scope != self._scope:
+            old = self._scope
+            if self.service.credential_generation(old[1]) == old[-1] and self.edit.text():
+                self._drafts[old] = redact_draft_credentials(self.edit.text())
+            self._scope, self._pending = scope, None
+            restored = self._drafts.pop(scope, "")
+            self._notice = "已恢复此服务的快捷草稿。" if restored else "聊天服务或账户已变更，请重新输入。"
+            # clear() is undoable, even when a previous send left the field empty.
+            self.edit.setText(redact_draft_credentials(restored))
+            self._update_controls()
+
+    def redact_drafts(self, *secrets):
+        def protect(text):
+            return redact_draft_credentials(text, extra_secrets=secrets)
+
+        for scope, draft in self._drafts.items():
+            self._drafts[scope] = protect(draft)
+        if self._pending is not None:
+            request_id, scope, text = self._pending
+            self._pending = request_id, scope, protect(text)
+        cleaned = protect(self.edit.text())
+        if cleaned != self.edit.text() or self.edit.isUndoAvailable() or self.edit.isRedoAvailable():
+            position = self.edit.cursorPosition()
+            self.edit.setText(cleaned)
+            self.edit.setCursorPosition(min(position, self.edit.cursorPosition()))
 
     def refresh(self):
         if not self._is_current() or not self.state.app.settings.ai_enabled:
@@ -121,22 +176,86 @@ class PetChatInput(QWidget):
         self._conversation_changed(self._pet_id)
 
     def _conversation_changed(self, pet_id):
-        if pet_id == self._pet_id:
-            self.send.setEnabled(not self.service.snapshot(pet_id).busy)
+        if pet_id != self._pet_id or not self._is_current():
+            return
+        snapshot = self.service.snapshot(pet_id)
+        if self._pending is not None and not snapshot.busy:
+            (request_id, scope, text), self._pending = self._pending, None
+            if request_id == snapshot.request_id and scope == self.service.draft_scope(pet_id):
+                failed = snapshot.incomplete
+                if failed is None:
+                    self._notice = "已收到回复，可打开「对话记录」查看。"
+                elif failed.reason == "cancelled":
+                    self._notice = "回复已停止。"
+                else:
+                    self._notice = self._error_text(failed.reason)
+                    if not self.edit.text():
+                        self.edit.setText(text)
+                    else:
+                        self._notice += " 原消息可在对话记录中查看。"
+        self._update_controls()
+
+    @staticmethod
+    def _error_text(code):
+        if code == "credentials":
+            return "密钥缺失或不可用，请打开「对话记录」前往聊天服务设置。"
+        if code == "busy":
+            return "聊天服务正忙，请稍后重试。"
+        if code in {"connect_timeout", "read_timeout", "total_timeout"}:
+            return "聊天请求超时，请检查网络后重试。"
+        if code in {"http_status", "invalid_config", "disabled"}:
+            return "服务未接受消息，请打开「对话记录」检查聊天服务设置。"
+        return "消息发送失败，请检查网络和聊天服务设置后重试。"
+
+    def _update_controls(self):
+        if self._closed:
+            return
+        snapshot = self.service.snapshot(self._pet_id)
+        problem = self.edit.length_error()
+        self.send.setEnabled(not snapshot.busy and not problem)
+        notice = self._notice
+        if snapshot.busy:
+            here = snapshot.bubble_instance_id == self.state.instance_id
+            notice = "正在回复…" if here else "等待回复，可在「对话记录」中查看。"
+        message = problem or notice
+        if message != self.status.text():
+            self.status.setText(message)
+            self.status.setVisible(bool(message))
+            self.reanchor()
 
     def _submit(self):
-        text = self.edit.text().strip()
-        if not text or not self.send.isEnabled():
+        text = self.edit.text()
+        if not text.strip() or self.edit.too_long() or not self.send.isEnabled():
             return
         if not self._is_current():
             self.close()
             return
-        if self.service.submit(self._pet_id, text, instance_id=self.state.instance_id):
-            self.close()
+        scope = self._scope
+        if scope != self.service.draft_scope(self._pet_id):
+            self._scope_changed()
+            return
+        accepted = self.service.submit(self._pet_id, text.strip(), instance_id=self.state.instance_id)
+        if not self._is_current() or scope != self._scope:
+            return
+        snapshot = self.service.snapshot(self._pet_id)
+        if accepted:
+            self._pending = snapshot.request_id, scope, text
+            self._notice = ""
+            if self.edit.text() == text:
+                self.edit.setText("")
+            self._conversation_changed(self._pet_id)
         else:
-            self.status.setText("消息未发送。可在对话页查看状态和服务设置。")
-            self.status.show()
-            self.reanchor()
+            self._notice = self._error_text(snapshot.error_code)
+            self._update_controls()
+
+    def draft(self):
+        if self._is_current() and self._scope == self.service.draft_scope(self._pet_id):
+            return self._scope, self.edit.text()
+        return None
+
+    def drafts_for_hub(self):
+        current = self.draft()
+        return (*self._drafts.items(), current) if current is not None else ()
 
     def _open_hub(self):
         self.manager.open_hub("chat", instance_id=self.state.instance_id)
@@ -150,16 +269,21 @@ class PetChatInput(QWidget):
         if body.isEmpty() or not any(not area.isEmpty() for area in areas):
             return
         self._body = body
-        size = self.sizeHint()
-        size.setWidth(max(315, size.width()))
-        self.setGeometry(place_popover_near_pet(body, body.center(), size, areas))
+        self.ensurePolished()
+        width = max(315, self.minimumSizeHint().width())
+        size = QSize(width, max(self.minimumSizeHint().height(), self.layout().totalHeightForWidth(width)))
+        if not self.layout().hasHeightForWidth():
+            size.setHeight(self.sizeHint().height())
+        self.setGeometry(place_popover_near_pet(body, body.center(), size, areas, minimum_size=size))
 
     def eventFilter(self, watched, event):
         if watched is self._pet:
             match event.type():
+                case QEvent.Type.Hide if self._instance._applying_pin:
+                    pass
                 case QEvent.Type.Hide | QEvent.Type.Close:
                     self.close()
-                case QEvent.Type.Move | QEvent.Type.Resize | QEvent.Type.DevicePixelRatioChange:
+                case QEvent.Type.Show | QEvent.Type.Move | QEvent.Type.Resize | QEvent.Type.DevicePixelRatioChange:
                     self.reanchor()
                 case QEvent.Type.Paint:
                     if self._anchor_rect() != self._body:
@@ -174,6 +298,9 @@ class PetChatInput(QWidget):
             super().keyPressEvent(event)
 
     def closeEvent(self, event):
+        self._closed = True
+        self._pending = None
+        self._drafts.clear()
         self._pet.removeEventFilter(self)
         self.dismissed.emit()
         super().closeEvent(event)

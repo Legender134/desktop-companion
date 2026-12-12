@@ -40,6 +40,7 @@ class RuntimeCommand:
     started_kind: str | None = None
     started_key: str | None = None
     started_manual: bool | None = None
+    music_resume_token: int | None = None
 
 
 class _Operation(StrEnum):
@@ -66,6 +67,7 @@ class _PendingRequest:
     hold_form: bool = False
     action: ActionKey | None = None
     switch_mode: str | None = None
+    music_resume_token: int | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,7 @@ class _FormSwitch:
     target: str
     action_after: ActionKey | None
     overlay: bool
+    music_resume_token: int | None = None
 
 
 class MultiformController:
@@ -139,6 +142,7 @@ class MultiformController:
         self._last_resident: ActionKey | None = None
         self._sequence_steps: deque[PetSequenceStep] = deque()
         self._pending: _PendingRequest | None = None
+        self._manual_transition = False
         self._stop_requested = False
         self._restore_requested = False
         self._hold_form = hold_form
@@ -237,6 +241,15 @@ class MultiformController:
         return self._operation is _Operation.RESIDENT
 
     @property
+    def natural_form_boundary(self) -> bool:
+        """Completing this clip can advance forms without another user command."""
+        if self._stop_requested or (self._pending is not None and self._pending.manual):
+            return False
+        if self._operation in {_Operation.ENTER, _Operation.EXIT, _Operation.FORM_SWITCH}:
+            return not self._manual_transition
+        return self.playing_resident and not self._hold_form
+
+    @property
     def playing_sequence(self) -> bool:
         return self._operation is _Operation.SEQUENCE
 
@@ -324,25 +337,27 @@ class MultiformController:
         hold_form: bool,
         switch_mode: str,
         action: ActionKey | None = None,
+        music_resume_token: int | None = None,
     ) -> RuntimeCommand | None:
         if form not in self._form_map:
             raise KeyError(form)
+        request = _PendingRequest(
+            _RequestKind.FORM, form, True, hold_form, action,
+            music_resume_token=music_resume_token if action is not None else None,
+        )
         if self.playing_form_switch and switch_mode == "transition":
-            return self._request_transition(
-                _PendingRequest(_RequestKind.FORM, form, True, hold_form, action), now_ms
-            )
+            return self._request_transition(request, now_ms)
         if form == self._current_form and action is None:
             return None
         if switch_mode == "instant" or (form == self._current_form and not self.playing_sequence):
-            return self._select_form(form, now_ms, hold_form=hold_form, action=action)
+            return self._start_selected_request(request, form, now_ms)
         if self._selected_entry is not None and self._selected_entry.key == form and not self.exit_requested:
-            if action is not None:
-                self._selected_entry = replace(self._selected_entry, action=action)
+            self._selected_entry = replace(
+                self._selected_entry, action=action if action is not None else self._selected_entry.action,
+                music_resume_token=request.music_resume_token,
+            )
             return None
-        return self._request_transition(
-            _PendingRequest(_RequestKind.FORM, form, True, hold_form, action),
-            now_ms,
-        )
+        return self._request_transition(request, now_ms)
 
     def request_transformation(
         self,
@@ -389,6 +404,7 @@ class MultiformController:
                 )
         if self.busy:
             if manual:
+                self._retire_music_request()
                 self._pending = _PendingRequest(
                     _RequestKind.TRANSFORMATION, key, manual, hold_form=hold_form
                 )
@@ -414,6 +430,7 @@ class MultiformController:
             )
             self._transformation = current
             self._operation = _Operation.EXIT
+            self._manual_transition = manual
             self._stop_requested = False
             return RuntimeCommand(
                 RuntimeCommandKind.PLAY,
@@ -443,6 +460,7 @@ class MultiformController:
                 _PendingRequest(_RequestKind.SEQUENCE, key, True), now_ms
             )
         if self.busy:
+            self._retire_music_request()
             self._pending = _PendingRequest(_RequestKind.SEQUENCE, key, True)
             return None
         return self._start_sequence(sequence, manual=True)
@@ -470,13 +488,17 @@ class MultiformController:
 
     def request_stop(self) -> RuntimeCommand | None:
         if self.busy:
+            self._retire_music_request()
+            self._manual_transition = True
             self._stop_requested = True
         return None
 
     def request_restore(self, now_ms: int = 0, *, manual: bool = True) -> RuntimeCommand | None:
         """Safely stop active work or exit an idle non-default form."""
         self._pending = None
+        self._retire_music_request()
         self._restore_requested = True
+        self._manual_transition = manual
         if self.busy:
             self._stop_requested = True
             return None
@@ -527,11 +549,13 @@ class MultiformController:
         if action is None:
             return self._select_form(target, now_ms, hold_form=self._hold_form, action=None)
         self._operation = _Operation.FORM_SWITCH
+        self._manual_transition = False
         self._form_switch = _FormSwitch(target, None, overlay)
         return RuntimeCommand(RuntimeCommandKind.PLAY, action=action)
 
     def _select_form(
-        self, form: str, now_ms: int, *, hold_form: bool, action: ActionKey | None
+        self, form: str, now_ms: int, *, hold_form: bool, action: ActionKey | None,
+        music_resume_token: int | None = None,
     ) -> RuntimeCommand:
         deadline = self._idle_exit_deadline_ms if form == self._current_form else None
         held_since_ms = self._held_since_ms
@@ -553,7 +577,10 @@ class MultiformController:
                 self._idle_exit_deadline_ms = now_ms + self._selected_residence_ms
         if action is not None:
             self._operation = _Operation.REPRESENTATIVE
-        return RuntimeCommand(RuntimeCommandKind.SET_FORM, action=action, form=form)
+        return RuntimeCommand(
+            RuntimeCommandKind.SET_FORM, action=action, form=form,
+            music_resume_token=music_resume_token if action is not None else None,
+        )
 
     def _residence_bounds(self, form: str) -> tuple[int, int]:
         definition = self._form_map[form]
@@ -598,10 +625,14 @@ class MultiformController:
         ):
             self._pending = None
             self._stop_requested = False
+            self._manual_transition = request.manual
             self.set_hold_form(request.hold_form, now_ms)
-            if request.action is not None:
-                self._form_switch = replace(switch, action_after=request.action)
+            self._form_switch = replace(
+                switch, action_after=request.action if request.action is not None else switch.action_after,
+                music_resume_token=request.music_resume_token,
+            )
             return None
+        self._retire_music_request()
         local_sequence = (
             request.kind is _RequestKind.SEQUENCE and self._sequence_map[request.key].current_form_action
         )
@@ -621,6 +652,14 @@ class MultiformController:
             self._transformation = self._transformation_by_form[self._current_form]
             return self._begin_exit(self._transformation)
         return self._start_request(request, now_ms)
+
+    def _retire_music_request(self) -> None:
+        if self._pending is not None and self._pending.music_resume_token is not None:
+            self._pending = replace(self._pending, music_resume_token=None)
+        if self._form_switch is not None and self._form_switch.music_resume_token is not None:
+            self._form_switch = replace(self._form_switch, music_resume_token=None)
+        if self._selected_entry is not None and self._selected_entry.music_resume_token is not None:
+            self._selected_entry = replace(self._selected_entry, music_resume_token=None)
 
     def _request_target_form(self, request: _PendingRequest) -> str:
         if request.kind is _RequestKind.SEQUENCE:
@@ -653,8 +692,10 @@ class MultiformController:
         if through_default or request.kind is _RequestKind.SEQUENCE:
             self._pending = request
         self._operation = _Operation.FORM_SWITCH
+        self._manual_transition = request.manual
         self._form_switch = _FormSwitch(
-            target, request.action if self._pending is None else None, overlay
+            target, request.action if self._pending is None else None, overlay,
+            request.music_resume_token if self._pending is None else None,
         )
         self._transformation = None
         self._stop_requested = False
@@ -683,7 +724,10 @@ class MultiformController:
                 if target == self._current_form
                 else self._transformation_map[request.key].enter_action
             )
-        return self._select_form(target, now_ms, hold_form=request.hold_form, action=action)
+        return self._select_form(
+            target, now_ms, hold_form=request.hold_form, action=action,
+            music_resume_token=request.music_resume_token,
+        )
 
     def _transition_clip(
         self, target: str
@@ -705,7 +749,10 @@ class MultiformController:
         pending = self._pending
         restore = self._restore_requested
         action = None if self._stop_requested else switch.action_after
-        command = self._select_form(switch.target, now_ms, hold_form=self._hold_form, action=action)
+        command = self._select_form(
+            switch.target, now_ms, hold_form=self._hold_form, action=action,
+            music_resume_token=switch.music_resume_token,
+        )
         self._pending = pending
         if restore:
             next_command = self.request_restore(now_ms)
@@ -734,6 +781,7 @@ class MultiformController:
             else None
         )
         self._operation = _Operation.ENTER
+        self._manual_transition = manual
         self._stop_requested = False
         self._restore_requested = False
         self._hold_form = bool(hold_form)
@@ -768,6 +816,7 @@ class MultiformController:
                 now_ms,
                 hold_form=self._hold_form,
                 action=self._selected_entry.action,
+                music_resume_token=self._selected_entry.music_resume_token,
             )
             self._pending = pending
             if command.action is None:
@@ -796,10 +845,12 @@ class MultiformController:
             return self._hold_current_form(now_ms, previous_form=self._current_form)
         if not self._hold_form and not defer_exit and self._should_exit(transformation, now_ms):
             return self._end_automatic_residence(transformation, now_ms)
-        return self._next_resident(transformation, now_ms, resident_duration_ms)
+        return self._next_resident(transformation, now_ms, resident_duration_ms, defer_exit=defer_exit)
 
     def _begin_exit(self, transformation: PetTransformationDefinition) -> RuntimeCommand:
         self._operation = _Operation.EXIT
+        # A resident clip inherits audio priority, not the original entry's user intent.
+        self._manual_transition = self._stop_requested and self._manual_transition
         self._stop_requested = False
         return RuntimeCommand(RuntimeCommandKind.PLAY, action=transformation.exit_action)
 
@@ -852,6 +903,8 @@ class MultiformController:
         transformation: PetTransformationDefinition,
         now_ms: int,
         resident_duration_ms: Callable[[ActionKey], int] | None,
+        *,
+        defer_exit: bool = False,
     ) -> RuntimeCommand:
         action = self._choose_resident(transformation)
         if action is None:
@@ -861,7 +914,7 @@ class MultiformController:
             command = self._hold_current_form(now_ms, previous_form=self._current_form)
             self._idle_exit_deadline_ms = deadline
             return command
-        if transformation.ramp_duration_ms is not None and not self._hold_form:
+        if transformation.ramp_duration_ms is not None and not (self._hold_form or defer_exit):
             if resident_duration_ms is None:
                 raise ValueError("progressive residence requires finite action durations")
             if (
@@ -982,15 +1035,14 @@ class MultiformController:
             return self._request_transition(pending, now_ms)
         if pending.kind is _RequestKind.FORM:
             if pending.key == self._current_form:
-                return self._select_form(
-                    pending.key, now_ms, hold_form=pending.hold_form, action=pending.action
-                )
+                return self._start_selected_request(pending, pending.key, now_ms)
             return self.request_form(
                 pending.key,
                 now_ms=now_ms,
                 hold_form=pending.hold_form,
                 switch_mode="transition",
                 action=pending.action,
+                music_resume_token=pending.music_resume_token,
             )
         if pending.kind is _RequestKind.TRANSFORMATION:
             return self.request_transformation(
@@ -1013,7 +1065,8 @@ class MultiformController:
                 if pending.action is None:
                     return None
                 return self._select_form(
-                    pending.key, now_ms, hold_form=False, action=pending.action
+                    pending.key, now_ms, hold_form=False, action=pending.action,
+                    music_resume_token=pending.music_resume_token,
                 )
             command = self._start_transformation(
                 self._transformation_by_form[pending.key],
@@ -1047,16 +1100,7 @@ class MultiformController:
             return command
         if self._current_form == previous_form:
             return command
-        return RuntimeCommand(
-            RuntimeCommandKind.SET_FORM,
-            action=command.action,
-            form=self._current_form,
-            repeat_count=command.repeat_count,
-            hold_ms=command.hold_ms,
-            started_kind=command.started_kind,
-            started_key=command.started_key,
-            started_manual=command.started_manual,
-        )
+        return replace(command, kind=RuntimeCommandKind.SET_FORM, form=self._current_form)
 
     def _choose_resident(
         self, transformation: PetTransformationDefinition
@@ -1106,6 +1150,7 @@ class MultiformController:
         self._last_resident = None
         self._sequence_steps.clear()
         self._pending = None
+        self._manual_transition = False
         self._stop_requested = False
         self._restore_requested = False
         self._hold_form = False

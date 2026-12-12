@@ -213,14 +213,20 @@ def _registered_matcher() -> tuple[re.Pattern[str] | None, frozenset[str]]:
             return matcher, values
 
 
-def _redact_text(text: str, *known_patterns: re.Pattern[str] | None) -> str:
-    spans = [match.span(match.lastgroup) for match in _FIELD_RE.finditer(text)]
+def _redact_text(text: str, *known_patterns: re.Pattern[str] | None, local_draft: bool = False) -> str:
+    # Local prose can discuss fields such as "token:" or "Cookie:" without
+    # containing a value. Only outgoing diagnostics use the broad field rule.
+    spans = [] if local_draft else [match.span(match.lastgroup) for match in _FIELD_RE.finditer(text)]
     for match in _QUERY_NAME_RE.finditer(text):
         name = _FIELD_SEPARATOR_RE.sub("", unquote_plus(match[1])).lower()
         if name in _SECRET_FIELD_NAMES and (value := _QUERY_VALUE_RE.match(text, match.end())):
             spans.append(value.span())
-    for pattern in (_BEARER_RE, _PROVIDER_KEY_RE, _URL_USERINFO_RE):
+    # "bearer of bad news" is ordinary prose. Actual provider keys and
+    # registered values are always protected, including in local editors.
+    for pattern in (_PROVIDER_KEY_RE, _URL_USERINFO_RE):
         spans.extend(match.span("secret") for match in pattern.finditer(text))
+    if not local_draft:
+        spans.extend(match.span("secret") for match in _BEARER_RE.finditer(text))
     for pattern in known_patterns:
         if pattern is not None:
             spans.extend(_known_secret_spans(text, pattern))
@@ -241,6 +247,8 @@ def _redact_text(text: str, *known_patterns: re.Pattern[str] | None) -> str:
         parts.append(text[cursor:])
         text = "".join(parts)
 
+    if local_draft:
+        return text
     text = _WINDOWS_USER_RE.sub(r"\1<user>", text)
     username = os.environ.get("USERNAME", "").strip()
     if username and len(username) >= 2:
@@ -253,6 +261,13 @@ def redact_sensitive_text(text: str, *, extra_secrets: Iterable[str] = ()) -> st
     pattern, registered = _registered_matcher()
     extra = set(filter(None, extra_secrets)) - registered
     return _redact_text(text, pattern, _known_secret_pattern(extra) if extra else None)
+
+
+def redact_draft_credentials(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
+    """Protect credentials in local editor drafts without rewriting ordinary file paths."""
+    pattern, registered = _registered_matcher()
+    extra = set(filter(None, extra_secrets)) - registered
+    return _redact_text(text, pattern, _known_secret_pattern(extra) if extra else None, local_draft=True)
 
 
 def sanitize_feedback_payload(payload: dict[str, Any]) -> dict[str, Any]:

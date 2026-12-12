@@ -15,6 +15,7 @@ import re
 import sys
 import tempfile
 import threading
+from time import monotonic
 from typing import Any
 import urllib.error
 from urllib.parse import urlsplit
@@ -418,6 +419,7 @@ def _cached_object_is_valid(path: Path, asset: WallpaperAsset, cancel_event: thr
 def _save_wallpaper(
     source, asset: WallpaperAsset, destination: Path, *,
     on_progress: Callable[[int, int], None] | None, cancel_event: threading.Event | None, verify_image: bool,
+    on_commit: Callable[[Path], None] | None = None,
 ) -> Path:
     destination = Path(destination)
     target = contained_path(destination.parent, destination.name)
@@ -443,9 +445,12 @@ def _save_wallpaper(
         if verify_image:
             _check_cancelled(cancel_event)
             _verify_image(tmp_path, asset)
+        target = contained_path(target.parent, target.name)
         _check_cancelled(cancel_event)
-        os.replace(tmp_path, contained_path(target.parent, target.name))
+        os.replace(tmp_path, target)
         tmp_path = None
+        if on_commit is not None:
+            on_commit(destination)
         report_progress(downloaded, downloaded)
         return destination
     finally:
@@ -462,6 +467,7 @@ def download_wallpaper(
     timeout: float = 60,
     cancel_event: threading.Event | None = None,
     _legacy: bool = False,
+    _on_commit: Callable[[Path], None] | None = None,
 ) -> Path:
     """Stream original bytes and verify the digest and any declared image metadata."""
     url = wallpaper_download_url(asset, server_url)
@@ -483,7 +489,7 @@ def download_wallpaper(
                 raise RuntimeError("服务器响应的壁纸格式与目录不一致。")
             return _save_wallpaper(
                 response, asset, destination, on_progress=on_progress,
-                cancel_event=cancel_event, verify_image=verify_image,
+                cancel_event=cancel_event, verify_image=verify_image, on_commit=_on_commit,
             )
     except urllib.error.HTTPError as error:
         raise RuntimeError(f"服务器返回 HTTP {error.code}，请稍后再试") from error
@@ -705,13 +711,25 @@ class WallpaperDownloadController(QObject):
 
         def worker() -> None:
             saved_path, error_message, cancelled = "", "", False
+            committed_path: Path | None = None
+
+            def record_commit(path: Path) -> None:
+                nonlocal committed_path
+                committed_path = path
+
             try:
-                saved_path = str(self._download(request, catalog, report_progress))
+                saved_path = str(self._download(request, catalog, report_progress, record_commit))
             except DownloadCancelledError:
                 cancelled = True
             except Exception as error:
-                self._logger.warning("Wallpaper download failed for %s: %s", asset.id or asset.pet_id, error)
-                error_message = str(error) or type(error).__name__
+                if committed_path is None:
+                    self._logger.warning("Wallpaper download failed for %s: %s", asset.id or asset.pet_id, error)
+                    error_message = str(error) or type(error).__name__
+                else:
+                    self._logger.warning("Wallpaper saved, but download cleanup failed for %s: %s",
+                                         asset.id or asset.pet_id, error)
+            if committed_path is not None:
+                saved_path = str(committed_path)
             self._emit_from_worker(self._doneRelay, request.id, saved_path, error_message, cancelled)
 
         self._worker = threading.Thread(target=worker, name=f"wallpaper-dl-{asset.pet_id}", daemon=True)
@@ -731,7 +749,10 @@ class WallpaperDownloadController(QObject):
                 # The QObject parent may have been destroyed while I/O unwound.
                 pass
 
-    def _download(self, request: _DownloadRequest, catalog: WallpaperCatalog | None, report_progress) -> Path:
+    def _download(
+        self, request: _DownloadRequest, catalog: WallpaperCatalog | None,
+        report_progress: Callable[[int, int], None], on_commit: Callable[[Path], None],
+    ) -> Path:
         asset, destination, cancel_event = request.asset, request.destination, request.cancel_event
         if catalog is not None:
             cache_root = catalog.storage_root / "wallpapers"
@@ -750,14 +771,14 @@ class WallpaperDownloadController(QObject):
                     return cache_path
                 with cache_path.open("rb") as source:
                     return _save_wallpaper(source, asset, destination, on_progress=report_progress,
-                                           cancel_event=cancel_event, verify_image=True)
+                                           cancel_event=cancel_event, verify_image=True, on_commit=on_commit)
             if destination is None:
                 destination = cache_path
         assert destination is not None
         return download_wallpaper(
             asset, destination, server_url=catalog.server_url if catalog is not None else self._server_url,
             on_progress=report_progress, opener=self._opener or (catalog._opener if catalog is not None else None),
-            cancel_event=cancel_event, _legacy=request.legacy,
+            cancel_event=cancel_event, _legacy=request.legacy, _on_commit=on_commit,
         )
 
     def cancel_download(self) -> None:
@@ -798,7 +819,11 @@ class WallpaperDownloadController(QObject):
         self._active_pet_id = None
         self._bytes_downloaded = self._bytes_total = 0
         asset = request.asset
-        cancelled = cancelled or request.cancel_event.is_set()
+        # A successful export has already crossed os.replace(). A late cancel
+        # may revoke the follow-up desktop action, but cannot undo the file.
+        committed = request.destination is not None and bool(saved_path) and not error_message
+        cancel_requested = cancelled or request.cancel_event.is_set()
+        cancelled = not committed and cancel_requested
         if cancelled:
             self._message = "已取消壁纸下载。"
         elif error_message:
@@ -809,7 +834,8 @@ class WallpaperDownloadController(QObject):
         if self._stopped:
             return
         if request.done is not None:
-            request.done(None if cancelled or error_message else VerifiedWallpaper(Path(saved_path), asset.sha256))
+            allowed = not cancel_requested and not error_message and not request.cancel_event.is_set()
+            request.done(VerifiedWallpaper(Path(saved_path), asset.sha256) if allowed else None)
         if self._stopped:
             return
         if request.notify_pet:
@@ -828,21 +854,26 @@ class WallpaperDownloadController(QObject):
             self.exportCompleted.emit(asset.id, request_id, saved_path)
         self._start_pending_official()
 
-    def shutdown(self) -> None:
-        if self._stopped:
-            return
-        self._stopped = True
-        self.cancel_download()
-        if self._catalog_cancel is not None:
-            self._catalog_cancel.set()
+    def shutdown(self, *, deadline: float | None = None) -> bool:
+        if deadline is None:
+            deadline = monotonic() + 1.0
+        if not self._stopped:
+            self._stopped = True
+            self.cancel_download()
+            if self._catalog_cancel is not None:
+                self._catalog_cancel.set()
+        drained = True
         for worker in (self._worker, self._catalog_worker):
-            if worker is not None:
+            if worker is not None and worker.is_alive():
                 # A socket read can outlast shutdown. The worker will clean up afterward.
-                worker.join(timeout=0.5)
-        self._worker = self._catalog_worker = None
+                worker.join(timeout=max(0.0, deadline - monotonic()))
+                drained &= not worker.is_alive()
+        if drained:
+            self._worker = self._catalog_worker = None
         self._catalog_cancel = None
         self._active = self._pending_official = None
         self._active_pet_id = None
         self._bytes_downloaded = self._bytes_total = 0
         self.progress_pet_id = None
         self.progress_asset_id = self.progress_request_id = None
+        return drained

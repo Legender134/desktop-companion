@@ -4,7 +4,7 @@ from threading import Event, get_ident
 import pytest
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QColor, QFocusEvent, QImage
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 from shiyi_desktop_pet.async_preloader import PreloadCancelled, scale_surface, window_mask_image
 from shiyi_desktop_pet.geometry import Point, Rect
@@ -25,8 +25,8 @@ from pack_support import dynamic_atlas, dynamic_manifest, write_manifest
         ("shiyi", tuple(action for action in ActionId if action is not ActionId.RANDOM)),
         ("nangongwan", ("idle", "moveRight", "moveLeft", "offerVeil", "offerVeil",
                        "offerVeil", "offerVeil", "observe", "offerVeil")),
-        ("ziling", ("idle", "moveRight", "moveLeft", *("salute",) * 6)),
-        ("songyu", ("idle", "moveRight", "moveLeft", *("blowTea",) * 6)),
+        ("ziling", ("idle", "moveRight", "moveLeft", "salute", "veilTouch", "pipaCast", "bellAndOrbs", "dualOrbs", None)),
+        ("songyu", ("idle", "moveRight", "moveLeft", "blowTea", "talismanProbe", "jadeScroll", "gentleSmile", None, None)),
     ),
 )
 def test_digit_and_random_action_mapping_uses_the_current_pack(qapp, pet_id, slot_actions):
@@ -38,17 +38,77 @@ def test_digit_and_random_action_mapping_uses_the_current_pack(qapp, pet_id, slo
             item.description for item in controller.menu_controller.items
             if item.checked_from == "hover_digits_enabled"
         )
+        raw_slots = {
+            "ziling": ("idle", "moveRight", "moveLeft", *("salute",) * 6),
+            "songyu": ("idle", "moveRight", "moveLeft", *("blowTea",) * 6),
+        }.get(pet_id, slot_actions)
+        assert tuple(controller.catalog.hotkey_action(n) for n in range(1, 10)) == raw_slots
         for digit, action in enumerate(slot_actions, start=1):
+            previous = controller.current_action
             hooks[0].digit_pressed.emit(digit)
-            assert controller.current_action == action
-            assert f"{digit}={controller.catalog.definition(action).label}" in details
+            if action is None:
+                assert controller.current_action == previous
+                assert f"{digit}=" not in details
+            else:
+                assert controller.current_action == action
+                assert f"{digit}={controller.catalog.definition(action).label}" in details
 
+        if pet_id in {"songyu", "ziling"}:
+            # The expanded slots have just played every interaction for these pets.
+            now = controller._now_ms()
+            cooldown = max(controller.catalog.definition(action).cooldown_ms for action in controller.catalog.action_ids)
+            controller._now_ms = lambda: now + cooldown + 1
         hooks[0].digit_pressed.emit(0)
         assert controller.current_action in controller.catalog.showcase_actions()
         assert "0=按权重随机" in details
 
         with pytest.raises(ValueError):
             controller._digit_pressed(10)
+    finally:
+        controller.shutdown()
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_guzheng_fixed_digits_and_double_click_stay_in_form_and_refresh_the_matrix(qapp, qtbot, locked):
+    controller, _, _, hooks, _ = _controller(
+        qapp,
+        settings=AppSettings(
+            pet_id="songyu", sound_enabled=False, voice_enabled=False, voice_subtitles_enabled=False,
+            gaze_enabled=False, wander_enabled=False, autonomous_actions_enabled=False,
+            auto_form_switch_enabled=not locked, form_switch_mode="instant", auto_update_check_enabled=False,
+        ),
+    )
+    try:
+        controller.start()
+        pet = controller.primary_instance
+        pet.animation_timer.stop()
+        hub = controller.ui.open_hub("behavior", instance_id=pet.instance_id)
+        original = dict(pet.effective_digit_shortcut_labels())
+        assert hub.page.findChild(QWidget, "keycap4").accessibleName() == f"4　{original[4]}"
+
+        pet._request_form("guzheng")
+        qtbot.waitUntil(lambda: hub.page.findChild(QWidget, "keycap2").accessibleName() == "2　未分配")
+        assert pet.stable_form_id == "guzheng"
+        assert pet.effective_digit_shortcuts() == {0: ActionId.RANDOM, 1: "guzhengIdle", 4: "guzhengPlay"}
+        labels = dict(pet.effective_digit_shortcut_labels())
+        assert labels[4] in hub.page.findChild(QLabel, "doubleClickActionHint").text()
+        details = next(item.description for item in pet.menu_controller.items if item.checked_from == "hover_digits_enabled")
+        for digit in range(10):
+            assert hub.page.findChild(QWidget, f"keycap{digit}").accessibleName() == f"{digit}　{labels.get(digit, '未分配')}"
+            assert (f"{digit}=" in details) == (digit in labels)
+
+        controller.ui._set_focus(False)
+        hooks[0].digit_pressed.emit(1)
+        assert pet.current_action == "guzhengIdle"
+        for digit in (2, 3, 5, 6, 7, 8, 9):
+            hooks[0].digit_pressed.emit(digit)
+            assert pet.current_action == "guzhengIdle"
+            assert pet.stable_form_id == "guzheng"
+        hooks[0].digit_pressed.emit(4)
+        assert pet.current_action == "guzhengPlay"
+        hooks[0].digit_pressed.emit(1)
+        pet.window.action_requested.emit(ActionId.JUMP)
+        assert (pet.stable_form_id, pet.current_action) == ("guzheng", "guzhengPlay")
     finally:
         controller.shutdown()
 
@@ -72,6 +132,68 @@ def test_user_action_named_random_does_not_override_the_random_shortcut(qapp, tm
         assert controller.current_action == "random"
         hooks[0].digit_pressed.emit(0)
         assert controller.current_action == "hello"
+    finally:
+        controller.shutdown()
+
+
+def test_declared_shortcuts_can_play_independent_hidden_movement_and_burst(qapp, tmp_path, monkeypatch):
+    manifest = dynamic_manifest()
+    manifest["forms"]["default"].update(burstRightAction="dashRight", burstLeftAction="dashLeft")
+    manifest["actions"]["quietWalk"] = {
+        **manifest["actions"]["walkRight"], "showInMenu": False, "autoplayWeight": 0,
+    }
+    manifest["actions"]["quietBurst"] = {
+        **manifest["actions"]["dashRight"], "showInMenu": False, "autoplayWeight": 0,
+    }
+    manifest["digitShortcuts"] = {"4": "quietWalk", "5": "quietBurst"}
+    pack = write_manifest(tmp_path, manifest)
+    assert dynamic_atlas().save(str(pack / "spritesheet.webp"), "WEBP")
+    controller, _, _, hooks, _ = _controller(
+        qapp, settings=AppSettings(pet_id=manifest["id"]), pet_registry=PetRegistry(tmp_path, None),
+    )
+    try:
+        pet = controller.primary_instance
+        calls = []
+        monkeypatch.setattr(pet._playback, "play_action", lambda _instance, action, **_options: calls.append(action))
+        assert pet.effective_digit_shortcuts()[2] == "walkRight"
+        hooks[0].digit_pressed.emit(4)
+        hooks[0].digit_pressed.emit(5)
+        assert calls == ["quietWalk", "quietBurst"]
+    finally:
+        controller.shutdown()
+
+
+def test_explicit_shortcut_plays_current_forms_hidden_extra_move(qapp, qtbot, tmp_path):
+    manifest = dynamic_manifest()
+    manifest["forms"]["default"]["extraMoveRightActions"] = ["quietWalk"]
+    manifest["actions"]["quietWalk"] = {
+        **manifest["actions"]["walkRight"], "label": "轻行",
+        "showInMenu": False, "autoplayWeight": 0,
+    }
+    manifest["digitShortcuts"] = {"4": "quietWalk"}
+    pack = write_manifest(tmp_path, manifest)
+    assert dynamic_atlas().save(str(pack / "spritesheet.webp"), "WEBP")
+    controller, _, _, hooks, _ = _controller(
+        qapp,
+        settings=AppSettings(
+            pet_id=manifest["id"], gaze_enabled=False, wander_enabled=False,
+            sound_enabled=False, auto_update_check_enabled=False,
+        ),
+        pet_registry=PetRegistry(tmp_path, None),
+    )
+    try:
+        controller.start()
+        pet = controller.primary_instance
+        assert pet.catalog.forms_for_action("quietWalk") == ("default",)
+        assert pet.effective_digit_shortcuts()[2] == "walkRight"
+        assert pet.effective_digit_shortcuts().get(4) == "quietWalk"
+        assert pet.timeline.action == "rest"
+
+        hooks[0].digit_pressed.emit(4)
+        qtbot.waitUntil(lambda: pet.timeline.action == "quietWalk")
+        assert pet.current_action == "quietWalk"
+        assert pet.window.current_frame.identity[1] == "quietWalk"
+        assert pet.stable_form_id == "default"
     finally:
         controller.shutdown()
 
@@ -600,7 +722,7 @@ def test_remaining_menu_commands_hook_digit_and_activation(qapp):
     controller.dispatch_menu(MenuCommand("center"))
     controller.dispatch_menu(MenuCommand("about"))
     assert about == [
-        ("关于桌面灵伴", "桌面灵伴 3.9.1\n可用宠物：4（南宫婉Q版、十一、宋玉、紫灵）")
+        ("关于桌面灵伴", "桌面灵伴 3.9.2\n可用宠物：4（南宫婉Q版、十一、宋玉、紫灵）")
     ]
 
     hooks[0].digit_pressed.emit(4)

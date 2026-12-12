@@ -503,7 +503,7 @@ def test_settings_keep_wander_and_menu_hotkey_drag_and_wander_cancel_click(burst
     assert not click_timer.isActive()
     assert app.wander_target == target
     click_timer.start(1000)
-    monkeypatch.setattr(app.catalog, "hotkey_action", lambda digit: "manualShowcase")
+    monkeypatch.setattr(app.catalog, "effective_digit_shortcuts", lambda form: {1: "manualShowcase"})
     app._digit_pressed(1)
     assert not click_timer.isActive()
     click_timer.start(1000)
@@ -519,6 +519,56 @@ def test_disabling_wander_during_showcase_cancels_playback(burst_app):
     assert not app._showcase_active
     assert app.wander_target is None and app._pending_playback is None
     assert app.timeline.action == "rest" and app.animation_timer.isActive()
+
+
+@pytest.mark.parametrize("hidden_deadline", [False, True])
+def test_wander_timer_gives_way_to_pressed_and_released_body_click(burst_app, qtbot, monkeypatch, hidden_deadline):
+    app, _, _, _ = burst_app(location="center", wander=True)
+    pet = app.primary_instance
+    plan = Mock(return_value=False)
+    monkeypatch.setattr(pet.motion, "plan", plan)
+    trigger = Mock()
+    monkeypatch.setattr(pet, "trigger_action", trigger)
+    if hidden_deadline:
+        pet.window.hide()
+        pet._wander_timeout()
+        pet.window.show()
+    point = pet.window._scaled_body_rect.center().toPoint()
+    qtbot.mousePress(pet.window, Qt.MouseButton.LeftButton, pos=point)
+    assert pet.window.body_click_pending
+    if hidden_deadline:
+        pet._resume_visible_playback()
+    else:
+        pet._wander_timeout()
+    assert pet.wander_timer.isActive() and pet.wander_timer.interval() >= 25
+    qtbot.mouseRelease(pet.window, Qt.MouseButton.LeftButton, pos=point)
+    pet._wander_timeout()
+    assert pet.window.body_click_pending and pet.wander_timer.interval() >= 25
+    plan.assert_not_called()
+    pet.window._single_click_timer.stop()
+    pet.window._confirm_single_click()
+    pet._wander_timeout()
+    plan.assert_called_once()
+    trigger.assert_called_once()
+    assert trigger.call_args.kwargs["from_single_click"]
+
+
+def test_wander_landing_does_not_offer_random_action_during_click(burst_app, qtbot, monkeypatch):
+    app, clock, _, _ = burst_app(location="center", wander=True)
+    app._settings = replace(app._settings, autonomous_actions_enabled=True)
+    monkeypatch.setattr(app._rng, "random", lambda: 0.0)
+    trigger = Mock()
+    monkeypatch.setattr(app.primary_instance, "trigger_action", trigger)
+    app._motion.target = app._pet_position()
+    app._motion.action = "walkRight"
+    qtbot.mouseClick(app.window, Qt.MouseButton.LeftButton, pos=app.window._scaled_body_rect.center().toPoint())
+    app._playback.finish_wander(app, clock.now, app.wander_target)
+    trigger.assert_not_called()
+    assert app.window.body_click_pending and app.wander_timer.isActive()
+    app.window._single_click_timer.stop()
+    app.window._confirm_single_click()
+    trigger.assert_called_once()
+    assert trigger.call_args.kwargs["from_single_click"]
 
 
 @pytest.mark.parametrize(

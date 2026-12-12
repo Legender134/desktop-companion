@@ -627,6 +627,46 @@ def test_local_source_pets_have_complete_voice_libraries(repo_root, pet_id, coun
     if pet_id == "nangongwan":
         assert all(action.audio_path is None for action in pet.actions)
 
+def test_songyu_blow_tea_click_prioritizes_its_two_recordings(repo_root):
+    pet = PetRegistry._load_definition(
+        repo_root / "src" / "shiyi_desktop_pet" / "resources" / "pets" / "songyu", is_bundled=False,
+    )
+    selector = VoiceClipSelector(rng=Random(7))
+    choices = [
+        selector.select(pet.voice_pack, form_id=pet.default_form, action_id="blowTea", trigger="click").id
+        for _ in range(3)
+    ]
+    assert set(choices[:2]) == {"made_progress", "got_along_well"}
+    assert choices[2] not in choices[:2]
+
+
+def test_subtitle_only_clicks_dispatch_one_matching_line_per_pet(tmp_path, create_app, monkeypatch):
+    directory = voice_fixture(tmp_path, talking=False)
+    manifest = directory / "voice.json"
+    source = json.loads(manifest.read_text(encoding="utf-8"))
+    source["clips"].append(source["clips"][0] | {
+        "id": "other", "file": "voice_other.wav", "text": "另一条台词。",
+        "actions": ["manualShowcase"], "weight": 100,
+    })
+    manifest.write_text(json.dumps(source, ensure_ascii=False), encoding="utf-8")
+    (directory / "voice_other.wav").write_bytes(wav_bytes())
+    app, player, _ = create_app(PetRegistry(tmp_path, None), voice_enabled=False,
+                                voice_subtitles_enabled=True, autonomous_actions_enabled=False)
+    first = app.primary_instance
+    second = app.add_instance_for_testing("second", pet_id="speaker")
+    first_bubble, second_bubble = Mock(), Mock()
+    for pet, bubble in ((first, first_bubble), (second, second_bubble)):
+        monkeypatch.setattr(pet.voice, "_bubble", bubble)
+        initial_id = pet.voice.utterance_id
+        pet.trigger_action("hello", from_single_click=True)
+        assert pet.voice.utterance_id == initial_id + 1
+        assert app.voice_arbitrator.active_grant.instance_id == pet.instance_id
+        bubble.show_text.assert_called_once_with("你好。")
+    assert not first.voice.busy and second.voice.busy
+    first_bubble.show_text.assert_called_once()
+    player.play.assert_not_called()
+
+
 def test_bounded_mouth_animation_and_queued_preload(tmp_path, create_app, monkeypatch, qtbot):
     directory = voice_fixture(tmp_path)
     sidecar = directory / "voice.json"

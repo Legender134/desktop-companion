@@ -1,13 +1,18 @@
 from dataclasses import replace
+from unittest.mock import Mock
+
+import pytest
+from PySide6.QtCore import QPoint, Qt
 
 from shiyi_desktop_pet.behavior import BehaviorMode
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.audio_arbitration import MusicOwner
 from shiyi_desktop_pet.geometry import Point, Rect
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.models import ActionId
 from shiyi_desktop_pet.settings import AppSettings
 
-from app_support import _controller, _grouped_catalog
+from app_support import _controller, _grouped_catalog, _progressive_catalog
 from multiform_app_support import _multiform_controller
 
 
@@ -159,6 +164,207 @@ def test_form_autoplay_consumes_deadline_only_after_accepted_offer(
     assert scheduler.deadlines["rare"] == 600
     assert scheduler.cooldown_deadlines["magic"] == 1_100
     controller.shutdown()
+
+
+def test_due_form_and_autonomous_action_do_not_consume_a_real_click(qapp, qtbot, tmp_path, monkeypatch):
+    app, *_ = _multiform_controller(qapp, tmp_path)
+    try:
+        pet = app.primary_instance
+        app._now_ms = lambda: 500
+        pet.form_autoplay.deadlines["rare"] = 500
+        calls = []
+        monkeypatch.setattr(pet, "trigger_action", lambda *args, **kwargs: calls.append(kwargs))
+        point = pet.window._scaled_body_rect.center().toPoint()
+        qtbot.mousePress(pet.window, Qt.MouseButton.LeftButton, pos=point)
+        assert pet.window.body_click_pending and not pet._try_due_form_switch(500)
+        pet._autonomous_timeout()
+        assert pet.autonomous_timer.interval() >= 25
+        qtbot.mouseRelease(pet.window, Qt.MouseButton.LeftButton, pos=point)
+        pet._schedule_autonomous()
+        assert pet.autonomous_timer.interval() >= 25
+        pet._autonomous_timeout()
+        assert pet.form_autoplay.deadlines["rare"] == 500
+        assert not calls and not pet.multiform.busy
+        pet.window._single_click_timer.stop()
+        pet.window._confirm_single_click()
+        assert calls == [{"from_single_click": True}]
+        pet._schedule_autonomous()
+        assert pet.autonomous_timer.interval() == 1
+        pet._autonomous_timeout()
+        assert pet.multiform.busy and pet.form_autoplay.deadlines["rare"] == 1_000
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("switch_mode", "phase", "release_early"),
+    [
+        ("instant", "resident", False),
+        ("instant", "resident", True),
+        ("transition", "resident", False),
+        ("transition", "resident", True),
+        ("transition", "exit", False),
+    ],
+)
+def test_songyu_scripted_form_boundary_waits_for_confirmed_body_click(
+    qapp, qtbot, switch_mode, phase, release_early,
+):
+    app, *_ = _controller(
+        qapp,
+        settings=AppSettings(
+            pet_id="songyu", sound_enabled=False, voice_enabled=False,
+            voice_subtitles_enabled=False, gaze_enabled=False, wander_enabled=False,
+            autonomous_actions_enabled=False, form_switch_mode=switch_mode,
+        ),
+    )
+    clock = [0]
+    app._now_ms = lambda: clock[0]
+    try:
+        app.start(startup=True)
+        pet = app.primary_instance
+        assert pet.trigger_transformation("enterBell", manual=False)
+        qtbot.waitUntil(lambda: pet.timeline.action == "summonBell")
+        clock[0] = 10_000
+        pet._animation_tick()
+        qtbot.waitUntil(lambda: pet.timeline.action == "bellWave")
+        assert pet.stable_form_id == "bell"
+        pet.multiform.set_tuning({"default": 100}, {}, clock[0])
+        if phase == "exit":
+            clock[0] = 60_000
+            pet._animation_tick()
+            qtbot.waitUntil(lambda: pet.timeline.action == "dismissBell")
+
+        window = pet.window
+        point = window._scaled_body_rect.center().toPoint()
+        assert window.body_hit_test(point)
+        qtbot.mousePress(window, Qt.MouseButton.LeftButton, pos=point)
+        if release_early:
+            qtbot.mouseRelease(window, Qt.MouseButton.LeftButton, pos=point)
+        assert window.body_click_pending
+        started = pet._timeline_serial
+        resident_deadline = pet.multiform._resident_deadline_ms
+        clock[0] += 60_000
+        pet._animation_tick()
+
+        assert pet.stable_form_id == "bell"
+        assert pet._timeline_serial == started
+        assert pet.multiform.exit_requested == (phase == "exit")
+        assert pet.multiform._resident_deadline_ms == resident_deadline
+        if not release_early:
+            qtbot.mouseRelease(window, Qt.MouseButton.LeftButton, pos=point)
+        # Deliver the real timer's slot without running our simulated clock in real time.
+        window._single_click_timer.stop()
+        window._confirm_single_click()
+        qtbot.waitUntil(lambda: pet._timeline_serial != started)
+        assert pet._timeline_serial == started + 1
+        assert pet.stable_form_id == "bell" and pet.timeline.action == "bellWave"
+    finally:
+        app.shutdown()
+
+
+def test_progressive_residence_retries_original_maximum_after_body_capture_clears(qapp, qtbot):
+    app, *_ = _controller(
+        qapp,
+        settings=AppSettings(
+            sound_enabled=False, voice_enabled=False, gaze_enabled=False,
+            wander_enabled=False, autonomous_actions_enabled=False,
+        ),
+        catalog_factory=lambda: _progressive_catalog(
+            min_duration_ms=400, ramp_duration_ms=400, max_duration_ms=1_100,
+            exit_chance_after_min=0, exit_chance_after_ramp=0,
+        ),
+    )
+    clock = [0]
+    app._now_ms = lambda: clock[0]
+    try:
+        app.start(startup=True)
+        pet = app.primary_instance
+        assert pet.trigger_transformation("moonlitRooftop", manual=False)
+        qtbot.waitUntil(lambda: pet.timeline.action == "rooftopEnter")
+        for clock[0] in (300, 600, 900):
+            pet._animation_tick()
+            qtbot.waitUntil(lambda: pet.timeline.started_ms == clock[0])
+            assert pet.multiform.playing_resident
+
+        window = pet.window
+        point = QPoint(5, 5)  # The fixture atlas paints one opaque pixel per frame.
+        qtbot.mousePress(window, Qt.MouseButton.LeftButton, pos=point)
+        assert window.body_press_active
+        started = pet._timeline_serial
+        # The clip ends at 1,200. The next 300 ms resident clip would cross
+        # the 1,100 ms residence maximum measured from the entry at 300.
+        clock[0] = 1_200
+        pet._animation_tick()
+        assert pet.multiform.playing_resident and pet._timeline_serial == started
+        assert pet.multiform._resident_started_ms == 300
+        # Cancel the gesture before the hard maximum, then retry that same
+        # boundary and exit without starting a new resident clip or deadline.
+        qtbot.mouseRelease(window, Qt.MouseButton.LeftButton, pos=point)
+        assert window.body_click_pending
+        window.cancel_pending_click()
+        pet._animation_tick()
+        qtbot.waitUntil(lambda: pet.timeline.action == "rooftopExit")
+        clock[0] += 300
+        pet._animation_tick()
+        assert pet.stable_form_id == "default" and not pet.multiform.busy
+    finally:
+        app.shutdown()
+
+
+def test_song_end_rechecks_the_track_after_the_click_window(qapp, qtbot, tmp_path, monkeypatch):
+    app, *_ = _multiform_controller(qapp, tmp_path)
+    try:
+        app.dispatch_menu(MenuCommand("form_switch_mode", "instant"))
+        app.dispatch_menu(MenuCommand("form", "whiteFox"))
+        pet = app.primary_instance
+        owner = MusicOwner("form", pet.instance_id, pet.generation, pet.stable_form_id, 3)
+        assert owner.form_id == "whiteFox"
+        finished = Mock(return_value=True)
+        restore = Mock()
+        monkeypatch.setattr(app.music, "is_finished_track", finished)
+        monkeypatch.setattr(pet, "_on_form_track_finished", restore)
+        point = pet.window._scaled_body_rect.center().toPoint()
+        qtbot.mousePress(pet.window, Qt.MouseButton.LeftButton, pos=point)
+        timer = Mock()
+        monkeypatch.setattr("shiyi_desktop_pet.app.QTimer", timer)
+        app._form_track_finished(owner, 3)
+        delay, context, retry = timer.singleShot.call_args.args
+        assert delay >= 25 and context is pet
+        qtbot.mouseRelease(pet.window, Qt.MouseButton.LeftButton, pos=point)
+        retry()
+        assert timer.singleShot.call_count == 2
+        assert pet.window.body_click_pending
+        pet.window.cancel_pending_click()
+        finished.return_value = False
+        timer.singleShot.call_args.args[2]()
+        restore.assert_not_called()
+        finished.return_value = True
+        app._form_track_finished(owner, 3)
+        restore.assert_called_once_with()
+    finally:
+        app.shutdown()
+
+
+def test_ordinary_autonomous_deadline_waits_for_body_press(qapp, qtbot, monkeypatch):
+    app, *_ = _controller(qapp, settings=AppSettings(gaze_enabled=False, wander_enabled=False))
+    try:
+        app.start(startup=True)
+        pet = app.primary_instance
+        pet._playback.autonomous_not_before_ms = 0
+        trigger = Mock()
+        monkeypatch.setattr(pet, "trigger_action", trigger)
+        point = pet.window._scaled_body_rect.center().toPoint()
+        qtbot.mousePress(pet.window, Qt.MouseButton.LeftButton, pos=point)
+        pet._autonomous_timeout()
+        qtbot.mouseRelease(pet.window, Qt.MouseButton.LeftButton, pos=point)
+        pet._autonomous_timeout()
+        assert pet.autonomous_timer.interval() >= 25
+        trigger.assert_not_called()
+        pet.window.cancel_pending_click()
+        pet._autonomous_timeout()
+        trigger.assert_called_once_with(ActionId.RANDOM, manual=False)
+    finally:
+        app.shutdown()
 
 
 def test_random_interaction_fallback_uses_current_form_pool(qapp, tmp_path):

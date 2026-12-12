@@ -11,16 +11,17 @@ from unittest.mock import Mock
 import wave
 
 import pytest
-from PySide6.QtCore import QTimer, QUrl
-from PySide6.QtMultimedia import QMediaPlayer
+from PySide6.QtCore import QObject, QTimer, QUrl, Signal
+from PySide6.QtMultimedia import QMediaPlayer, QSoundEffect
 
 from shiyi_desktop_pet import _pack_archive_io, hd_pack_service, voice_envelope
 from shiyi_desktop_pet.audio_player import ActionAudioPlayer
-from shiyi_desktop_pet.hd_pack_service import PackFileAccess, PackFileChange
+from shiyi_desktop_pet.hd_pack_service import PackFileAccess, PackFileChange, PackInstallTransaction
 from shiyi_desktop_pet.llm_provider import CompletionFinish, TextDelta
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.music_pack import FormMusicDefinition, MusicPackDefinition, MusicTrackDefinition
 from shiyi_desktop_pet.settings import AppSettings
+from shiyi_desktop_pet.voice_controller import VoiceController
 from shiyi_desktop_pet.voice_pack import VoiceClipDefinition, VoicePackDefinition
 from shiyi_desktop_pet.voice_player import VoicePlayer
 from test_music_repertoire import _FakeAudioOutput, _FakeMediaPlayer
@@ -361,6 +362,162 @@ def test_release_removes_only_affected_wav_cache_entries(qapp, tmp_path, monkeyp
     finished.assert_not_called()
 
 
+class _FaultingMediaPlayer(QObject):
+    mediaStatusChanged = Signal(object)
+    playbackStateChanged = Signal(object)
+    errorOccurred = Signal(object, str)
+
+    def __init__(self):
+        super().__init__()
+        self._source = QUrl()
+        self.reject_clear = False
+        self.seek = []
+        self.playing = False
+
+    def source(self):
+        return self._source
+
+    def setSource(self, source):
+        if self.reject_clear and source.isEmpty():
+            self.reject_clear = False
+            raise OSError("injected source-clear failure")
+        self._source = source
+
+    def setLoops(self, _loops):
+        pass
+
+    def mediaStatus(self):
+        return QMediaPlayer.MediaStatus.LoadedMedia
+
+    def position(self):
+        return 347
+
+    def setPosition(self, position):
+        self.seek.append(position)
+
+    def play(self):
+        self.playing = True
+        self.playbackStateChanged.emit(QMediaPlayer.PlaybackState.PlayingState)
+
+    def stop(self):
+        self.playing = False
+        self.playbackStateChanged.emit(QMediaPlayer.PlaybackState.StoppedState)
+
+    def pause(self):
+        self.playing = False
+        self.playbackStateChanged.emit(QMediaPlayer.PlaybackState.PausedState)
+
+
+@pytest.mark.parametrize("channel", ["music", "music-paused", "voice", "effect-media", "cached-wav"])
+def test_v06_pack_release_propagates_source_clear_failure_and_can_resume(
+    desktop, qtbot, tmp_path, monkeypatch, channel,
+):
+    start, _, _ = desktop
+    app = start(AppSettings())
+    pet = app.primary_instance
+    directory = tmp_path / "affected"
+    directory.mkdir()
+    file = directory / ("clip.wav" if channel in {"voice", "cached-wav"} else "clip.ogg")
+    if file.suffix == ".wav":
+        _write_test_wave(file)
+    else:
+        file.touch()
+    backend = _FaultingMediaPlayer()
+    output = _FakeAudioOutput()
+    if channel in {"music", "music-paused"}:
+        app.music._backend_factory = lambda _: (backend, output)
+        app.music.configure(sound_enabled=True)
+        track = MusicTrackDefinition("score", "Score", file)
+        app.music.set_builtin_tracks((track,))
+        assert app.music.play_track(track.id)
+        if channel == "music-paused":
+            assert app.music.toggle_paused()
+            assert app.music.paused and not backend.playing
+        owner = app.music.owner
+    elif channel == "voice":
+        pet.voice._player = VoicePlayer(pet.voice, backend_factory=lambda _: (backend, output))
+        pet.voice.voice_enabled = True
+        clip = VoiceClipDefinition("voice", file, "Test voice", "greeting", 2_000)
+        assert pet.voice.speak(VoicePackDefinition(directory / "voice.json", (clip,)), form_id=pet.stable_form_id)
+        owner = app.voice_arbitrator.active_grant
+    else:
+        player = pet._audio_player = ActionAudioPlayer()
+        monkeypatch.setattr(player, "_has_backend", lambda: True)
+        if channel == "cached-wav":
+            effect = Mock()
+            effect.isPlaying.return_value = True
+            effect.status.return_value = QSoundEffect.Status.Ready
+            player._wav_effects[file] = effect
+            effect.setSource.side_effect = [OSError("injected source-clear failure"), None]
+        else:
+            player._media_player, player._audio_output = backend, output
+            player.set_enabled(True)
+            owner = app.sfx_arbitrator.play_sfx(
+                pet.instance_id, pet.generation, player, file,
+                volume=0.75, loop=True, manual=True, on_finished=Mock(),
+            )
+            assert owner is not None
+
+    backend.reject_clear = True
+    swap = Mock()
+    monkeypatch.setattr(PackInstallTransaction, "swap", swap)
+    result = Future()
+
+    def attempt_install():
+        try:
+            with app._voice_files.changing(directory, Event(), installing_pet=pet.pet_id):
+                PackInstallTransaction.swap()
+        except Exception as error:
+            result.set_exception(error)
+        else:
+            result.set_result(None)
+
+    Thread(target=attempt_install, daemon=True).start()
+    qtbot.waitUntil(result.done)
+    with pytest.raises(OSError, match="injected source-clear failure"):
+        result.result()
+    qtbot.waitUntil(lambda: not app._pack_audio_blocked(file))
+    swap.assert_not_called()
+    if channel == "music-paused":
+        assert app.music.owner is owner and app.music.paused
+        assert not backend.playing and not backend.seek
+        assert app.music.toggle_paused()
+    if channel == "cached-wav":
+        assert pet._audio_player._wav_effects[file] is effect
+        with app._voice_files.changing(directory, Event()) as change:
+            assert file not in pet._audio_player._wav_effects
+            change.rolled_back = True
+        assert effect.setSource.call_count == 2
+    else:
+        assert backend.playing and backend.source().toLocalFile() == file.as_posix()
+    if channel in {"music", "music-paused"}:
+        assert app.music.owner is owner and backend.seek == [347]
+    elif channel == "voice":
+        assert app.voice_arbitrator.owns(owner) and not pet.voice._utterance.suspended
+
+
+def test_v06_idle_voice_rechecks_a_source_left_by_best_effort_release(qapp, tmp_path):
+    directory = tmp_path / "affected"
+    directory.mkdir()
+    file = directory / "clip.ogg"
+    file.touch()
+    backend = _FaultingMediaPlayer()
+    player = VoicePlayer(backend_factory=lambda _: (backend, _FakeAudioOutput()))
+    controller = VoiceController(player=player)
+    assert player.play(file, volume=0.75, duration_ms=1_000, on_finished=Mock()) is not None
+    backend.reject_clear = True
+    player.release_media()
+    assert not player.busy and backend.source().toLocalFile() == file.as_posix()
+
+    backend.reject_clear = True
+    controller.release_pack_media(tmp_path / "unrelated", lambda _: False)
+    assert backend.reject_clear
+    with pytest.raises(OSError, match="injected source-clear failure"):
+        controller.release_pack_media(directory, lambda _: True)
+    controller.release_pack_media(directory, lambda _: True)
+    assert backend.source().isEmpty()
+
+
 def _write_test_wave(path):
     with wave.open(str(path), "wb") as stream:
         stream.setparams((1, 2, 1000, 0, "NONE", ""))
@@ -484,3 +641,117 @@ with PackFileAccess.reading():
         timeout=8, capture_output=True, text=True, check=True,
     )
     assert result.stdout.strip() == "pack lock entered while WAV read stalled"
+
+
+def test_v06_clear_then_raise_restores_same_wav_and_attempts_voice_release(desktop, tmp_path, monkeypatch):
+    from shiyi_desktop_pet.audio_player import _wav_source
+
+    start, _, _ = desktop
+    app = start(AppSettings())
+    pet = app.primary_instance
+    file = tmp_path / "effect.wav"
+    _write_test_wave(file)
+    player = pet._audio_player = ActionAudioPlayer()
+    monkeypatch.setattr(player, "_has_backend", lambda: True)
+    voice_release = Mock(wraps=pet.voice.release_pack_media)
+    monkeypatch.setattr(pet.voice, "release_pack_media", voice_release)
+    effect = Mock()
+    effect.source.return_value = _wav_source(file)
+    effect.status.return_value = QSoundEffect.Status.Ready
+    effect.isPlaying.return_value = True
+
+    def set_source(source):
+        effect.source.return_value = source
+        if source.isEmpty():
+            raise OSError("cleared but failed")
+
+    effect.setSource.side_effect = set_source
+    player._wav_effects[file] = effect
+    handle = app.sfx_arbitrator.play_sfx(
+        pet.instance_id, pet.generation, player, file, volume=0.75, loop=True, manual=True, on_finished=Mock(),
+    )
+    assert handle is not None
+    swap = Mock()
+    with pytest.raises(OSError, match="cleared but failed"):
+        with app._voice_files.changing(tmp_path, Event()):
+            swap()
+    swap.assert_not_called()
+    assert effect.source() == _wav_source(file) and effect.play.call_count == 2
+    voice_release.assert_called_once()
+    effect.setSource.side_effect = None
+    app.sfx_arbitrator.stop(handle)
+
+
+
+def test_music_removal_finishes_once_after_runtime_error_from_qt_release(desktop, qtbot, monkeypatch):
+    from shiyi_desktop_pet import modular_pack_service as service
+
+    class Backend(_FaultingMediaPlayer):
+        def setSource(self, source):
+            if self.reject_clear and source.isEmpty():
+                self.reject_clear = False
+                raise RuntimeError("injected Qt clear failure")
+            super().setSource(source)
+
+    start, _, _ = desktop
+    app = start(AppSettings())
+    controller = app.music_packs
+    installed = controller.pack_dir("ost")
+    installed.mkdir(parents=True)
+    file = installed / "track.ogg"
+    file.write_bytes(b"user audio")
+    backend, output = Backend(), _FakeAudioOutput()
+    app.music._backend_factory = lambda _: (backend, output)
+    app.music.configure(sound_enabled=True)
+    track = MusicTrackDefinition("score", "Score", file)
+    app.music.set_builtin_tracks((track,))
+    assert app.music.play_track(track.id)
+    backend.reject_clear = True
+    exchanges = Mock(wraps=service.quarantine_pack_directories)
+    monkeypatch.setattr(service, "quarantine_pack_directories", exchanges)
+    completions, removed = [], []
+    controller._removalFinished.connect(lambda *args: completions.append(args))
+    controller.packRemoved.connect(removed.append)
+
+    with qtbot.waitSignal(controller.stateChanged, check_params_cb=lambda: not controller.is_busy):
+        assert controller.remove_pack("ost")
+        assert controller.is_busy
+    assert completions == [("ost", "injected Qt clear failure")]
+    assert removed == [] and not controller.is_busy and "ost" not in controller._cancels
+    assert "injected Qt clear failure" in controller.task_for("ost").message
+    assert file.read_bytes() == b"user audio"
+    exchanges.assert_not_called()
+    assert not app._pack_audio_blocked(file) and backend.playing
+
+    with qtbot.waitSignal(controller.packRemoved) as signal:
+        assert controller.remove_pack("ost")
+    assert signal.args == ["ost"]
+    assert completions == [("ost", "injected Qt clear failure"), ("ost", "")]
+    exchanges.assert_called_once_with((installed,))
+    assert not installed.exists() and not controller.is_busy
+
+
+def test_music_removal_start_failure_releases_busy_and_can_retry(desktop, qtbot, monkeypatch):
+    start, _, _ = desktop
+    app = start(AppSettings())
+    controller = app.music_packs
+    installed = controller.pack_dir("ost")
+    installed.mkdir(parents=True)
+    real_start = Thread.start
+
+    def refuse_start(thread):
+        if thread.name == "music-remove-ost":
+            raise RuntimeError("injected removal start failure")
+        return real_start(thread)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Thread, "start", refuse_start)
+        with qtbot.waitSignal(controller.stateChanged, check_params_cb=lambda: not controller.is_busy):
+            assert not controller.remove_pack("ost")
+    assert not controller.is_busy and "ost" not in controller._cancels
+    assert "injected removal start failure" in controller.task_for("ost").message
+    assert installed.is_dir()
+
+    with qtbot.waitSignal(controller.packRemoved):
+        assert controller.remove_pack("ost")
+    assert not installed.exists() and not controller.is_busy

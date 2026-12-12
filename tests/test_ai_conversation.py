@@ -10,13 +10,14 @@ from unittest.mock import Mock
 
 import pytest
 
+from app_support import _controller
 from pack_support import dynamic_manifest, write_manifest
 from test_voice_integration import create_app, voice_fixture
 from shiyi_desktop_pet._pet_pack_files import _declared_pack_files
 from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet import llm_provider
 from shiyi_desktop_pet.diagnostic_redaction import bind_store_secret, redact_sensitive_text, sanitize_feedback_payload
-from shiyi_desktop_pet.ai_conversation import AIConversationService, StreamingTagFilter
+from shiyi_desktop_pet.ai_conversation import AIConversationService, StreamingTagFilter, _action_tags
 from shiyi_desktop_pet.audio_arbitration import SpeechPriority, VoiceArbitrator
 from shiyi_desktop_pet.llm_provider import (
     ChatCompletionRequest,
@@ -626,6 +627,28 @@ def test_form_change_ignores_visual_tag_and_replaced_instance_discards_reply(cha
     second.play_chat_action.assert_not_called()
 
 
+@pytest.mark.parametrize(("field", "new_value"), [("generation", 1), ("pet_id", "songyu")])
+def test_same_instance_with_changed_identity_cannot_apply_old_action(chat_service, qtbot, field, new_value):
+    finish = Event()
+
+    def stream(_request, _cancelled):
+        yield TextDelta("你好")
+        if finish.wait(2):
+            yield TextDelta("[action:waving]")
+            yield CompletionFinish()
+
+    state = chat_service(stream)
+    target = state.targets["main"] = _chat_target(VoiceArbitrator(player=Mock(spec=VoicePlayer)))
+    assert state.service.submit("shiyi", "你好", instance_id="main")
+    try:
+        qtbot.waitUntil(lambda: state.service.snapshot("shiyi").partial_text == "你好")
+        setattr(target, field, new_value)
+    finally:
+        finish.set()
+    qtbot.waitUntil(lambda: not state.service.snapshot("shiyi").busy)
+    target.play_chat_action.assert_not_called()
+
+
 def test_history_scopes_and_limits_and_safe_provider_error(chat_service, qtbot):
     requests = []
 
@@ -695,6 +718,85 @@ def test_pack_persona_inventory_precedence_and_settings_roundtrip(tmp_path):
 def test_invalid_persona_fields(fields):
     with pytest.raises(ValueError):
         parse_persona({"name": "Pet", **fields}, {"hello"})
+
+
+@pytest.mark.parametrize("pet_id", ["songyu", "ziling"])
+def test_chat_candidates_exclude_movement_and_form_phases(qapp, pet_id):
+    app, *_ = _controller(qapp, settings=AppSettings(pet_id=pet_id, sound_enabled=False))
+    try:
+        pet = app.primary_instance
+        declared = pet.catalog.interaction_actions_for(pet.stable_form_id)
+        assert {"takeoffRight", "landLeft"} <= set(declared)
+        candidates = pet.chat_action_ids()
+        assert candidates == {
+            "songyu": ("blowTea", "talismanProbe", "jadeScroll", "gentleSmile"),
+            "ziling": ("salute", "veilTouch", "pipaCast", "bellAndOrbs", "dualOrbs"),
+        }[pet_id]
+        assert all(item not in candidates for item in pet.definition.auxiliary_action_ids)
+    finally:
+        app.shutdown()
+
+
+def test_persona_accepts_other_form_actions_without_a_summoned_pet(qapp, monkeypatch):
+    app, store, *_ = _controller(qapp, settings=AppSettings(
+        active_instances=(), form_switch_mode="instant", sound_enabled=False, voice_enabled=False,
+    ))
+    try:
+        assert not app.instances
+        persona = PetPersonaDefinition("宋玉", action_hints={"play": "guzhengPlay"})
+        app.save_ai_persona("songyu", persona)
+        assert not app.instances
+        assert store.saved[-1].ai_persona_overrides["songyu"] == persona
+
+        saved = list(store.saved)
+        for action in ("moveRight", "guzhengIdle", "takeoffLeft", "landRight", "summonGuzheng", "dismissGuzheng"):
+            with pytest.raises(ValueError, match="unknown action"):
+                app.save_ai_persona("songyu", PetPersonaDefinition("宋玉", action_hints={"invalid": action}))
+        assert store.saved == saved
+
+        pet = app.add_instance_for_testing("song", pet_id="songyu")
+        assert "play" not in _action_tags(persona, pet.chat_action_ids())[0]
+        pet._request_form("guzheng")
+        assert _action_tags(persona, pet.chat_action_ids())[0]["play"] == "guzhengPlay"
+        monkeypatch.setattr(pet.music, "ensure_playing_for_action", Mock())
+        monkeypatch.setattr(pet, "_speak", Mock())
+        pet.play_chat_action("guzhengPlay")
+        assert pet.current_action == "guzhengPlay" and pet._sfx_handle is None
+        pet.music.ensure_playing_for_action.assert_not_called()
+        pet._speak.assert_not_called()
+    finally:
+        app.shutdown()
+
+
+def test_saving_conflicting_alias_is_rejected_but_existing_persona_remains_readable(qapp):
+    stored = parse_persona({"name": "十一", "actionHints": {"waving": "review"}})
+    app, store, *_ = _controller(qapp, settings=AppSettings(ai_persona_overrides={"shiyi": stored}))
+    try:
+        assert app.ai_persona("shiyi") == stored
+        assert _action_tags(stored, app.primary_instance.chat_action_ids())[0]["waving"] == "waving"
+        saved = list(store.saved)
+        with pytest.raises(ValueError, match="alias conflicts"):
+            app.save_ai_persona("shiyi", stored)
+        assert store.saved == saved
+        assert app.ai_persona("shiyi") == stored
+
+        same_target = PetPersonaDefinition("十一", action_hints={"waving": "waving"})
+        app.save_ai_persona("shiyi", same_target)
+        assert app.ai_persona("shiyi") == same_target
+    finally:
+        app.shutdown()
+
+
+def test_persona_cannot_point_at_a_reserved_speaking_action(create_app, tmp_path):
+    voice_fixture(tmp_path)
+    app, _, store = create_app(PetRegistry(tmp_path, None))
+    pet = app.primary_instance
+    saved = list(store.saved)
+    for action in ("talkGentle", "talkAlert", "talkPlayful"):
+        assert action not in pet.chat_action_ids()
+        with pytest.raises(ValueError, match="unknown action"):
+            app.save_ai_persona("speaker", PetPersonaDefinition("角色", mood_actions={"happy": action}))
+    assert store.saved == saved
 
 
 def test_provider_settings_never_persist_credentials(tmp_path):

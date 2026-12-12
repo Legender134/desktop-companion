@@ -120,16 +120,24 @@ class _DecodeLane:
     def schedule(self, owner: object, priority: int, work: Callable[[], None]) -> None:
         with self._condition:
             if self._closed:
-                return
+                raise PreloadCancelled("Shared decode lane closed")
             previous = self._queued.get(owner)
             queued_at = previous[1] if previous is not None else monotonic()
             self._queued[owner] = priority, queued_at, work
             needed = min(self._worker_limit, self._active_count + len(self._queued))
-            while len(self._workers) < needed:
-                worker = Thread(target=self._run, daemon=True, name=self._name)
-                self._workers.append(worker)
-                worker.start()
-            self._condition.notify()
+            try:
+                while len(self._workers) < needed:
+                    worker = Thread(target=self._run, daemon=True, name=self._name)
+                    worker.start()
+                    self._workers.append(worker)
+            except BaseException:
+                if previous is None:
+                    del self._queued[owner]
+                else:
+                    self._queued[owner] = previous
+                raise
+            finally:
+                self._condition.notify_all()
 
     def _run(self) -> None:
         while True:
@@ -161,9 +169,11 @@ class _DecodeLane:
             self._condition.notify_all()
 
     def wait_for_workers(self, deadline: float | None = None) -> bool:
-        for worker in self._workers:
+        with self._condition:
+            workers = tuple(self._workers)
+        for worker in workers:
             worker.join(None if deadline is None else max(0.0, deadline - monotonic()))
-        return all(not worker.is_alive() for worker in self._workers)
+        return all(not worker.is_alive() for worker in workers)
 
 
 class ScopedSurfaceCache:
@@ -330,6 +340,15 @@ class _StripCredit:
     remaining: int
 
 
+@dataclass(frozen=True)
+class _StripSubmission:
+    priority: int
+    queued_at: float
+    amount: int
+    work: Callable[[], None]
+    queue_failure: Callable[[Exception], None] | None
+
+
 _strip_credit: ContextVar[_StripCredit | None] = ContextVar("render_strip_credit", default=None)
 
 
@@ -414,7 +433,7 @@ class SharedRenderResources:
         self._strip_limit = min(6, max(1, strip_workers))
         self._strips = _DecodeLane("DesktopCompanionSharedStrip", self._strip_limit)
         self._condition = Condition()
-        self._strip_pending: dict[object, tuple[int, float, int, Callable[[], None]]] = {}
+        self._strip_pending: dict[object, _StripSubmission] = {}
         self._strip_running = 0
         self._peak_strip_rows = 0
         self._sessions: set[DecodeSession] = set()
@@ -581,38 +600,62 @@ class SharedRenderResources:
         else:
             self._ordinary.schedule(owner, priority, work)
 
-    def schedule_strip(self, owner: object, work: Callable[[], None], *, priority: int, amount: int) -> None:
+    def schedule_strip(
+        self, owner: object, work: Callable[[], None], *, priority: int, amount: int,
+        queue_failure: Callable[[Exception], None] | None = None,
+    ) -> None:
+        """Submit a strip. Deferred failures can only enqueue notification under the budget lock."""
         with self._condition:
             if self._closed:
-                return
+                raise PreloadCancelled("Shared strip lane closed")
             previous = self._strip_pending.get(owner)
-            self._strip_pending[owner] = (
-                priority, previous[1] if previous else monotonic(),
-                min(self.decode_budget_bytes, max(0, amount)), work,
+            submission = self._strip_pending[owner] = _StripSubmission(
+                priority, previous.queued_at if previous else monotonic(),
+                min(self.decode_budget_bytes, max(0, amount)), work, queue_failure,
             )
-            self._admit_strips_locked()
+            try:
+                self._admit_strips_locked(submission)
+            except BaseException:
+                if previous is not None:
+                    self._strip_pending[owner] = previous
+                raise
 
     def cancel_scheduled_strip(self, owner: object) -> None:
         with self._condition:
             self._strip_pending.pop(owner, None)
 
-    def _admit_strips_locked(self) -> None:
+    def _admit_strips_locked(self, submitting: _StripSubmission | None = None) -> None:
         while not self._closed and self._strip_running < self._strip_limit:
             free = self.decode_budget_bytes - self._decode_bytes
             now = monotonic()
-            candidates = ((owner, entry) for owner, entry in self._strip_pending.items() if entry[2] <= free)
+            candidates = ((owner, entry) for owner, entry in self._strip_pending.items() if entry.amount <= free)
             best = min(candidates, key=lambda item: (
-                max(0, item[1][0] - int(now - item[1][1])), item[1][1],
+                max(0, item[1].priority - int(now - item[1].queued_at)), item[1].queued_at,
             ), default=None)
             if best is None:
                 return
-            owner, (priority, _, amount, work) = best
+            owner, entry = best
             del self._strip_pending[owner]
-            credit = _StripCredit(self, amount)
-            self._decode_bytes += amount
+            credit = _StripCredit(self, entry.amount)
+            self._decode_bytes += entry.amount
             self._strip_running += 1
+            try:
+                self._strips.schedule(
+                    object(), entry.priority,
+                    lambda run=entry.work, budget=credit: self._run_strip(run, budget),
+                )
+            except BaseException as error:
+                self._decode_bytes -= entry.amount
+                self._strip_running -= 1
+                self._condition.notify_all()
+                if entry is submitting or not isinstance(error, Exception):
+                    raise
+                if entry.queue_failure is not None:
+                    entry.queue_failure(error)
+                else:
+                    _LOG.exception("Could not start a worker for a queued atlas strip")
+                continue
             self._peak_strip_rows = max(self._peak_strip_rows, self._strip_running)
-            self._strips.schedule(object(), priority, lambda run=work, budget=credit: self._run_strip(run, budget))
 
     def _run_strip(self, work: Callable[[], None], credit: _StripCredit) -> None:
         token = _strip_credit.set(credit)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 import hashlib
+import json
+import os
 from pathlib import Path
 import shutil
 import threading
@@ -156,7 +158,8 @@ def test_wallpaper_only_cache_migration_merges_destination_objects(qapp, tmp_pat
     assert target_object.read_bytes() == b"other fake image"
 
 
-def test_wallpaper_cache_migration_rolls_back_index_and_objects(qapp, tmp_path: Path):
+@pytest.mark.parametrize("edit_index", [False, True])
+def test_wallpaper_cache_migration_rolls_back_index_and_objects(qapp, tmp_path: Path, edit_index):
     source, target = tmp_path / "source", tmp_path / "target"
     source_index, source_object = _make_wallpaper_cache(source, b"new catalog", b"new bytes")
     target_index, old_object = _make_wallpaper_cache(target, b"old catalog", b"previous bytes")
@@ -166,6 +169,9 @@ def test_wallpaper_cache_migration_rolls_back_index_and_objects(qapp, tmp_path: 
     def commit(*args):
         assert target_index.read_bytes() == b"new catalog"
         assert installed_object.read_bytes() == b"new bytes"
+        if edit_index:
+            with target_index.open("r+b") as stream:
+                stream.write(b"locally edited catalog")
         raise OSError("injected wallpaper rebind failure")
 
     rollback = []
@@ -179,6 +185,9 @@ def test_wallpaper_cache_migration_rolls_back_index_and_objects(qapp, tmp_path: 
     assert installed_object.read_bytes() == b"old unusable copy under the new object name"
     assert source_index.read_bytes() == b"new catalog"
     assert source_object.read_bytes() == b"new bytes"
+    if edit_index:
+        rejected, = target.glob(".migrate-rejected-*/wallpapers/catalog.json")
+        assert rejected.read_bytes() == b"locally edited catalog"
     _spin_until(qapp, lambda: not list(target.glob(".migrate-staging-*")))
 
 
@@ -242,6 +251,418 @@ def test_migration_second_rename_failure_restores_all_target_packs(qapp, tmp_pat
         assert (target / "pets" / pet_id / "pet.json").read_text(encoding="utf-8") == "original target"
     assert not list((target / "pets").glob(".previous-*"))
     _spin_until(qapp, lambda: not staging.exists())
+
+
+def _migration_collision(root: Path, relative: str, manifest: str, content: bytes) -> Path:
+    pack = root / relative
+    (pack / "nested" / "empty").mkdir(parents=True)
+    (pack / manifest).write_bytes(b"{}")
+    (pack / "nested" / "asset").write_bytes(content)
+    return pack
+
+
+def test_v01_migration_preserves_conflicting_packs_and_wallpaper_index(qtbot, tmp_path, monkeypatch):
+    from shiyi_desktop_pet import storage_service
+
+    source, target = tmp_path / "source", tmp_path / "target"
+    expected = {}
+    for relative, manifest in (
+        ("pets/alpha", "pet.json"),
+        ("hd-packs/alpha", "pet.json"),
+        ("uhd-packs/alpha", "pet.json"),
+        ("addon-packs/alpha/skin", "addon.json"),
+        ("music-packs/tracks", "music_catalog.json"),
+    ):
+        label = relative.encode()
+        _migration_collision(source, relative, manifest, b"new:" + label)
+        old = _migration_collision(target, relative, manifest, b"old:" + label)
+        (old / "local.txt").write_bytes(b"custom:" + label)
+        expected[relative] = hashlib.sha256((old / "nested" / "asset").read_bytes()).hexdigest()
+    _make_wallpaper_cache(source, b"new catalog", b"source image")
+    _, unrelated_object = _make_wallpaper_cache(target, b"old catalog", b"unrelated target image")
+    unrelated = target / "independent.txt"
+    unrelated.write_bytes(b"independent file")
+
+    worker_calls = []
+
+    def off_gui(operation):
+        def observed(*args, **kwargs):
+            worker_calls.append(threading.current_thread())
+            return operation(*args, **kwargs)
+
+        return observed
+
+    for name in ("prepare_predecessor", "verify_predecessor"):
+        monkeypatch.setattr(storage_service, name, off_gui(getattr(storage_service, name)))
+
+    controller = StorageMigrationController(commit_callback=lambda *args: None)
+    with qtbot.waitSignal(controller.migrationCompleted, timeout=5000) as result:
+        assert controller.start_switch(source, target, migrate_existing=True)
+    assert result.args[0], result.args[1]
+    assert worker_calls and all(thread is not threading.main_thread() for thread in worker_calls)
+    assert not list(target.glob(".migrate-staging-*"))
+    preserved = target / ".desktop-companion-preserved"
+    for relative, digest in expected.items():
+        assert (target / relative / "nested" / "asset").read_bytes() == b"new:" + relative.encode()
+        record, = (path for path in preserved.rglob("manifest.json")
+                   if json.loads(path.read_bytes())["original"] == str(target / relative))
+        evidence = json.loads(record.read_bytes())
+        assert evidence["verified"] and evidence["inventory"]["nested/asset"] == digest
+        original = record.parent / "original" / "nested" / "asset"
+        assert hashlib.sha256(original.read_bytes()).hexdigest() == digest
+        assert (original.parent / "empty").is_dir()
+        assert (original.parent.parent / "local.txt").read_bytes() == b"custom:" + relative.encode()
+    assert any(path.read_bytes() == b"old catalog" for path in preserved.rglob("*") if path.is_file())
+    assert unrelated.read_bytes() == b"independent file"
+    assert unrelated_object.read_bytes() == b"unrelated target image"
+
+
+def test_v02_migration_without_storage_for_preservation_does_not_swap(qtbot, tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    new = _migration_collision(source, "pets/alpha", "pet.json", b"new")
+    old = _migration_collision(target, "pets/alpha", "pet.json", b"old")
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(1, 1, 0))
+    controller = StorageMigrationController(commit_callback=lambda *args: None)
+    with qtbot.waitSignal(controller.migrationCompleted, timeout=5000) as result:
+        assert controller.start_switch(source, target, migrate_existing=True)
+    assert not result.args[0]
+    assert (new / "nested" / "asset").read_bytes() == b"new"
+    assert (old / "nested" / "asset").read_bytes() == b"old"
+    assert not list(target.glob(".migrate-staging-*"))
+
+
+@pytest.mark.parametrize("fault", ["unreadable", "bad-copy", "vault-changed", "target-edited", "target-replaced"])
+def test_v02_migration_refuses_unverified_predecessor(qtbot, tmp_path, monkeypatch, fault):
+    source, target = tmp_path / "source", tmp_path / "target"
+    new = _migration_collision(source, "pets/alpha", "pet.json", b"new")
+    old = _migration_collision(target, "pets/alpha", "pet.json", b"old")
+    original = old / "nested" / "asset"
+    moved_to = target / "user-moved-pack"
+    called = []
+    real_open = Path.open
+    real_copy = shutil.copyfileobj
+
+    def fail_read(path, *args, **kwargs):
+        if path == original:
+            raise PermissionError("injected failure reading target")
+        return real_open(path, *args, **kwargs)
+
+    def mismatching_copy(reader, writer, length):
+        if Path(reader.name) == original:
+            writer.write(b"bad")
+        else:
+            real_copy(reader, writer, length)
+
+    if fault == "unreadable":
+        monkeypatch.setattr(Path, "open", fail_read)
+    elif fault == "bad-copy":
+        monkeypatch.setattr(shutil, "copyfileobj", mismatching_copy)
+
+    def on_release(*_):
+        if fault == "vault-changed":
+            archived, = (target / ".desktop-companion-preserved").rglob("asset")
+            archived.write_bytes(b"bad")
+        elif fault == "target-edited":
+            old_time = original.stat()
+            original.write_bytes(b"rev")
+            os.utime(original, ns=(old_time.st_atime_ns, old_time.st_mtime_ns))
+        elif fault == "target-replaced":
+            old.rename(moved_to)
+            _migration_collision(target, "pets/alpha", "pet.json", b"replaced")
+        return ()
+
+    controller = StorageMigrationController(
+        commit_callback=lambda *args: called.append(args), prepare_callback=on_release,
+    )
+    with qtbot.waitSignal(controller.migrationCompleted, timeout=5000) as result:
+        assert controller.start_switch(source, target, migrate_existing=True)
+    assert not result.args[0]
+    assert called == []
+    assert (new / "nested" / "asset").read_bytes() == b"new"
+    expected = {"target-edited": b"rev", "target-replaced": b"replaced"}.get(fault, b"old")
+    with real_open(original, "rb") as stream:
+        assert stream.read() == expected
+    if fault == "target-replaced":
+        assert (moved_to / "nested" / "asset").read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("location", ["predecessor", "container"])
+def test_v01_migration_leaves_late_backup_changes_recoverable_after_commit(qtbot, tmp_path, location):
+    source, target = tmp_path / "source", tmp_path / "target"
+    _migration_collision(source, "pets/alpha", "pet.json", b"new")
+    _migration_collision(target, "pets/alpha", "pet.json", b"old")
+    late_files = []
+
+    def commit(_source, _target, _migrate, _packs, staging):
+        container = staging / ".destination-backups"
+        if location == "predecessor":
+            container /= "pets/alpha"
+        late = container / "late.txt"
+        late.write_bytes(b"created after swap")
+        late_files.append(late)
+
+    controller = StorageMigrationController(commit_callback=commit)
+    with qtbot.waitSignal(controller.migrationCompleted, timeout=5000) as result:
+        assert controller.start_switch(source, target, migrate_existing=True)
+    assert result.args[0] and "已保留" in result.args[1]
+    assert (target / "pets" / "alpha" / "nested" / "asset").read_bytes() == b"new"
+    late, = late_files
+    assert late.read_bytes() == b"created after swap"
+    if location == "predecessor":
+        assert (late.parent / "nested" / "asset").read_bytes() == b"old"
+
+
+def test_v04_migration_rolls_back_when_second_rename_raises_after_moving(qtbot, tmp_path, monkeypatch):
+    source, target = tmp_path / "source", tmp_path / "target"
+    for relative in ("pets/first", "pets/second"):
+        _migration_collision(source, relative, "pet.json", b"source")
+        _migration_collision(target, relative, "pet.json", b"destination")
+
+    original_rename = Path.rename
+    moved = []
+
+    def rename(path, destination):
+        result = original_rename(path, destination)
+        if path.parent.parent.name.startswith(".migrate-staging-") and path.name == "second":
+            moved.append(result)
+            raise OSError("failure after second pack rename")
+        return result
+
+    monkeypatch.setattr(Path, "rename", rename)
+    controller = StorageMigrationController(commit_callback=lambda *args: None)
+    with qtbot.waitSignal(controller.migrationCompleted, timeout=5000) as result:
+        assert controller.start_switch(source, target, migrate_existing=True)
+    assert not result.args[0]
+    assert moved == [target / "pets" / "second"]
+    for relative in ("pets/first", "pets/second"):
+        assert (source / relative / "nested" / "asset").read_bytes() == b"source"
+        assert (target / relative / "nested" / "asset").read_bytes() == b"destination"
+
+
+@pytest.mark.parametrize("when", ["before-restore", "after-restore"])
+def test_v04_migration_reports_rollback_backup_substitution(qtbot, tmp_path, monkeypatch, when):
+    source, target = tmp_path / "source", tmp_path / "target"
+    new = _migration_collision(source, "pets/alpha", "pet.json", b"new")
+    old = _migration_collision(target, "pets/alpha", "pet.json", b"old")
+    saved = target / "displaced-original"
+    paths = []
+    original_rename = Path.rename
+
+    def substitute(path):
+        original_rename(path, saved)
+        path.mkdir()
+        (path / "foreign.txt").write_bytes(b"foreign object")
+        paths.append(path)
+
+    def rename(path, destination):
+        result = original_rename(path, destination)
+        if when == "after-restore" and ".destination-backups" in path.parts and destination == old:
+            substitute(destination)
+        return result
+
+    def commit(_source, _target, _migrate, _packs, staging):
+        if when == "before-restore":
+            substitute(staging / ".destination-backups" / "pets" / "alpha")
+        raise OSError("injected rebind failure")
+
+    monkeypatch.setattr(Path, "rename", rename)
+    controller = StorageMigrationController(commit_callback=commit)
+    with qtbot.waitSignal(controller.migrationCompleted, timeout=5000) as result:
+        assert controller.start_switch(source, target, migrate_existing=True)
+    assert not result.args[0] and "部分目标目录未能回滚" in result.args[1]
+    assert (saved / "nested" / "asset").read_bytes() == b"old"
+    assert (new / "nested" / "asset").read_bytes() == b"new"
+    assert (paths[0] / "foreign.txt").read_bytes() == b"foreign object"
+    if when == "before-restore":
+        assert (old / "nested" / "asset").read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("parent", ["nested", "."])
+def test_v04_migration_rollback_preserves_late_file_in_active_candidate(qtbot, tmp_path, parent):
+    source, target = tmp_path / "source", tmp_path / "target"
+    new = _migration_collision(source, "pets/alpha", "pet.json", b"new")
+    old = _migration_collision(target, "pets/alpha", "pet.json", b"old")
+
+    def commit(*_):
+        before = old.stat()
+        (old / parent / "late-candidate.txt").write_bytes(b"created during rebind")
+        if parent == ".":
+            # Guarantee a distinct root mtime even on coarse timestamp filesystems.
+            os.utime(old, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        raise OSError("injected rebind failure")
+
+    controller = StorageMigrationController(commit_callback=commit)
+    with qtbot.waitSignal(controller.migrationCompleted, timeout=5000) as result:
+        assert controller.start_switch(source, target, migrate_existing=True)
+    assert not result.args[0] and "已自动回滚" in result.args[1]
+    qtbot.waitUntil(lambda: not list(target.glob(".migrate-staging-*")))
+    assert (old / "nested" / "asset").read_bytes() == b"old"
+    assert (new / "nested" / "asset").read_bytes() == b"new"
+    rejected, = target.glob(".migrate-rejected-*/pets/alpha")
+    assert (rejected / "nested" / "asset").read_bytes() == b"new"
+    surviving, = target.rglob("late-candidate.txt")
+    assert surviving == rejected / parent / "late-candidate.txt"
+    assert surviving.read_bytes() == b"created during rebind"
+
+
+@pytest.mark.parametrize("when", ["before-quarantine", "after-quarantine"])
+def test_migration_rollback_refuses_candidate_substitution(qtbot, tmp_path, monkeypatch, when):
+    source, target = tmp_path / "source", tmp_path / "target"
+    _migration_collision(source, "pets/alpha", "pet.json", b"new")
+    active = _migration_collision(target, "pets/alpha", "pet.json", b"old")
+    displaced = target / "displaced-candidate"
+    replacements = []
+    original_rename = Path.rename
+
+    def substitute(path):
+        original_rename(path, displaced)
+        path.mkdir()
+        (path / "foreign.txt").write_bytes(b"foreign object")
+        replacements.append(path)
+
+    def rename(path, destination):
+        result = original_rename(path, destination)
+        if when == "after-quarantine" and path == active and any(
+            part.startswith(".migrate-rejected-") for part in destination.parts
+        ):
+            substitute(destination)
+        return result
+
+    def commit(*_):
+        if when == "before-quarantine":
+            substitute(active)
+        raise OSError("injected rebind failure")
+
+    monkeypatch.setattr(Path, "rename", rename)
+    controller = StorageMigrationController(commit_callback=commit)
+    with qtbot.waitSignal(controller.migrationCompleted, timeout=5000) as result:
+        assert controller.start_switch(source, target, migrate_existing=True)
+    assert not result.args[0] and "部分目标目录未能回滚" in result.args[1]
+    preserved, = target.glob(".migrate-staging-*/.destination-backups/pets/alpha/nested/asset")
+    replacement, = replacements
+    assert preserved.read_bytes() == b"old"
+    assert (displaced / "nested" / "asset").read_bytes() == b"new"
+    assert (replacement / "foreign.txt").read_bytes() == b"foreign object"
+
+
+@pytest.mark.parametrize("failure", ["commit", "before-rename", "after-rename"])
+def test_migration_rollback_preserves_late_files_in_staging_and_backup_container(
+    qtbot, tmp_path, monkeypatch, caplog, failure,
+):
+    source, target = tmp_path / "source", tmp_path / "target"
+    for relative in ("pets/first", "pets/second"):
+        _migration_collision(source, relative, "pet.json", b"source")
+        _migration_collision(target, relative, "pet.json", b"destination")
+    late = {}
+    cleanup_finished = threading.Event()
+    real_thread = threading.Thread
+    real_rename = Path.rename
+
+    class MigrationThread(real_thread):
+        def run(self):
+            try:
+                super().run()
+            finally:
+                if self.name == "DesktopCompanionStorageCleanup":
+                    cleanup_finished.set()
+
+    def add_independent_files(staging):
+        for folder in (staging, staging / ".destination-backups" / "pets"):
+            path = folder / "late.txt"
+            data = f"independent data in {folder.name}".encode()
+            path.write_bytes(data)
+            late[path] = data
+
+    def commit(_source, _target, _migrate, _packs, staging):
+        assert failure == "commit"
+        add_independent_files(staging)
+        raise OSError("injected commit failure")
+
+    def rename(path, destination):
+        staging = path.parent.parent
+        if path.name != "second" or not staging.name.startswith(".migrate-staging-"):
+            return real_rename(path, destination)
+        assert failure != "commit"
+        if failure == "after-rename":
+            real_rename(path, destination)
+        add_independent_files(staging)
+        raise OSError("injected second candidate rename failure")
+
+    monkeypatch.setattr(threading, "Thread", MigrationThread)
+    if failure != "commit":
+        monkeypatch.setattr(Path, "rename", rename)
+    controller = StorageMigrationController(commit_callback=commit)
+    with qtbot.waitSignal(controller.migrationCompleted, timeout=5000) as result:
+        assert controller.start_switch(source, target, migrate_existing=True)
+    assert not result.args[0] and "已自动回滚" in result.args[1]
+    qtbot.waitUntil(cleanup_finished.is_set)
+    assert len(late) == 2
+    for path, data in late.items():
+        assert path.read_bytes() == data
+    staging, = target.glob(".migrate-staging-*")
+    assert {path for path in staging.rglob("*") if path.is_file()} == late.keys()
+    assert "Kept migration staging directory" in caplog.text
+    for relative in ("pets/first", "pets/second"):
+        assert (source / relative / "nested" / "asset").read_bytes() == b"source"
+        assert (target / relative / "nested" / "asset").read_bytes() == b"destination"
+
+
+def test_migration_rollback_retains_file_inserted_at_container_removal(qtbot, tmp_path, monkeypatch, caplog):
+    source, target = tmp_path / "source", tmp_path / "target"
+    _migration_collision(source, "pets/alpha", "pet.json", b"new")
+    previous = _migration_collision(target, "pets/alpha", "pet.json", b"old")
+    injection = threading.Event()
+    retained = []
+    real_rmdir = Path.rmdir
+
+    def rmdir(path):
+        if path.name == ".destination-backups":
+            assert not list(path.iterdir())
+            late = path / "late.txt"
+            late.write_bytes(b"written as the container is removed")
+            retained.append(late)
+            try:
+                return real_rmdir(path)
+            finally:
+                injection.set()
+        return real_rmdir(path)
+
+    def commit(*_):
+        raise OSError("injected commit failure")
+
+    monkeypatch.setattr(Path, "rmdir", rmdir)
+    controller = StorageMigrationController(commit_callback=commit)
+    with qtbot.waitSignal(controller.migrationCompleted, timeout=5000) as result:
+        assert controller.start_switch(source, target, migrate_existing=True)
+    assert not result.args[0] and "已自动回滚" in result.args[1]
+    qtbot.waitUntil(injection.is_set)
+    qtbot.waitUntil(lambda: "Kept migration staging directory" in caplog.text)
+    assert (previous / "nested" / "asset").read_bytes() == b"old"
+    assert retained[0].read_bytes() == b"written as the container is removed"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows named data streams")
+@pytest.mark.parametrize("kind", ["file", "directory"])
+@pytest.mark.parametrize("when", ["inventory", "cleanup"])
+def test_v01_migration_keeps_named_streams(qtbot, tmp_path, kind, when):
+    source, target = tmp_path / "source", tmp_path / "target"
+    pack = _migration_collision(source, "pets/alpha", "pet.json", b"source")
+    path = pack / "nested"
+    if kind == "file":
+        path /= "asset"
+    stream = Path(f"{path}:dc-test")
+    raw = b"unique named-stream user bytes"
+
+    def write_stream():
+        stream.write_bytes(raw)
+
+    if when == "inventory":
+        write_stream()
+    controller = StorageMigrationController(commit_callback=lambda *_: write_stream() if when == "cleanup" else None)
+    with qtbot.waitSignal(controller.migrationCompleted, timeout=5000) as result:
+        assert controller.start_switch(source, target, migrate_existing=True)
+    assert result.args[0] is (when == "cleanup")
+    assert stream.read_bytes() == raw
 
 
 def _make_fake_startup():

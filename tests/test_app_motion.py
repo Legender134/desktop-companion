@@ -243,6 +243,42 @@ def test_position_commands_interrupt_wander_and_gaze_setting_preserves_it(qapp):
     controller.shutdown()
 
 
+def test_gaze_off_broadcast_repairs_only_missing_wander_timers(qapp, monkeypatch):
+    app, *_ = _controller(qapp, settings=AppSettings(wander_enabled=True, gaze_enabled=True))
+    try:
+        app.start()
+        first = app.primary_instance
+        second = app.add_instance_for_testing("p_a2")
+        third = app.add_instance_for_testing("p_a3")
+        now = [100]
+        app._now_ms = lambda: now[0]
+        for pet in (first, second, third):
+            pet._rng.seed(5)
+            pet.playback.gaze_tick(pet, QPoint(900, 100), lambda *a, **kw: 0.0)
+            assert pet.behavior.mode is BehaviorMode.GAZE and not pet.wander_timer.isActive()
+        third.behavior.request_gaze(None)
+        third.wander_timer.start(3210)
+        previous = third.wander_timer.timerId(), third._rng.getstate()
+        app.dispatch_menu(MenuCommand("toggle", False, "gaze_enabled", instance_id=first.instance_id))
+        assert all(p.wander_timer.isActive() for p in (first, second, third))
+        assert (third.wander_timer.timerId(), third._rng.getstate()) == previous
+        active = [(p.wander_timer.timerId(), p._rng.getstate()) for p in (first, second, third)]
+        app.dispatch_menu(MenuCommand("toggle", False, "gaze_enabled", instance_id=third.instance_id))
+        assert active == [(p.wander_timer.timerId(), p._rng.getstate()) for p in (first, second, third)]
+        second._current_screen_area = lambda: Rect(0, 0, 1400, 800)
+        second._move_window(Point(50, 50))
+        target = Point(160, 50)
+        monkeypatch.setattr(second.wander_planner, "choose_target", lambda *a, **kw: WanderTarget(target, 1))
+        now[0] += second.wander_timer.interval()
+        second.wander_timer.stop()
+        second._wander_timeout()
+        assert second.wander_target == target
+        second._restore_behavior_timers()
+        assert second.wander_target == target and not second.wander_timer.isActive()
+    finally:
+        app.shutdown()
+
+
 def test_dynamic_burst_move_is_rare_distance_gated_cooled_down_and_interpolated(qapp):
     class PickLast:
         @staticmethod

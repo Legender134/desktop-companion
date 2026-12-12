@@ -827,6 +827,7 @@ def test_restoring_a_committed_form_starts_its_idle_without_media(desktop, monke
     songyu = app.spawn_pet("songyu", instance_id=SECOND)
     app.dispatch_menu(MenuCommand("form", "bell", instance_id=SECOND))
     assert songyu.stable_form_id == "bell"
+    songyu.window.repaint()
     app.shutdown()
     saved = store.load()
     assert saved.instances[SECOND].form_id == "bell"
@@ -1171,3 +1172,18 @@ def test_storage_migration_rebinds_two_pets_or_restores_both_on_commit_failure(
         assert saved.pack_storage_dir == str(target)
         assert saved.active_instances == ("main", SECOND)
         assert saved.instances[SECOND].pet_id == "lakePet"
+
+
+def test_v07_future_settings_survive_autosave_and_final_shutdown(desktop, qtbot):
+    start, store, _ = desktop
+    future = b"[settings]\nschema_version=900\nui_theme=future\n"
+    store.path.write_bytes(future)
+    app = start()
+    app._settings_save_timer.setInterval(1)
+    app._schedule_save_settings()
+    qtbot.waitUntil(lambda: not app._settings_save_timer.isActive())
+    assert store.path.read_bytes() == future
+    with pytest.raises(OSError):
+        app._save_settings()
+    app.shutdown()
+    assert store.save_generation == 0 and store.path.read_bytes() == future

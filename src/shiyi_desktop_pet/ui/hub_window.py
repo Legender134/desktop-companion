@@ -61,7 +61,15 @@ class CompanionHubWindow(QWidget):
         self.show_issues = False
         self.feedback_category = "bug"
         self.feedback_include_diagnostics = True
+        self.feedback_content = ""
+        self.feedback_contact = ""
+        self.feedback_revision = 0
+        self.feedback_pending = None
         self.chat_pet_id = self.state.pet_id
+        self.chat_drafts = {}
+        self.persona_drafts = {}
+        self.quick_drafts = {}
+        self._chat_scope_connection = self.state.app.ai_conversation.scopeChanged.connect(self._forget_old_accounts)
         self.rail = None
         self._rail_signature = None
         self.nav = {}
@@ -211,6 +219,8 @@ class CompanionHubWindow(QWidget):
             picker = QComboBox()
             picker.setObjectName("hubInstancePicker")
             picker.setAccessibleName("当前控制的桌面灵伴")
+            picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            picker.setMinimumContentsLength(4)
             for n, (key, title) in enumerate(instance_choices, 1):
                 picker.addItem(f"{n} · {title}", key)
             picker.setCurrentIndex(picker.findData(self.state.instance_id))
@@ -238,6 +248,13 @@ class CompanionHubWindow(QWidget):
         if command.kind == "focus_instance":
             self.select_instance(command.instance_id)
 
+    def _forget_old_accounts(self):
+        service = self.state.app.ai_conversation
+        for drafts in (self.chat_drafts, self.quick_drafts):
+            for scope in tuple(drafts):
+                if scope[-1] != service.credential_generation(scope[1]):
+                    del drafts[scope]
+
     def show_page(self, key, *, keep_scroll=False):
         if key == "tuning":
             key = "full_settings"
@@ -259,6 +276,8 @@ class CompanionHubWindow(QWidget):
         position = self.scroll.verticalScrollBar().value() if keep_scroll else 0
         focus = self.focusWidget()
         focus_name = focus.objectName() if focus else ""
+        if isinstance(self.page, AIChatPage):
+            self.page.persist_drafts()
         old = self.scroll.takeWidget()
         if old:
             old.hide()
@@ -300,6 +319,14 @@ class CompanionHubWindow(QWidget):
         )
 
     def _services_changed(self):
+        if self.feedback_pending is not None:
+            result = self.feedback_client.snapshot
+            if not result.submitting:
+                submitted, self.feedback_pending = self.feedback_pending, None
+                if not result.last_error and result.last_message and submitted == self.feedback_revision:
+                    self.feedback_content = ""
+                    if isinstance(self.page, UpdatesFeedbackPage):
+                        self.page.content_edit.clear()
         self.update_update_badge()
         if isinstance(self.page, UpdatesFeedbackPage):
             self.page.sync()
@@ -319,10 +346,10 @@ class CompanionHubWindow(QWidget):
         self.update_update_badge()
         if isinstance(self.page, UpdatesFeedbackPage):
             self.page.sync()
-        elif isinstance(self.page, GalleryPage):
+        elif isinstance(self.page, GalleryPage) and controller is not self.music_packs:
             self.show_page("gallery", keep_scroll=True)
-        elif isinstance(self.page, ActionsPage) and controller in (self.addon_packs, self.music_packs):
-            self.show_page("actions", keep_scroll=True)
+        elif isinstance(self.page, ActionsPage) and controller is self.music_packs:
+            self.page.sync_music_catalog()
 
     def _wallpapers_changed(self):
         wallpapers = self.wallpapers
@@ -366,7 +393,9 @@ class CompanionHubWindow(QWidget):
         if instance is None:
             return
         self.state = self.manager.state_for(instance_id)
-        self.tuning_target = self.chat_pet_id = instance.pet_id
+        self.tuning_target = instance.pet_id
+        if not isinstance(self.page, AIChatPage):
+            self.chat_pet_id = instance.pet_id
         self.refresh()
         if isinstance(self.page, AIChatPage):
             self.page.select_pet(instance.pet_id)
@@ -419,6 +448,9 @@ class CompanionHubWindow(QWidget):
             self.page.sync_hook()
 
     def closeEvent(self, event):
+        if isinstance(self.page, AIChatPage):
+            self.page.discard_typed_key()
+        self.disconnect(self._chat_scope_connection)
         if self.tuning is not None:
             try:
                 self.tuning.petOverridesChanged.disconnect(self._overrides_changed)

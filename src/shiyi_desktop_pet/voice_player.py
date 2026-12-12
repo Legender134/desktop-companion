@@ -15,7 +15,7 @@ try:
 except (ImportError, OSError):  # pragma: no cover - Qt multimedia may be unavailable
     QAudioOutput = QMediaDevices = QMediaPlayer = QSoundEffect = None
 
-from .audio_player import _wav_source
+from .audio_player import _stop_and_clear_source, _wav_source, path_in_pack
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -56,6 +56,7 @@ class _Playback:
     on_finished: Completion
     on_started: Started | None
     playing: bool = False
+    source_attempted: bool = False
 
 
 class VoicePlayer(QObject):
@@ -83,6 +84,7 @@ class VoicePlayer(QObject):
         self._utterance_id = 0
         self._connections = []
         self._timer: QTimer | None = None
+        self._pending_detach: dict[int, tuple[QMediaPlayer | QSoundEffect, frozenset[QUrl]]] = {}
 
     @property
     def utterance_id(self) -> int:
@@ -133,6 +135,9 @@ class VoicePlayer(QObject):
         """
         if self.busy:
             self.release_media()
+            if self.busy:
+                return None
+        playback = None
         try:
             if not path.is_file():
                 return None
@@ -144,8 +149,10 @@ class VoicePlayer(QObject):
             source = (
                 _wav_source(path) if player is self._wav_effect else QUrl.fromLocalFile(str(path.absolute()))
             )
-            self._playback = _Playback(token, source, player, on_finished, on_started)
+            playback = self._playback = _Playback(token, source, player, on_finished, on_started)
             self.set_volume(volume)
+            if self._playback is not playback:
+                return None
             if self._timer is None:
                 self._timer = QTimer(self)
                 self._timer.setSingleShot(True)
@@ -154,11 +161,15 @@ class VoicePlayer(QObject):
 
             if player is self._wav_effect:
                 player.setLoopCount(1)
+                if self._playback is not playback:
+                    return None
                 self._connect(player.playingChanged, lambda: self._wav_changed(token, playing_changed=True))
                 self._connect(player.statusChanged, lambda: self._wav_changed(token, playing_changed=False))
-                player.setSource(source)
+                self._set_playback_source(playback)
             else:
-                player.setSource(source)
+                self._set_playback_source(playback)
+                if self._playback is not playback:
+                    return token
                 self._connect(player.playbackStateChanged, lambda state: self._state_changed(token, state))
                 self._connect(player.mediaStatusChanged, lambda status: self._status_changed(token, status))
                 self._connect(player.errorOccurred, lambda err, msg: self._error(token, err, msg))
@@ -177,13 +188,31 @@ class VoicePlayer(QObject):
                     player.play()
         except Exception:
             self._logger.exception("Could not play voice clip %s", path)
-            self.release_media()
+            if playback is not None and self._playback is playback:
+                self.release_media()
             return None
         return token
 
-    def release_media(self) -> None:
+    def _set_playback_source(self, playback: _Playback) -> None:
+        player, source = playback.player, playback.source
+        previous = self._pending_detach.get(id(player))
+        playback.source_attempted = True
+        player.setSource(source)
+        if previous is not None and self._pending_detach.get(id(player)) is previous:
+            self._pending_detach.pop(id(player), None)
+
+    def release_media(self, *, strict: bool = False) -> None:
         """Invalidate in-flight callbacks and drop the file handle immediately."""
         playback, self._playback = self._playback, None
+        pending = None
+        if playback is not None:
+            key = id(playback.player)
+            pending = self._pending_detach.get(key)
+            if playback.source_attempted:
+                # A failed source change can leave either source open.
+                previous_sources = pending[1] if pending is not None else frozenset()
+                pending = (playback.player, previous_sources | {playback.source})
+                self._pending_detach[key] = pending
         if self._timer is not None:
             self._timer.stop()
         connections, self._connections = self._connections, []
@@ -193,15 +222,27 @@ class VoicePlayer(QObject):
             except (RuntimeError, TypeError):
                 # A disposed Qt sender has already disconnected its signals.
                 self._logger.debug("Voice signal was already disconnected", exc_info=True)
-        if playback is not None:
-            player = playback.player
+        if strict:
+            if pending is not None:
+                self._detach_source(pending)
+            return
+        for pending in tuple(self._pending_detach.values()):
             try:
-                try:
-                    player.stop()
-                finally:
-                    player.setSource(QUrl())
+                self._detach_source(pending)
             except Exception:
                 self._logger.exception("Could not release voice media")
+
+    def release_pending_pack_media(self, directory: Path) -> None:
+        """Retry detaches that failed before the pack change, even for idle players."""
+        for pending in tuple(self._pending_detach.values()):
+            if any(path_in_pack(Path(source.toLocalFile()), directory) for source in pending[1]):
+                self._detach_source(pending)
+
+    def _detach_source(self, pending: tuple[QMediaPlayer | QSoundEffect, frozenset[QUrl]]) -> None:
+        player, _ = pending
+        _stop_and_clear_source(player)
+        if self._pending_detach.get(id(player)) is pending:
+            self._pending_detach.pop(id(player), None)
 
     def _connect(self, signal, slot: Callable) -> None:
         signal.connect(slot)

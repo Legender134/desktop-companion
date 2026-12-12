@@ -1,3 +1,5 @@
+from dataclasses import replace
+import json
 from threading import Thread
 from types import SimpleNamespace
 
@@ -8,6 +10,7 @@ from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QAbstractButton, QSystemTrayIcon
 
 from app_support import _controller, _install_test_pet
+from shiyi_desktop_pet.hd_pack_service import PackFileChange
 from shiyi_desktop_pet.keyboard_hook import LowLevelKeyboardHook, WM_KEYDOWN, WM_KEYUP
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.models import RenderedFrame
@@ -191,6 +194,124 @@ def test_digit_delivery_keeps_the_initial_target_and_drops_closed_lifetimes(two_
     assert primary.current_action == "waving"
 
 
+def test_digit_snapshot_does_not_route_past_an_unavailable_foreground_pet(two_pets, monkeypatch):
+    app, lower, upper, backend, _ = two_pets
+    _place_pet(lower.window, 100, 100)
+    body = _place_pet(upper.window, 100, 100)
+    upper.window.raise_()
+    eligible = upper.catalog.effective_digit_shortcuts
+    monkeypatch.setattr(upper.catalog, "effective_digit_shortcuts", lambda form: {
+        number: action for number, action in eligible(form).items() if number != 5
+    })
+    received = []
+    monkeypatch.setattr(lower, "_digit_pressed", lambda digit: received.append(("lower", digit)))
+    monkeypatch.setattr(upper, "_digit_pressed", lambda digit: received.append(("upper", digit)))
+    passed = backend.call_next_result
+
+    app._refresh_hover_snapshot(body)
+    assert _send_key(backend, WM_KEYDOWN, 5) == passed
+    assert _send_key(backend, WM_KEYUP, 5) == passed
+    upper.behavior.begin_drag()
+    app._refresh_hover_snapshot(body)
+    assert _send_key(backend, WM_KEYDOWN, 4) == passed
+    assert _send_key(backend, WM_KEYUP, 4) == passed
+    upper.behavior.end_drag()
+
+    app.ui._set_focus(True)
+    app._refresh_hover_snapshot(body)
+    assert _send_key(backend, WM_KEYDOWN, 4) == passed
+    assert _send_key(backend, WM_KEYUP, 4) == passed
+    app.ui._set_focus(False)
+    app._refresh_hover_snapshot(body)
+    assert _send_key(backend, WM_KEYDOWN, 4) == 1
+    assert _send_key(backend, WM_KEYUP, 4) == 1
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.MetaCall)
+    assert received == [("upper", 4)]
+
+
+def test_digit_snapshot_tracks_visibility_and_pack_availability_without_pointer_motion(two_pets, monkeypatch):
+    app, lower, upper, backend, _ = two_pets
+    _place_pet(lower.window, 50, 100)
+    point = _place_pet(upper.window, 260, 100)
+    monkeypatch.setattr(app, "_cursor_position", lambda: point)
+    app._publish_input_snapshot()
+
+    def target():
+        intent = app.hook._input_snapshot.routed_input.digit_intent(4)
+        return intent.instance_id if intent is not None else None
+
+    assert target() == upper.instance_id
+    upper.window.hide()
+    assert target() is None
+    upper.window.show()
+    assert target() == upper.instance_id
+    change = PackFileChange(upper.catalog.manifest_path.parent.resolve())
+    app._release_pack_media(change)
+    try:
+        assert target() is None
+        assert _send_key(backend, WM_KEYDOWN, 4) == backend.call_next_result
+    finally:
+        app._restore_pack_changes({change})
+    assert target() == upper.instance_id
+    assert _send_key(backend, WM_KEYUP, 4) == backend.call_next_result
+
+
+def test_digit_snapshot_rejects_changed_form_or_mapping_after_a_press(two_pets, monkeypatch):
+    app, _, _, backend, _ = two_pets
+    target = app.add_instance_for_testing("song", pet_id="songyu")
+    body = _place_pet(target.window, 400, 100)
+    target.window.raise_()
+    app._settings = replace(app._settings, form_switch_mode="instant")
+    generation = target.generation
+
+    app._refresh_hover_snapshot(body)
+    assert _send_key(backend, WM_KEYDOWN, 4) == 1
+    assert _send_key(backend, WM_KEYUP, 4) == 1
+    target._request_form("guzheng")
+    assert (target.generation, target.stable_form_id) == (generation, "guzheng")
+    after_switch = target.current_action
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.MetaCall)
+    assert target.current_action == after_switch
+
+    body = _place_pet(target.window, 400, 100)
+    app._refresh_hover_snapshot(body)
+    assert _send_key(backend, WM_KEYDOWN, 4) == 1
+    assert _send_key(backend, WM_KEYUP, 4) == 1
+    monkeypatch.setattr(target.catalog, "effective_digit_shortcuts", lambda _form: {4: "guzhengIdle"})
+    received = []
+    monkeypatch.setattr(target, "_digit_pressed", received.append)
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.MetaCall)
+    assert received == []
+
+
+def test_input_snapshot_refreshes_when_form_changes_before_a_new_frame(two_pets, monkeypatch, qtbot):
+    app, _, _, backend, _ = two_pets
+    song = app.add_instance_for_testing("song", pet_id="songyu")
+    body = _place_pet(song.window, 400, 100)
+    frame = song.window.current_frame
+    song.window.raise_()
+    monkeypatch.setattr(app, "_cursor_position", lambda: body)
+    app._publish_input_snapshot()
+    assert app.hook._input_snapshot.routed_input.digit_intent(4).action == "blowTea"
+
+    # Runtime form context changes before the new opening pose is presented.
+    command = song.multiform.request_form(
+        "guzheng", action=None, now_ms=song._now_ms(), hold_form=True, switch_mode="instant",
+    )
+    assert command is not None and song.stable_form_id == "guzheng"
+    song._sync_voice_form()
+    assert song.window.current_frame is frame
+    snapshot = app.hook._input_snapshot.routed_input
+    assert snapshot.digit_intent(2) is None
+    assert snapshot.digit_intent(4).action == "guzhengPlay"
+
+    assert _send_key(backend, WM_KEYDOWN, 2) == backend.call_next_result
+    assert _send_key(backend, WM_KEYUP, 2) == backend.call_next_result
+    qtbot.mouseDClick(song.window, Qt.MouseButton.LeftButton, pos=song.window.mapFromGlobal(body))
+    assert song.stable_form_id == "guzheng"
+    assert song.current_action == "guzhengPlay"
+
+
 def test_closing_primary_preserves_tray_hub_settings_and_surviving_pet(two_pets, qtbot):
     app, primary, secondary, backend, store = two_pets
     window = primary.window
@@ -278,6 +399,7 @@ def test_live_pets_rebind_replaced_and_rolled_back_pack(two_pets, tmp_path, prim
     pack = _install_test_pet(storage / "pets", pet_id, "Initial name")
     assert app.switch_pack_storage(storage, migrate_existing=False)
     secondary._switch_pet(pet_id)
+    assert secondary.effective_digit_shortcuts()[4] == "waving"
     app.dispatch_menu(MenuCommand("scale", "150", instance_id=secondary.instance_id))
     if primary_uses_pack:
         primary._switch_pet(pet_id)
@@ -288,6 +410,10 @@ def test_live_pets_rebind_replaced_and_rolled_back_pack(two_pets, tmp_path, prim
 
     def publish(name):
         replacement = _install_test_pet(tmp_path / name, pet_id, name)
+        manifest_path = replacement / "pet.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["digitShortcuts"]["4"] = {"Installed": "review", "Rejected": "waiting"}[name]
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
         with app._voice_files.changing(pack, None):
             assert not secondary.animation_timer.isActive()
             assert primary.animation_timer.isActive() != primary_uses_pack
@@ -298,6 +424,7 @@ def test_live_pets_rebind_replaced_and_rolled_back_pack(two_pets, tmp_path, prim
     app._reload_installed_pack(pet_id, "standard", is_update=True)
     backup.rename(tmp_path / "initial")
     assert secondary.catalog.display_name == "Installed"
+    assert secondary.effective_digit_shortcuts()[4] == "review"
     assert secondary.animation_timer.isActive()
     assert (primary.catalog is primary_catalog) != primary_uses_pack
     if primary_uses_pack:
@@ -308,6 +435,7 @@ def test_live_pets_rebind_replaced_and_rolled_back_pack(two_pets, tmp_path, prim
 
     def fail_commit():
         assert secondary.catalog.display_name == "Rejected"
+        assert secondary.effective_digit_shortcuts()[4] == "waiting"
         raise OSError("receipt unavailable")
 
     def rollback():
@@ -319,6 +447,7 @@ def test_live_pets_rebind_replaced_and_rolled_back_pack(two_pets, tmp_path, prim
         app._verify_pack_install(app.pet_store, pet_id, "standard", transaction)
 
     assert secondary.catalog.display_name == "Installed"
+    assert secondary.effective_digit_shortcuts()[4] == "review"
     assert secondary.animation_timer.isActive()
     assert secondary.window.scale_percent == 150
     assert primary.window.scale_percent == app.settings.scale_percent == store.saved[-1].scale_percent == 100

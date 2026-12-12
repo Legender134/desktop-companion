@@ -11,10 +11,14 @@ from app_support import _controller
 from pack_support import body_layer, dynamic_manifest, write_manifest
 from shiyi_desktop_pet import animation_catalog as catalog_module
 from shiyi_desktop_pet import app as app_module
+from shiyi_desktop_pet.async_preloader import PreloadCancelled
+from shiyi_desktop_pet.behavior import BehaviorMode
+from shiyi_desktop_pet.geometry import Point, Rect
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.render_resources import DecodeBudgetExceeded
 from shiyi_desktop_pet.settings import AppSettings
+from shiyi_desktop_pet.wander import WanderTarget
 
 
 @pytest.fixture
@@ -402,6 +406,34 @@ def test_dpr_miss_keeps_pixels_while_worker_rehydrates_and_hide_rejects_stale_re
     assert pet.window.current_frame.identity == old.identity
 
 
+@pytest.mark.parametrize("outcome", ["ready", "failed", "preview"])
+def test_display_scale_cancels_opening_and_recovers_behavior(wide_playback, qtbot, monkeypatch, outcome):
+    pet, _ = wide_playback
+    monkeypatch.setattr(pet._preloader, "request_opening_strip_batches", Mock())
+    pet.trigger_action("spellA")
+    pending, generation = pet._pending_transaction, pet._preloader.generation
+    assert pending is not None and not pet.autonomous_timer.isActive()
+    if outcome == "preview":
+        pet.preview_scale(120)
+        pet.clear_scale_preview()
+    else:
+        if outcome == "failed":
+            monkeypatch.setattr(pet._preloader, "request_frame", Mock())
+        monkeypatch.setattr(pet.window, "devicePixelRatioF", lambda: 2.0)
+        pet.window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
+        refresh = pet._dpr_refresh
+        assert refresh is not None and not pet.autonomous_timer.isActive()
+        if outcome == "failed":
+            pet._on_stream_frame_failed(pet._preloader.generation, refresh.key, DecodeBudgetExceeded("over limit"))
+        else:
+            qtbot.waitUntil(lambda: pet._dpr_refresh is None)
+    assert pet._pending_transaction is None and pet.autonomous_timer.isActive()
+    timer_id = pet.autonomous_timer.timerId()
+    pet._on_preload_finished(generation, pending, None)
+    assert pet.autonomous_timer.timerId() == timer_id and pet.current_action == "rest"
+    assert "spellA" not in pet._last_action_played_ms
+
+
 def test_oversized_wide_dpr_refresh_retires_and_preserves_pixels_and_pacing(wide_playback, qtbot, monkeypatch):
     pet, clock = wide_playback
     pet.trigger_action("spellA")
@@ -478,6 +510,59 @@ def test_new_scale_preview_retires_dpr_refresh_while_previewing(wide_playback, m
         release.set()
 
 
+@pytest.mark.parametrize("wide", [True, False])
+@pytest.mark.parametrize("wander", [True, False])
+def test_hidden_opening_recovers_next_behavior_and_rejects_late_pose(wide_playback, monkeypatch, wide, wander):
+    pet, clock = wide_playback
+    pet.host._settings = replace(pet.host._settings, wander_enabled=wander, autonomous_actions_enabled=True)
+    pet.behavior.set_wander_enabled(wander)
+    pet._current_screen_area = lambda: Rect(0, 0, 1200, 800)
+    pet._move_window(Point(100, 100))
+    pet._rng.seed(7)
+    pet._schedule_wander()
+    pet._schedule_autonomous()
+    timer = pet.wander_timer if wander else pet.autonomous_timer
+    assert timer.isActive()
+    captured = []
+    action = "spellA" if wide else "manualShowcase"
+    with monkeypatch.context() as patch:
+        if wide:
+            patch.setattr(pet._preloader, "request_opening_strip_batches",
+                          lambda batches, payload, *args, **kwargs: captured.append(payload))
+        else:
+            patch.setattr(pet.catalog, "needs_async_preload", lambda *args: True)
+            patch.setattr(pet._preloader, "request", lambda work, payload, **kwargs: captured.append(payload))
+        pet.trigger_action(action)
+    pending, = captured
+    old_generation = pet._preloader.generation
+    assert pending is pet._pending_transaction and pending.wide == wide
+    assert not timer.isActive()
+    pet.window.hide()
+    assert pet._pending_transaction is None and not timer.isActive()
+    pet.window.show()
+    pet._resume_visible_playback()
+    assert timer.isActive() and pet.current_action == "rest"
+    animation_state = timer.timerId(), timer.interval(), pet._rng.getstate()
+    pet._restore_behavior_timers()
+    pet._on_preload_finished(old_generation, pending, None)
+    assert animation_state == (timer.timerId(), timer.interval(), pet._rng.getstate())
+    assert pet.current_action == "rest" and action not in pet._last_action_played_ms
+    clock[0] += timer.interval()
+    timer.stop()
+    if wander:
+        destination = Point(180, 100)
+        monkeypatch.setattr(pet.wander_planner, "choose_target", lambda *a, **kw: WanderTarget(destination, 1))
+        pet._wander_timeout()
+        assert pet.behavior.mode is BehaviorMode.WANDER and pet.wander_target == destination
+        assert pet._pending_action == "walkRight" or pet.timeline.action == "walkRight"
+    else:
+        pet._autonomous_timeout()
+        assert pet.behavior.mode is BehaviorMode.MANUAL_ACTION
+        assert pet.behavior.current_action == "hello"
+    pet._on_preload_finished(old_generation, pending, None)
+    assert action not in pet._last_action_played_ms
+
+
 def test_hidden_pet_skips_visual_work_then_seeks_without_retiring_explicit_audio(wide_playback, qtbot, monkeypatch):
     pet, clock = wide_playback
     monkeypatch.setattr(pet._audio_player, "play", Mock(return_value=True))
@@ -506,3 +591,175 @@ def test_hidden_pet_skips_visual_work_then_seeks_without_retiring_explicit_audio
     qtbot.waitUntil(lambda: pet.window.current_frame.identity[1:4:2] == ("spellA", 6))
     assert not prior_audio.called
     assert pet._sfx_handle is handle
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_v15_dpr_consumer_survives_eviction_before_queued_delivery(wide_playback, qtbot, monkeypatch, wide):
+    from PySide6.QtCore import Qt
+    from shiyi_desktop_pet.async_preloader import SurfaceCache
+
+    pet, _ = wide_playback
+    if wide:
+        pet.trigger_action("spellA")
+        qtbot.waitUntil(lambda: pet.timeline.action == "spellA")
+    old = pet.window.current_frame
+    cache = SurfaceCache(max_bytes=1536 if wide else 1024)
+    monkeypatch.setattr(pet._preloader, "surface_cache", cache)
+    monkeypatch.setattr(pet.window, "devicePixelRatioF", lambda: 2.0)
+    notified = Event()
+    evictions = []
+
+    def evict(generation, key):
+        if key[2] != 2000:
+            return
+        victim = cache.get_ready(key)
+        other = QImage(24 if wide else 16, 16, QImage.Format.Format_ARGB32_Premultiplied)
+        evictions.append((victim is not None, cache.put("other", 100, 2.0, other), cache.get_ready(key) is None))
+        notified.set()
+
+    pet._preloader.frameReady.connect(evict, Qt.ConnectionType.DirectConnection)
+    pet.window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
+    assert notified.wait(3)
+    assert evictions == [(True, True, True)]
+    assert pet._dpr_refresh is not None
+    qtbot.waitUntil(lambda: pet._dpr_refresh is None, timeout=800)
+    assert pet.window.current_frame.identity == old.identity
+    assert pet.window._scaled_image.devicePixelRatio() == 2.0 and pet.animation_timer.isActive()
+    assert pet._preloader._watch_delivery is None
+
+
+def test_v15_lost_dpr_result_has_bounded_recovery(wide_playback, qtbot, monkeypatch):
+    pet, _ = wide_playback
+    previous = pet.window.current_frame
+    monkeypatch.setattr(pet.window, "devicePixelRatioF", lambda: 2.0)
+    monkeypatch.setattr(pet._preloader, "request_frame", Mock())
+    pet.window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
+    refresh = pet._dpr_refresh
+    assert refresh is not None and not pet.animation_timer.isActive()
+    pet._preloader.frameReady.emit(pet._preloader.generation, refresh.key)
+    qtbot.waitUntil(lambda: pet._dpr_refresh is None, timeout=2500)
+    assert pet.window.current_frame is previous
+    assert pet.animation_timer.isActive() and pet._preloader._watched_frame is None
+
+
+@pytest.mark.parametrize("stale", ["generation", "revision", "token", "epoch", "hide", "close"])
+def test_v16_late_dpr_notifications_cannot_replace_current_pixels(wide_playback, monkeypatch, stale):
+    pet, _ = wide_playback
+    previous = pet.window.current_frame
+    ratios = [1.5]
+    monkeypatch.setattr(pet.window, "devicePixelRatioF", lambda: ratios[0])
+    monkeypatch.setattr(pet._preloader, "request_frame", Mock())
+    pet._on_device_pixel_ratio_changed()
+    first, generation = pet._dpr_refresh, pet._preloader.generation
+    ratios[0] = 2.0
+    pet._on_device_pixel_ratio_changed()
+    current = pet._dpr_refresh
+    pet._on_stream_frame_ready(generation, first.key)
+    pet._on_stream_frame_failed(generation, first.key, RuntimeError("late"))
+    assert pet._dpr_refresh is current and not pet._finish_dpr_refresh(first)
+    key, scale, dpr, cap = current.key
+    image = previous.image.copy()
+    image.setDevicePixelRatio(dpr / 1000)
+    if stale == "epoch":
+        pet._preloader.surface_cache.clear()
+    if stale == "generation":
+        pet._preloader.cancel()
+    assert pet._preloader.surface_cache.put(key, scale, dpr / 1000, image, frame=previous, cap_to_native=cap)
+    if stale == "revision":
+        monkeypatch.setattr(pet, "pack_revision", None)
+    elif stale == "token":
+        pet._playback_token += 1
+    elif stale == "hide":
+        pet.window.hide()
+    elif stale == "close":
+        pet.begin_close()
+    pet._finish_dpr_refresh(current)
+    assert pet._dpr_refresh is None
+    assert pet._preloader._watched_frame is None and pet._preloader._watch_delivery is None
+    if stale not in ("hide", "close"):
+        assert pet.window._scaled_image is not image and pet.animation_timer.isActive()
+
+
+@pytest.mark.parametrize("reason", ["surface", "decode"])
+def test_v16_opening_budget_diagnostic_without_target_dispatch(wide_playback, qtbot, monkeypatch, reason):
+    pet, _ = wide_playback
+    old = pet.window.current_frame
+    warning = Mock()
+    monkeypatch.setattr(pet.host.logger, "warning", warning)
+    if reason == "surface":
+        monkeypatch.setattr(pet._preloader.surface_cache, "reserve_stream_plan", lambda *a, **kw: False)
+    else:
+        monkeypatch.setattr(pet.host.render_resources, "decode_budget_bytes", 1)
+    decode = Mock(wraps=pet.catalog.decode_strip_batch)
+    monkeypatch.setattr(pet.catalog, "decode_strip_batch", decode)
+    pet.trigger_action("spellA")
+    qtbot.waitUntil(lambda: pet._pending_transaction is None)
+    assert pet.window.current_frame is old
+    assert not any(call.args[0] == "spellA" for call in decode.call_args_list)
+    assert any(reason + " budget" in str(call) for call in warning.call_args_list)
+
+
+@pytest.mark.parametrize("outcome", ["new_epoch", "already_ready"])
+def test_v16_late_budget_failure_cannot_reject_a_new_or_ready_target(wide_playback, qtbot, monkeypatch, outcome):
+    pet, _ = wide_playback
+    pet.trigger_action("spellA")
+    qtbot.waitUntil(lambda: pet.timeline.action == "spellA")
+    old = pet.window.current_frame
+    monkeypatch.setattr(pet.window, "devicePixelRatioF", lambda: 2.0)
+    monkeypatch.setattr(pet, "_request_strip_row", Mock())
+    pet._on_device_pixel_ratio_changed()
+    refresh = pet._dpr_refresh
+    assert refresh is not None and refresh.canonical is not None
+    if outcome == "new_epoch":
+        pet._preloader.surface_cache.clear()
+    else:
+        key, scale, dpr, cap = refresh.key
+        target = old.image.copy()
+        target.setDevicePixelRatio(2.0)
+        assert pet._preloader.surface_cache.put(key, scale, dpr / 1000, target, frame=old, cap_to_native=cap)
+    pet._on_stream_frame_failed(refresh.generation, refresh.key, DecodeBudgetExceeded("late"))
+    assert pet._dpr_refresh is None and pet._dpr_rejected_strip is None
+    assert pet.animation_timer.isActive()
+    if outcome == "already_ready":
+        assert pet.window._scaled_image.devicePixelRatio() == 2.0
+
+
+@pytest.mark.parametrize("wide", [False, True], ids=["frame", "strip"])
+@pytest.mark.parametrize("error_type", [RuntimeError, PreloadCancelled, MemoryError], ids=lambda cls: cls.__name__)
+def test_dpr_worker_failure_releases_current_refresh(wide_playback, qtbot, monkeypatch, caplog, wide, error_type):
+    pet, _ = wide_playback
+    if wide:
+        pet.trigger_action("spellA")
+        qtbot.waitUntil(lambda: pet.timeline.action == "spellA")
+    previous = pet.window.current_frame
+    surface = pet.window._scaled_image
+    error_text = f"injected DPR decode failure: {error_type.__name__}"
+    decode_threads = []
+
+    def fail_decode(*args, **kwargs):
+        decode_threads.append(get_ident())
+        raise error_type(error_text)
+
+    monkeypatch.setattr(pet.catalog, "decode_strip_batch" if wide else "preload_frame", fail_decode)
+    monkeypatch.setattr(pet.window, "devicePixelRatioF", lambda: 2.0)
+    pet._dpr_timeout.setInterval(30000)  # Only the queued failure may finish this refresh.
+    pacing = Mock(wraps=pet._sync_animation_timer_pacing)
+    monkeypatch.setattr(pet, "_sync_animation_timer_pacing", pacing)
+
+    def current_failure(generation, key, error):
+        return (generation, key) == (refresh.generation, refresh.key) and isinstance(error, error_type)
+
+    with qtbot.captureExceptions() as exceptions:
+        with qtbot.waitSignal(pet._preloader.frameFailed, check_params_cb=current_failure, timeout=3000):
+            pet.window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
+            refresh = pet._dpr_refresh
+            assert refresh is not None
+        qtbot.waitUntil(lambda: pet._dpr_refresh is None or bool(exceptions))
+    assert not exceptions
+    assert decode_threads and get_ident() not in decode_threads
+    assert pet._dpr_refresh is None and not pet._dpr_timeout.isActive()
+    assert pet._preloader._watch_owner is pet._preloader._watched_frame is pet._preloader._watch_delivery is None
+    assert not pet._preloader._frame_errors
+    assert pet.window.current_frame is previous and pet.window._scaled_image is surface
+    assert pet.animation_timer.isActive() and pacing.called
+    assert (error_text in caplog.text) is (error_type is not PreloadCancelled)

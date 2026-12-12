@@ -8,17 +8,18 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import qVersion
+from PySide6.QtCore import QObject, qVersion
 from PySide6.QtGui import QIcon, QImageReader
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from ._qt_image_workers import verify_native_image_operations
 from .animation_catalog import AnimationCatalog
 from .keyboard_hook import LowLevelKeyboardHook
-from .logging_setup import configure_logging, install_exception_hook
+from .logging_setup import configure_logging, scoped_exception_hooks
 from .pet_registry import PetRegistry
 from .product import APP_IDENTIFIER, DEFAULT_PET_ID, PRODUCT_NAME, SETTINGS_DIRECTORY
 from .resource_locator import resource_path, resource_root
@@ -187,88 +188,112 @@ def run_application(
     if not app_icon.isNull():
         application.setWindowIcon(app_icon)
     guard = guard_factory()
-    command = "quit" if args.quit_existing else "activate"
-    acquired = guard.acquire(command=command)
-    if args.quit_existing:
-        try:
+    controller: DesktopPetApplication | None = None
+    pending_command: str | None = None
+    running = closing = False
+
+    def receive_command(command: str) -> None:
+        nonlocal pending_command
+        if closing or command not in {"activate", "quit"}:
+            return
+        if running and controller is not None:
+            controller.handle_ipc_command(command)
+        elif command == "quit" or pending_command is None:
+            pending_command = command
+
+    with ExitStack() as cleanup:
+        cleanup.callback(guard.close)
+        if not args.quit_existing:
+            connection = guard.command_received.connect(receive_command)
+            cleanup.callback(QObject.disconnect, connection)
+        acquired = guard.acquire(command="quit" if args.quit_existing else "activate")
+        if args.quit_existing:
             if acquired:
                 return 0
             if not guard.last_delivery_succeeded:
                 return 2
             return 0 if guard.wait_for_release(timeout_sec=8.0) else 3
-        finally:
-            guard.close()
-    if not acquired:
-        guard.close()
-        return 0
+        if not acquired:
+            return 0
 
-    secret_store = create_default_secret_store()
-    logger = configure_logging(_default_data_root("LOCALAPPDATA") / SETTINGS_DIRECTORY / "logs")
-    dialog = critical_error or (
-        lambda title, message: QMessageBox.critical(None, title, message)
-    )
-    controller: DesktopPetApplication | None = None
-    try:
-        custom_registry = (
-            PetRegistry(
-                resource_root() / "pets",
-                args.pets_dir.resolve(),
-                preview_cache_dir=_default_preview_cache_dir(),
-                logger=logger,
+        secret_store = create_default_secret_store()
+        logger = configure_logging(_default_data_root("LOCALAPPDATA") / SETTINGS_DIRECTORY / "logs")
+        dialog = critical_error or (
+            lambda title, message: QMessageBox.critical(None, title, message)
+        )
+        try:
+            custom_registry = (
+                PetRegistry(
+                    resource_root() / "pets",
+                    args.pets_dir.resolve(),
+                    preview_cache_dir=_default_preview_cache_dir(),
+                    logger=logger,
+                )
+                if args.pets_dir is not None
+                else None
             )
-            if args.pets_dir is not None
-            else None
-        )
-        controller = controller_factory(
-            application,
-            settings_store=settings_store_factory(),
-            startup_manager=startup_manager_factory(),
-            catalog_factory=catalog_factory,
-            hook_factory=hook_factory,
-            tray_factory=tray_factory,
-            logger=logger,
-            qa_window=args.qa_window,
-            secret_store=secret_store,
-            pet_registry=custom_registry,
-            initial_pet_id=args.pet,
-        )
-    except Exception as error:
-        logger.exception("Desktop-pet atlas or runtime construction failed")
-        try:
-            dialog(f"{PRODUCT_NAME}无法启动", f"资源加载失败：{error}")
-        except Exception:
-            logger.exception("Could not show startup failure dialog")
-        finally:
-            guard.close()
-        return 1
+            controller = controller_factory(
+                application,
+                settings_store=settings_store_factory(),
+                startup_manager=startup_manager_factory(),
+                catalog_factory=catalog_factory,
+                hook_factory=hook_factory,
+                tray_factory=tray_factory,
+                logger=logger,
+                qa_window=args.qa_window,
+                secret_store=secret_store,
+                pet_registry=custom_registry,
+                initial_pet_id=args.pet,
+            )
+        except Exception as error:
+            logger.exception("Desktop-pet atlas or runtime construction failed")
+            try:
+                dialog(f"{PRODUCT_NAME}无法启动", f"资源加载失败：{error}")
+            except Exception:
+                logger.exception("Could not show startup failure dialog")
+            return 1
 
-    controller_shutdown_attempted = False
-    guard_closed = False
+        def shutdown_controller() -> None:
+            nonlocal closing
+            closing = True
+            controller.shutdown()
 
-    def cleanup() -> None:
-        nonlocal controller_shutdown_attempted, guard_closed
-        if controller_shutdown_attempted and guard_closed:
-            return
-        try:
-            if not controller_shutdown_attempted:
-                controller_shutdown_attempted = True
-                controller.shutdown()
-        finally:
-            if not guard_closed:
-                guard.close()
-                guard_closed = True
+        cleanup.callback(shutdown_controller)
+        if pending_command == "quit":
+            closing = True
+            controller.handle_ipc_command("quit")
+            return 0
 
-    try:
-        guard.command_received.connect(controller.handle_ipc_command)
-        install_exception_hook(
+        cleanup.enter_context(scoped_exception_hooks(
             logger,
             hook_supplier=lambda: controller.hook,
             tray_supplier=lambda: controller.tray,
-        )
-        application.aboutToQuit.connect(cleanup)
+        ))
+        cleanup_error: BaseException | None = None
+
+        def shutdown_on_quit() -> None:
+            nonlocal closing, cleanup_error
+            if closing:
+                return
+            closing = True
+            try:
+                cleanup.close()
+            except BaseException as error:
+                # Qt's signal trampoline cannot propagate an exception to exec().
+                cleanup_error = error
+
+        connection = application.aboutToQuit.connect(shutdown_on_quit)
+        cleanup.callback(QObject.disconnect, connection)
         controller.start(startup=args.startup)
-        if not run_event_loop:
-            return 0
-        return int(application.exec())
-    finally:
-        cleanup()
+        if not closing and pending_command == "activate":
+            controller.handle_ipc_command("activate")
+        if not closing and pending_command == "quit":
+            closing = True
+            controller.handle_ipc_command("quit")
+        result = 0
+        if not closing and run_event_loop:
+            running = True
+            result = int(application.exec())
+        if cleanup_error is not None:
+            raise cleanup_error
+        return result

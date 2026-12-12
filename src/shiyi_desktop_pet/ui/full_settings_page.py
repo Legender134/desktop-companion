@@ -10,13 +10,17 @@ from PySide6.QtWidgets import QComboBox, QFrame, QLineEdit, QWidget
 
 from ..menu_controller import MenuCommand
 from .hub_pages import HubPage
-from .icons import icon
-from .theme import PET_ACCENTS, accessible_ink
+from .theme import PET_ACCENTS, accessible_ink, combo_box_stylesheet
 from .tuning_widgets import _ActionRow, _DistributionBar, _FormRow, _MatrixLine
-from .widgets import CENTER, ElidedLabel, Portrait, column, label, row, surface
+from .widgets import CENTER, ElidedLabel, Portrait, SpiritPillButton, column, label, row, surface
 
 
 def _retire(widget):
+    # Hiding a focused spin box can commit its pending text. Block the
+    # controls themselves before hide(), not just their containing row.
+    widget.blockSignals(True)
+    for control in widget.findChildren(QWidget):
+        control.blockSignals(True)
     widget.hide()
     widget.setParent(None)
     widget.deleteLater()
@@ -54,28 +58,44 @@ class FullSettingsPage(HubPage):
         self.tuning = hub.tuning
         self.target_id = None
         self.catalog = None
+        self._mount = None
+        self.target_theme = self.theme
         self._hovered_form = ""
+        self.form_names = {}
+        self.form_colors = {}
+        self.form_guard = None
         self.form_rows = {}
         self.action_rows = []
+        self._visible_rows = []
+        self.matrix_header = None
         self._quick_filter = "all"
-        if self.tuning is None:
-            self.body.addWidget(label("暂无法读取灵伴调校设置", "caption"))
-            self.body.addStretch()
-            return
         _retire(self.head.takeAt(0).widget())
         self.body.removeItem(self.head)
         self.body.setSpacing(10)
         self._make_target_header()
         self._make_voice_bar()
+        self._make_empty_state()
         self.forms_frame, self.forms_layout = self.group("形态轮换权重", gap=3)
         self.body.addWidget(self.forms_frame)
-        self.single_form = label("", "caption")
+        self.single_form = ElidedLabel("", "caption")
         self.single_form.setObjectName("tuningSingleFormNotice")
         self.single_form.setContentsMargins(8, 2, 8, 2)
         self.body.addWidget(self.single_form)
         self._make_matrix()
         self.body.addStretch()
         self.sync()
+
+    def _make_empty_state(self):
+        self.empty_target = surface()
+        self.empty_target.setObjectName("tuningEmptyTarget")
+        contents = column(self.empty_target, 10, 6)
+        contents.addWidget(label("暂无可配置的灵伴，请先前往灵伴馆安装资源", "caption", wrap=True))
+        links = row()
+        links.addWidget(self.button("前往灵伴馆", lambda: self.hub.show_page("gallery"),
+                                    name="tuningOpenGallery", symbol="gallery"))
+        links.addStretch()
+        contents.addLayout(links)
+        self.body.addWidget(self.empty_target)
 
     def small_button(self, symbol, callback, name, text):
         button = self.button("", callback, name=name, role="quiet", symbol=symbol)
@@ -115,7 +135,7 @@ class FullSettingsPage(HubPage):
         self.avatar = Portrait(None, "", self.theme, 42)
         identity.addWidget(self.avatar)
         details = column(gap=2)
-        self.pet_name = label("", "heading")
+        self.pet_name = ElidedLabel("", "heading")
         self.pet_name.setObjectName("tuningPetName")
         details.addWidget(self.pet_name)
         self.stats = ElidedLabel("", "caption")
@@ -133,13 +153,14 @@ class FullSettingsPage(HubPage):
         self._picker_signature = None
         header_layout.addWidget(self.target_picker)
         self.body.addWidget(header)
+        self.target_header = header
 
     def _make_voice_bar(self):
         self.voice_bar = surface()
         self.voice_bar.setObjectName("tuningVoiceBar")
         controls = row(self.voice_bar, gap=4)
         controls.setContentsMargins(8, 5, 8, 5)
-        controls.addWidget(label("角色语音", "caption"))
+        controls.addWidget(label("角色语音 · 全部灵伴", "caption"))
         self.voice_toggles = {}
         for key, title in (("voice_enabled", "播放语音"), ("voice_on_click_enabled", "左键点击说话"),
                            ("voice_subtitles_enabled", "语音字幕")):
@@ -151,6 +172,7 @@ class FullSettingsPage(HubPage):
         controls.addWidget(self.voice_preview)
         controls.addStretch()
         self.voice_volume = label("", "caption")
+        self.voice_volume.setToolTip("语音音量适用于全部灵伴。")
         self.voice_volume.setObjectName("tuningVoiceVolume")
         controls.addWidget(self.voice_volume)
         self.body.addWidget(self.voice_bar)
@@ -165,7 +187,7 @@ class FullSettingsPage(HubPage):
             self.voice_preview.setToolTip("" if is_active else "使用此灵伴后可试听语音")
 
     def _sync_target_picker(self):
-        pets = self.state.snapshot.pets
+        pets = self.state.snapshot.pets if self.catalog is not None else ()
         priority = {key: index for index, key in enumerate(_QUICK_PETS)}
         pets = tuple(sorted(pets, key=lambda pet: priority.get(pet.pet_id, len(priority))))
         signature = tuple((pet.pet_id, pet.display_name) for pet in pets)
@@ -178,14 +200,17 @@ class FullSettingsPage(HubPage):
                 button = self.button(title, lambda key=pet_id: self.choose_target(key),
                                      name=f"tuningTarget_{pet_id}", checked=False, elide=True)
                 button.setFixedHeight(25)
+                button.setToolTip(title)
                 button.setProperty("tuningCompact", True)
                 self.target_layout.addWidget(button, 1)
                 self.target_buttons[pet_id] = button
         for pet_id, button in self.target_buttons.items():
             button.setChecked(pet_id == self.target_id)
+        self.target_picker.setVisible(bool(signature))
 
     def _make_matrix(self):
         matrix, contents = self.group("动作权重与音效", gap=5)
+        self.matrix = matrix
         matrix.setObjectName("tuningMatrix")
 
         self.global_mute = QFrame()
@@ -232,6 +257,11 @@ class FullSettingsPage(HubPage):
             self.batch_buttons[key] = button
         contents.addLayout(edit_bar)
 
+        self.filter_scope = label("", "caption", wrap=True)
+        self.filter_scope.setObjectName("tuningFilterScope")
+        contents.addWidget(self.filter_scope)
+        contents.addWidget(label("动作权重和单独静音适用于当前角色的所有实例。", "caption", wrap=True))
+
         self.rows_frame = QWidget()
         self.rows_layout = column(self.rows_frame, gap=0)
         contents.addWidget(self.rows_frame)
@@ -243,11 +273,13 @@ class FullSettingsPage(HubPage):
         self.body.addWidget(matrix)
 
     def _reset_pet(self):
-        self.tuning.reset_pet(self.target_id)
+        if not self._has_current_target():
+            return
         self.form_guard.hide()
+        self.tuning.reset_pet(self.target_id)
 
     def choose_target(self, pet_id):
-        if pet_id != self.target_id:
+        if pet_id != self.target_id and self.tuning is not None and self.tuning.catalog(pet_id) is not None:
             self.hub.tuning_target = pet_id
             live = self.state.instance_for_pet(pet_id)
             if live is not None and live.instance_id != self.state.instance_id:
@@ -256,7 +288,61 @@ class FullSettingsPage(HubPage):
             self.sync()
             self.hub.update_tuning_badge()
 
+    def _has_current_target(self):
+        return self.catalog is not None and self.tuning.catalog(self.target_id) is self.catalog
+
+    def bind_target(self, callback, *args):
+        """Bind a row action to this mounting, even across A -> B -> A."""
+        catalog, mount = self.catalog, self._mount
+
+        def invoke(*values):
+            if (self._mount is mount and self.catalog is catalog
+                    and self.hub.scroll.widget() is self):
+                callback(*args, *values)
+
+        return invoke
+
+    def _retire_target(self):
+        self._mount = None
+        self._clear_forms()
+        self._clear_action_rows()
+
+    def _set_target_available(self, available):
+        self.empty_target.setVisible(not available)
+        for group in (self.target_header, self.matrix, self.forms_frame, self.voice_bar, self.single_form):
+            group.setEnabled(available)
+            if not available:
+                group.hide()
+
+    def _clear_target(self):
+        self._retire_target()
+        self.catalog = self.target_id = None
+        self.form_names.clear()
+        self.form_colors.clear()
+        self._sync_target_picker()
+        with QSignalBlocker(self.form_filter), QSignalBlocker(self.search):
+            self.form_filter.clear()
+            self.search.clear()
+        self._quick_filter = "all"
+        for key, button in self.quick_buttons.items():
+            button.setChecked(key == "all")
+        self.avatar.preview = None
+        self.avatar.name = ""
+        self.avatar.setAccessibleName("")
+        self.pet_name.setText("")
+        self.stats.setText("")
+        self.single_form.setText("")
+        self.voice_volume.clear()
+        self.filter_scope.clear()
+        self.reset_pet_button.setEnabled(False)
+        self.voice_preview.setEnabled(False)
+        for button in self.batch_buttons.values():
+            button.setEnabled(False)
+        self._set_target_available(False)
+
     def _rebuild_target(self, catalog):
+        self._retire_target()
+        self._mount = object()
         self.catalog = catalog
         self.target_id = pet_id = catalog.pet.pet_id
         self.target_theme = self.state.theme(pet_id)
@@ -288,31 +374,37 @@ class FullSettingsPage(HubPage):
             self.form_filter.setVisible(multi)
         self._rebuild_rows()
 
-    def _rebuild_forms(self):
+    def _clear_forms(self):
+        self.form_guard = self.distribution = self.locked_notice = None
+        self.rotation_buttons = {}
+        self.transition_buttons = {}
+        self.form_rows.clear()
+        self._hovered_form = ""
         if self.forms_layout.count() > 1:
             _retire(self.forms_layout.takeAt(1).widget())
         if self.forms_layout.itemAt(0).count() > 1:
             _retire(self.forms_layout.itemAt(0).takeAt(1).widget())
-        self.form_rows.clear()
-        self._hovered_form = ""
 
+    def _rebuild_forms(self):
         modes_frame = QWidget()
         modes = row(modes_frame, gap=5)
         rotation, self.rotation_buttons = self._pills(
-            (("auto", "自动轮换"), ("locked", "锁定当前形态")), "tuningRotation", self._set_rotation
+            (("auto", "自动轮换"), ("locked", "锁定当前形态")), "tuningRotation", self.bind_target(self._set_rotation)
         )
         transition, self.transition_buttons = self._pills(
-            (("transition", "完整过渡"), ("instant", "直接切换")), "tuningTransition", self._set_transition
+            (("transition", "完整过渡"), ("instant", "直接切换")), "tuningTransition", self.bind_target(self._set_transition)
         )
         modes.addLayout(rotation)
         modes.addLayout(transition)
-        equal = self._compact_button("恢复均等", self._reset_equal_forms,
+        equal = self._compact_button("恢复均等", self.bind_target(self._reset_equal_forms),
                                      name="tuningEqualizeForms", role="quiet")
         modes.addWidget(equal)
         self.forms_layout.itemAt(0).addWidget(modes_frame)
 
         form_content = QWidget()
         form_layout = column(form_content, gap=2)
+        form_layout.addWidget(label("形态权重适用于当前角色的所有实例，轮换偏好适用于全部灵伴。", "caption",
+                                    wrap=True))
         self.locked_notice = label("当前已锁定形态，下方权重将在开启自动轮换后生效", "caption")
         self.locked_notice.setObjectName("tuningLockedNotice")
         form_layout.addWidget(self.locked_notice)
@@ -330,15 +422,19 @@ class FullSettingsPage(HubPage):
         form_layout.addWidget(self.form_guard)
         self.forms_layout.addWidget(form_content)
 
-    def _rebuild_rows(self):
+    def _clear_action_rows(self):
+        self.action_rows.clear()
+        self._visible_rows.clear()
+        self.matrix_header = None
         while self.rows_layout.count():
             _retire(self.rows_layout.takeAt(0).widget())
+
+    def _rebuild_rows(self):
         headers = tuple(label(title, "caption") for title in ("动作名称", "所属形态", "音效", "触发权重", "触发概率", "操作"))
         for index in (2, 4, 5):
             headers[index].setAlignment(CENTER)
         self.matrix_header = _MatrixLine(headers, len(self.form_names) > 1, header=True)
         self.rows_layout.addWidget(self.matrix_header)
-        self.action_rows = []
         order = {key: index for index, key in enumerate(self.form_names)}
         kinds = {"interaction": 0, "move": 1, "burst": 2}
         for entry in sorted(self.catalog.rows,
@@ -348,7 +444,7 @@ class FullSettingsPage(HubPage):
             self.rows_layout.addWidget(item)
 
     def _highlight_form(self, key):
-        if key == self._hovered_form:
+        if self.distribution is None or key == self._hovered_form:
             return
         previous = self._hovered_form
         self._hovered_form = key
@@ -362,18 +458,22 @@ class FullSettingsPage(HubPage):
                 item.update()
 
     def _set_rotation(self, mode):
-        if self.target_id == self.state.pet_id:
+        if self._has_current_target() and self.target_id == self.state.pet_id:
             self.hub.run(MenuCommand("toggle", mode == "auto", "auto_form_switch_enabled"))
 
     def _set_transition(self, mode):
-        if self.target_id == self.state.pet_id:
+        if self._has_current_target() and self.target_id == self.state.pet_id:
             self.hub.run(MenuCommand("form_switch_mode", mode))
 
     def _reset_equal_forms(self):
+        if not self._has_current_target():
+            return
         self.form_guard.hide()
         self.tuning.edit(self.target_id, form_weights=dict.fromkeys(self.catalog.form_defaults))
 
     def change_form(self, key, weight, defer):
+        if not self._has_current_target() or key not in self.form_rows:
+            return
         overrides = self.tuning.overrides(self.target_id)
         proposed = self.catalog.form_defaults | overrides.form_weights
         edits = {}
@@ -393,19 +493,25 @@ class FullSettingsPage(HubPage):
             self.form_rows[key].weight.set_value(1)
 
     def toggle_audio(self, entry):
+        if not self._has_current_target():
+            return
         overrides = self.tuning.overrides(self.target_id)
         mute = not all(key in overrides.muted_actions for key in entry.audio_ids)
         self.tuning.edit(self.target_id, muted_actions=dict.fromkeys(entry.ids, mute))
 
     def change_weight(self, entry, value, defer):
+        if not self._has_current_target():
+            return
         self.tuning.edit(self.target_id, action_weights=dict.fromkeys(entry.ids, value), defer=defer)
 
     def reset_action(self, entry):
+        if not self._has_current_target():
+            return
         self.tuning.edit(self.target_id, action_weights=dict.fromkeys(entry.ids),
                          muted_actions=dict.fromkeys(entry.ids, False))
 
     def preview(self, entry):
-        if self.target_id != self.state.pet_id:
+        if not self._has_current_target() or self.target_id != self.state.pet_id:
             return
         action = entry.ids[0]
         if entry.command_kind == "action" and entry.fixed_label:
@@ -417,12 +523,16 @@ class FullSettingsPage(HubPage):
         self.hub.run(MenuCommand(entry.command_kind, action, target))
 
     def _select_quick_filter(self, key):
+        if not self._has_current_target():
+            return
         self._quick_filter = key
         for value, button in self.quick_buttons.items():
             button.setChecked(value == key)
         self._update_filters()
 
     def _update_filters(self):
+        if not self._has_current_target():
+            return
         scope = self.form_filter.currentData()
         if scope == "*":
             scope = self.state.form if self.state.pet_id == self.target_id else self.catalog.pet.default_form
@@ -447,6 +557,7 @@ class FullSettingsPage(HubPage):
                 visible_rows.append(item)
         self.empty.setVisible(not visible_rows)
         self._visible_rows = visible_rows
+        self.filter_scope.setText(f"当前显示 {len(visible_rows)} / {len(self.action_rows)} 项，批量操作仅影响当前显示项")
         audio = any(item.entry.audio_ids for item in visible_rows)
         weights = any(item.weight is not None for item in visible_rows)
         self.batch_buttons["mute"].setEnabled(audio)
@@ -455,6 +566,8 @@ class FullSettingsPage(HubPage):
         self.batch_buttons["defaults"].setEnabled(audio or weights)
 
     def _batch(self, kind):
+        if not self._has_current_target() or not self._visible_rows:
+            return
         actions = tuple(self._visible_rows)
         weights = {
             key: None for item in actions if item.weight is not None for key in item.entry.ids
@@ -479,16 +592,13 @@ class FullSettingsPage(HubPage):
         self.avatar.update()
         for key, item in self.form_rows.items():
             item.set_tint(self.form_colors[key])
-            item.reset.setIcon(icon("restore", self.theme.accent))
         for item in self.action_rows:
             item.form_dot.set_tint(self.form_colors.get(item.entry.form, self.theme.accent))
-            item.preview.setIcon(icon("actions", self.theme.accent))
-            item.reset.setIcon(icon("restore", self.theme.accent))
 
     def _apply_theme(self, theme):
         self.theme = theme
-        self.quick_buttons["audio"].setIcon(icon("note_on", theme.accent))
-        self.reset_pet_button.setIcon(icon("restore", theme.accent))
+        for button in self.findChildren(SpiritPillButton):
+            button.set_theme(theme)
         self.setStyleSheet(f"""
             QPushButton[tuningCompact="true"] {{ padding: 2px 6px; font-size: 12px; }}
             QLabel[tuningWeightStatus="true"] {{ padding: 0 8px; border-radius: 6px; }}
@@ -502,13 +612,14 @@ class FullSettingsPage(HubPage):
                 background: {theme.warning_bg}; border: 1px solid {theme.warning_line}; border-radius: 5px;
             }}
             QFrame#tuningGlobalMute QPushButton {{ color: {theme.warning}; }}
-            QSpinBox, QLineEdit, QComboBox {{
+            {combo_box_stylesheet(theme)}
+            QSpinBox, QLineEdit {{
                 background: {theme.canvas}; border: 1px solid {theme.line}; border-radius: 4px;
                 padding: 2px 5px; font-size: 12px;
             }}
+            QComboBox {{ border-radius: 4px; padding: 2px 5px; font-size: 12px; }}
             QSpinBox::up-arrow, QSpinBox::down-arrow {{ image: none; }}
-            QSpinBox:focus, QLineEdit:focus, QComboBox:focus {{ border-color: {theme.accent}; }}
-            QComboBox QAbstractItemView {{ background: {theme.panel}; selection-background-color: {theme.tint}; }}
+            QSpinBox:focus, QLineEdit:focus {{ border-color: {theme.accent}; }}
             QSlider::groove:horizontal {{ height: 4px; border-radius: 2px; background: {theme.line}; }}
             QSlider::sub-page:horizontal {{ background: {theme.accent}; border-radius: 2px; }}
             QSlider::handle:horizontal {{
@@ -519,17 +630,21 @@ class FullSettingsPage(HubPage):
         """)
 
     def sync(self):
-        if self.tuning is None:
-            return
         active = self.state.pet_id
-        self.target_theme = self.state.theme(self.hub.tuning_target)
+        catalog = None if self.tuning is None else (
+            self.tuning.catalog(self.hub.tuning_target) or self.tuning.catalog(active)
+        )
+        self.target_theme = self.state.theme(catalog.pet.pet_id if catalog is not None else None)
         theme_changed = getattr(self, "_styled_theme", None) != self.target_theme
         if theme_changed:
             self._styled_theme = self.target_theme
             self._apply_theme(self.target_theme)
-        catalog = self.tuning.catalog(self.hub.tuning_target) or self.tuning.catalog(active)
         if catalog is None:
+            self._clear_target()
             return
+        self._set_target_available(True)
+        self.target_header.show()
+        self.matrix.show()
         if catalog is not self.catalog:
             self._rebuild_target(catalog)
         else:
@@ -544,7 +659,6 @@ class FullSettingsPage(HubPage):
         if self.target_id != active:
             text += " · 实时控制召唤到桌面后可用"
         self.stats.setText(text)
-        self.stats.setToolTip(text)
         self.reset_pet_button.setEnabled(overrides.count > 0)
 
         settings = self.state.settings

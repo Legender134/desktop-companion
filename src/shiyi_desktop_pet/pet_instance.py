@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 from functools import partial
 from itertools import islice
 import os
@@ -12,6 +12,7 @@ from pathlib import Path
 from random import Random
 import sys
 from typing import TYPE_CHECKING, Literal
+from weakref import finalize
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QSignalBlocker, QTimer, Qt, Signal
 from PySide6.QtGui import QImage
@@ -20,7 +21,11 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox
 from ._animation_atlas import AtlasFrameError
 from .animation_catalog import AnimationCatalog
 from .animation_player import AnimationTimeline
-from .async_preloader import AsyncAtlasPreloader, DecodeBudgetBusy, PreloadCancelled, window_mask_image
+from .async_preloader import (
+    AsyncAtlasPreloader, DecodeBudgetBusy, OpeningBudgetExceeded, PreloadCancelled, SurfaceCache,
+    _surface_entry_bytes, surface_sizes, window_mask_image,
+)
+from .audio_arbitration import MusicOwner
 from .audio_player import ActionAudioPlayer
 from .autoplay import AutoplayBucketScheduler, AutoplayCandidate, AutoplayDefinition
 from .behavior import BehaviorEngine, BehaviorMode
@@ -73,6 +78,19 @@ if TYPE_CHECKING:
 _VOICE_TOGGLES = {"voice_enabled", "voice_subtitles_enabled", "voice_autoplay_enabled", "voice_on_click_enabled"}
 
 
+@dataclass(frozen=True, slots=True, weakref_slot=True)
+class _PreparedIdleSurfaces:
+    scale: int
+    dpr: float
+    quality: str
+    entries: tuple[tuple[object, RenderedFrame, QImage, QImage | None], ...]
+    cache: InitVar[SurfaceCache]
+    reservation: InitVar[object]
+    release_reservation: finalize = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self, cache: SurfaceCache, reservation: object) -> None:
+        object.__setattr__(self, "release_reservation", finalize(self, cache.retire_owner, reservation))
+
 
 @dataclass(frozen=True, slots=True)
 class _PreparedPetMedia:
@@ -82,7 +100,7 @@ class _PreparedPetMedia:
     idle_frame: RenderedFrame
     icon: QImage
     revision: PackRevision
-    idle_surfaces: tuple[int, float, str, tuple[tuple[object, RenderedFrame, QImage, QImage], ...]] | None
+    idle_surfaces: _PreparedIdleSurfaces | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +133,8 @@ class _DprRefresh:
     key: tuple[object, int, int, bool]
     revision: PackRevision | None
     previous: RenderedFrame
+    generation: int
+    epoch: int
     canonical: tuple[ActionKey, int, str] | None = None
 
 
@@ -137,11 +157,14 @@ class PetInstance(QObject):
         self.generation = 0
         self._selection_token = 0
         self.committed_context: tuple[str, str, int] | None = None
+        self._failed_reload_context: tuple[str, str, int] | None = None
         self._closing = False
+        self._close_done: set[str] = set()
         self._started = False
         self._rng = rng
         self.pack_revision: PackRevision | None = None
         self.always_on_top = host._settings.always_on_top
+        self._applying_pin = False
         self.apply_placement(placement or host._settings)
 
     def apply_placement(self, settings: InstanceSettings | AppSettings) -> None:
@@ -192,10 +215,33 @@ class PetInstance(QObject):
         return self.generation
 
     def publish_committed_context(self) -> None:
+        if (self._shut_down or self.window.current_frame is None
+                or self.host.instance_router.get(self.instance_id) is not self
+                or not self.host.render_resources.is_valid(self.pack_revision)):
+            return
+        if not self.window.frame_presented:
+            # A reload stages its idle before swapping runtimes. It can still be
+            # waiting for Qt to draw, including after a failed playback restart.
+            self._after_frame_presented(self.publish_committed_context)
+            self.window.flush_opening_pose()
+            return
         context = (self.pet_id, self.stable_form_id, self.generation)
-        if context != self.committed_context and not self._shut_down:
+        self._wallpaper_form = self.stable_form_id
+        self._failed_reload_context = None
+        if context != self.committed_context:
             self.committed_context = context
             self.contextCommitted.emit(self.instance_id, *context)
+
+    def _after_frame_presented(self, callback: Callable[[], None]) -> None:
+        token, generation = self._playback_token, self.generation
+        expected_frame, form = self.window.current_frame, self.stable_form_id
+
+        def presented() -> None:
+            if (token == self._playback_token and not self.is_stale(generation)
+                    and form == self.stable_form_id and self.window.current_frame is expected_frame):
+                callback()
+
+        self.window.after_frame_presented(presented)
 
     def is_stale(self, generation: int) -> bool:
         return self._closing or generation != self.generation
@@ -269,20 +315,22 @@ class PetInstance(QObject):
             prepare_window_mask=self.window.uses_window_mask,
             decode_session=self._render_session,
         )
-        if prepared.idle_surfaces is not None:
-            scale, dpr, quality, surfaces = prepared.idle_surfaces
+        if (warmed := prepared.idle_surfaces) is not None:
             idle = prepared.idle_action
-            tag = (prepared.multiform.current_form, quality, idle)
+            tag = (prepared.multiform.current_form, warmed.quality, idle)
             resident = self.catalog.prefers_resident_surfaces(
-                idle, scale, dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=False,
+                idle, warmed.scale, warmed.dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=False,
             )
-            for key, frame, surface, mask in surfaces:
+            warmed.release_reservation()
+            for key, frame, surface, mask in warmed.entries:
                 self._preloader.surface_cache.put(
-                    key, scale, dpr, surface, frame=frame, mask=mask if self.window.uses_window_mask else None,
+                    key, warmed.scale, warmed.dpr, surface, frame=frame,
+                    mask=mask if self.window.uses_window_mask else None,
                     resident=resident, priority=self.catalog.resident_priority(idle), tag=tag,
                 )
         self._playback_token = 0
         self._timeline_serial = 0
+        self._voice_form_serial = 0
         self._in_playback_tick = False
         self._pending_transaction: PlaybackTransaction | None = None
         self._pack_paused_opening: PlaybackTransaction | None = None
@@ -294,6 +342,10 @@ class PetInstance(QObject):
         self._stream_request: tuple[object, int, int, bool] | None = None
         self._opening_native: RenderedFrame | None = None
         self._dpr_refresh: _DprRefresh | None = None
+        self._dpr_timeout = QTimer(self)
+        self._dpr_timeout.setSingleShot(True)
+        self._dpr_timeout.setInterval(1500)
+        self._dpr_timeout.timeout.connect(self._expire_dpr_refresh)
         self._dpr_rejected_strip: tuple[ActionKey, int, int, bool, str] | None = None
         self._visual_suspended = False
         self._hidden_deadlines: set[str] = set()
@@ -340,6 +392,7 @@ class PetInstance(QObject):
                                     and self._opening_placement.pet_id == definition.pet_id)
         self._opening_placement = None
         self._set_pet_playback(prepared)
+        self._wallpaper_form = self.multiform.current_form
         self.form_autoplay.reset(self._now_ms())
         self._playback.last_cursor_position = self.host._cursor_position()
         self._playback.last_cursor_move_ms = self._now_ms()
@@ -354,7 +407,7 @@ class PetInstance(QObject):
             look_degrees_supplier=lambda: self.catalog.manual_look_degrees_for(self._current_form()),
             action_details_supplier=self._action_menu_details,
             gaze_frame_count_supplier=lambda: len(self.catalog.look_degrees_for(self._current_form())),
-            shortcut_labels_supplier=lambda: self.catalog.digit_shortcut_labels(),
+            shortcut_labels_supplier=self.effective_digit_shortcut_labels,
             transformation_items_supplier=lambda: self.catalog.transformations,
             effects_quality_available_supplier=lambda: self.catalog.has_optional_effects,
             sound_available_supplier=lambda: self.catalog.has_audio,
@@ -386,6 +439,7 @@ class PetInstance(QObject):
         self.window.action_requested.connect(self._window_action)
         self.window.body_clicked.connect(self.host.handle_body_click)
         self.window.body_pressed.connect(self._on_body_pressed)
+        self.window.body_released.connect(self._on_body_released)
         self.window.menu_requested.connect(self._open_popover)
         self.window.drag_started.connect(self._begin_drag)
         self.window.drag_moved.connect(self._drag_to)
@@ -399,7 +453,10 @@ class PetInstance(QObject):
 
     def _window_action(self, action) -> None:
         if not self.is_closing and not self.window.dispatching_body_click:
-            self.trigger_action(action, from_single_click=self.window.dispatching_single_click)
+            if action is ActionId.JUMP:
+                action = self.double_click_action()
+            if action is not None:
+                self.trigger_action(action, from_single_click=self.window.dispatching_single_click)
 
     def handle_body_click(self, hit: BodyHit) -> None:
         if (self._shut_down or hit.instance_id != self.instance_id or self.is_stale(hit.generation)
@@ -435,17 +492,22 @@ class PetInstance(QObject):
         self.host.instance_router.set_focused(self.instance_id)
         self.ui.open_popover(self.instance_id, point)
 
-    def begin_close(self) -> None:
-        if self._closing:
-            return
-        self._closing = True
-        self.music.release_instance(self.instance_id, self.generation)
-        self.voice.close()
-        self.bump_generation()
-        self.window.begin_close()
-        self._cancel_showcase()
-        self.behavior.begin_shutdown()
-        self._cancel_playback_preload(resume_pacing=False)
+    def _run_close_steps(self, *steps: tuple[str, Callable[[], object]]) -> None:
+        first_error = None
+        for name, action in steps:
+            if name in self._close_done:
+                continue
+            self._close_done.add(name)
+            try:
+                action()
+            except Exception as error:
+                self._close_done.remove(name)
+                self.host.logger.exception("Could not close %s for %s", name, self.instance_id)
+                first_error = first_error or error
+        if first_error is not None:
+            raise first_error
+
+    def _capture_close_position(self) -> None:
         try:
             if self.window.isVisible():
                 self._save_window_position()
@@ -453,21 +515,49 @@ class PetInstance(QObject):
             self.host.logger.exception("Could not capture window position")
         # Keep the last committed scale without decoding or repainting it.
         self._preview_scale_percent = self._preview_scale_anchor = self._preview_body_rect = None
-        for timer in (self.animation_timer, self.gaze_timer, self.wander_timer,
-                      self.autonomous_timer, self._audio_warmup):
-            timer.stop()
+
+    def begin_close(self) -> None:
+        if not self._closing:
+            self._closing = True
+            self._closing_generation = self.generation
         self._pending_audio = iter(())
-        self.window.hide()
-        self._stop_action_audio()
-        self._presentation.release_render_buffers()
+        self._run_close_steps(
+            ("music", partial(self.music.release_instance, self.instance_id, self._closing_generation)),
+            ("voice", self.voice.close),
+            ("generation", self.bump_generation),
+            ("window", self.window.begin_close),
+            ("showcase", self._cancel_showcase),
+            ("behavior", self.behavior.begin_shutdown),
+            ("preload", partial(self._cancel_playback_preload, resume_pacing=False)),
+            ("position", self._capture_close_position),
+            ("animation", self.animation_timer.stop),
+            ("gaze", self.gaze_timer.stop),
+            ("wander", self.wander_timer.stop),
+            ("autonomous", self.autonomous_timer.stop),
+            ("audio warmup", self._audio_warmup.stop),
+            ("hide", self.window.hide),
+            ("sound", self._stop_action_audio),
+            ("buffers", self._presentation.release_render_buffers),
+        )
 
     def release_pack_media(self, change: PackFileChange, *, suspend_rendering: bool = True) -> None:
+        failure = None
         if isinstance(change.directory, Path):
             path_blocked = self.host._pack_audio_blocked
-            self.host.sfx_arbitrator.release_pack_media(self._audio_player, change.directory, path_blocked)
-            self.voice.release_pack_media(change.directory, path_blocked)
-        if not suspend_rendering:
-            return
+            try:
+                self.host.sfx_arbitrator.release_pack_media(self._audio_player, change.directory, path_blocked)
+            except Exception as error:
+                failure = error
+            try:
+                self.voice.release_pack_media(change.directory, path_blocked)
+            except Exception as error:
+                failure = failure or error
+        if suspend_rendering:
+            self._suspend_pack_rendering()
+        if failure is not None:
+            raise failure
+
+    def _suspend_pack_rendering(self) -> None:
         self.window.cancel_pending_click()
         if self._pack_paused_timers is None:
             self._pack_paused_timers = (self.wander_timer.remainingTime(), self.autonomous_timer.remainingTime())
@@ -492,6 +582,15 @@ class PetInstance(QObject):
         self._pending_audio = iter(())
 
     def resume_pack_media(self, *, resume_rendering: bool = True) -> None:
+        path_blocked = self.host._pack_audio_blocked
+        try:
+            self.voice.resume_pack_media(path_blocked)
+        except Exception:
+            self.host.logger.exception("Could not resume voice for %s", self.instance_id)
+        try:
+            self.host.sfx_arbitrator.resume_pack_media(self._audio_player, path_blocked)
+        except Exception:
+            self.host.logger.exception("Could not resume action audio for %s", self.instance_id)
         if resume_rendering:
             self._restore_render_session()
             self._motion.finish_manual_burst(self, snap=False)
@@ -506,16 +605,16 @@ class PetInstance(QObject):
                 for timer, remaining in zip((self.wander_timer, self.autonomous_timer), timers, strict=True):
                     if remaining >= 0 and self._started:
                         timer.start(remaining)
-        path_blocked = self.host._pack_audio_blocked
-        self.voice.resume_pack_media(path_blocked)
-        self.host.sfx_arbitrator.resume_pack_media(self._audio_player, path_blocked)
+            self._restore_behavior_timers()
 
     def finish_close(self, *, deadline: float | None = None) -> None:
-        self._hard_cancel_runtime(show_cleanup=False)
-        self._preloader.shutdown(deadline=deadline)
-        self._render_session.detach()
-        self._audio_player.clear_cache()
-        self.catalog.clear_frame_cache()
+        self._run_close_steps(
+            ("runtime", partial(self._hard_cancel_runtime, show_cleanup=False)),
+            ("preloader", partial(self._preloader.shutdown, deadline=deadline)),
+            ("session", self._render_session.detach),
+            ("audio cache", self._audio_player.clear_cache),
+            ("frame cache", self.catalog.clear_frame_cache),
+        )
 
     def _bind_render_revision(self, revision: PackRevision) -> None:
         previous = self._render_session
@@ -628,7 +727,7 @@ class PetInstance(QObject):
         self._paused_idle_frame: RenderedFrame | None = None
         self.multiform = prepared.multiform
         self._voice_form = self.multiform.current_form
-        self._wallpaper_form = self.multiform.current_form
+        self._deferred_showcase_music = False
         self.form_autoplay = prepared.autoplay
 
     def _prepare_pet(
@@ -667,24 +766,88 @@ class PetInstance(QObject):
         icon = catalog.icon_image()
         if frame.image.isNull() or icon.isNull():
             raise ValueError(f"{catalog.pet_id} 的首帧或预览无法解码。")
-        warmed = None
-        if opening_dpr is not None:
-            cell = catalog.strip_surface_key(idle, 0, quality)
-            if cell is not None:
-                scale = self.scale_percent
-                dpr = max(1.0, opening_dpr)
-                _, _, atlas, row, col, _ = cell
-                try:
-                    cells = catalog.decode_strip_batch(
-                        idle, atlas, row, scale, dpr, quality, start_col=col, use_canonical_mirror=True,
-                    )
-                except DecodeBudgetExceeded:
-                    cells = []  # The exact native frame is already prepared for startup.
-                warmed = scale, dpr, quality, tuple(
-                    (key, compact, surface, window_mask_image(compact, surface, scale, dpr))
-                    for key, compact, surface in cells
-                )
+        warmed = (
+            self._prepare_idle_surfaces(catalog, idle, frame, quality, max(1.0, opening_dpr))
+            if opening_dpr is not None else None
+        )
         return _PreparedPetMedia(catalog, form, idle, frame, icon, revision, warmed)
+
+    def _prepare_idle_surfaces(
+        self, catalog: AnimationCatalog, idle: ActionKey, frame: RenderedFrame, quality: str, dpr: float,
+    ) -> _PreparedIdleSurfaces | None:
+        cell = catalog.strip_surface_key(idle, 0, quality)
+        if cell is None:
+            return None
+        scale = self.scale_percent
+        cache = self.host.render_resources.surface_cache
+        free_bytes = cache.max_bytes - cache.bytes_used
+        # The held surfaces are not yet in the cache. Charge them to a unique
+        # key so two preparations of the same pack cannot share a reservation.
+        reservation = object()
+        reserved = 0
+
+        def reserve(size: int) -> bool:
+            nonlocal reserved
+            if size > free_bytes:
+                return False
+            if size != reserved:
+                if not cache.reserve_stream_plan(reservation, {reservation: size}, scale, dpr, owner=reservation):
+                    return False
+                reserved = size
+            return True
+
+        # A custom factory's mask policy is only known after creating the window.
+        # Prepare its mask conservatively and let bind discard it if unused.
+        mask_needed = self.host._window_factory is not PetWindow or sys.platform != "win32"
+        w, h, physical_w, physical_h = surface_sizes(frame, scale, dpr)
+        # QImage mono scanlines are 32-bit aligned.
+        mask_bytes = ((w + 31) // 32) * 4 * h if mask_needed else 0
+        estimated_bytes = physical_w * physical_h * 4 + mask_bytes
+        if not reserve(estimated_bytes):
+            return None  # Startup still has the exact native frame.
+        seen: set[object] = set()
+        entries: list[tuple[object, RenderedFrame, QImage, QImage | None]] = []
+        held = 0
+
+        def useful(_index: int, key: object) -> bool:
+            if key in seen:
+                return False
+            seen.add(key)
+            return reserve(held + estimated_bytes)
+
+        def publish(key: object, compact: RenderedFrame, surface: QImage) -> bool:
+            nonlocal held
+            if surface.isNull():
+                reserve(held)
+                return True
+            if not reserve(held + _surface_entry_bytes(surface, compact, None) + mask_bytes):
+                return False
+            mask = window_mask_image(compact, surface, scale, dpr) if mask_needed else None
+            size = _surface_entry_bytes(surface, compact, mask)
+            if not 0 < size or not reserve(held + size):
+                return False
+            entries.append((key, compact, surface, mask))
+            held += size
+            return held + estimated_bytes <= free_bytes
+
+        _, _, atlas, row, col, _ = cell
+        warmed = None
+        try:
+            try:
+                catalog.decode_strip_batch(
+                    idle, atlas, row, scale, dpr, quality, start_col=col, use_canonical_mirror=True,
+                    is_cell_useful=useful, on_frame=publish,
+                )
+            except (DecodeBudgetExceeded, DecodeBudgetBusy):
+                pass  # Startup still has the exact native frame.
+            if entries:
+                reserve(held)
+                warmed = _PreparedIdleSurfaces(scale, dpr, quality, tuple(entries), cache, reservation)
+            return warmed
+        finally:
+            if warmed is None:
+                entries.clear()
+                cache.release_stream_plan(reservation, owner=reservation)
 
     def _prepare_pet_runtime(
         self, definition: PetDefinition, media: _PreparedPetMedia, settings: AppSettings,
@@ -820,6 +983,8 @@ class PetInstance(QObject):
 
     def _on_voice_busy_changed(self, busy: bool) -> None:
         self._sync_music_ducking()
+        if not busy and not self._shut_down:
+            self.ui.pet_visibility_changed(self.instance_id)
 
     def _speak(
         self, *, clip_id: str | None = None, category: str | None = None,
@@ -837,17 +1002,43 @@ class PetInstance(QObject):
         if self.host._pack_media_blocked(pack.manifest_path):
             return False
         form = self._current_form()
+        generation = self.generation
+        timeline_serial = self._timeline_serial
+        form_serial = self._voice_form_serial
+
+        def is_valid() -> bool:
+            if (
+                self.is_stale(generation) or self._shut_down
+                or self.catalog.voice_pack is not pack or self._current_form() != form
+                or self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}
+                or self._paused_idle_frame is not None or self.host._pack_media_blocked(pack.manifest_path)
+            ):
+                return False
+            if not autoplay:
+                return True
+            if (
+                not self._started or self._dedicated_audio_action_active() or self.window.isMinimized()
+                or ((self._visual_suspended or not self.window.isVisible()) and not self._applying_pin)
+            ):
+                return False
+            if trigger == "interaction":
+                return (
+                    action is not None and action == self.timeline.action == self.current_action
+                    and timeline_serial == self._timeline_serial
+                    and not self.timeline.advance(
+                        self._playback.adjusted_time(self, self._now_ms()), self.catalog.spec(action),
+                    ).finished
+                )
+            if trigger == "form_change":
+                return form_serial == self._voice_form_serial
+            return True
+
         return self.voice.speak(
             pack, form_id=form, form_speaking_action=self.catalog.speaking_action_for(form),
             action_id=action if autoplay or trigger == "click" or "click" in triggers else (action or self.current_action),
             clip_id=clip_id, category=category, trigger=trigger, triggers=triggers, autoplay=autoplay,
             allow_speaking_action=allow_speaking_action,
-            is_valid=lambda: (
-                not self._shut_down and self.catalog.voice_pack is pack and self._current_form() == form
-                and self.behavior.mode not in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}
-                and self._paused_idle_frame is None and not self.host._pack_media_blocked(pack.manifest_path)
-                and (not autoplay or not self._dedicated_audio_action_active())
-            ),
+            is_valid=is_valid,
         )
 
     def _speak_command(self, command: MenuCommand) -> None:
@@ -861,13 +1052,12 @@ class PetInstance(QObject):
 
     def _dispatch_music_command(self, command: MenuCommand) -> None:
         kind = command.kind
-        route = {}
-        if command.instance_id is not None:
-            if not self.music.has_music_for(self.instance_id):
-                return
-            owner = self.music.owner
-            if owner is None or owner.instance_id is not None:
-                route = {"instance_id": self.instance_id, "generation": self.generation}
+        if kind == "music_import":
+            self._import_music_command(command)
+            return
+        if not self.music.has_music_for(self.instance_id):
+            return
+        route = {"instance_id": self.instance_id, "generation": self.generation}
         if kind == "music_next":
             self.music.next_track(**route)
         elif kind == "music_toggle":
@@ -876,22 +1066,28 @@ class PetInstance(QObject):
             self.music.play_track(str(command.value), **route)
         elif kind == "music_remove" and command.value:
             self.music.remove_custom_track(str(command.value), **route)
-        elif kind == "music_import":
-            paths: list[Path]
-            if command.value:
-                raw = command.value if isinstance(command.value, (list, tuple)) else [command.value]
-                paths = [Path(p) for p in raw if p]
-            else:
-                parent = self.ui.hub or self.ui.popover or self.window
-                selected, _ = QFileDialog.getOpenFileNames(
-                    parent,
-                    "导入本地音乐曲目",
-                    "",
-                    "音频文件 (*.mp3 *.wav *.ogg *.flac *.m4a);;所有文件 (*.*)",
-                )
-                paths = [Path(p) for p in selected if p]
-            if paths:
-                self.music.import_tracks(paths, **route)
+
+    def _import_music_command(self, command: MenuCommand) -> None:
+        route = {"instance_id": self.instance_id, "generation": self.generation}
+        if not self.music.can_import_for(**route):
+            return
+        binding = self._playback_binding(), self._current_form()
+        if command.value:
+            raw = command.value if isinstance(command.value, (list, tuple)) else [command.value]
+        else:
+            parent = self.ui.hub or self.ui.popover or self.window
+            raw, _ = QFileDialog.getOpenFileNames(
+                parent,
+                "导入本地音乐曲目",
+                "",
+                "音频文件 (*.mp3 *.wav *.ogg *.flac *.m4a);;所有文件 (*.*)",
+            )
+        paths = [Path(p) for p in raw if p]
+        if (
+            paths and not self._shut_down and self.host.instance_router.get(self.instance_id) is self
+            and binding == (self._playback_binding(), self._current_form())
+        ):
+            self.music.import_tracks(paths, **route)
 
     @property
     def owns_form_music(self) -> bool:
@@ -906,8 +1102,36 @@ class PetInstance(QObject):
 
     def _sync_form_music(self) -> None:
         if not self._shut_down and not self.host._pack_media_blocked(self.catalog.manifest_path):
+            if self._playback.showcase_active and self.music.paused:
+                self._deferred_showcase_music = True
+                return
+            self._deferred_showcase_music = False
             self.music.sync_context(self.pet_id, self._current_form(), self.catalog.music_pack,
                                     instance_id=self.instance_id, generation=self.generation)
+
+    def _can_restore_after_track(self, *, resident_boundary: bool) -> bool:
+        if self._visual_suspended or self._pending_transaction is not None:
+            return False
+        if self.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE:
+            return resident_boundary and self.multiform.playing_resident
+        return self.behavior.mode is not BehaviorMode.MANUAL_ACTION
+
+    def _retry_form_track_restore(
+        self, owner: MusicOwner | None = None, *, resident_boundary: bool = False, retry_exit: bool = False,
+    ) -> None:
+        if owner is None:
+            owner = self.music.pending_form_restore(self.instance_id)
+            # Only reissue a cancelled exit at a recovery boundary. A failed
+            # opening must not continuously resubmit its own decode.
+            if owner is None or not (retry_exit or self.music.is_finished_track(owner, owner.track_token)):
+                return
+        if (self.host.instance_router.get(self.instance_id) is not self
+                or owner.generation != self.generation or owner.form_id != self.stable_form_id
+                or self.window.body_click_pending or self.multiform.exit_requested
+                or not self._can_restore_after_track(resident_boundary=resident_boundary)):
+            return
+        self.music.mark_form_exit_requested(owner)
+        self._on_form_track_finished()
 
     def _on_form_track_finished(self) -> None:
         """Exit a music-bound form cleanly once its full track finishes playing."""
@@ -931,14 +1155,14 @@ class PetInstance(QObject):
         self._schedule_autonomous()
 
     def _sync_voice_form(self, *, autoplay: bool = False, click_voice_token: int | None = None) -> None:
-        # Runtime commands announce the form here before asynchronous opening-frame decode.
-        # The first displayed frame commits it. Showcase commands only preview their forms.
-        if not self._playback.showcase_active:
-            self._wallpaper_form = self.stable_form_id
+        # Media can follow the runtime before its first frame is ready for persistence.
         self._sync_form_music()
         form = self._current_form()
         if self._voice_form != form:
             self._voice_form = form
+            self._voice_form_serial += 1
+            self.host._publish_input_snapshot()
+            self.ui.runtime_changed(self.instance_id)
             if click_voice_token is not None and self.voice.continue_in_form(click_voice_token, form):
                 return
             self._interrupt_voice()
@@ -1027,7 +1251,9 @@ class PetInstance(QObject):
             return True
         return False
 
-    def _request_form(self, form: str, action: ActionKey | None = None) -> None:
+    def _request_form(
+        self, form: str, action: ActionKey | None = None, *, music_resume_token: int | None = None,
+    ) -> None:
         if self._paused_idle_frame is not None:
             return
         if self._pending_wide_opening():
@@ -1046,6 +1272,7 @@ class PetInstance(QObject):
             now_ms=self._now_ms(),
             hold_form=not self._settings.auto_form_switch_enabled,
             switch_mode="instant" if instant else "transition",
+            music_resume_token=music_resume_token,
         )
         self._play_form_request(command, instant=instant, manual=True)
         if cancelled and command is None:
@@ -1194,13 +1421,21 @@ class PetInstance(QObject):
             return
         overlay = self.multiform.transition_overlay
         self._show_cached_pose(opening, 0, overlay=overlay)
-        if not self._restoring_form:
+        if self._restoring_form:
+            if not self.host._pack_media_blocked(self.catalog.manifest_path):
+                self.music.register_context_silently(
+                    self.pet_id, self._current_form(), self.catalog.music_pack,
+                    instance_id=self.instance_id, generation=self.generation,
+                )
+        else:
             self._sync_form_music()
         self.window.flush_opening_pose()
         self.timeline.start(opening, self._now_ms())
         if opening == self.catalog.idle_action_for(self._current_form()):
             self._prefetch_action_opening(opening, pin_resident=True)
         self._restoring_form = False
+        if self.window.current_frame is not None:
+            self._commit_displayed_form(self.window.current_frame)
         if self.catalog.has_audio and self._settings.sound_enabled:
             self._pending_audio = iter(dict.fromkeys(self._catalog_audio_paths(self.catalog)))
             self._audio_warmup.start(1500)
@@ -1210,10 +1445,7 @@ class PetInstance(QObject):
         self._schedule_autonomous()
 
     def chat_action_ids(self) -> tuple[str, ...]:
-        return tuple(str(action) for action in self.catalog.interaction_actions_for(self.stable_form_id)
-                     if self.catalog.definition(action).role is ActionRole.INTERACTION
-                     and self.catalog.spec(action).loops is not None
-                     and not self.catalog.is_form_transition_action(action))
+        return tuple(map(str, self.catalog.chat_actions_for(self.stable_form_id)))
 
     def play_chat_action(self, action_id: str) -> None:
         grant = self.host.voice_arbitrator.active_grant
@@ -1232,6 +1464,9 @@ class PetInstance(QObject):
     ) -> None:
         if self._paused_idle_frame is not None:
             return
+        music_resume_token = (
+            self.music.action_resume_token(self.instance_id) if manual and action is not ActionId.RANDOM else None
+        )
         # An instant form switch can request its own voice during action dispatch.
         # The click owns this decision even when routed directly through the host.
         previous_click = self._handling_click_action
@@ -1247,6 +1482,7 @@ class PetInstance(QObject):
                 if resolved is not None:
                     transition = self._trigger_action(
                         resolved, manual=manual, target_form=target_form, interaction_voice=not from_single_click,
+                        music_resume_token=music_resume_token,
                     )
                     if transition is False:
                         return
@@ -1267,6 +1503,7 @@ class PetInstance(QObject):
 
     def _trigger_action(
         self, resolved: ActionKey, *, manual: bool, target_form: str | None, interaction_voice: bool = True,
+        music_resume_token: int | None = None,
     ) -> PetTransformationDefinition | Literal[False] | None:
         """Return the transition for click voice, or False if superseded during cleanup."""
         if not manual and self._effective_action_weight(resolved, 1) <= 0:
@@ -1276,10 +1513,13 @@ class PetInstance(QObject):
         if manual and self.catalog.has_form_bursts and target_form is None:
             requested = self.catalog.definition(resolved)
             if requested.role is ActionRole.BURST_MOVE:
-                burst = self.catalog.bound_burst_for(self._current_form(), requested.direction)
-                if burst is None:
-                    return
-                resolved = burst
+                # An unbound explicit motion can be performed on its own.
+                owners = self.catalog.forms_for_action(resolved)
+                if owners and self._current_form() not in owners:
+                    burst = self.catalog.bound_burst_for(self._current_form(), requested.direction)
+                    if burst is None:
+                        return
+                    resolved = burst
         transformation = self.catalog.transformation_for_enter_action(resolved)
         if transformation is not None and target_form not in (None, transformation.from_form):
             transformation = None
@@ -1316,12 +1556,13 @@ class PetInstance(QObject):
                 or (self.multiform.playing_sequence and self._settings.form_switch_mode == "transition")
             )
             if owner != current_form or replaces_local_clip:
-                self._request_form(owner, resolved)
+                self._request_form(owner, resolved, music_resume_token=music_resume_token)
                 return
         if self.multiform.busy and not self._cancel_runtime_for_action():
             return False
         self._playback.play_action(
             self, resolved, manual=manual, defer_autonomous=True, interaction_voice=interaction_voice,
+            music_resume_token=music_resume_token,
         )
 
     @property
@@ -1456,6 +1697,10 @@ class PetInstance(QObject):
             if self._cancel_showcase():
                 self._playback.resume_base(self)
 
+    def _on_body_released(self) -> None:
+        # A left press can still become a drag and change the retained form.
+        self._commit_displayed_form(self.window.current_frame)
+
     def begin_wander(self) -> None:
         if self._paused_idle_frame is None:
             with self._recover_atlas_errors():
@@ -1464,6 +1709,9 @@ class PetInstance(QObject):
     def _wander_timeout(self) -> None:
         if self._visual_suspended:
             self._hidden_deadlines.add("wander")
+        elif delay := self.window.click_retry_delay_ms:
+            if self._playback._can_wander(self) and not self._showcase_active and self.wander_target is None:
+                self.wander_timer.start(delay)
         else:
             self.begin_wander()
 
@@ -1523,8 +1771,10 @@ class PetInstance(QObject):
         try:
             self._dispatch_menu_command(command)
         finally:
-            self._schedule_wander()
-            self._schedule_autonomous()
+            # Each recipient already repaired its timers when gaze was disabled.
+            if not (command.kind == "toggle" and command.target == "gaze_enabled" and not command.value):
+                self._schedule_wander()
+                self._schedule_autonomous()
             self.ui.refresh()
 
     def _dispatch_menu_command(self, command: MenuCommand) -> None:
@@ -1807,7 +2057,7 @@ class PetInstance(QObject):
             "_hit_zone_resolver", "_wallpaper_form",
             "_default_idle_frame", "_paused_idle_frame", "_runtime_repeat_remaining", "_runtime_step_hold_ms",
             "_runtime_hold_until_ms", "_preview_scale_percent", "_preview_scale_anchor", "_preview_body_rect",
-            "_restoring_form",
+            "_restoring_form", "_deferred_showcase_music",
         )}
         session = self.host.render_resources.open_session(self.instance_id, target.prepared.revision)
         try:
@@ -1882,6 +2132,7 @@ class PetInstance(QObject):
                     release()
                 except Exception:
                     self.host.logger.exception("Could not release playback media for %s", self.instance_id)
+            self._failed_reload_context = (self.pet_id, self.stable_form_id, self.generation)
             self.publish_committed_context()
             self.host.tray.show_message(
                 PRODUCT_NAME, f"「{self.catalog.display_name}」播放已暂停。请重新扫描灵伴资源以重试。",
@@ -2012,6 +2263,7 @@ class PetInstance(QObject):
                 self.host._settings = replace(self._settings, always_on_top=enabled)
                 self.host._schedule_save_settings()
             self._apply_pin()
+            self.ui.refresh()
             return
         updated = replace(self._settings, **{target: enabled})
         if target in {
@@ -2043,7 +2295,8 @@ class PetInstance(QObject):
                     self._playback.resume_base(self)
                 self._interrupt_wander(reschedule=False)
             self.behavior.set_wander_enabled(enabled)
-            self._motion.reset()
+            if not self._showcase_active:
+                self._motion.reset()
             if enabled:
                 self._schedule_wander()
             else:
@@ -2066,25 +2319,62 @@ class PetInstance(QObject):
                 self._on_action_audio_finished()
         self._sync_gaze_timer()
         self._render_current_frame()
-        self._schedule_autonomous()
+        if target == "gaze_enabled" and not enabled:
+            self._restore_behavior_timers()
+        else:
+            self._schedule_autonomous()
 
     def _apply_pin(self) -> None:
+        flag = Qt.WindowType.WindowStaysOnTopHint
+        if self._applying_pin or bool(self.window.windowFlags() & flag) == self.always_on_top:
+            return
         visible = self.window.isVisible()
+        minimized = self.window.isMinimized()
         attribute = Qt.WidgetAttribute.WA_ShowWithoutActivating
         previous = self.window.testAttribute(attribute)
-        self.window.setAttribute(attribute, True)
+        self._applying_pin = True
         try:
-            self.window.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.always_on_top)
+            self.window.setAttribute(attribute, True)
+            self.window.setWindowFlag(flag, self.always_on_top)
             if visible:
-                self.window.show()
+                if minimized:
+                    self.window.showMinimized()
+                else:
+                    self.window.show()
                 self.ui.pet_flags_changed(self.instance_id)
         finally:
-            self.window.setAttribute(attribute, previous)
+            try:
+                self.window.setAttribute(attribute, previous)
+            finally:
+                self._applying_pin = False
+        self.ui.pet_visibility_changed(self.instance_id)
+
+    def effective_digit_shortcuts(self) -> Mapping[int, ActionKey]:
+        return self.catalog.effective_digit_shortcuts(self.stable_form_id)
+
+    def double_click_action(self) -> ActionKey | None:
+        return self.catalog.double_click_action(self.stable_form_id)
+
+    def effective_digit_shortcut_labels(self) -> tuple[tuple[int, str], ...]:
+        return self.catalog.effective_digit_shortcut_labels(self.stable_form_id)
+
+    def digit_input_available(self) -> bool:
+        return (
+            not self._shut_down
+            and not self._visual_suspended
+            and self._paused_idle_frame is None
+            and self._pack_paused_timers is None
+            and self.window.active_drag_press is None
+            and self.behavior.mode not in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}
+            and not self.host._pack_media_blocked(self.catalog.manifest_path)
+        )
 
     def _digit_pressed(self, digit: int) -> None:
         if digit not in KEY_TO_ACTION:
             raise ValueError(f"unsupported digit: {digit}")
-        action = self.catalog.hotkey_action(digit)
+        if not self.digit_input_available():
+            return
+        action = self.effective_digit_shortcuts().get(digit)
         if action is not None:
             self.window.cancel_pending_click()
             self.trigger_action(action)
@@ -2147,6 +2437,7 @@ class PetInstance(QObject):
                     switch_mode="instant",
                 )
         self._paused_idle_frame = frame
+        self.host._publish_input_snapshot()
         self._playback.start(self.catalog.idle_action_for(self._current_form()), now_ms)
         self._stop_action_audio()
         self._presentation.displayed_frame = None
@@ -2275,7 +2566,7 @@ class PetInstance(QObject):
         self._outgoing_idle = None
         self._wide_rows_ready = False
         self._stream_request = None
-        self._dpr_refresh = None
+        self._retire_dpr_refresh()
         self._dpr_rejected_strip = None
         self._active_strip_action = None
         self._strip_coverage = None
@@ -2586,12 +2877,8 @@ class PetInstance(QObject):
             return
         refresh = self._dpr_refresh
         if refresh is not None and key == refresh.key:
-            self._dpr_refresh = None
-            if isinstance(error, DecodeBudgetExceeded) and refresh.canonical is not None:
-                action, _, quality = refresh.canonical
-                self._dpr_rejected_strip = (action, *refresh.key[1:], quality)
-            self.host.logger.warning("Could not prepare a frame at the new display scale: %s", error)
-            self._sync_animation_timer_pacing()
+            if not self._finish_dpr_refresh(refresh):
+                self._fail_dpr_refresh(refresh, error)
             return
         if key != self._stream_request:
             return
@@ -2659,6 +2946,7 @@ class PetInstance(QObject):
         if (pending.target != current_target or generation != self._preloader.generation
                 or self.behavior.mode in {BehaviorMode.DRAGGING, BehaviorMode.SHUTTING_DOWN}):
             self._cancel_playback_preload()
+            self._restore_behavior_timers()
             return
         if error is None:
             self._wide_rows_ready = True
@@ -2672,11 +2960,10 @@ class PetInstance(QObject):
                 return
             if self._stream_request is not None and self._stream_request[0] == pending.opening_identity:
                 return  # A remapped transparent frame zero is prepared separately.
-        if not isinstance(error, PreloadCancelled):
+        if isinstance(error, OpeningBudgetExceeded) or not isinstance(error, PreloadCancelled):
             self.host.logger.warning("Could not prepare wide opening for %s: %s", pending.action, error)
         self._cancel_playback_preload()
-        self._schedule_wander()
-        self._schedule_autonomous()
+        self._restore_behavior_timers(retry_exit=isinstance(error, PreloadCancelled))
 
     def _extend_opening_runway(
         self, transaction: PlaybackTransaction, action: ActionKey, dpr: float,
@@ -2695,15 +2982,21 @@ class PetInstance(QObject):
         return self._visual_suspended
 
     def _on_visual_visibility_changed(self, visible: bool) -> None:
-        if not self._started or self._shut_down or self._visual_suspended == (not visible):
+        if self._shut_down:
+            return
+        if not self._applying_pin:
+            self.ui.pet_visibility_changed(self.instance_id)
+        if not self._started or self._visual_suspended == (not visible):
             return
         self._visual_suspended = not visible
+        self.host._publish_input_snapshot()
         if not visible:
+            if not self._applying_pin:
+                self.voice.cancel_automatic()
             self.animation_timer.stop()
             self._animation_deadline = None
             self.gaze_timer.stop()
             self._cancel_playback_preload(resume_pacing=False)
-            self.host._publish_input_snapshot()
             return
         self._sync_gaze_timer()
         QTimer.singleShot(0, self, self._resume_visible_playback)
@@ -2714,13 +3007,37 @@ class PetInstance(QObject):
         displayed = self._presentation.displayed_frame
         if displayed is not None and displayed[2] != self._target_surface_parameters()[1]:
             self._on_device_pixel_ratio_changed()
+        if self._failed_reload_context is not None:
+            self._commit_displayed_form(self.window.current_frame)
         self._playback.last_tick_ms = self._now_ms()
         self._animation_tick(surface_arrived=True)
+        self._retry_form_track_restore(retry_exit=True)
         deadlines, self._hidden_deadlines = self._hidden_deadlines, set()
         if "wander" in deadlines:
-            self.begin_wander()
+            self._wander_timeout()
         if "autonomous" in deadlines:
             self._autonomous_timeout()
+        self._restore_behavior_timers()
+
+    def _restore_behavior_timers(self, *, retry_exit: bool = True) -> None:
+        """Repair reservations released without settling, preserving live timers and motion."""
+        if (not self._started or self._shut_down or self._visual_suspended
+                or not self.window.isVisible() or self.window.isMinimized()
+                or self.host.instance_router.get(self.instance_id) is not self
+                or self._dpr_refresh is not None
+                or self._pending_transaction is not None or self._paused_idle_frame is not None
+                or self._pack_paused_timers is not None or self.host._pack_media_blocked(self.catalog.manifest_path)
+                or self._showcase_active or self._fixed_look_degrees is not None
+                or self.behavior.mode not in {BehaviorMode.IDLE, BehaviorMode.GAZE, BehaviorMode.WANDER}
+                or self.behavior.current_action is not None or self.multiform.busy):
+            return
+        self._retry_form_track_restore(retry_exit=retry_exit)
+        if self._pending_transaction is not None or self.multiform.busy:
+            return
+        if not self.wander_timer.isActive() and self.wander_target is None:
+            self._schedule_wander()
+        if not self.autonomous_timer.isActive():
+            self._schedule_autonomous()
 
     def _on_device_pixel_ratio_changed(self) -> None:
         if self._shut_down or self._visual_suspended or self.host._pack_media_blocked(self.catalog.manifest_path):
@@ -2729,6 +3046,7 @@ class PetInstance(QObject):
         previous = self.window.current_frame
         if previous is None:
             self._sync_animation_timer_pacing()
+            self._restore_behavior_timers()
             return
         scale, dpr_key, cap, _ = self._target_surface_parameters()
         dpr = dpr_key / 1000
@@ -2757,35 +3075,74 @@ class PetInstance(QObject):
         self.animation_timer.stop()
         self._animation_deadline = None
         self._preloader.retarget(scale, dpr, cap_to_native=cap)
-        refresh = _DprRefresh(self._playback_token, (key, scale, dpr_key, cap), self.pack_revision, previous, canonical)
+        refresh = _DprRefresh(
+            self._playback_token, (key, scale, dpr_key, cap), self.pack_revision, previous,
+            self._preloader.generation, self._preloader.surface_cache.epoch, canonical,
+        )
         self._dpr_refresh = refresh
         if self._finish_dpr_refresh(refresh):
             return
-        self._preloader.watch_frame(key, scale, dpr, cap_to_native=cap)
+        self._dpr_timeout.start()
+        self._preloader.watch_frame(key, scale, dpr, cap_to_native=cap, retain_for=refresh)
         if wide_cell is not None:
             _, _, atlas, row, col, _ = wide_cell
             self._request_strip_row(action, atlas, row, col, scale, dpr, quality, resident=False, urgent=True)
         else:
             self._preloader.request_frame(key, render, scale, dpr, urgent=True, cap_to_native=cap)
 
+    def _retire_dpr_refresh(self) -> None:
+        refresh, self._dpr_refresh = self._dpr_refresh, None
+        if refresh is not None:
+            self._dpr_timeout.stop()
+            self._preloader.take_watched_frame(refresh, refresh.key, cancel=True)
+
+    def _expire_dpr_refresh(self) -> None:
+        # One last probe covers a dropped signal or an externally filled cache.
+        refresh = self._dpr_refresh
+        if refresh is not None and not self._finish_dpr_refresh(refresh):
+            self._retire_dpr_refresh()
+            self._sync_animation_timer_pacing()
+            self._restore_behavior_timers()
+
+    def _fail_dpr_refresh(self, refresh: _DprRefresh, error: object) -> None:
+        self._retire_dpr_refresh()
+        # A failed strip can record errors for other cells of the same row.
+        # Discard that refresh's work before ordinary playback resumes.
+        self._preloader.cancel()
+        if isinstance(error, DecodeBudgetExceeded) and refresh.canonical is not None:
+            action, _, quality = refresh.canonical
+            self._dpr_rejected_strip = (action, *refresh.key[1:], quality)
+        if not isinstance(error, PreloadCancelled):
+            self.host.logger.warning(
+                "Could not prepare a frame at the new display scale (%s): %s", type(error).__name__, error,
+            )
+        self._sync_animation_timer_pacing()
+        self._restore_behavior_timers()
+
     def _finish_dpr_refresh(self, refresh: _DprRefresh) -> bool:
         key, scale, dpr_key, cap = refresh.key
         if self._dpr_refresh is not refresh:
             return False
         if (refresh.token != self._playback_token or refresh.revision != self.pack_revision
+                or refresh.generation != self._preloader.generation
+                or refresh.epoch != self._preloader.surface_cache.epoch
                 or self.window.current_frame is not refresh.previous
                 or (scale, dpr_key, cap) != self._target_surface_parameters()[:3]):
-            self._dpr_refresh = None
+            self._retire_dpr_refresh()
             self._sync_animation_timer_pacing()
+            self._restore_behavior_timers()
             return True
         try:
-            ready = self._preloader.ready_frame(key, scale, dpr_key / 1000, cap_to_native=cap)
-        except (AtlasFrameError, DecodeBudgetBusy, DecodeBudgetExceeded) as error:
-            self._on_stream_frame_failed(self._preloader.generation, refresh.key, error)
+            ready = self._preloader.take_watched_frame(refresh, refresh.key)
+            if ready is None:
+                ready = self._preloader.ready_frame(key, scale, dpr_key / 1000, cap_to_native=cap)
+        except Exception as error:
+            # ready_frame re-raises errors reported by the decode worker.
+            self._fail_dpr_refresh(refresh, error)
             return True
         if ready is None:
             return False
-        self._dpr_refresh = None
+        self._retire_dpr_refresh()
         self._presentation.displayed_frame = None
         with self.window.presentation_tick():
             if refresh.canonical is not None:
@@ -2794,6 +3151,7 @@ class PetInstance(QObject):
                 frame, surface, mask = ready
                 self._show_frame(frame, prescaled=surface, prescaled_mask=mask, lookahead=False)
         self._sync_animation_timer_pacing()
+        self._restore_behavior_timers()
         return True
 
     def _advance_manual(self, now_ms: int) -> None:
@@ -2853,16 +3211,17 @@ class PetInstance(QObject):
         clamped = clamp_scale_percent(int(percent))
         if self._shut_down or self._preview_scale_percent == clamped:
             return
-        refreshing_dpr = self._dpr_refresh is not None
-        if self._started and (self._preview_scale_percent is None or refreshing_dpr):
+        retarget = self._started and (self._preview_scale_percent is None or self._dpr_refresh is not None)
+        if retarget:
             self._cancel_playback_preload(resume_pacing=False)
         if self._preview_scale_percent is None:
             self._preview_scale_anchor = self.window.global_anchor()
             self._preview_body_rect = self.window.body_global_rect()
         self._preview_scale_percent = clamped
         self._rescale_current_frame()
-        if refreshing_dpr:
+        if retarget:
             self._sync_animation_timer_pacing()
+            self._restore_behavior_timers()
         try:
             area = self._current_screen_area()
             position = clamp_position(self._pet_position(), self._pet_size(), area)
@@ -2881,6 +3240,7 @@ class PetInstance(QObject):
         self._preloader.retarget(self.scale_percent, dpr, cap_to_native=self._cap_to_native())
         self._rescale_current_frame(async_rehydrate=self._started)
         self._sync_animation_timer_pacing()
+        self._restore_behavior_timers()
         if anchor is not None:
             self.window.move_anchor(anchor)
             self._refresh_hover_snapshot()
@@ -2919,24 +3279,54 @@ class PetInstance(QObject):
             frame, self._effective_scale_percent(),
             preview=self._preview_scale_percent is not None, prescaled=prescaled, prescaled_mask=prescaled_mask,
         )
-        if (self._pending_transaction is None and self._paused_idle_frame is None
-                and not self.multiform.playing_form_switch and not self._playback.showcase_active
-                and not self._playback._preview_clip and not self._restoring_form
-                and self._wallpaper_form == self.stable_form_id):
-            self.publish_committed_context()
+        # An identical pose can just have changed from a showcase preview to a stable form.
+        self._commit_displayed_form(frame)
         if previous == self._presentation.displayed_frame:
             return
-        # Persist a form only once it owns a displayed frame. A pending strip
-        # decode can still fail or be cancelled after the form was requested.
-        record = self._settings.instances.get(self.instance_id)
-        if (record is not None and record.pet_id == self.pet_id and not self._shut_down
-                and self.deferred_pet_id is None and self._pending_transaction is None
-                and self._paused_idle_frame is None and not self.multiform.playing_form_switch
-                and (record.form_id or self.catalog.default_form) != self.stable_form_id):
-            self.host.update_instance_settings(self.instance_id, form_id=self.stable_form_id)
         self._refresh_hover_snapshot()
         if lookahead:
             self._schedule_row_lookahead(frame)
+
+    def _commit_displayed_form(self, frame: RenderedFrame | None) -> None:
+        if (frame is None or self._shut_down or self._visual_suspended or self.window.body_press_active
+                or self._pending_transaction is not None
+                or self.multiform.playing_form_switch or self._showcase_active
+                or self._playback._preview_clip or self._restoring_form):
+            return
+        form = self.stable_form_id
+        if self._paused_idle_frame is not None:
+            # Hiding discards the window's presentation callback. A failed reload
+            # has no animation tick to register it again.
+            displayed = self.window.current_frame
+            if (self._failed_reload_context == (self.pet_id, form, self.generation)
+                    and displayed is not None and displayed.identity == frame.identity == self._paused_idle_frame.identity):
+                self.publish_committed_context()
+            return
+        record = self._settings.instances.get(self.instance_id)
+        persist = (record is not None and record.pet_id == self.pet_id and self.deferred_pet_id is None
+                   and (record.form_id or self.catalog.default_form) != form)
+        if (not persist and not self._deferred_showcase_music
+                and self.committed_context == (self.pet_id, form, self.generation)):
+            return
+        identity = frame.action_identity
+        if (self.host.instance_router.get(self.instance_id) is not self
+                or not self.host.render_resources.is_valid(self.pack_revision)
+                or self.window.current_frame is None or self.window.current_frame.identity != frame.identity
+                or len(identity) < 2 or identity[0] != self.catalog.pet_id
+                or identity[1] == "formTransitionEffect" or self.catalog.is_form_transition_action(identity[1])):
+            return
+        owners = self.catalog.forms_for_action(identity[1])
+        if owners and form not in owners:
+            return
+        if not self.window.frame_presented:
+            # Setting the surface and scheduling a repaint do not establish what was shown.
+            self._after_frame_presented(partial(self._commit_displayed_form, frame))
+            return
+        if persist:
+            self.host.update_instance_settings(self.instance_id, form_id=form)
+        self.publish_committed_context()
+        if self._deferred_showcase_music:
+            self._sync_form_music()
 
     def _show_ready_strip(self, action: ActionKey, index: int, quality: str, ready) -> None:
         frame, scaled, mask = ready
@@ -2955,6 +3345,7 @@ class PetInstance(QObject):
         scale, dpr_key, cap, quality = self._target_surface_parameters()
         identity = catalog.frame_request_key(visual, index, quality, overlay=overlay)
         if self._presentation.displayed_frame == (identity, scale, dpr_key):
+            self._commit_displayed_form(self.window.current_frame)
             return True
         cell = catalog.strip_surface_key(visual, index, quality) if overlay is None else None
         key = cell if cell is not None else identity
@@ -3109,6 +3500,7 @@ class PetInstance(QObject):
                         if simple_strip else None
                     )
                     if displayed:
+                        self._commit_displayed_form(self.window.current_frame)
                         if occurrence is not None:
                             self._strip_occurrence = occurrence, index
                         self._defer_strip_refill(coverage, visual_action, index, scale, dpr, quality, overlay=overlay,
@@ -3161,7 +3553,9 @@ class PetInstance(QObject):
                     if ready is not None:
                         frame, scaled, mask = ready
                         self._show_frame(frame, prescaled=scaled, prescaled_mask=mask)
-                    elif not displayed and not synchronous:
+                    elif displayed:
+                        self._commit_displayed_form(self.window.current_frame)
+                    elif not synchronous:
                         self._watch_stream_frame(key, scale, dpr, cap)
                         self._request_composite_pose(visual_action, index, key, scale, dpr, quality,
                                                      overlay=overlay, resident=resident, urgent=True)
@@ -3579,6 +3973,7 @@ class PetInstance(QObject):
         if self.is_closing or self.window.active_drag_press is not press:
             return
         self.behavior.begin_drag()
+        self.host._publish_input_snapshot()
         self._sync_animation_timer_pacing()
 
     def _drag_to(self, target: QPoint) -> None:
@@ -3602,6 +3997,7 @@ class PetInstance(QObject):
 
     def _end_drag(self) -> None:
         self.behavior.end_drag()
+        self.host._publish_input_snapshot()
         self._schedule_wander()
         self._defer_autonomous()
         self._schedule_autonomous()

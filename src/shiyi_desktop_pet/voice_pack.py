@@ -124,6 +124,7 @@ class VoiceClipSelector:
             and (category is None or clip.category == category)
         ]
         preferred_triggers = triggers or ((trigger,) if trigger is not None else ())
+        click_fallback = False
         if preferred_triggers:
             for preferred_trigger in preferred_triggers:
                 triggered = [
@@ -142,23 +143,36 @@ class VoiceClipSelector:
                     break
             else:
                 if clip_id is None and "click" in preferred_triggers:
-                    # Offer the whole form when no fresh, playable click line matches.
-                    action_id = None
+                    click_fallback = True
                 else:
                     candidates = []
         if clip_id is not None:
             chosen = next((clip for clip in candidates if clip.id == clip_id), None)
         else:
             candidates = [clip for clip in candidates if clip.weight > 0]
+            matching_texts = {
+                clip.text for clip in candidates
+                if click_fallback and "interaction" in clip.triggers and action_id in clip.actions
+            }
             if last_text is not None:
                 candidates = [clip for clip in candidates if clip.text != last_text] or candidates
-            if action_id is not None:
+            if action_id is not None and not click_fallback:
                 candidates = (
                     [clip for clip in candidates if action_id in clip.actions]
                     or [clip for clip in candidates if not clip.actions]
                     or candidates
                 )
-            candidates = [clip for clip in candidates if clip.text not in self._history] or candidates
+            fresh = [clip for clip in candidates if clip.text not in self._history]
+            candidates = fresh or candidates
+            # A matching group larger than recent history can replenish itself indefinitely.
+            # After one of those lines, give the full eligible pool a turn.
+            if fresh and matching_texts and not (
+                last_text in matching_texts and len(matching_texts) > (self._history.maxlen or 0)
+            ):
+                candidates = [
+                    clip for clip in candidates
+                    if "interaction" in clip.triggers and action_id in clip.actions
+                ] or candidates
             chosen = (
                 self._rng.choices(candidates, weights=[clip.weight for clip in candidates])[0]
                 if candidates else None

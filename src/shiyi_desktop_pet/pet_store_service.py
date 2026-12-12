@@ -88,6 +88,7 @@ class PetStoreTaskState:
     message: str = ""
     is_update: bool = False
     install_verified: bool = False
+    display_name: str = ""
 
 
 def _text(value: object, default: str = "") -> str:
@@ -427,6 +428,9 @@ class PetStoreController(QObject):
     def task_for(self, pet_id: str) -> PetStoreTaskState:
         return self.tasks.get(pet_id, PetStoreTaskState())
 
+    def active_pet_ids(self) -> tuple[str, ...]:
+        return tuple(pid for pid, task in self.tasks.items() if task.phase in {"downloading", "extracting"})
+
     def refresh_catalog(self, *, silent: bool = False) -> bool:
         if self._stopped or self.catalog_loading:
             return False
@@ -599,7 +603,7 @@ class PetStoreController(QObject):
         operation = "正在更新" if is_update else "正在下载"
         self._cancels[pet_id] = cancel
         self.tasks[pet_id] = PetStoreTaskState(
-            phase="downloading", tier=tier, bytes_total=variant.size_bytes,
+            phase="downloading", tier=tier, bytes_total=variant.size_bytes, display_name=display_name,
             message=f"{operation} {display_name} {variant.label}…", is_update=is_update,
         )
         self.stateChanged.emit()

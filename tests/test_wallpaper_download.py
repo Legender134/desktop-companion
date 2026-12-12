@@ -553,3 +553,120 @@ def test_official_requests_supersede_waiting_requests_during_export(tmp_path, qt
     finally:
         release.set()
         controller.shutdown()
+
+
+@pytest.mark.parametrize("phase", ["writing", "verified", "committed", "queued", "managed"])
+def test_v27_wallpaper_commit_wins_late_cancel_without_authorizing_apply(tmp_path, qtbot, monkeypatch, phase):
+    from shiyi_desktop_pet import wallpaper_service as service
+
+    payload = _image_bytes()
+    body = _catalog_bytes(_entry(payload))
+    destination = tmp_path / "export.png"
+    destination.write_bytes(b"original")
+
+    def opener(request, *, timeout):
+        if "/api/" in request.full_url:
+            return _Response(request.full_url, body)
+        return _Response(request.full_url, payload, "image/png")
+
+    catalog = WallpaperCatalog(tmp_path / "storage", server_url="https://wallpapers.example", opener=opener)
+    assert catalog.refresh()
+    asset = catalog.by_id("spring")
+    controller = WallpaperDownloadController(catalog=catalog)
+    exports, cancels, results = [], [], []
+    controller.exportCompleted.connect(lambda *args: exports.append(args))
+    controller.assetCancelled.connect(lambda *args: cancels.append(args))
+    original_verify, original_replace = service._verify_image, service.os.replace
+
+    def verify(*args):
+        original_verify(*args)
+        if phase == "verified":
+            controller.cancel_download()
+
+    def commit(source, path):
+        original_replace(source, path)
+        if phase == "committed" and Path(path) == destination:
+            controller.cancel_download()
+
+    def read(*args, **kwargs):
+        controller.cancel_download()
+        return real_stream(*args, **kwargs)
+
+    real_stream = service.stream_download
+    if phase == "writing":
+        monkeypatch.setattr(service, "stream_download", read)
+    monkeypatch.setattr(service, "_verify_image", verify)
+    monkeypatch.setattr(service.os, "replace", commit)
+    try:
+        request_id = controller.start_asset_download(
+            asset, None if phase == "managed" else destination, done=results.append,
+        )
+        assert request_id
+        # Keep the GUI event loop parked until the real queued completion is pending.
+        worker = controller._worker
+        worker.join(5)
+        assert not worker.is_alive()
+        controller._on_done("stale", str(destination), "", False)
+        assert controller.download_busy and not results
+        if phase in ("queued", "managed"):
+            controller.cancel_download()
+        qtbot.waitUntil(lambda: bool(results))
+        assert results == [None]  # No further desktop changes after cancellation.
+        assert not list(tmp_path.glob(".wallpaper-*.tmp"))
+        if phase in ("queued", "committed"):
+            assert destination.read_bytes() == payload
+            assert exports == [(asset.id, request_id, str(destination))]
+            assert not cancels
+        else:
+            assert destination.read_bytes() == b"original"
+            assert not exports
+            assert cancels == [(asset.id, request_id)]
+    finally:
+        controller.shutdown()
+
+
+
+@pytest.mark.parametrize("late_cancel", [False, True])
+def test_wallpaper_export_survives_response_close_failure_after_replace(tmp_path, qtbot, late_cancel):
+    payload = _image_bytes()
+    body = _catalog_bytes(_entry(payload))
+    destination = tmp_path / "export.png"
+    destination.write_bytes(b"original")
+    closed = []
+
+    class BrokenCloseResponse(_Response):
+        def close(self):
+            if self.closed:
+                return
+            closed.append(destination.read_bytes())
+            super().close()
+            if late_cancel:
+                controller.cancel_download()
+            raise OSError("injected HTTP response close failure")
+
+    def opener(request, *, timeout):
+        if "/api/" in request.full_url:
+            return _Response(request.full_url, body)
+        return BrokenCloseResponse(request.full_url, payload, "image/png")
+
+    catalog = WallpaperCatalog(tmp_path / "storage", server_url="https://wallpapers.example", opener=opener)
+    assert catalog.refresh()
+    controller = WallpaperDownloadController(catalog=catalog)
+    asset = catalog.by_id("spring")
+    exports, cancels, failures, results = [], [], [], []
+    controller.exportCompleted.connect(lambda *args: exports.append(args))
+    controller.assetCancelled.connect(lambda *args: cancels.append(args))
+    controller.assetFailed.connect(lambda *args: failures.append(args))
+
+    try:
+        request_id = controller.start_asset_download(asset, destination, done=results.append)
+        assert request_id
+        qtbot.waitUntil(lambda: bool(results))
+        assert closed == [payload]  # The actual replacement preceded the failing response close.
+        assert destination.read_bytes() == payload
+        assert exports == [(asset.id, request_id, str(destination))]
+        assert not cancels and not failures
+        assert results == [None if late_cancel else VerifiedWallpaper(destination, asset.sha256)]
+        assert not list(tmp_path.glob(".wallpaper-*.tmp"))
+    finally:
+        controller.shutdown()

@@ -63,6 +63,23 @@ def test_passed_initial_down_stays_passed_for_held_repeats(
     assert not released.consume and released.digit is None
 
 
+@pytest.mark.parametrize("digit_vk", [0x34, 0x64])
+@pytest.mark.parametrize("modifier", [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C])
+def test_modifier_only_affects_initial_press(digit_vk, modifier):
+    engine = KeyboardDecisionEngine()
+    assert not engine.handle(modifier, True, True, True).consume
+    assert not engine.handle(digit_vk, True, True, True).consume
+    assert not engine.handle(modifier, False, True, True).consume
+    assert not engine.handle(digit_vk, True, True, True).consume
+    assert not engine.handle(digit_vk, False, True, True).consume
+
+    assert engine.handle(digit_vk, True, True, True).digit == 4
+    assert not engine.handle(modifier, True, True, True).consume
+    repeat = engine.handle(digit_vk, True, False, False)
+    assert repeat.consume and repeat.digit is None
+    assert engine.handle(digit_vk, False, False, False).consume
+
+
 class FakeKeyboardBackend:
     def __init__(
         self,
@@ -78,6 +95,8 @@ class FakeKeyboardBackend:
         unhook_results=(True,),
         invoke_vk=None,
         native_callback=False,
+        held_modifiers=(),
+        held_digits=(),
     ):
         self.prepare_gate = prepare_gate
         self.prepare_error = prepare_error
@@ -92,6 +111,8 @@ class FakeKeyboardBackend:
         self.unhook_results = deque(unhook_results)
         self.invoke_vk = invoke_vk
         self.native_callback = native_callback
+        self._held_modifiers = held_modifiers
+        self._held_digits = held_digits
         self.prepared = threading.Event()
         self.installed = threading.Event()
         self.invoked = threading.Event()
@@ -164,13 +185,119 @@ class FakeKeyboardBackend:
             raise self.call_next_error
         return self.call_next_result
 
-    def decode_vk(self, data):
+    def decode_key(self, data):
         if self.decode_error is not None:
             raise self.decode_error
-        return int(data)
+        if isinstance(data, keyboard_hook._DecodedKey):
+            return data
+        return keyboard_hook._DecodedKey(int(data), int(data))
+
+    def held_modifiers(self):
+        return self._held_modifiers
+
+    def held_digits(self):
+        return self._held_digits
 
     def error(self, operation):
         return OSError(f"{operation} failed")
+
+
+@pytest.mark.parametrize("digit_vk", [0x32, 0x62])
+def test_native_hook_handles_preheld_modifiers_system_messages_and_altgr(digit_vk):
+    backend = FakeKeyboardBackend(held_modifiers=(0xA2,))
+    hook = LowLevelKeyboardHook(lambda: True, backend_factory=lambda: backend)
+    delivered = []
+    hook._queue_digit = delivered.append
+    hook.start()
+    try:
+        def send(message, key):
+            return backend.callback(0, message, key)
+
+        passed = backend.call_next_result
+        assert send(keyboard_hook.WM_KEYDOWN, digit_vk) == passed
+        assert send(keyboard_hook.WM_KEYUP, digit_vk) == passed
+        # AltGr is right Alt with a left Ctrl press. Releasing one key leaves the other active.
+        assert send(keyboard_hook.WM_SYSKEYDOWN, 0xA5) == passed
+        assert send(keyboard_hook.WM_KEYUP, 0xA2) == passed
+        assert send(keyboard_hook.WM_SYSKEYDOWN, digit_vk) == passed
+        assert send(keyboard_hook.WM_SYSKEYUP, 0xA5) == passed
+        assert send(keyboard_hook.WM_KEYDOWN, digit_vk) == passed
+        assert send(keyboard_hook.WM_KEYUP, digit_vk) == passed
+        assert send(keyboard_hook.WM_SYSKEYDOWN, keyboard_hook._DecodedKey(digit_vk, digit_vk, True)) == passed
+        assert send(keyboard_hook.WM_SYSKEYUP, digit_vk) == passed
+        assert delivered == []
+
+        assert send(keyboard_hook.WM_KEYDOWN, digit_vk) == 1
+        assert send(keyboard_hook.WM_KEYUP, digit_vk) == 1
+        assert delivered == [2]
+    finally:
+        hook.stop()
+
+
+def test_keypad_pairs_after_shift_changes_its_virtual_key():
+    backend = FakeKeyboardBackend()
+    hook = LowLevelKeyboardHook(lambda: True, backend_factory=lambda: backend)
+    delivered = []
+    hook._queue_digit = delivered.append
+    hook.start()
+    try:
+        def send(message, key):
+            return backend.callback(0, message, key)
+
+        keypad_end = keyboard_hook._DecodedKey.from_native(0x23, 0x4F, 0)
+        navigation_end = keyboard_hook._DecodedKey.from_native(0x23, 0x4F, 0x01)
+        passed = backend.call_next_result
+        assert send(keyboard_hook.WM_KEYDOWN, 0x61) == 1
+        assert send(keyboard_hook.WM_KEYUP, navigation_end) == passed
+        assert send(keyboard_hook.WM_KEYUP, keypad_end) == 1
+        assert send(keyboard_hook.WM_KEYDOWN, keypad_end) == passed
+        assert send(keyboard_hook.WM_KEYDOWN, 0x61) == passed
+        assert send(keyboard_hook.WM_KEYUP, 0x61) == passed
+        assert delivered == [1]
+    finally:
+        hook.stop()
+
+
+@pytest.mark.parametrize("digit_vk", [0x31, 0x61])
+def test_native_hook_passes_preheld_digits_until_their_first_release(qapp, digit_vk):
+    backend = FakeKeyboardBackend(held_modifiers=(0xA0,), held_digits=(digit_vk,))
+    hook = LowLevelKeyboardHook(lambda: True, backend_factory=lambda: backend)
+    delivered = QSignalSpy(hook.digit_pressed)
+    hook.start()
+    try:
+        def send(message, key):
+            return backend.callback(0, message, key)
+
+        passed = backend.call_next_result
+        assert send(keyboard_hook.WM_KEYUP, 0xA0) == passed
+        assert send(keyboard_hook.WM_KEYDOWN, digit_vk) == passed
+        assert send(keyboard_hook.WM_SYSKEYDOWN, 0xA5) == passed
+        assert send(keyboard_hook.WM_SYSKEYDOWN, digit_vk) == passed
+        assert send(keyboard_hook.WM_SYSKEYUP, 0xA5) == passed
+        assert send(keyboard_hook.WM_KEYDOWN, digit_vk) == passed
+        release_key = (
+            keyboard_hook._DecodedKey.from_native(0x23, 0x4F, 0) if digit_vk == 0x61 else digit_vk
+        )
+        assert send(keyboard_hook.WM_KEYUP, release_key) == passed
+        QCoreApplication.processEvents()
+        assert delivered.count() == 0
+
+        assert send(keyboard_hook.WM_KEYDOWN, digit_vk) == 1
+        assert send(keyboard_hook.WM_KEYDOWN, digit_vk) == 1
+        assert send(keyboard_hook.WM_KEYUP, digit_vk) == 1
+        QCoreApplication.processEvents()
+        assert delivered.count() == 1
+        assert delivered.at(0) == [1]
+    finally:
+        hook.stop()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires the Windows hook API")
+def test_windows_backend_reads_only_the_held_bit_for_both_digit_ranges(monkeypatch):
+    backend = keyboard_hook._WindowsKeyboardBackend()
+    states = {0x30: -32768, 0x39: 1, 0x60: -32767, 0x69: 1, 0xA2: -32768}
+    monkeypatch.setattr(backend, "_get_async_key_state", lambda vk: states.get(vk, 0))
+    assert backend.held_digits() == (0x30, 0x60)
 
 
 def wait_for_state(hook, expected, timeout=2.0):

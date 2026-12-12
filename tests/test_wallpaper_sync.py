@@ -10,16 +10,102 @@ from pathlib import Path
 import sys
 import threading
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEvent, QObject, QTimer
 from PySide6.QtGui import QImage
 import pytest
 
 from shiyi_desktop_pet import wallpaper_sync, windows_wallpaper
+from shiyi_desktop_pet.menu_controller import MenuCommand
+from shiyi_desktop_pet.pet_registry import PetRegistry
+from shiyi_desktop_pet.pet_window import PetWindow
+from shiyi_desktop_pet.resource_locator import resource_root
+from shiyi_desktop_pet.settings import AppSettings
 from shiyi_desktop_pet.wallpaper_service import VerifiedWallpaper
 from shiyi_desktop_pet.wallpaper_sync import WallpaperSyncController
 from shiyi_desktop_pet.windows_wallpaper import (
     WallpaperSnapshot, WallpaperUnavailableError, WallpaperUnsupportedError,
 )
+
+from app_support import _controller, _StaticPetRegistry
+
+
+@pytest.mark.parametrize("outcome", ["draw", "hide", "replace", "generation", "playback_token"])
+def test_songyu_commits_form_after_its_raster_frame_is_drawn(qapp, qtbot, outcome):
+    pets = resource_root() / "pets"
+    songyu = PetRegistry._load_definition(pets / "songyu", is_bundled=False)
+    shiyi = PetRegistry._load_definition(pets / "shiyi", is_bundled=True)
+    app, *_ = _controller(
+        qapp,
+        settings=AppSettings(
+            pet_id="songyu", form_switch_mode="instant", sound_enabled=False, voice_enabled=False,
+            gaze_enabled=False, wander_enabled=False, autonomous_actions_enabled=False,
+        ),
+        pet_registry=_StaticPetRegistry(songyu, shiyi),
+        window_factory=lambda catalog: PetWindow(catalog, enable_dcomp=False),
+    )
+    pet = app.primary_instance
+    window = pet.window
+    paint_events = []
+    commits = []
+
+    class PaintObserver(QObject):
+        def eventFilter(self, watched, event):
+            if event.type() == QEvent.Type.Paint:
+                paint_events.append((window.current_frame.action_identity[1], pet.committed_context))
+            return False
+
+    observer = PaintObserver(window)
+    window.installEventFilter(observer)
+    try:
+        app.start()
+        original = ("songyu", "default", pet.generation)
+        qtbot.waitUntil(lambda: pet.committed_context == original)
+        pet.contextCommitted.connect(lambda *args: commits.append(args[1:]))
+        previous_record = app.settings.instances[pet.instance_id]
+        original_size = window.size()
+        paint_events.clear()
+
+        app.dispatch_menu(MenuCommand("form", "bell"))
+        pet.animation_timer.stop()
+        assert pet.stable_form_id == "bell" and window.current_frame.action_identity[1] == "bellIdle"
+        assert window.size() == original_size
+        assert not paint_events and not commits
+        assert app.settings.instances[pet.instance_id] == previous_record
+        assert pet.committed_context == original and pet._wallpaper_form == "default"
+
+        if outcome == "draw":
+            expected = ("songyu", "bell", pet.generation)
+            qtbot.waitUntil(lambda: pet.committed_context == expected)
+            assert paint_events[0] == ("bellIdle", original)
+            assert commits == [expected]
+            assert app.settings.instances[pet.instance_id].form_id == pet._wallpaper_form == "bell"
+            assert not app._wallpaper_context_is_current(pet.instance_id, *original)
+        else:
+            if outcome == "hide":
+                window.hide()
+            elif outcome == "replace":
+                app.dispatch_menu(MenuCommand("form", "default"))
+                pet.animation_timer.stop()
+            elif outcome == "generation":
+                pet.bump_generation()
+            else:
+                pet._cancel_playback_preload(resume_pacing=False)
+            qapp.processEvents()
+            assert pet.committed_context == original and pet._wallpaper_form == "default"
+            assert app.settings.instances[pet.instance_id] == previous_record
+            assert not commits
+            if outcome in {"hide", "replace"}:
+                assert all(action != "bellIdle" for action, _ in paint_events)
+            else:
+                assert paint_events[0] == ("bellIdle", original)
+            if outcome == "hide":
+                window.show()
+                expected = ("songyu", "bell", pet.generation)
+                qtbot.waitUntil(lambda: pet.committed_context == expected)
+                assert paint_events[0] == ("bellIdle", original)
+                assert commits == [expected]
+    finally:
+        app.shutdown()
 
 
 class FakeDesktop:
@@ -756,6 +842,23 @@ def test_change_during_wallpaper_preparation_wins(change, sync, tmp_path, qtbot,
     assert desktop.writes == []
 
 
+def test_late_official_download_after_showcase_commit_cannot_replace_retained_form(sync, tmp_path, qtbot):
+    desktop, _, _, controller = sync
+    old = picture(tmp_path / "previous.png", 0xFF000011)
+    retained = picture(tmp_path / "retained.png", 0xFF000022)
+    callbacks = {}
+    syncer = controller(request_official=lambda pet, form, done: callbacks.update({form: done}))
+    syncer.set_options(True, "owner", False)
+    syncer.on_context_committed("owner", "pet", "previous", 3)
+    qtbot.waitUntil(lambda: "previous" in callbacks)
+    syncer.on_context_committed("owner", "pet", "retained", 3)
+    qtbot.waitUntil(lambda: "retained" in callbacks)
+    callbacks["previous"](verified(old))
+    callbacks["retained"](verified(retained))
+    qtbot.waitUntil(lambda: len(desktop.writes) > 0)
+    assert [write.path.read_bytes() for write in desktop.writes] == [retained.read_bytes()]
+
+
 def test_external_change_while_official_download_is_pending_wins(sync, tmp_path, qtbot):
     desktop, _, _, controller = sync
     candidate = picture(tmp_path / "official.png", 0xFF100ABC)
@@ -1129,3 +1232,41 @@ def test_shutdown_timeout_persists_restore_intent_for_follow_enabled_restart(syn
     assert journal(state_root)["state"] == ("released" if manual_takeover else "idle")
     assert desktop.current.path == (external if manual_takeover else original)
     assert len(desktop.writes) == (1 if manual_takeover else 2)
+
+
+def test_v28_failed_com_apartment_does_not_accumulate_tracebacks_or_lose_backup(tmp_path, monkeypatch):
+    failure = OSError("COM initialization failed")
+    transaction = wallpaper_sync._DesktopTransaction(tmp_path, object())
+    backup = tmp_path / "original.png"
+    backup.write_bytes(b"original wallpaper")
+    transaction.restore_intent_path.write_bytes(b"restore_pending\n")
+    results, attempts = [], []
+
+    def apartment():
+        attempts.append(threading.get_ident())
+        raise failure
+
+    def complete(work, result):
+        results.append(result)
+        if len(results) < 1000:
+            worker.submit("restore", wallpaper_sync._Work("restore", work.epoch + 1, threading.Event()))
+        else:
+            worker.close(None)
+
+    monkeypatch.setattr(wallpaper_sync, "desktop_wallpaper_apartment", apartment)
+    worker = wallpaper_sync._WallpaperWorker(transaction, complete, lambda _: None)
+    worker.submit("restore", wallpaper_sync._Work("restore", 1, threading.Event()))
+    try:
+        assert worker.wait(10)
+    finally:
+        worker.close(None)
+    assert len(attempts) == 1 and attempts[0] != threading.get_ident()
+    assert len(results) == 1000 and len({id(result) for result in results}) == 1000
+    assert all("备份已保留" in result.message for result in results)
+    assert backup.read_bytes() == b"original wallpaper"
+    assert transaction.restore_intent_path.read_bytes() == b"restore_pending\n"
+    depth, trace = 0, failure.__traceback__
+    while trace:
+        depth += 1
+        trace = trace.tb_next
+    assert depth <= 3

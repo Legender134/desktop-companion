@@ -25,6 +25,39 @@ PM_NOREMOVE = 0x0000
 
 _KEYDOWN_MESSAGES = frozenset((WM_KEYDOWN, WM_SYSKEYDOWN))
 _KEYUP_MESSAGES = frozenset((WM_KEYUP, WM_SYSKEYUP))
+_SIDED_MODIFIER_KEYS = (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C)
+_MODIFIER_KEYS = frozenset((*_SIDED_MODIFIER_KEYS, 0x10, 0x11, 0x12))
+_DIGIT_KEYS = (*range(0x30, 0x3A), *range(0x60, 0x6A))
+
+# A keypad key can report a navigation virtual key if Shift or Num Lock changes
+# while held. The scan code and extended flag distinguish it from the nav cluster.
+_KEYPAD_NAV_KEYS = {
+    0x2D: (0x52, 0),  # Insert
+    0x23: (0x4F, 1),  # End
+    0x28: (0x50, 2),  # Down
+    0x22: (0x51, 3),  # Page Down
+    0x25: (0x4B, 4),  # Left
+    0x0C: (0x4C, 5),  # Clear
+    0x27: (0x4D, 6),  # Right
+    0x24: (0x47, 7),  # Home
+    0x26: (0x48, 8),  # Up
+    0x21: (0x49, 9),  # Page Up
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _DecodedKey:
+    virtual_key: int
+    pairing_key: int
+    alt_down: bool = False
+
+    @classmethod
+    def from_native(cls, virtual_key: int, scan_code: int, flags: int) -> _DecodedKey:
+        navigation = _KEYPAD_NAV_KEYS.get(virtual_key)
+        pairing_key = virtual_key
+        if navigation is not None and navigation[0] == scan_code and not (flags & 0x01):
+            pairing_key = 0x60 + navigation[1]
+        return cls(virtual_key, pairing_key, alt_down=bool(flags & 0x20))
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,8 +81,12 @@ def _digit_for_virtual_key(vk_code: int) -> int | None:
 class KeyboardDecisionEngine:
     """Track the consume decision made by every recognized physical press."""
 
-    def __init__(self) -> None:
-        self._down_keys: dict[int, bool] = {}
+    def __init__(
+        self, held_modifiers: tuple[int, ...] = (), *, held_digits: tuple[int, ...] = (),
+    ) -> None:
+        # Their first press happened before installation, so repeats and releases pass through.
+        self._down_keys: dict[int, bool] = dict.fromkeys(held_digits, False)
+        self._modifiers = set(held_modifiers)
 
     def handle(
         self,
@@ -57,7 +94,16 @@ class KeyboardDecisionEngine:
         is_down: bool,
         enabled: bool,
         hovered: bool,
+        *,
+        alt_down: bool = False,
     ) -> HookDecision:
+        if vk_code in _MODIFIER_KEYS:
+            if is_down:
+                self._modifiers.add(vk_code)
+            else:
+                self._modifiers.discard(vk_code)
+            return _PASS_THROUGH
+
         digit = _digit_for_virtual_key(vk_code)
         if digit is None or digit not in KEY_TO_ACTION:
             return _PASS_THROUGH
@@ -68,7 +114,7 @@ class KeyboardDecisionEngine:
                     return _CONSUME_WITHOUT_EMIT
                 return _PASS_THROUGH
 
-            consume = bool(enabled and hovered)
+            consume = bool(enabled and hovered and not self.modifier_down and not alt_down)
             self._down_keys[vk_code] = consume
             if consume:
                 return HookDecision(consume=True, digit=digit)
@@ -81,6 +127,10 @@ class KeyboardDecisionEngine:
 
     def is_down(self, vk_code: int) -> bool:
         return vk_code in self._down_keys
+
+    @property
+    def modifier_down(self) -> bool:
+        return bool(self._modifiers)
 
     def mark_press_passed_through(self, vk_code: int) -> None:
         if vk_code in self._down_keys:
@@ -128,7 +178,9 @@ class _KeyboardBackend(Protocol):
 
     def call_next(self, handle: object | None, code: int, message: int, data: int) -> int: ...
 
-    def decode_vk(self, data: int) -> int: ...
+    def decode_key(self, data: int) -> _DecodedKey: ...
+    def held_modifiers(self) -> tuple[int, ...]: ...
+    def held_digits(self) -> tuple[int, ...]: ...
 
     def error(self, operation: str) -> BaseException: ...
 
@@ -225,6 +277,10 @@ class _WindowsKeyboardBackend:
         self._get_module_handle.argtypes = (wintypes.LPCWSTR,)
         self._get_module_handle.restype = ctypes.c_void_p
 
+        self._get_async_key_state = self._user32.GetAsyncKeyState
+        self._get_async_key_state.argtypes = (ctypes.c_int,)
+        self._get_async_key_state.restype = ctypes.c_short
+
     def prepare(self) -> int:
         thread_id = int(self._get_current_thread_id())
         self._peek_message(
@@ -265,13 +321,15 @@ class _WindowsKeyboardBackend:
     ) -> int:
         return int(self._call_next_hook(handle, code, message, data))
 
-    def decode_vk(self, data: int) -> int:
-        return int(
-            ctypes.cast(
-                data,
-                ctypes.POINTER(_KBDLLHOOKSTRUCT),
-            ).contents.vkCode
-        )
+    def decode_key(self, data: int) -> _DecodedKey:
+        event = ctypes.cast(data, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+        return _DecodedKey.from_native(event.vkCode, event.scanCode, event.flags)
+
+    def held_modifiers(self) -> tuple[int, ...]:
+        return tuple(vk for vk in _SIDED_MODIFIER_KEYS if self._get_async_key_state(vk) & 0x8000)
+
+    def held_digits(self) -> tuple[int, ...]:
+        return tuple(vk for vk in _DIGIT_KEYS if self._get_async_key_state(vk) & 0x8000)
 
     def error(self, operation: str) -> BaseException:
         return ctypes.WinError(ctypes.get_last_error())
@@ -649,6 +707,11 @@ class LowLevelKeyboardHook(QObject):
                     backend.error("SetWindowsHookExW"),
                 )
 
+            # Seed keys already held when the hook was installed, before pumping messages.
+            self._engine = KeyboardDecisionEngine(
+                backend.held_modifiers(), held_digits=backend.held_digits(),
+            )
+
             with self._condition:
                 if generation != self._generation:
                     return
@@ -752,16 +815,22 @@ class LowLevelKeyboardHook(QObject):
         backend = self._backend
         if backend is None:
             raise RuntimeError("keyboard hook backend unavailable")
-        vk_code = backend.decode_vk(l_param)
-        digit = _digit_for_virtual_key(vk_code)
-        if digit is None or digit not in KEY_TO_ACTION:
+        key = backend.decode_key(l_param)
+        vk_code = key.pairing_key
+        is_down = message in _KEYDOWN_MESSAGES
+        if vk_code in _MODIFIER_KEYS:
+            self._engine.handle(vk_code, is_down, False, False)
+            return self._call_next_no_throw(n_code, w_param, l_param)
+        if _digit_for_virtual_key(vk_code) is None:
             return self._call_next_no_throw(n_code, w_param, l_param)
 
-        is_down = message in _KEYDOWN_MESSAGES
+        digit = _digit_for_virtual_key(key.virtual_key)
         snapshot = self._input_snapshot
+        enabled = snapshot.enabled and digit is not None
         hovered = False
         intent = None
-        if is_down and not self._engine.is_down(vk_code) and snapshot.enabled:
+        if (is_down and digit is not None and enabled and not self._engine.is_down(vk_code)
+                and not self._engine.modifier_down and not key.alt_down):
             if snapshot.routed_input is not None:
                 intent = snapshot.routed_input.digit_intent(digit)
                 hovered = intent is not None
@@ -776,8 +845,9 @@ class LowLevelKeyboardHook(QObject):
         decision = self._engine.handle(
             vk_code,
             is_down=is_down,
-            enabled=snapshot.enabled,
+            enabled=enabled,
             hovered=hovered,
+            alt_down=key.alt_down,
         )
         if decision.digit is not None:
             try:

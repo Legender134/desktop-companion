@@ -9,6 +9,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 
 from .diagnostic_redaction import redact_sensitive_text
 
@@ -21,6 +22,12 @@ _LOCATION = re.compile(
     re.I,
 )
 _MAX_FILE = 64 * 1024
+
+
+class PersonaMappingError(ValueError):
+    def __init__(self, code: Literal["unavailable_action", "alias_conflict"], message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -56,7 +63,12 @@ class PetPersonaDefinition:
         }
 
 
-def parse_persona(raw: object, action_ids: Collection[str] | None = None) -> PetPersonaDefinition:
+def parse_persona(
+    raw: object,
+    action_ids: Collection[str] | None = None,
+    *,
+    reserved_action_ids: Collection[str] = (),
+) -> PetPersonaDefinition:
     if (not isinstance(raw, dict) or "name" not in raw
             or raw.keys() - (_LIMITS.keys() | {"actionHints", "moodActions", "schemaVersion"})
             or type(raw.get("schemaVersion", 1)) is not int or raw.get("schemaVersion", 1) != 1):
@@ -70,7 +82,9 @@ def parse_persona(raw: object, action_ids: Collection[str] | None = None) -> Pet
         action not in action_ids for mapping in (persona.action_hints, persona.mood_actions)
         for action in mapping.values()
     ):
-        raise ValueError("Persona mapping references an unknown action.")
+        raise PersonaMappingError("unavailable_action", "Persona mapping references an unknown action.")
+    if any(alias in reserved_action_ids and alias != action for alias, action in persona.action_hints.items()):
+        raise PersonaMappingError("alias_conflict", "Persona action alias conflicts with an existing action ID.")
     return persona
 
 

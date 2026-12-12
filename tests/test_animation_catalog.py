@@ -542,6 +542,45 @@ def test_catalog_builds_precise_action_help_and_current_digit_mapping():
     assert shortcuts[0] == "按权重随机"
 
 
+def test_effective_slots_preserve_declared_duplicates_and_independent_actions(tmp_path):
+    manifest = dynamic_manifest()
+    original = manifest["actions"]["manualShowcase"]
+    for action in ("altOnly", "independent", "random"):
+        manifest["actions"][action] = dict(original)
+    manifest["forms"]["default"]["interactionActions"].append("random")
+    manifest["digitShortcuts"] = {"4": "altOnly", "5": "hello", "6": "hello", "7": "independent"}
+    base = _dynamic_catalog(tmp_path, manifest=manifest)._definition
+    alternative = PetFormDefinition(
+        "alternative", "Alternative", "rest", None, None, None, "altOnly", ("hello", "altOnly"),
+    )
+    catalog = AnimationCatalog.load_definition(replace(base, forms=(*base.forms, alternative)))
+
+    default = catalog.effective_digit_shortcuts("default")
+    assert default == {
+        0: ActionId.RANDOM, 1: "rest", 2: "walkRight", 3: "walkLeft",
+        5: "hello", 6: "hello", 7: "independent", 8: "manualShowcase", 9: "random",
+    }
+    assert default[0] is ActionId.RANDOM and default[9] is not ActionId.RANDOM
+    assert catalog.hotkey_action(4) == "altOnly"
+    assert catalog.effective_digit_shortcuts("alternative") == {
+        0: ActionId.RANDOM, 1: "rest", 4: "altOnly", 5: "hello", 6: "hello", 7: "independent",
+    }
+    assert catalog.double_click_action("alternative") == "altOnly"
+
+
+def test_a_form_with_only_a_looping_interaction_has_no_fixed_interaction_shortcuts(tmp_path):
+    base = _dynamic_catalog(tmp_path)._definition
+    existing = next(action for action in base.actions if action.action_id == "hello")
+    looping = replace(existing, key="looping", action_id="looping", spec=replace(existing.spec, loops=None))
+    still = PetFormDefinition("still", "Still", "rest", None, None, None, "looping", ("looping",))
+    catalog = AnimationCatalog.load_definition(replace(
+        base, forms=(*base.forms, still), actions=(*base.actions, looping),
+    ))
+    assert catalog.effective_digit_shortcuts("still") == {0: ActionId.RANDOM, 1: "rest"}
+    assert catalog.chat_actions_for("still") == ()
+    assert catalog.double_click_action("still") is None
+
+
 def test_nangongwan_exposes_persistent_rooftop_state_and_standing_cake_action():
     catalog = AnimationCatalog.load_pet("nangongwan")
     menu = dict(catalog.action_menu_items())
