@@ -363,7 +363,9 @@ class PetRegistry:
                                 candidate = apply_addon_pack(definition, addon_dir)
                                 if candidate is definition:
                                     continue
-                                candidate_inspection = _inspect_atlases(candidate, icon_atlas)
+                                candidate_inspection = _inspect_atlases(
+                                    candidate, icon_atlas, previous=(definition, inspection)
+                                )
                                 candidate_result = self._validate_definition(candidate, candidate_inspection)
                             except _ADDON_ERRORS as error:
                                 issues.append(PetLoadIssue(addon_dir, str(error)))

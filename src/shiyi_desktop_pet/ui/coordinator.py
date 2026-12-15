@@ -19,6 +19,7 @@ class CompanionUIManager(QObject):
         self.popover = None
         self.hub = None
         self.chat_input = None
+        self.resource_hud = None
         self.active_tray = None
         self._refocus_after_pin = None
         self.in_command = False
@@ -134,6 +135,45 @@ class CompanionUIManager(QObject):
         ):
             self.chat_input.close()
 
+    @property
+    def resource_hud_visible(self) -> bool:
+        return self.resource_hud is not None and self.resource_hud.isVisible()
+
+    def open_resource_hud(self):
+        from .resource_hud import ResourceHudWindow
+        if self._stopped:
+            return None
+        if self.resource_hud is None:
+            prepare_surface_fonts()
+            self.resource_hud = ResourceHudWindow(self, self.state)
+            self.resource_hud.dismissed.connect(self._resource_hud_closed)
+        self.resource_hud.apply_theme()
+        self.resource_hud.show()
+        self.resource_hud.raise_()
+        self._sync_resource_hud_toggles()
+        return self.resource_hud
+
+    def close_resource_hud(self):
+        if self.resource_hud is not None:
+            self.resource_hud.close()
+
+    def toggle_resource_hud(self):
+        if self.resource_hud_visible:
+            self.close_resource_hud()
+        else:
+            self.open_resource_hud()
+
+    def _resource_hud_closed(self):
+        self.resource_hud = None
+        self._sync_resource_hud_toggles()
+        self._window_focus(self.app.qapp.focusWindow())
+
+    def _sync_resource_hud_toggles(self):
+        if self.popover is not None and hasattr(self.popover, "_sync_resource_hud_state"):
+            self.popover._sync_resource_hud_state()
+        if self.hub is not None and self.hub.page is not None and hasattr(self.hub.page, "_sync_resource_hud_toggle"):
+            self.hub.page._sync_resource_hud_toggle()
+
     def _popover_closed(self):
         self._revisions.pop(self.popover, None)
         if self._refocus_after_pin is self.popover:
@@ -169,7 +209,7 @@ class CompanionUIManager(QObject):
 
     def _focus_changed(self, old, new):
         if new is not None:
-            self._set_focus(any(new.window() is w for w in (self.hub, self.popover, self.chat_input)))
+            self._set_focus(any(new.window() is w for w in (self.hub, self.popover, self.chat_input, self.resource_hud)))
         else:
             self._window_focus(self.app.qapp.focusWindow())
 
@@ -186,7 +226,7 @@ class CompanionUIManager(QObject):
             else:
                 self._refocus_after_pin = None
         self._set_focus(handle is not None and any(
-            w is not None and w.windowHandle() is handle for w in (self.hub, self.popover, self.chat_input)
+            w is not None and w.windowHandle() is handle for w in (self.hub, self.popover, self.chat_input, self.resource_hud)
         ))
 
     def pet_flags_changed(self, instance_id=None):
@@ -255,7 +295,7 @@ class CompanionUIManager(QObject):
         if instance is None:
             if state.instance_id is not None:
                 return None, None
-            return (id(state.snapshot), self.app.settings.ui_theme), None
+            return (id(state.snapshot), self.app.settings.ui_theme, self.app.settings.video_decode_mode), None
         # Fine-grained override signals preserve editors, focus and scroll during a drag.
         settings = state.settings
         globals_only = replace(settings, pet_overrides={}) if settings.pet_overrides else settings
@@ -310,6 +350,8 @@ class CompanionUIManager(QObject):
         self.refresh()
 
     def _appearance_changed(self, *_):
+        if self.resource_hud is not None:
+            self.resource_hud.apply_theme()
         self.refresh(force=True)
 
     def reanchor_popover(self, instance_id=None):
@@ -321,6 +363,8 @@ class CompanionUIManager(QObject):
     def refresh(self, *, force=False):
         if self._stopped:
             return
+        if force and self.resource_hud_visible:
+            self.resource_hud.sample_now()
         for surface in self._surfaces():
             if surface not in self._surfaces():
                 continue
@@ -389,6 +433,7 @@ class CompanionUIManager(QObject):
         self.active_tray = None
         self.close_popover()
         self.close_chat_input()
+        self.close_resource_hud()
         if self.hub:
             self.hub.close()
         self.app.tuning.flush()

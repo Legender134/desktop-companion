@@ -216,6 +216,9 @@ class _Hook(QObject):
     def set_input_snapshot(self, snapshot):
         self.snapshot = snapshot
 
+    def set_enabled(self, enabled):
+        self.enabled = enabled
+
     def stop(self):
         pass
 
@@ -394,6 +397,10 @@ class _NativeSampler:
         self._win = wintypes
         self._user = ctypes.WinDLL("user32")
         self._gdi = ctypes.WinDLL("gdi32")
+        self._user.GetForegroundWindow.argtypes = ()
+        self._user.GetForegroundWindow.restype = wintypes.HWND
+        self._user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        self._user.GetWindowThreadProcessId.restype = wintypes.DWORD
         self._user.GetDC.argtypes = [wintypes.HWND]
         self._user.GetDC.restype = wintypes.HDC
         self._user.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
@@ -412,6 +419,15 @@ class _NativeSampler:
         self.samples = 0
         self._thread = Thread(target=self._sample, name="WideBenchmarkDesktopPixels", daemon=True)
         self._thread.start()
+
+    def visible_unfocused(self, window):
+        """Check GUI state on the Qt thread, independently of the pixel reader."""
+        pid = self._win.DWORD()
+        foreground = self._user.GetForegroundWindow()
+        return bool(foreground and self._user.GetWindowThreadProcessId(foreground, self._ctypes.byref(pid))
+                    and pid.value != os.getpid() and window.isVisible() and not window.isMinimized()
+                    and window.windowHandle().isExposed()
+                    and window.frameGeometry().intersects(window.screen().geometry()))
 
     def reset(self, trial):
         with self._lock:
@@ -577,8 +593,14 @@ def _opening_poses(pet, action):
     return identities
 
 
-def _opening_ready(pet, identities, *, all_poses):
-    scale, dpr, cap = pet.scale_percent, pet.window.devicePixelRatioF(), pet._cap_to_native()
+def _native_cap(pet, action):
+    # Older revisions had a backend-only cap. Keep before/after runs on the
+    # same harness, always querying the target action on newer revisions.
+    return pet._cap_to_native(action) if hasattr(pet.catalog, "caps_strip_surface") else pet._cap_to_native()
+
+
+def _opening_ready(pet, action, identities, *, all_poses):
+    scale, dpr, cap = pet.scale_percent, pet.window.devicePixelRatioF(), _native_cap(pet, action)
     if all_poses:
         return pet._preloader.are_frames_cached(identities, scale, dpr, cap_to_native=cap)
     return any(pet._preloader.is_frame_cached(key, scale, dpr, cap_to_native=cap) for key in identities)
@@ -672,10 +694,36 @@ def _watch_playback(pet, trial, sampler):
     return observe()
 
 
+@contextmanager
+def _observe_exposure(sampler, windows):
+    if sampler is None:
+        yield
+        return
+    lost = False
+
+    def check():
+        nonlocal lost
+        lost |= not all(sampler.visible_unfocused(window) for window in windows)
+
+    check()
+    if lost:
+        raise Inconclusive("Window must be exposed, unfocused and on the desktop")
+    monitor = QTimer()
+    monitor.timeout.connect(check)
+    monitor.start(125)
+    try:
+        yield
+    finally:
+        monitor.stop()
+    check()
+    if lost:
+        raise Inconclusive("Window lost exposure or gained focus during playback")
+
+
 def _run_trial(pet, action, sampler, *, opening_only):
     spec = pet.catalog.spec(action)
     trial = _Trial(action, spec.frame_count, spec.cycle_ms)
-    with _watch_playback(pet, trial, sampler):
+    with _observe_exposure(sampler, (pet.window,)), _watch_playback(pet, trial, sampler):
         trial.triggered_ns = perf_counter_ns()
         pet.trigger_action(action)
         opened = trial.wait(lambda: bool(trial.start_ns and trial.submitted), 5_000)
@@ -698,7 +746,7 @@ def _saturate(pet, resources, action):
     """Feed consecutive production jobs without media-clock pacing or cell expiry."""
     catalog = pet.catalog
     quality, scale, dpr = pet._effects_quality(), pet.scale_percent, pet.window.devicePixelRatioF()
-    cap = pet._cap_to_native()
+    cap = _native_cap(pet, action)
     # Sample a contiguous part of each spell so the traffic reflects its codec
     # complexity. The complete spell is measured separately with the real timer.
     plans = list(catalog._row_frame_map(action, quality).items())
@@ -879,12 +927,18 @@ def _benchmark(qapp, args, definition, scratch, dpi):
             pet.start(startup=True)
             if not _wait_until(lambda: pet.window.isVisible() and _displaying_idle(pet), 10_000):
                 raise Inconclusive("No exact startup idle pose reached the shown Qt window")
+            if sampler and not _wait_until(lambda: sampler.visible_unfocused(pet.window), 1_000):
+                raise Inconclusive("Startup window was not exposed and unfocused on the desktop")
             actual_dpr = pet.window.devicePixelRatioF()
             if abs(actual_dpr - dpi / 100) > 0.005:
                 raise Inconclusive(f"Requested {dpi}% DPR but Qt reported {actual_dpr:g}")
             backend = pet.window.presentation_backend
             _emit("environment", dpi=dpi, actual_dpr=actual_dpr, qt_platform=qapp.platformName(),
                   backend=backend, dcomp_creation_hresult=pet.window.dcomp_creation_hresult,
+                  scale_percent=pet.scale_percent, refresh_hz=pet.window.screen().refreshRate(),
+                  observation="desktop_markers" if sampler else "offscreen_paint",
+                  unfocused_visible=sampler.visible_unfocused(pet.window) if sampler else None,
+                  frame_clock=getattr(getattr(host, "_frame_scheduler", None), "backend", "qt"),
                   cache_bytes=host.render_resources.surface_cache.max_bytes,
                   decode_budget_bytes=host.render_resources.decode_budget_bytes,
                   native_qt_worker_ops=_qt_image_workers.image_operations is not None,
@@ -905,7 +959,7 @@ def _benchmark(qapp, args, definition, scratch, dpi):
                     pet._request_form(form)
                     _return_to_idle(pet)
                 opening_poses = _opening_poses(pet, action)
-                if _opening_ready(pet, opening_poses, all_poses=False):
+                if _opening_ready(pet, action, opening_poses, all_poses=False):
                     raise Inconclusive(f"{action} cold trial already has cached opening poses")
                 metrics = _run_trial(pet, action, sampler, opening_only=False)
                 if pet.window.presentation_backend != backend:
@@ -918,7 +972,7 @@ def _benchmark(qapp, args, definition, scratch, dpi):
                 if not _displaying_idle(pet):
                     _return_to_idle(pet)
                 pet._prefetch_action_opening(action, row_count=_OPENING_ROWS)
-                prepared = _wait_until(lambda: _opening_ready(pet, opening_poses, all_poses=True), 5_000)
+                prepared = _wait_until(lambda: _opening_ready(pet, action, opening_poses, all_poses=True), 5_000)
                 metrics["prepared_opening_ms"] = None
                 if prepared:
                     prepared_metrics = _run_trial(pet, action, sampler, opening_only=True)
@@ -954,6 +1008,8 @@ def _benchmark(qapp, args, definition, scratch, dpi):
                 failures.append("strip_concurrency_cap")
             host.shutdown()
             final = host.render_resources.metrics()
+            if not host._shutdown_complete:
+                failures.append("shutdown_incomplete")
             if not _drained(final) or any(final[name] for name in ("raw_owners", "live_revisions", "surface_bytes")):
                 failures.append("shutdown_drain")
             for guard in ("gui_cold_decodes", "gui_budget_waits", "gui_future_waits", "wide_raw_insertions"):

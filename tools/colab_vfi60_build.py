@@ -51,7 +51,7 @@ from tools.build_hd_packs import (
 )
 from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.music_pack import load_music_pack
-from shiyi_desktop_pet.voice_pack import load_voice_pack
+from shiyi_desktop_pet.voice_pack import load_voice_pack, load_voice_pack_for_actions
 from tools.pet_pipeline.align import (
     AlignedAction,
     DiskFrameSequence,
@@ -313,11 +313,14 @@ def _phase1_source_key(
         tier: {key: TIER_PROFILES[tier][pet_id][key] for key in ("target_frame_ms", "fps", "max_frames_per_action")}
         for tier in tiers
     }
-    return _fingerprint([
+    inputs = [
         "phase1-v4", str(act.video), info.st_size, info.st_mtime_ns, raw_spec_data["actions"][act.name],
         raw_spec_data.get("form_transition_effect"), profiles, effective_height, vfi_ds,
         sr_min_height, _REALESRGAN_SHA256 if sr_min_height > 0 else None,
-    ])
+    ]
+    if any(TIER_PROFILES[tier][pet_id].get("use_vfi_planner") for tier in tiers):
+        inputs.append("vfi-planner-v2")
+    return _fingerprint(inputs)
 
 
 def _matching_action_plan(action_plans: dict, name: str, source_key: str, tiers: list[str]) -> dict | None:
@@ -600,6 +603,11 @@ def _expand_continuous_sample_frames(
     return out, new_ms
 
 
+def _even_durations(count: int, total_ms: int) -> list[int]:
+    edges = _frame_boundaries(count, total_ms)
+    return [end - start for start, end in zip(edges, edges[1:])]
+
+
 def _plan_action_tiers(
     pet_id: str,
     act_dict: dict[str, Any],
@@ -616,6 +624,16 @@ def _plan_action_tiers(
     loop_close = bool(act_dict.get("loop_close", True))
     has_pose_fit = act_dict.get("end_pose_fit") is not None or act_dict.get("start_pose_fit") is not None
 
+    # A uniform clock expressed in whole milliseconds (e.g. 42/41/42 at
+    # 24 fps) must be resampled as one interval. Subdividing each rounded
+    # frame independently would turn a 234-frame reveal into 624 frames.
+    exact_clock = HD_PROFILES.get(pet_id, {}).get("use_vfi_planner", False)
+    uniform_ms = None
+    if exact_clock and old_durs and not old_samples and not has_pose_fit:
+        total = sum(old_durs)
+        if list(old_durs) == _even_durations(old_fc, total):
+            uniform_ms = total
+
     if old_samples and (min(old_samples) < 0 or max(old_samples) >= n_raw):
         raise ValueError("sample_frames outside trimmed source frames")
     plans: dict[str, dict[str, Any]] = {}
@@ -631,8 +649,8 @@ def _plan_action_tiers(
         std_ms = int(old_ms or std_prof["target_frame_ms"]) if old_durs is None else None
         std_durs = list(old_durs) if old_durs is not None else None
         kept = list(range(old_fc))
-        if std_ms is not None and not has_pose_fit:
-            total_ms = old_fc * std_ms
+        if (std_ms is not None or uniform_ms is not None) and not has_pose_fit:
+            total_ms = uniform_ms if uniform_ms is not None else old_fc * std_ms
             is_burst = act_dict.get("role") == "burstMove"
             min_count = 3 if is_burst else 1
             target_count = min(old_fc, int(std_prof["max_frames_per_action"]),
@@ -653,10 +671,12 @@ def _plan_action_tiers(
                 kept = sorted(selected)
                 duration, remainder = divmod(total_ms, len(kept))
                 if remainder:
-                    std_durs = [duration + (index < remainder) for index in range(len(kept))]
+                    std_durs = (_even_durations(len(kept), total_ms) if exact_clock else
+                                [duration + (index < remainder) for index in range(len(kept))])
                     std_ms = None
                 else:
                     std_ms = duration
+                    std_durs = None
         plans["standard"] = {
             "frame_count": len(kept),
             "frame_ms": std_ms,
@@ -706,15 +726,18 @@ def _plan_action_tiers(
             }
         else:
             total_ms = old_fc * int(old_ms)
-            desired_fc = round(total_ms / hd_target_ms)
+            desired_fc = round(total_ms * hd_prof["fps"] / 1000) if exact_clock else round(total_ms / hd_target_ms)
             new_fc = max(old_fc, min(hd_max_fc, n_raw, desired_fc))
             new_ms = max(16, round(total_ms / new_fc))
+            hd_durs = None
+            if exact_clock and total_ms != new_ms * new_fc:
+                hd_durs = _even_durations(new_fc, total_ms)
             idx = np.linspace(0, n_raw - 1, new_fc, endpoint=not (loop_close and n_raw > new_fc))
             hd_pos = [float(round(x)) for x in idx]
             plans["hd"] = {
                 "frame_count": new_fc,
-                "frame_ms": new_ms,
-                "frame_durations": None,
+                "frame_ms": None if hd_durs else new_ms,
+                "frame_durations": hd_durs,
                 "positions": hd_pos,
                 "travel_start_frame": act_dict.get("travel_start_frame"),
                 "travel_end_frame": act_dict.get("travel_end_frame"),
@@ -736,7 +759,7 @@ def _plan_action_tiers(
                 "travel_start_frame": act_dict.get("travel_start_frame"),
                 "travel_end_frame": act_dict.get("travel_end_frame"),
             }
-        elif old_durs is not None:
+        elif old_durs is not None and uniform_ms is None:
             # Subdivide burstMove / variable-duration frames cleanly to true ~60 FPS (~16-17ms per frame)
             new_durs: list[int] = []
             sub_counts: list[int] = []
@@ -783,7 +806,7 @@ def _plan_action_tiers(
             }
         else:
             old_ms_int = int(old_ms or 42)
-            total_ms = old_fc * old_ms_int
+            total_ms = uniform_ms if uniform_ms is not None else old_fc * old_ms_int
             desired_fc = round(total_ms / uhd_target_ms)
             new_fc = max(old_fc, min(uhd_max_fc, desired_fc))
             new_ms = max(16, round(total_ms / new_fc))
@@ -807,7 +830,7 @@ def _plan_action_tiers(
         count = plan["frame_count"]
         if tier == "standard":
             bounds = [bisect_left(kept, index) for index in range(old_fc)] + [count]
-        elif old_durs and tier == "uhd" and count != old_fc:
+        elif old_durs and uniform_ms is None and tier == "uhd" and count != old_fc:
             bounds = [0]
             uhd_target_ms = 1000 / UHD_PROFILES[pet_id]["fps"]
             for duration in old_durs:
@@ -1436,7 +1459,9 @@ def _build_tier_spec(
     base_spec_path: Path,
     raw_spec_data: dict[str, Any],
     action_plans: dict[str, dict[str, Any]],
-    out_dir: Path,
+    out_dir: Path | str,
+    *,
+    tier_yaml: Path | None = None,
 ) -> PetSpec:
     data = copy.deepcopy(raw_spec_data)
     data["output_dir"] = str(out_dir)
@@ -1508,7 +1533,7 @@ def _build_tier_spec(
             _rescale_events(act, data.get("form_transition_effect"), name, tp["boundaries"])
             upgraded[name] = tp
 
-    tier_yaml = base_spec_path.parent / f"_colab_{pet_id}_{tier}.yaml"
+    tier_yaml = tier_yaml or base_spec_path.parent / f"_colab_{pet_id}_{tier}.yaml"
     tier_yaml.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return load_spec(tier_yaml)
 
@@ -1650,12 +1675,15 @@ def _copy_voice_assets(pet_id: str, pack_dir: Path, voice_dir: Path | None) -> N
             shutil.copy2(file, pack_dir / file.name)
 
 
+_ALIGN_GC_THRESHOLD_FRAMES = 400
+
+
 def _spill_aligned_to_disk(
     aa: AlignedAction,
     act_dir: Path,
     io_pool: ThreadPoolExecutor,
 ) -> AlignedAction:
-    """Persist aligned RGBA frames to temporary PNGs so Phase 3 keeps O(1) RAM (< 1.5 GB)."""
+    """Keep only paths and alignment metadata once the action has been written."""
     act_dir.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
     futures: list[Future] = []
@@ -1735,7 +1763,6 @@ def _run_phase3_pack_all(
                         aa = aa.with_warm_rgb_gain(act_spec.warm_rgb_gain, act_spec.warm_rgb_gain_end)
                     n_f = len(aa.frames)
                     spilled = _spill_aligned_to_disk(aa, aligned_cache_dir / act_spec.name, io_pool)
-                    del aa
                     direct_done += 1
                     print(
                         f"[Phase3 Align {direct_done:02d}/{direct_total}] {act_spec.name:20s}: "
@@ -1756,6 +1783,9 @@ def _run_phase3_pack_all(
                             tier_spec.atlas.highres_preview_size,
                         )
                         aligned[act.name] = _finalize_direct(act, aa, t_act)
+                        del aa
+                        if len(aligned[act.name].frames) > _ALIGN_GC_THRESHOLD_FRAMES:
+                            gc.collect()
                     else:
                         body_paths[act.name] = paths
 
@@ -1808,6 +1838,10 @@ def _run_phase3_pack_all(
                                     moving_body=act.role == "move",
                                 )
                             aligned[act.name] = _finalize_direct(act, aa, t_act)
+                            # Rebinding aa on the next iteration would retain both actions during alignment.
+                            del aa
+                            if len(aligned[act.name].frames) > _ALIGN_GC_THRESHOLD_FRAMES:
+                                gc.collect()
 
             for act in tier_spec.actions:
                 if act.name in aligned:
@@ -1880,7 +1914,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Colab 60 FPS AI-SR + GIMM-VFI-R-P + BiRefNet_HR-matting multi-tier builder")
     parser.add_argument("--pet-id", required=True, choices=sorted(HD_PROFILES))
     parser.add_argument("--spec", required=True, help="Path to base pet_spec.yaml (or pet_spec_hd24.yaml)")
-    parser.add_argument("--voice-dir", type=Path, help="Source directory containing voice.json and WAV clips")
+    parser.add_argument("--voice-dir", type=Path, help="Require and validate voice.json and its WAV clips before building")
     parser.add_argument("--tiers", default="standard,hd,uhd", help="Comma-separated tiers: standard,hd,uhd")
     parser.add_argument("--work-root", default="/content/work", help="Working cache root")
     parser.add_argument("--out-zip-dir", default="/content/out_zips", help="Output zip directory")
@@ -1904,6 +1938,22 @@ def main() -> int:
     spec_path = Path(args.spec).resolve()
     raw_spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
     base_spec = load_spec(spec_path)
+    if args.voice_dir is not None:
+        try:
+            voice = load_voice_pack_for_actions(
+                args.voice_dir,
+                forms=set(base_spec.forms) if base_spec.forms is not None else {base_spec.default_form},
+                actions={act.name for act in base_spec.actions},
+                finite_interactions={
+                    act.name for act in base_spec.actions if act.role == "interaction" and not act.loop
+                },
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(f"--voice-dir {args.voice_dir}: {exc}")
+        if voice is None:
+            parser.error(f"--voice-dir {args.voice_dir}: missing voice.json")
+        print(f"[Voice] Validated {len(voice.clips)} clips in {args.voice_dir}", flush=True)
+
     work_dir = Path(args.work_root) / args.pet_id
     out_zip_dir = Path(args.out_zip_dir)
     work_dir.mkdir(parents=True, exist_ok=True)

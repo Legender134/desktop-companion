@@ -164,7 +164,9 @@ def _windows_cache_path(path: Path) -> bool:
 class WindowsDesktopWallpaperBackend:
     """Only write when a recoverable static picture and its layout are known."""
 
-    def snapshot(self) -> WallpaperSnapshot:
+    @staticmethod
+    def _check_background_mode() -> None:
+        """Reject remote, ambiguous and non-picture sessions before shell COM."""
         if sys.platform != "win32":
             raise WallpaperUnavailableError("Wallpaper sync requires Windows")
         import winreg
@@ -180,7 +182,8 @@ class WindowsDesktopWallpaperBackend:
             return value
 
         # A remote session can suppress or obscure the active background.
-        shell, position = _desktop_wallpaper()
+        if ctypes.WinDLL("user32").GetSystemMetrics(0x1000):  # SM_REMOTESESSION
+            raise WallpaperUnavailableError("Windows wallpaper is unavailable in a remote session")
         background = optional_dword(_WALLPAPERS_KEY, "BackgroundType")
         spotlight = optional_dword(_SPOTLIGHT_KEY, "EnabledState")
         if background in (1, 2, 3):  # Solid color, slideshow, Spotlight
@@ -189,6 +192,10 @@ class WindowsDesktopWallpaperBackend:
             raise WallpaperUnavailableError("Windows background type is ambiguous")
         if background is None and sys.getwindowsversion().build >= 22000:
             raise WallpaperUnavailableError("Windows background mode could not be confirmed")
+
+    def snapshot(self) -> WallpaperSnapshot:
+        self._check_background_mode()
+        import winreg
 
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _DESKTOP_KEY) as key:
             try:
@@ -206,6 +213,11 @@ class WindowsDesktopWallpaperBackend:
 
         spi_buffer = ctypes.create_unicode_buffer(32768)
         _spi(_SPI_GETDESKWALLPAPER, len(spi_buffer), spi_buffer)
+        if not registry or not spi_buffer.value or (style, tile) not in _LAYOUTS:
+            raise WallpaperUnavailableError("Windows wallpaper path or layout could not be confirmed")
+        # Opening the desktop COM server is expensive in unsupported sessions.
+        # Only do it once the local policy and layout checks have succeeded.
+        shell, position = _desktop_wallpaper()
         if not all((shell, registry, spi_buffer.value)) or _LAYOUTS.get((style, tile)) != position:
             raise WallpaperUnavailableError("Windows wallpaper path or layout could not be confirmed")
         path, registry_path, spi_path = map(Path, (shell, registry, spi_buffer.value))

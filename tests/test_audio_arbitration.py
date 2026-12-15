@@ -291,7 +291,9 @@ def test_voice_arbitration_repeated_grants_leave_no_stale_owner(qapp):
 def test_v06_voice_resume_failure_finishes_the_suspended_grant(speech_pair, monkeypatch, failure, subtitles):
     f = speech_pair()
     f.alpha.voice_subtitles_enabled = subtitles
-    assert f.alpha.speak(f.pack, form_id="idle")
+    # Only a mouth animation requests an envelope on resume.
+    speaking_action = "speak" if failure == "envelope" else None
+    assert f.alpha.speak(f.pack, form_id="idle", form_speaking_action=speaking_action)
     original = f.arb.active_grant
     f.player.play.call_args.kwargs["on_started"](1)
     f.now[0] += 750
@@ -426,6 +428,9 @@ def test_two_pet_host_keeps_other_pets_audio_on_idle_and_close(tmp_path, create_
     second = app.add_instance_for_testing("second", pet_id="speaker")
     second.animation_timer.stop()
     second._audio_player = Mock(spec=ActionAudioPlayer)
+    third = app.add_instance_for_testing("third", pet_id="speaker")
+    third.animation_timer.stop()
+    third._audio_player = Mock(spec=ActionAudioPlayer)
 
     assert first._speak(clip_id="line")
     assert not second._speak(clip_id="missing") and first.voice.busy
@@ -435,20 +440,21 @@ def test_two_pet_host_keeps_other_pets_audio_on_idle_and_close(tmp_path, create_
     assert not first.voice.busy and second.voice.busy
     voice_finished = voice_player.play.call_args.kwargs["on_finished"]
 
+    # Dedicated-audio actions on other pets must never interrupt second's active voice.
     first.trigger_action("hello")
-    second.trigger_action("hello")
-    qtbot.waitUntil(lambda: first.timeline.action == second.timeline.action == "hello")
-    assert first._sfx_handle is not None and second._sfx_handle is not None and app.music._ducked
-    survivor = second._sfx_handle
+    third.trigger_action("hello")
+    qtbot.waitUntil(lambda: first.timeline.action == third.timeline.action == "hello")
+    assert first._sfx_handle is not None and third._sfx_handle is not None and second.voice.busy and app.music._ducked
+    survivor = third._sfx_handle
     first._on_timeline_action_started(first.catalog.idle_action_for(first._current_form()))
-    assert first._sfx_handle is None and second._sfx_handle == survivor and app.music._ducked
+    assert first._sfx_handle is None and third._sfx_handle == survivor and second.voice.busy and app.music._ducked
     app._close_pet_instance(first.instance_id)
-    assert second.voice.busy and second._sfx_handle == survivor and app.music._ducked
+    assert second.voice.busy and third._sfx_handle == survivor and app.music._ducked
 
     voice_finished(7, True)
     assert not second.voice.busy and app.music._ducked
-    second._audio_player.set_finished_callback.call_args.args[0]()
-    assert second._sfx_handle is None and not app.music._ducked
+    third._audio_player.set_finished_callback.call_args.args[0]()
+    assert third._sfx_handle is None and not app.music._ducked
 
 
 def test_hide_cancels_only_that_pets_automatic_voice_and_pin_keeps_it(tmp_path, create_app, monkeypatch):

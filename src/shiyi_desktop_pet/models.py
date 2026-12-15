@@ -44,6 +44,23 @@ class ActionRole(StrEnum):
 ActionKey = ActionId | str
 
 
+def is_manual_only_action(pet_id: str, action: ActionKey) -> bool:
+    """Zero autoplay weight alone still allows chat and user weight overrides."""
+    return pet_id == "yuanyao" and action == "ghostUnveil"
+
+
+@dataclass(frozen=True)
+class VideoAtlasDefinition:
+    path: Path
+    codec: str
+    layout: str = "stackedPremulAlpha"
+    bit_depth: int = 8
+    color_range: str = "full"
+    fps: float = 60.0
+    frame_count: int = 1
+    hitmask_path: Path | None = None
+
+
 @dataclass(frozen=True)
 class PetAtlasDefinition:
     key: str
@@ -51,6 +68,7 @@ class PetAtlasDefinition:
     cell_width: int
     cell_height: int
     row_strips: tuple[Path, ...] = ()
+    video: VideoAtlasDefinition | None = None
 
 
 @dataclass(frozen=True)
@@ -306,6 +324,7 @@ class PetDefinition:
             and action.spec is not None
             and action.spec.loops is not None
             and action.action_id not in helpers
+            and not is_manual_only_action(self.pet_id, action.action_id)
         }
         return {
             form.key: tuple(dict.fromkeys(

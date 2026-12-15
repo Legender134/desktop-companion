@@ -3,11 +3,14 @@
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, Signal, QTimer
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
-    QAbstractButton, QApplication, QGridLayout, QLayout, QScrollArea, QScroller, QSizePolicy, QWidget,
+    QAbstractButton, QAbstractSlider, QAbstractSpinBox, QApplication, QComboBox, QGridLayout,
+    QLayout, QLineEdit, QPlainTextEdit, QScrollArea, QScrollBar, QScroller, QSizePolicy, QTextEdit,
+    QWidget,
 )
 
 from ..menu_controller import SHOWCASE_DESCRIPTION, MenuCommand
 from ..models import ActionRole
+from ..resource_monitor import ProcessResourceSampler, format_compact_summary
 from .icons import icon
 from .placement import place_popover_near_pet, work_area_for
 from .state import FORM_SWITCH_MODES, SCALE_MAX, SCALE_MIN, SCALES
@@ -115,6 +118,16 @@ class _PrimaryActionLayout(QLayout):
 class PetQuickPopover(GlassPanel):
     dismissed = Signal()
     preferred_width = 338
+    _NON_DRAG_WIDGETS = (
+        QAbstractButton,
+        QAbstractSlider,
+        QAbstractSpinBox,
+        QComboBox,
+        QLineEdit,
+        QPlainTextEdit,
+        QScrollBar,
+        QTextEdit,
+    )
 
     def __init__(self, manager, state, *, tuning=None):
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
@@ -126,6 +139,11 @@ class PetQuickPopover(GlassPanel):
         self._burst_audio = None
         self._burst_ids = ()
         self._sound_button = None
+        self._resource_button = None
+        self._resource_sampler = ProcessResourceSampler()
+        self._resource_timer = QTimer(self)
+        self._resource_timer.setInterval(1000)
+        self._resource_timer.timeout.connect(self._update_resource_summary)
         self._sound_flash = QTimer(self)
         self._sound_flash.setSingleShot(True)
         self._sound_flash.setInterval(180)
@@ -150,6 +168,11 @@ class PetQuickPopover(GlassPanel):
         self._rebuilding = False
         self._refresh_pending = False
         self._pending_body = None
+        self._user_moved = False
+        self._manual_pos: QPoint | None = None
+        self._drag_press_global: QPoint | None = None
+        self._drag_origin: QPoint | None = None
+        self._dragging = False
         self._last_hint = ("灵犀低语", "指向控件可查看作用与参数。")
         self._layout = column(self, self.shadow_margin + 12, 5)
         self.scroll = QScrollArea()
@@ -165,6 +188,9 @@ class PetQuickPopover(GlassPanel):
         self.whisper = None
 
     def open_at(self, body: QRect, point: QPoint):
+        self._clear_drag()
+        self._user_moved = False
+        self._manual_pos = None
         self._body, self._point = QRect(body), QPoint(point)
         self._first_release = True
         self.refresh()
@@ -174,13 +200,46 @@ class PetQuickPopover(GlassPanel):
         self.raise_()
         self.activateWindow()
         self.setFocus(Qt.FocusReason.PopupFocusReason)
+        self._update_resource_summary()
+        if not self._resource_timer.isActive():
+            self._resource_timer.start()
 
     def reanchor(self, body):
         if self._rebuilding:
             self._pending_body = QRect(body)
             return
         self._set_anchor(body)
-        self._resize_to_contents()
+        if not self._user_moved:
+            self._resize_to_contents()
+
+    def _clear_drag(self):
+        self._drag_press_global = None
+        self._drag_origin = None
+        if self._dragging:
+            self._dragging = False
+            self.unsetCursor()
+
+    def _is_draggable_target(self, widget: QWidget) -> bool:
+        current: QWidget | None = widget
+        while current is not None and current is not self:
+            if isinstance(current, self._NON_DRAG_WIDGETS) and current.isEnabled():
+                return False
+            current = current.parentWidget()
+        return True
+
+    @staticmethod
+    def _clamp_manual_rect(
+        pos: QPoint, size: QSize, areas: list[QRect], *, cursor: QPoint | None = None,
+    ) -> QRect:
+        anchor_point = cursor if cursor is not None else pos + QPoint(size.width() // 2, min(16, size.height() // 2))
+        screen = work_area_for(QRect(pos, size), anchor_point, areas)
+        margin = min(6, (screen.width() - 1) // 2, (screen.height() - 1) // 2)
+        work = screen.adjusted(margin, margin, -margin, -margin)
+        width = min(work.width(), size.width())
+        height = min(work.height(), size.height())
+        x = max(work.left(), min(pos.x(), work.right() - width + 1))
+        y = max(work.top(), min(pos.y(), work.bottom() - height + 1))
+        return QRect(x, y, width, height)
 
     def _set_anchor(self, body):
         offset = self._point - self._body.topLeft()
@@ -271,6 +330,7 @@ class PetQuickPopover(GlassPanel):
         self._burst_audio = None
         self._burst_ids = ()
         self._sound_button = None
+        self._resource_button = None
         self._header(layout)
         if state.has_voice:
             self._primary_actions(layout)
@@ -372,6 +432,26 @@ class PetQuickPopover(GlassPanel):
                 content_height = content.sizeHint().height()
             return non_scroll_height(compact) + content_height
 
+        if self._user_moved and self._manual_pos is not None:
+            area = work_area_for(
+                QRect(self._manual_pos, self.size()),
+                self._manual_pos + QPoint(max(1, self.width()) // 2, 16),
+                areas,
+            )
+            margin = min(6, (area.width() - 1) // 2, (area.height() - 1) // 2)
+            max_width = max(1, area.width() - 2 * margin)
+            max_height = max(min_height, area.height() - 2 * margin)
+            width = min(max_width, max(self.preferred_width, min_width))
+            compact = max_height < natural_height(width)
+            scrolling = max_height < natural_height(width, compact=compact)
+            height = min(max_height, natural_height(width, compact=compact, scrolling=scrolling))
+            self._layout.setSpacing(compact_gap if compact else normal_gap)
+            self.whisper.set_compact(compact)
+            rect = self._clamp_manual_rect(self._manual_pos, QSize(width, height), areas)
+            self._manual_pos = rect.topLeft()
+            self.setGeometry(rect)
+            return
+
         width = min(area.width(), max(self.preferred_width, min_width))
         rect = place_popover_near_pet(self._body, self._point, QSize(width, natural_height(width)), areas,
                                       minimum_size=QSize(min_width, min_height))
@@ -391,11 +471,16 @@ class PetQuickPopover(GlassPanel):
         s, t = self.state, self.theme
         top = row(gap=4)
         layout.addLayout(top)
-        top.addWidget(Portrait(s.preview(s.pet_id), s.catalog.display_name, t, 40))
+        portrait = Portrait(s.preview(s.pet_id), s.catalog.display_name, t, 40)
+        portrait.setCursor(Qt.CursorShape.OpenHandCursor)
+        top.addWidget(portrait)
         identity = column(gap=2)
-        identity.addWidget(ElidedLabel(s.catalog.display_name, "heading"))
+        title = ElidedLabel(s.catalog.display_name, "heading")
+        title.setCursor(Qt.CursorShape.OpenHandCursor)
+        identity.addWidget(title)
         badge = ElidedLabel(s.form_label, "tag")
         badge.setObjectName("formBadge")
+        badge.setCursor(Qt.CursorShape.OpenHandCursor)
         identity.addWidget(badge, 0, Qt.AlignmentFlag.AlignLeft)
         top.addLayout(identity, 1)
         tools = []
@@ -740,6 +825,29 @@ class PetQuickPopover(GlassPanel):
         desktop.addWidget(self._button("召唤更多", callback=lambda: self.open_hub("gallery"), name="openGallery"), 1)
         desktop.addWidget(self._button("收回桌面", MenuCommand("close_instance"), name="dismissPet"), 1)
         layout.addLayout(desktop)
+        self._resource_button = self._button(
+            format_compact_summary(self._resource_sampler.sample(s.app, include_capabilities=False)),
+            callback=self.manager.toggle_resource_hud,
+            name="resourceMonitor",
+            role="subtle",
+            checked=self.manager.resource_hud_visible,
+            hint="点击开启/关闭桌面实时资源悬浮窗",
+            detail="实时显示本进程 CPU、内存、独显显存占用与合成方式，点击可固定到桌面悬浮监控。",
+            elide=True,
+        )
+        self._resource_button.setStyleSheet("font-size: 11px;")
+        layout.addWidget(self._resource_button)
+
+    def _sync_resource_hud_state(self):
+        if self._resource_button is not None:
+            self._resource_button.setChecked(self.manager.resource_hud_visible)
+
+    def _update_resource_summary(self):
+        if self._resource_button is None or self._rebuilding or not self.isVisible():
+            return
+        snap = self._resource_sampler.sample(self.state.app, include_capabilities=False)
+        self._resource_button.setText(format_compact_summary(snap))
+        self._resource_button.setChecked(self.manager.resource_hud_visible)
 
     def _visible_tuning_hub(self):
         hub = self.manager.hub
@@ -766,9 +874,51 @@ class PetQuickPopover(GlassPanel):
             self._first_release = False
             window = watched.window()
             if window is not self and window is not self._visible_tuning_hub():
+                self._clear_drag()
                 self.close()
-            elif self.whisper is not None and watched is not self.whisper.quit_button:
-                self._disarm_quit()
+            else:
+                if self.whisper is not None and watched is not self.whisper.quit_button:
+                    self._disarm_quit()
+                if (window is self and event.button() == Qt.MouseButton.LeftButton
+                        and self._is_draggable_target(watched)):
+                    self._drag_press_global = event.globalPosition().toPoint()
+                    self._drag_origin = self.pos()
+                    self._dragging = False
+        elif kind == QEvent.Type.MouseMove and self._drag_press_global is not None and self._drag_origin is not None:
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
+                self._clear_drag()
+            else:
+                cursor_global = event.globalPosition().toPoint()
+                delta = cursor_global - self._drag_press_global
+                if not self._dragging and delta.manhattanLength() >= QApplication.startDragDistance():
+                    self._dragging = True
+                    self._user_moved = True
+                    self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                if self._dragging:
+                    areas = [s.availableGeometry() for s in QApplication.screens()]
+                    if areas:
+                        rect = self._clamp_manual_rect(
+                            self._drag_origin + delta, self.size(), areas, cursor=cursor_global,
+                        )
+                        target = rect.topLeft()
+                        self._manual_pos = target
+                        if rect.size() != self.size():
+                            self.setGeometry(rect)
+                        else:
+                            self.move(target)
+                    else:
+                        target = self._drag_origin + delta
+                        self._manual_pos = target
+                        self.move(target)
+                    event.accept()
+                    return True
+        elif (kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton
+              and self._drag_press_global is not None):
+            was_dragging = self._dragging
+            self._clear_drag()
+            if was_dragging:
+                event.accept()
+                return True
         elif (kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape
               and isinstance(watched, QWidget) and watched.window() is self):
             content = self.scroll.widget()
@@ -783,6 +933,7 @@ class PetQuickPopover(GlassPanel):
               and watched is not self.whisper.quit_button):
             self._disarm_quit()
         elif kind == QEvent.Type.WindowDeactivate and watched is self and not self.manager.in_command:
+            self._clear_drag()
             if not self.manager.is_pin_focus_transfer(self):
                 if self._visible_tuning_hub() is None:
                     self.close()
@@ -793,6 +944,9 @@ class PetQuickPopover(GlassPanel):
         return False
 
     def closeEvent(self, event):
+        self._resource_timer.stop()
+        self._resource_sampler.close()
+        self._clear_drag()
         self._disarm_quit()
         for connection in self._tuning_connections:
             QObject.disconnect(connection)
@@ -802,5 +956,7 @@ class PetQuickPopover(GlassPanel):
         super().closeEvent(event)
 
     def hideEvent(self, event):
+        self._resource_timer.stop()
+        self._clear_drag()
         self._disarm_quit()
         super().hideEvent(event)

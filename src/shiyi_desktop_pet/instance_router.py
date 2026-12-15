@@ -172,7 +172,8 @@ class InstanceRouter(PetInstanceRegistry):
             return InputSnapshot(panel_blocks_digits=True)
         hits = []
         for instance in self.visible_instances():
-            body_hit = instance.window.body_hit_test(instance.window.mapFromGlobal(point))
+            instance._presentation.refresh_hover_snapshot(point)
+            body_hit = instance.hover_snapshot.hit_test()
             digits = (
                 tuple(instance.effective_digit_shortcuts().items())
                 if body_hit and instance.digit_input_available() else ()

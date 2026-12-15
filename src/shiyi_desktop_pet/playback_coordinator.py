@@ -15,9 +15,11 @@ from .animation_player import AnimationTimeline, PlaybackStep
 from .behavior import BehaviorEngine, BehaviorMode
 from .gaze import GazeSmoother
 from .geometry import Point, clamp_position
-from .models import ActionId, ActionKey, ActionRole, AnimationSpec, PetActionDefinition
+from .models import (
+    ActionId, ActionKey, ActionRole, AnimationSpec, PetActionDefinition, is_manual_only_action,
+)
 from .multiform import MultiformController, RuntimeCommand, RuntimeCommandKind
-from .wander_motion import mirrored_sequence_actions, movement_speed, transition_action
+from .wander_motion import mirrored_sequence_actions, motion_delay_ms, movement_speed, transition_action
 
 if TYPE_CHECKING:
     from .animation_catalog import AnimationCatalog
@@ -231,14 +233,12 @@ class PlaybackCoordinator(QObject):
         self._preview_clip = False
         transition, voice_token = self.click_transition or (None, None)
         self.click_transition = None
-        if transition and finished_action == transition.enter_action and app._current_form() == transition.to_form:
-            app._sync_voice_form(click_voice_token=voice_token)
-        else:
-            app._sync_voice_form(
-                autoplay=not self.showcase_active and not app._action_has_dedicated_audio(command.action),
-            )
         self._reset_runtime_movement(app)
         if command.kind in {RuntimeCommandKind.CLEANUP, RuntimeCommandKind.FINISH} or command.action is None:
+            if transition and finished_action == transition.enter_action and app._current_form() == transition.to_form:
+                app._sync_voice_form(click_voice_token=voice_token)
+            else:
+                app._sync_voice_form(autoplay=not self.showcase_active)
             if app._pending_playback is not None:
                 app._cancel_playback_preload(resume_pacing=False, superseded=True)
             app._record_runtime_started(command)
@@ -265,15 +265,25 @@ class PlaybackCoordinator(QObject):
                 self._runtime_sequence_actions.extend(
                     mirrored_sequence_actions(app, sequence, self.speed_multiplier(app))
                 )
+        performed = (
+            self._runtime_sequence_actions.popleft() if self._runtime_sequence_actions else action
+        )
+        overlay = app.multiform.transition_overlay
+        performed_def = app.catalog.definition(performed)
+        if overlay is None and performed_def.role is ActionRole.BURST_MOVE:
+            performed = app._motion.resolve_manual_burst_action(app, performed_def)
+        if transition and finished_action == transition.enter_action and app._current_form() == transition.to_form:
+            app._sync_voice_form(click_voice_token=voice_token)
+        else:
+            app._sync_voice_form(
+                autoplay=not self.showcase_active and not app._action_has_dedicated_audio(performed),
+            )
         app.autonomous_timer.stop()
         self.fixed_look_degrees = None
         app._interrupt_wander(reschedule=False)
         app._runtime_repeat_remaining = command.repeat_count
         app._runtime_step_hold_ms = command.hold_ms
         app._runtime_hold_until_ms = None
-        performed = (
-            self._runtime_sequence_actions.popleft() if self._runtime_sequence_actions else action
-        )
         if command.started_manual is not None:
             manual = command.started_manual
         elif manual is None:
@@ -302,6 +312,8 @@ class PlaybackCoordinator(QObject):
             elif self._visible_speech is None:
                 app._show_action_frame(action, 0, synchronous=True)
             app.window.flush_opening_pose()
+            if app._shut_down or app._paused_idle_frame is not None:
+                return
             now_ms = app._now_ms()
             if command is not None:
                 app._record_runtime_started(command)
@@ -406,6 +418,8 @@ class PlaybackCoordinator(QObject):
                 else:
                     app._show_action_frame(action, 0, synchronous=True)
             app.window.flush_opening_pose()
+            if app._shut_down or app._paused_idle_frame is not None:
+                return
             now_ms = app._now_ms()
             if app._started and not visual_only:
                 app.music.ensure_playing_for_action(
@@ -515,7 +529,7 @@ class PlaybackCoordinator(QObject):
         delta_seconds = min(0.1, max(0.0, (now_ms - self.last_tick_ms) / 1000.0))
         self.last_tick_ms = now_ms
         if app._pending_playback is not None:
-            if app._pending_wide_opening():
+            if app._pending_idle_active():
                 app._render_pending_idle(now_ms)
             elif loop := self._visible_speech:
                 self._render_speaking(app, loop, now_ms)
@@ -548,8 +562,10 @@ class PlaybackCoordinator(QObject):
             wander_target=app.wander_target is not None,
         )
 
-    def next_frame_delay_ms(self, app: PetRuntime, now_ms: int) -> int:
-        """Wake at the next visible frame or underlying motion/animation boundary."""
+    def next_frame_delay_ms(
+        self, app: PetRuntime, now_ms: int, *, motion_samples: list[int] | None = None,
+    ) -> int:
+        """Return a media boundary, optionally collecting earlier geometry samples."""
         owner = self._timeline_owner(app)
         if owner is PlaybackOwner.SUSPENDED:
             return 250
@@ -563,10 +579,12 @@ class PlaybackCoordinator(QObject):
                 voice_delay = 25
             if owner in {PlaybackOwner.BASE, PlaybackOwner.FIXED_LOOK}:
                 return voice_delay
-            return max(4, min(voice_delay, self._timeline_delay_ms(app, owner, now_ms)))
-        return self._timeline_delay_ms(app, owner, now_ms)
+            return max(4, min(voice_delay, self._timeline_delay_ms(app, owner, now_ms, motion_samples)))
+        return self._timeline_delay_ms(app, owner, now_ms, motion_samples)
 
-    def _timeline_delay_ms(self, app: PetRuntime, owner: PlaybackOwner, now_ms: int) -> int:
+    def _timeline_delay_ms(
+        self, app: PetRuntime, owner: PlaybackOwner, now_ms: int, motion_samples: list[int] | None = None,
+    ) -> int:
         if owner in {PlaybackOwner.SUSPENDED, PlaybackOwner.FIXED_LOOK}:
             return 250
         motion = app._motion
@@ -633,7 +651,12 @@ class PlaybackCoordinator(QObject):
             moving = start <= pose_elapsed < end
         else:
             moving = definition is not None and definition.role is ActionRole.MOVE
-        return 16 if moving and delay > 18 else delay
+        if moving:
+            sample = motion_delay_ms(app, self.timeline.started_ms, now_ms, delay)
+            if motion_samples is None:
+                return sample
+            motion_samples.append(sample)
+        return delay
 
     def _delay_to_source_time(self, app: PetRuntime, now_ms: int, source_ms: int) -> int:
         speed = self.speed_multiplier(app)
@@ -713,6 +736,8 @@ class PlaybackCoordinator(QObject):
             if self.showcase_active and app._motion.position is not None:
                 self._move_showcase_body(app, app._motion.position)
             app.window.flush_opening_pose()
+            if app._shut_down or app._paused_idle_frame is not None:
+                return
             started_ms = app._now_ms()
             self.last_tick_ms = started_ms
             self.start(action, started_ms)
@@ -943,6 +968,8 @@ class PlaybackCoordinator(QObject):
         idle = idle_for(current_form())
         if idle == action:
             return
+        if restore := getattr(app, "_restore_wide_residents", None):
+            restore()
         prefetch(idle, row_count=3, pin_resident=True)
 
     def advance_runtime(self, app: PetRuntime, now_ms: int) -> None:
@@ -1471,6 +1498,8 @@ class PlaybackCoordinator(QObject):
             if action not in allowed:
                 continue
             if not manual:
+                if is_manual_only_action(app.catalog.pet_id, action):
+                    continue
                 transformation = app.catalog.transformation_for_enter_action(action)
                 if transformation is not None and (
                     app.multiform.uses_weighted_rotation
@@ -1483,9 +1512,10 @@ class PlaybackCoordinator(QObject):
                 weights.append((action, weight))
         return weights
 
-    def choose_random_action(
+    def random_candidates(
         self, app: PetRuntime, *, manual: bool
-    ) -> ActionKey | None:
+    ) -> list[tuple[ActionKey, int]]:
+        """Apply the selection filters without advancing RNG, cooldowns or group history."""
         now_ms = app._now_ms()
         weighted = [
             (action, weight)
@@ -1511,6 +1541,12 @@ class PlaybackCoordinator(QObject):
             ]
             if without_repeat:
                 weighted = without_repeat
+        return weighted
+
+    def choose_random_action(
+        self, app: PetRuntime, *, manual: bool
+    ) -> ActionKey | None:
+        weighted = self.random_candidates(app, manual=manual)
         if not weighted:
             idle = app.catalog.idle_action_for(app._current_form())
             return None if app.catalog.is_speaking_action(idle) else idle

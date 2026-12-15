@@ -36,6 +36,7 @@ _RESTORE_PENDING_NAME = "restore-pending"
 _RECLAIM_PREFIX = ".reclaim-"
 _JOURNAL_REPLACE_DELAYS = (0.01, 0.02, 0.04, 0.08)
 _DEBOUNCE_MS = 400
+_RETRY_SECONDS = (30, 120, 600)
 _EXTENSIONS = {b"png": "png", b"jpeg": "jpg", b"bmp": "bmp", b"webp": "webp"}
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MANAGED_COPY = re.compile(r"(original|applied)-([0-9a-f]{64})\.(png|jpg|bmp|webp)")
@@ -629,6 +630,7 @@ class _Result:
     message: str = ""
     observation: _Observation | None = None
     valid_binding: bool = False
+    failed: bool = False
 
 
 @dataclass(slots=True)
@@ -654,6 +656,13 @@ class _WallpaperWorker:
         self._pending: dict[str, _Work] = {}
         self._closing = False
         self._thread: Thread | None = None
+        self._next_warning = 0.0
+
+    def _warn(self, message: str, error: Exception) -> None:
+        now = monotonic()
+        if now >= self._next_warning:
+            self._next_warning = now + _RETRY_SECONDS[0]
+            _LOGGER.warning(message, type(error).__name__)
 
     def _start(self) -> None:
         if self._thread is None:
@@ -720,7 +729,7 @@ class _WallpaperWorker:
                 lifetime.enter_context(desktop_wallpaper_apartment())
             except OSError as error:
                 apartment_error = type(error).__name__
-                _LOGGER.warning("Wallpaper COM initialization failed (%s)", apartment_error)
+                self._warn("Wallpaper COM initialization failed (%s)", error)
             # Leave the exception handler before entering the long-lived loop.
             self._drain(apartment_error)
 
@@ -769,9 +778,9 @@ class _WallpaperWorker:
                 return _Result("桌面壁纸已由其他操作更改，已保留当前设置。")
             return _Result("已保留手动设置的壁纸。重新开启联动后继续跟随。")
         except WallpaperUnsupportedError:
-            return _Result("当前 Windows 背景模式无法安全恢复，已保留桌面设置。")
+            return _Result("当前 Windows 背景模式无法安全恢复，已保留桌面设置。", failed=True)
         except (OSError, ValueError) as error:
-            _LOGGER.warning("Wallpaper sync operation failed (%s)", type(error).__name__)
+            self._warn("Wallpaper sync operation failed (%s)", error)
             return self._failure_result(work)
 
     @staticmethod
@@ -780,7 +789,7 @@ class _WallpaperWorker:
             return _Result("原壁纸恢复失败。备份已保留，可重试。")
         if work.kind == "validate":
             return _Result("无法使用绑定的本地壁纸。")
-        return _Result("壁纸备份或应用失败，可重新尝试。")
+        return _Result("壁纸备份或应用失败，可重新尝试。", failed=True)
 
     def _set_wallpaper(self, work: _Work) -> _Result:
         transaction = self._transaction
@@ -792,11 +801,11 @@ class _WallpaperWorker:
             try:
                 picture = _read_picture(path, for_application=True, expected_sha256=work.digest)
             except (OSError, ValueError) as error:
-                _LOGGER.warning("Wallpaper read failed (%s)", type(error).__name__)
+                self._warn("Wallpaper read failed (%s)", error)
                 if work.kind == "manual":
                     return _Result("壁纸备份或应用失败，可重新尝试。")
                 if work.kind == "official":
-                    return _Result("官方壁纸文件无法读取。")
+                    return _Result("官方壁纸文件无法读取。", failed=True)
                 failure = "无法使用绑定的本地壁纸。"
                 continue
             applied = transaction.apply(
@@ -808,7 +817,8 @@ class _WallpaperWorker:
             if not applied:
                 return _Result()
             return _Result("已设置桌面壁纸。" if work.kind == "manual" else "已更新桌面壁纸。")
-        return _Result(failure, observation if work.request_official else None)
+        return _Result(failure, observation if work.request_official else None,
+                       failed=bool(failure) and not work.request_official)
 
 
 class WallpaperSyncController(QObject):
@@ -846,6 +856,9 @@ class WallpaperSyncController(QObject):
         self._contexts: dict[str, _Context] = {}
         self._retired_generations: dict[str, int] = {}
         self._epoch = 0
+        self._retry_step = 0
+        self._retry_at = 0.0
+        self._next_warning = 0.0
         self._cancelled = Event()
         self._options_cancelled = Event()
         self._restore_cancelled = Event()
@@ -874,11 +887,14 @@ class WallpaperSyncController(QObject):
             return
         first = not self._configured
         previous = self._enabled, self._owner_instance_id
+        restore_changed = self._restore_on_exit != restore_on_exit
         self._configured = True
         self._enabled = enabled
         self._owner_instance_id = owner_instance_id or None
         self._restore_on_exit = restore_on_exit
         if not first and previous == (self._enabled, self._owner_instance_id):
+            if restore_changed and self._retry_step:
+                self.refresh()
             return
         self._options_cancelled.set()
         self._options_cancelled = Event()
@@ -905,7 +921,7 @@ class WallpaperSyncController(QObject):
         self._contexts[instance_id] = context
         if instance_id == self._owner_instance_id:
             self._owner_loss_cancelled.set()
-            self.refresh()
+            self._refresh_automatic()
 
     def on_generation_changed(self, instance_id: str, generation: int) -> None:
         if self._closed:
@@ -959,9 +975,30 @@ class WallpaperSyncController(QObject):
         return context
 
     def refresh(self) -> None:
+        """Explicit refresh, configuration and binding changes bypass automatic backoff."""
+        self._reset_retry()
+        self._refresh_automatic()
+
+    def _reset_retry(self) -> None:
+        self._retry_step = 0
+        self._retry_at = 0.0
+
+    def _retry_automatic(self) -> None:
+        delay = _RETRY_SECONDS[self._retry_step]
+        self._retry_step = min(self._retry_step + 1, len(_RETRY_SECONDS) - 1)
+        self._retry_at = monotonic() + delay
+        self._timer.start(delay * 1000)
+
+    def environment_changed(self) -> None:
+        # Applying our own wallpaper also sends WM_SETTINGCHANGE. Only a failed
+        # follower needs a new probe. A manual takeover must stay released.
+        if not self._closed and self._retry_step:
+            self.refresh()
+
+    def _refresh_automatic(self) -> None:
         self._invalidate()
         if self._current() is not None:
-            self._timer.start()
+            self._timer.start(max(_DEBOUNCE_MS, round((self._retry_at - monotonic()) * 1000)))
 
     @Slot()
     def _resolve(self) -> None:
@@ -1008,6 +1045,11 @@ class WallpaperSyncController(QObject):
             return
         if work.context is not None and (work.epoch != self._epoch or work.context != self._current()):
             return
+        if work.kind in ("local", "official"):
+            if result.failed:
+                self._retry_automatic()
+            elif result.observation is None:
+                self._reset_retry()
         if result.message or work.kind not in ("reconcile", "restore"):
             self._set_message(result.message)
         if result.observation is not None and work.context is not None:
@@ -1029,7 +1071,11 @@ class WallpaperSyncController(QObject):
             self._request_official(context.pet_id, context.form_id, completed)
         except (OSError, ValueError, RuntimeError) as error:
             self._pending_official = None
-            _LOGGER.warning("Wallpaper resolution failed (%s)", type(error).__name__)
+            now = monotonic()
+            if now >= self._next_warning:
+                self._next_warning = now + _RETRY_SECONDS[0]
+                _LOGGER.warning("Wallpaper resolution failed (%s)", type(error).__name__)
+            self._retry_automatic()
             self._set_message("无法获取此宠物的官方壁纸。")
 
     @Slot(int, object)
@@ -1039,10 +1085,12 @@ class WallpaperSyncController(QObject):
             return
         self._pending_official = None
         if result is None:
+            self._reset_retry()
             return
         if (not isinstance(result, VerifiedWallpaper) or not isinstance(result.sha256, str)
                 or not _SHA256.fullmatch(result.sha256)):
             self._set_message("官方壁纸文件无法读取。")
+            self._retry_automatic()
             return
         self._worker.submit("wallpaper", _Work(
             "official", epoch, self._cancelled, context=pending[1], paths=(result.path,),
@@ -1070,6 +1118,7 @@ class WallpaperSyncController(QObject):
             self._set_message("壁纸备份或应用失败，可重新尝试。")
             return False
         self._invalidate()
+        self._reset_retry()
         self._cancel_manual()
         self._restore_cancelled.set()
         self._owner_loss_cancelled.set()
@@ -1085,6 +1134,7 @@ class WallpaperSyncController(QObject):
     def restore(self) -> None:
         if not self._closed:
             self._invalidate()
+            self._reset_retry()
             self._cancel_manual()
             self._owner_loss_cancelled.set()
             self._restore_cancelled.set()

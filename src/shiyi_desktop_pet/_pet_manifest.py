@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-import stat
+import re
+from sys import float_info
 from types import MappingProxyType
 
 from .hit_zones import HitZoneDefinition, parse_hit_zones
@@ -23,6 +24,7 @@ from .models import (
     PetSequenceStep,
     PetStateActionChoice,
     PetTransformationDefinition,
+    VideoAtlasDefinition,
 )
 from ._pet_pack_files import (
     _ACTION_KEY,
@@ -32,7 +34,7 @@ from ._pet_pack_files import (
     _MAX_ATLASES,
     _MAX_ROW_STRIPS,
     _PACK_KEY,
-    _check_atlas_file_size,
+    _stat_regular_atlas_file,
     _is_int_between,
     _is_number_between,
     _parse_action_audio,
@@ -44,6 +46,8 @@ from .voice_pack import load_voice_pack
 
 
 _MAX_ACTION_FRAMES = 2400
+_VIDEO_ATLAS_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.mp4")
+_VIDEO_HITMASK_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(?:bin|hitmask)")
 
 
 def _load_manifest(
@@ -197,18 +201,54 @@ def _parse_digit_shortcuts(
     return tuple(shortcuts)
 
 
-def _stat_regular_atlas_file(path: Path, missing_msg: str, link_msg: str) -> int:
-    """Validate a regular non-symlink atlas file and return its byte size in one syscall."""
-    try:
-        info = path.stat(follow_symlinks=False)
-    except (FileNotFoundError, NotADirectoryError):
-        raise ValueError(missing_msg) from None
-    if stat.S_ISLNK(info.st_mode):
-        raise ValueError(link_msg)
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError(missing_msg)
-    _check_atlas_file_size(info.st_size, path.name)
-    return info.st_size
+def _parse_video_atlas(value: object, directory: Path, label: str) -> VideoAtlasDefinition:
+    if not isinstance(value, dict) or not {"path", "codec"} <= value.keys():
+        raise ValueError(f"{label} must be an object containing path and codec")
+    unknown = value.keys() - {
+        "path", "codec", "layout", "bitDepth", "colorRange", "fps", "frameCount", "hitmask",
+    }
+    if unknown:
+        raise ValueError(f"{label} contains unknown fields: {', '.join(sorted(unknown))}")
+
+    path = value["path"]
+    if not isinstance(path, str) or _VIDEO_ATLAS_PATH.fullmatch(path) is None:
+        raise ValueError(f"{label}.path must be a bare .mp4 filename")
+    codec = value["codec"]
+    if codec not in ("av1", "hevc", "h264"):
+        raise ValueError(f"{label}.codec must be av1, hevc, or h264")
+    layout = value.get("layout", "stackedPremulAlpha")
+    if layout != "stackedPremulAlpha":
+        raise ValueError(f"{label}.layout must be stackedPremulAlpha")
+    bit_depth = value.get("bitDepth", 8)
+    if type(bit_depth) is not int or bit_depth not in (8, 10):
+        raise ValueError(f"{label}.bitDepth must be 8 or 10")
+    color_range = value.get("colorRange", "full")
+    if color_range not in ("full", "limited"):
+        raise ValueError(f"{label}.colorRange must be full or limited")
+    fps = value.get("fps", 60.0)
+    if not _is_number_between(fps, 0.0, float_info.max) or fps <= 0:
+        raise ValueError(f"{label}.fps must be a positive finite number")
+    frame_count = value.get("frameCount", 1)
+    if not _is_int_between(frame_count, 1, 2**31 - 1):
+        raise ValueError(f"{label}.frameCount must be a positive 32-bit integer")
+
+    hitmask_path = None
+    if "hitmask" in value:
+        hitmask = value["hitmask"]
+        if not isinstance(hitmask, str) or _VIDEO_HITMASK_PATH.fullmatch(hitmask) is None:
+            raise ValueError(f"{label}.hitmask must be a bare .bin or .hitmask filename")
+        hitmask_path = directory / hitmask
+
+    return VideoAtlasDefinition(
+        path=directory / path,
+        codec=codec,
+        layout=layout,
+        bit_depth=bit_depth,
+        color_range=color_range,
+        fps=float(fps),
+        frame_count=frame_count,
+        hitmask_path=hitmask_path,
+    )
 
 
 def _parse_atlases(
@@ -229,7 +269,7 @@ def _parse_atlases(
         entry_keys = set(raw_entry)
         required_keys = {"path", "cellWidth", "cellHeight"}
         if not required_keys.issubset(entry_keys) or not entry_keys.issubset(
-            required_keys | {"rowStrips"}
+            required_keys | {"rowStrips", "video"}
         ):
             raise ValueError(
                 f"atlases.{key} must contain path, cellWidth, and cellHeight"
@@ -304,8 +344,28 @@ def _parse_atlases(
                     paths.add(strip_name)
                 row_strips.append(strip_path)
 
+        video = None
+        if "video" in raw_entry:
+            video_label = f"atlases.{key}.video"
+            video = _parse_video_atlas(raw_entry["video"], directory, video_label)
+            for field, file_path in (("path", video.path), ("hitmask", video.hitmask_path)):
+                if file_path is None or file_path.name in paths:
+                    continue
+                label = f"{video_label}.{field}"
+                file_size = _stat_regular_atlas_file(
+                    file_path, f"{label} file is missing", f"{label} file cannot be a link"
+                )
+                if file_size <= 0:
+                    raise ValueError(f"{label} file is empty")
+                encoded_bytes += file_size
+                if encoded_bytes > _MAX_ATLAS_BYTES:
+                    raise ValueError(
+                        f"v4 encoded atlas files may total at most {_MAX_ATLAS_BYTES // (1024 * 1024)} MiB"
+                    )
+                paths.add(file_path.name)
+
         definitions.append(
-            PetAtlasDefinition(key, path, cell_width, cell_height, tuple(row_strips))
+            PetAtlasDefinition(key, path, cell_width, cell_height, tuple(row_strips), video)
         )
     return tuple(definitions)
 

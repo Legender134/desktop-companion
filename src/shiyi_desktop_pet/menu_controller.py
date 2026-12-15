@@ -22,6 +22,7 @@ from .settings import AppSettings
 
 _LOGGER = logging.getLogger(__name__)
 ErrorReporter = Callable[[str, str], None] | logging.Logger
+VIDEO_DECODE_OPTIONS = (("auto", "自动推荐"), ("webp_only", "兼容模式（仅 WebP）"))
 SHOWCASE_DESCRIPTION = "依次展示各形态的互动，并在支持时演示短程御风和较长的遁光。"
 
 
@@ -649,6 +650,15 @@ def _menu_items(
             )
             if effects_quality_available
             else ()
+        ),
+        MenuItem(
+            "视频解码引擎",
+            children=tuple(
+                _choice(label, "video_decode_mode", mode, "video_decode_mode", "video_decode_mode",
+                        "适用于所有灵伴。自动模式在设备和资源包均支持时启用视频硬解。")
+                for mode, label in VIDEO_DECODE_OPTIONS
+            ),
+            description="选择视频图集的解码方式。已有的 WebP 资源包可照常使用。",
         ),
         MenuItem(
             "移动速度",

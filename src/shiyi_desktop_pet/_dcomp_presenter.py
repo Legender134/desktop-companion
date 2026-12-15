@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import math
 import sys
+import time
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QImage
+
+    from ._video_shader import _VideoShader
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,8 +27,8 @@ _DXGI_ERROR_DEVICE_REMOVED = 0x887A0005
 _DXGI_ERROR_DEVICE_RESET = 0x887A0007
 
 _D3D_DRIVER_TYPE_HARDWARE = 1
-_D3D11_CREATE_DEVICE_SINGLETHREADED = 0x1
 _D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20
+_D3D11_CREATE_DEVICE_VIDEO_SUPPORT = 0x800
 _D3D11_SDK_VERSION = 7
 
 _DCOMP_INTERP_LINEAR = 1
@@ -53,6 +57,8 @@ _SWAPCHAIN_BUFFER_COUNT = 3
 _SW_HIDE = 0
 _SW_SHOWNA = 8
 _GW_HWNDNEXT = 2
+_RETIRE_DELAY_S = 0.05
+_MAX_RETIRED_VISUALS = 2
 
 
 if sys.platform == "win32":
@@ -142,6 +148,7 @@ if sys.platform == "win32":
     _IID_IDXGIDevice = _GUID.from_str("54ec77fa-1377-44e6-8c32-88fd5f44c84c")
     _IID_IDXGIFactory2 = _GUID.from_str("50c83a1c-e072-4c48-87b0-3630fa36a6d0")
     _IID_ID3D11Texture2D = _GUID.from_str("6f15aaf2-d208-4e89-9ab4-489535d34f9c")
+    _IID_ID3D10Multithread = _GUID.from_str("9b7e4e00-342c-4106-a19f-4f2704f689f0")
     _IID_IDCompositionDevice = _GUID.from_str("C37EA93A-E7AA-450D-B16F-9746CB0407F3")
 
     _VISUAL_CLASS_NAME = "DesktopCompanionDCompVisual"
@@ -326,6 +333,11 @@ class DCompPresenter:
         self._visual_hwnd: int = 0
         self._dev = ctypes.c_void_p()
         self._ctx = ctypes.c_void_p()
+        self._multithread = ctypes.c_void_p()
+        self._video_support_enabled = False
+        self._video_active = False
+        self._video_shader: _VideoShader | None = None
+        self._video_shader_failed = False
         self._dxgi_dev = ctypes.c_void_p()
         self._adapter = ctypes.c_void_p()
         self._factory = ctypes.c_void_p()
@@ -336,10 +348,15 @@ class DCompPresenter:
         self.creation_hresult: int | None = None
         self._sc_size: tuple[int, int] = (0, 0)
         self._last_matrix: tuple[float, float, float, float, float, float] | None = None
+        self._commit_pending = False
         self._last_rect: tuple[int, int, int, int] | None = None
+        self._geometry_dirty = True
         self._visible = False
         self._click_through: bool | None = None
         self._pet_layered_configured = False
+        self._retired_visuals: list[
+            tuple[float, int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        ] = []
         self._closed = False
 
         try:
@@ -358,9 +375,29 @@ class DCompPresenter:
     def visual_hwnd(self) -> int:
         return self._visual_hwnd
 
-    def _create_visual_window(self) -> None:
+    @property
+    def d3d_device(self) -> int:
+        """Borrowed ID3D11Device address, valid until resource recreation or close."""
+        return self._dev.value or 0
+
+    @property
+    def d3d_context(self) -> int:
+        """Borrowed immediate context address, valid for the current device."""
+        return self._ctx.value or 0
+
+    @property
+    def video_support_enabled(self) -> bool:
+        return self._video_support_enabled
+
+    @property
+    def video_active(self) -> bool:
+        """Whether the most recent successful presentation used the video path."""
+        return self._video_active
+
+    def _create_visual_hwnd(self, rect: tuple[int, int, int, int] | None = None) -> int:
         hinst = self._api.ensure_visual_class()
-        rect = self._pet_physical_rect()
+        if rect is None:
+            rect = self._pet_physical_rect()
         x, y, w, h = rect if rect is not None else (0, 0, 1, 1)
         ex_style = (
             _WS_EX_NOREDIRECTIONBITMAP
@@ -388,23 +425,36 @@ class DCompPresenter:
         )
         if not hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
-        self._visual_hwnd = int(hwnd)
+        return int(hwnd)
+
+    def _create_visual_window(self) -> None:
+        self._visual_hwnd = self._create_visual_hwnd()
 
     def _create_device_resources(self) -> None:
         feature_level = wintypes.UINT()
-        hr = self._api.d3d11.D3D11CreateDevice(
-            None,
-            _D3D_DRIVER_TYPE_HARDWARE,
-            None,
-            _D3D11_CREATE_DEVICE_BGRA_SUPPORT | _D3D11_CREATE_DEVICE_SINGLETHREADED,
-            None,
-            0,
-            _D3D11_SDK_VERSION,
-            ctypes.byref(self._dev),
-            ctypes.byref(feature_level),
-            ctypes.byref(self._ctx),
-        )
+        for video_flag in (_D3D11_CREATE_DEVICE_VIDEO_SUPPORT, 0):
+            hr = self._api.d3d11.D3D11CreateDevice(
+                None, _D3D_DRIVER_TYPE_HARDWARE, None,
+                _D3D11_CREATE_DEVICE_BGRA_SUPPORT | video_flag,
+                None, 0, _D3D11_SDK_VERSION,
+                ctypes.byref(self._dev), ctypes.byref(feature_level), ctypes.byref(self._ctx),
+            )
+            if hr >= 0:
+                break
+            _com_release(self._ctx)
+            _com_release(self._dev)
         _check_hr(hr, "D3D11CreateDevice")
+
+        hr = _com_call(
+            self._dev, 0, ctypes.c_long,
+            (ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)),
+            ctypes.byref(_IID_ID3D10Multithread), ctypes.byref(self._multithread),
+        )
+        if hr >= 0:
+            _com_call(self._multithread, 5, wintypes.BOOL, (wintypes.BOOL,), True)
+            self._video_support_enabled = bool(video_flag)
+        elif video_flag:
+            _LOGGER.debug("D3D11 device lacks ID3D10Multithread (%#010x)", hr & 0xFFFFFFFF)
 
         _check_hr(
             _com_call(
@@ -468,7 +518,54 @@ class DCompPresenter:
         )
         _check_hr(_com_call(self._dcomp_dev, 3, ctypes.c_long, ()), "IDCompositionDevice::Commit")
 
+    def _destroy_retired_entry(
+        self,
+        entry: tuple[float, int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p],
+    ) -> None:
+        _, old_hwnd, old_target, old_visual, old_swapchain = entry
+        if old_visual.value:
+            try:
+                _com_call(old_visual, 15, ctypes.c_long, (ctypes.c_void_p,), None)
+            except Exception:
+                pass
+        _com_release(old_swapchain)
+        _com_release(old_visual)
+        _com_release(old_target)
+        if old_hwnd:
+            try:
+                self._api.user32.DestroyWindow(old_hwnd)
+            except Exception:
+                pass
+
+    def _drain_retired_visuals(self, *, force: bool = False) -> None:
+        retired = getattr(self, "_retired_visuals", None)
+        if not retired:
+            return
+        if force:
+            pending = list(retired)
+            retired.clear()
+            for entry in pending:
+                self._destroy_retired_entry(entry)
+            return
+        now = time.perf_counter()
+        keep: list[tuple[float, int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]] = []
+        for entry in retired:
+            if entry[0] <= now:
+                self._destroy_retired_entry(entry)
+            else:
+                keep.append(entry)
+        while len(keep) > _MAX_RETIRED_VISUALS:
+            self._destroy_retired_entry(keep.pop(0))
+        retired[:] = keep
+
     def _release_device_resources(self) -> None:
+        self._drain_retired_visuals(force=True)
+        self._video_active = False
+        self._video_support_enabled = False
+        self._video_shader_failed = False
+        if self._video_shader is not None:
+            self._video_shader.close()
+            self._video_shader = None
         if self._dcomp_visual.value:
             try:
                 _com_call(self._dcomp_visual, 15, ctypes.c_long, (ctypes.c_void_p,), None)
@@ -483,6 +580,7 @@ class DCompPresenter:
         _com_release(self._factory)
         _com_release(self._adapter)
         _com_release(self._dxgi_dev)
+        _com_release(self._multithread)
         _com_release(self._ctx)
         _com_release(self._dev)
         self._sc_size = (0, 0)
@@ -544,6 +642,10 @@ class DCompPresenter:
             return None
         return rect.left, rect.top, max(1, rect.right - rect.left), max(1, rect.bottom - rect.top)
 
+    def invalidate_geometry(self) -> None:
+        """Qt received a move, resize or DPI event. Resample at the next upload."""
+        self._geometry_dirty = True
+
     def sync_geometry(self, *, visible: bool = True, force_zorder: bool = False) -> tuple[int, int]:
         """Keep visual_hwnd locked pixel-for-pixel immediately below pet_hwnd."""
         if self._closed or not self._visual_hwnd:
@@ -553,13 +655,21 @@ class DCompPresenter:
                 self._api.user32.ShowWindow(self._visual_hwnd, _SW_HIDE)
                 self._visible = False
             return 1, 1
+        self._geometry_dirty = True
         rect = self._pet_physical_rect()
         if rect is None:
             return 1, 1
+        self._sync_geometry_rect(rect, force_zorder=force_zorder)
+        return rect[2:]
+
+    def _sync_geometry_rect(
+        self, rect: tuple[int, int, int, int], *, force_zorder: bool = False,
+    ) -> bool:
         x, y, w, h = rect
         need_zorder = force_zorder or not self._visible
         if self._visible and self._last_rect == rect and not need_zorder:
-            return w, h
+            self._geometry_dirty = False
+            return True
         flags = _SWP_NOACTIVATE | _SWP_NOSENDCHANGING
         if not self._visible:
             flags |= _SWP_SHOWWINDOW
@@ -574,21 +684,98 @@ class DCompPresenter:
         if self._api.user32.SetWindowPos(self._visual_hwnd, self._pet_hwnd, x, y, w, h, flags):
             self._last_rect = rect
             self._visible = True
-        return w, h
+            self._geometry_dirty = False
+            return True
+        return False
 
     def repair_zorder(self) -> None:
-        """Recover external z-order changes outside the frame upload path."""
+        """Recover external z-order changes outside the frame upload path without resizing."""
+        self._drain_retired_visuals()
+        if self._visible and not self._closed and self._visual_hwnd and getattr(self, "_geometry_dirty", False):
+            self.sync_geometry(visible=True)
         if (
             self._visible
             and not self._closed
+            and self._visual_hwnd
             and self._api.user32.GetWindow(self._pet_hwnd, _GW_HWNDNEXT) != self._visual_hwnd
         ):
-            self.sync_geometry(force_zorder=True)
+            self._api.user32.SetWindowPos(
+                self._visual_hwnd,
+                self._pet_hwnd,
+                0,
+                0,
+                0,
+                0,
+                _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_NOSENDCHANGING,
+            )
 
     def hide(self) -> None:
+        self._drain_retired_visuals(force=True)
+        self._video_active = False
         if not self._closed and self._visual_hwnd and self._visible:
             self._api.user32.ShowWindow(self._visual_hwnd, _SW_HIDE)
             self._visible = False
+
+    def _create_swapchain_for_size(self, width: int, height: int) -> ctypes.c_void_p:
+        desc = _DXGI_SWAP_CHAIN_DESC1()
+        desc.Width = width
+        desc.Height = height
+        desc.Format = _DXGI_FORMAT_B8G8R8A8_UNORM
+        desc.Stereo = False
+        desc.SampleDesc = _DXGI_SAMPLE_DESC(1, 0)
+        desc.BufferUsage = _DXGI_USAGE_RENDER_TARGET_OUTPUT
+        desc.BufferCount = _SWAPCHAIN_BUFFER_COUNT
+        desc.Scaling = _DXGI_SCALING_STRETCH
+        desc.SwapEffect = _DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+        desc.AlphaMode = _DXGI_ALPHA_MODE_PREMULTIPLIED
+        desc.Flags = 0
+        swapchain = ctypes.c_void_p()
+        hr = int(_com_call(
+            self._factory, 24, ctypes.c_long,
+            (
+                ctypes.c_void_p,
+                ctypes.POINTER(_DXGI_SWAP_CHAIN_DESC1),
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ),
+            self._dev, ctypes.byref(desc), None, ctypes.byref(swapchain),
+        ))
+        self.creation_hresult = hr & 0xFFFFFFFF
+        _check_hr(hr, "IDXGIFactory2::CreateSwapChainForComposition")
+        return swapchain
+
+    def _get_backbuffer(self, swapchain: ctypes.c_void_p) -> ctypes.c_void_p:
+        backbuf = ctypes.c_void_p()
+        _check_hr(
+            _com_call(
+                swapchain, 9, ctypes.c_long,
+                (wintypes.UINT, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)),
+                0, ctypes.byref(_IID_ID3D11Texture2D), ctypes.byref(backbuf),
+            ),
+            "IDXGISwapChain::GetBuffer",
+        )
+        return backbuf
+
+    def _upload_to_swapchain(self, swapchain: ctypes.c_void_p, image: "QImage") -> None:
+        backbuf = self._get_backbuffer(swapchain)
+        try:
+            bits = image.constBits()
+            pybuf = _Py_buffer()
+            if self._api.py_get_buffer(bits, ctypes.byref(pybuf), 0) != 0:
+                raise RuntimeError("PyObject_GetBuffer failed on QImage.constBits()")
+            try:
+                _com_call(
+                    self._ctx, 48, None,
+                    (
+                        ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p,
+                        ctypes.c_void_p, wintypes.UINT, wintypes.UINT,
+                    ),
+                    backbuf, 0, None, pybuf.buf, image.bytesPerLine(), 0,
+                )
+            finally:
+                self._api.py_release_buffer(ctypes.byref(pybuf))
+        finally:
+            _com_release(backbuf)
 
     def _ensure_swapchain(self, width: int, height: int) -> bool:
         """Create or resize swapchain to (width, height). Returns True if DComp commit is needed."""
@@ -606,35 +793,259 @@ class DCompPresenter:
             self._sc_size = (width, height)
             return True
 
-        desc = _DXGI_SWAP_CHAIN_DESC1()
-        desc.Width = width
-        desc.Height = height
-        desc.Format = _DXGI_FORMAT_B8G8R8A8_UNORM
-        desc.Stereo = False
-        desc.SampleDesc = _DXGI_SAMPLE_DESC(1, 0)
-        desc.BufferUsage = _DXGI_USAGE_RENDER_TARGET_OUTPUT
-        desc.BufferCount = _SWAPCHAIN_BUFFER_COUNT
-        desc.Scaling = _DXGI_SCALING_STRETCH
-        desc.SwapEffect = _DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
-        desc.AlphaMode = _DXGI_ALPHA_MODE_PREMULTIPLIED
-        desc.Flags = 0
-        hr = int(_com_call(
-            self._factory, 24, ctypes.c_long,
-            (
-                ctypes.c_void_p,
-                ctypes.POINTER(_DXGI_SWAP_CHAIN_DESC1),
-                ctypes.c_void_p,
-                ctypes.POINTER(ctypes.c_void_p),
-            ),
-            self._dev, ctypes.byref(desc), None, ctypes.byref(self._swapchain),
-        ))
-        self.creation_hresult = hr & 0xFFFFFFFF
-        _check_hr(hr, "IDXGIFactory2::CreateSwapChainForComposition")
-        _check_hr(
-            _com_call(self._dcomp_visual, 15, ctypes.c_long, (ctypes.c_void_p,), self._swapchain),
-            "IDCompositionVisual::SetContent",
-        )
+        swapchain = self._create_swapchain_for_size(width, height)
+        try:
+            _check_hr(
+                _com_call(self._dcomp_visual, 15, ctypes.c_long, (ctypes.c_void_p,), swapchain),
+                "IDCompositionVisual::SetContent",
+            )
+        except Exception:
+            _com_release(swapchain)
+            raise
+        self._swapchain = swapchain
         self._sc_size = (width, height)
+        return True
+
+    def _present_atomic_geometry_swap(
+        self,
+        render: Callable[[ctypes.c_void_p], None],
+        source_size: tuple[int, int],
+        rect: tuple[int, int, int, int],
+        phys_w: int,
+        phys_h: int,
+        mirrored: bool,
+    ) -> int:
+        """Swap visual_hwnd + swapchain in a single DComp Commit so canvas resizes never teleport."""
+        x, y, w, h = rect
+        src_w, src_h = source_size
+        new_hwnd = 0
+        new_target = ctypes.c_void_p()
+        new_visual = ctypes.c_void_p()
+        new_swapchain = ctypes.c_void_p()
+        swapped = False
+        roots_changed = False
+        try:
+            new_hwnd = self._create_visual_hwnd(rect)
+            flags = _SWP_NOACTIVATE | _SWP_NOSENDCHANGING | _SWP_SHOWWINDOW
+            if not self._api.user32.SetWindowPos(new_hwnd, self._pet_hwnd, x, y, w, h, flags):
+                raise ctypes.WinError(ctypes.get_last_error())
+            _check_hr(
+                _com_call(
+                    self._dcomp_dev, 6, ctypes.c_long,
+                    (wintypes.HWND, wintypes.BOOL, ctypes.POINTER(ctypes.c_void_p)),
+                    new_hwnd, True, ctypes.byref(new_target),
+                ),
+                "IDCompositionDevice::CreateTargetForHwnd",
+            )
+            _check_hr(
+                _com_call(
+                    self._dcomp_dev, 7, ctypes.c_long,
+                    (ctypes.POINTER(ctypes.c_void_p),),
+                    ctypes.byref(new_visual),
+                ),
+                "IDCompositionDevice::CreateVisual",
+            )
+            _check_hr(
+                _com_call(new_visual, 11, ctypes.c_long, (wintypes.UINT,), _DCOMP_INTERP_LINEAR),
+                "IDCompositionVisual::SetBitmapInterpolationMode",
+            )
+            _check_hr(
+                _com_call(new_visual, 12, ctypes.c_long, (wintypes.UINT,), _DCOMP_BORDER_SOFT),
+                "IDCompositionVisual::SetBorderMode",
+            )
+            new_swapchain = self._create_swapchain_for_size(src_w, src_h)
+            render(new_swapchain)
+            hr_present = int(
+                _com_call(new_swapchain, 8, ctypes.c_long, (wintypes.UINT, wintypes.UINT), 0, 0)
+            )
+            if hr_present < 0:
+                return hr_present
+            sx = phys_w / float(src_w)
+            sy = phys_h / float(src_h)
+            matrix_key = (
+                (-sx, 0.0, 0.0, sy, float(phys_w), 0.0)
+                if mirrored
+                else (sx, 0.0, 0.0, sy, 0.0, 0.0)
+            )
+            mat = _D2D_MATRIX_3X2_F(*matrix_key)
+            _check_hr(
+                _com_call(
+                    new_visual, 8, ctypes.c_long,
+                    (ctypes.POINTER(_D2D_MATRIX_3X2_F),),
+                    ctypes.byref(mat),
+                ),
+                "IDCompositionVisual::SetTransform",
+            )
+            _check_hr(
+                _com_call(new_visual, 15, ctypes.c_long, (ctypes.c_void_p,), new_swapchain),
+                "IDCompositionVisual::SetContent",
+            )
+            # Commit both targets on the shared IDCompositionDevice in one DWM VSync frame:
+            # old_visual disappears at the exact frame new_visual appears at the new rect.
+            _check_hr(
+                _com_call(new_target, 3, ctypes.c_long, (ctypes.c_void_p,), new_visual),
+                "IDCompositionTarget::SetRoot(new)",
+            )
+            roots_changed = True
+            _check_hr(
+                _com_call(self._dcomp_target, 3, ctypes.c_long, (ctypes.c_void_p,), None),
+                "IDCompositionTarget::SetRoot(old=None)",
+            )
+            _check_hr(_com_call(self._dcomp_dev, 3, ctypes.c_long, ()), "IDCompositionDevice::Commit")
+
+            old_hwnd = self._visual_hwnd
+            old_target = self._dcomp_target
+            old_visual = self._dcomp_visual
+            old_swapchain = self._swapchain
+            self._visual_hwnd = new_hwnd
+            self._dcomp_target = new_target
+            self._dcomp_visual = new_visual
+            self._swapchain = new_swapchain
+            self._sc_size = (src_w, src_h)
+            self._last_matrix = matrix_key
+            self._last_rect = rect
+            self._geometry_dirty = False
+            self._visible = True
+            swapped = True
+
+            # Keep the detached old HWND alive briefly after Commit() so DWM latches
+            # the atomic root swap before DestroyWindow removes the old node.
+            retired = getattr(self, "_retired_visuals", None)
+            entry = (
+                time.perf_counter() + _RETIRE_DELAY_S,
+                old_hwnd,
+                old_target,
+                old_visual,
+                old_swapchain,
+            )
+            if retired is not None:
+                retired.append(entry)
+                self._drain_retired_visuals()
+            else:
+                self._destroy_retired_entry(entry)
+            return 0
+        finally:
+            if not swapped:
+                if roots_changed:
+                    # Restore the committed scene before a caller retries on the old chain.
+                    try:
+                        _com_call(new_target, 3, ctypes.c_long, (ctypes.c_void_p,), None)
+                        _com_call(self._dcomp_target, 3, ctypes.c_long, (ctypes.c_void_p,), self._dcomp_visual)
+                        _com_call(self._dcomp_dev, 3, ctypes.c_long, ())
+                    except Exception:
+                        pass
+                _com_release(new_swapchain)
+                _com_release(new_visual)
+                _com_release(new_target)
+                if new_hwnd:
+                    try:
+                        self._api.user32.DestroyWindow(new_hwnd)
+                    except Exception:
+                        pass
+
+    def present_video_frame(
+        self,
+        src_tex: int | ctypes.c_void_p,
+        src_subresource: int,
+        *,
+        content_w: int,
+        content_h: int,
+        dst_w: int,
+        dst_h: int,
+        is_p010: bool = False,
+        full_range: bool = True,
+        mirror: bool = False,
+        geometry_rect: tuple[int, int, int, int] | None = None,
+        alpha_floor: float = 1.5 / 255.0,
+        opacity: float = 1.0,
+    ) -> bool:
+        """Draw a borrowed NV12/P010 texture slice on the current presenter's device.
+
+        ``content_h`` is the height of one half of the stacked frame. The destination
+        dimensions are swapchain pixels. ``geometry_rect`` is an optional physical
+        screen (x, y, width, height) for the visual HWND.
+        """
+        self._video_active = False
+        if not self.active or not self._video_support_enabled or self._video_shader_failed:
+            return False
+        source = src_tex if isinstance(src_tex, ctypes.c_void_p) else ctypes.c_void_p(src_tex)
+        if not source.value or min(content_w, content_h, dst_w, dst_h) <= 0:
+            return False
+        if not (math.isfinite(alpha_floor) and 0 <= alpha_floor < 1 and 0 <= opacity <= 1):
+            return False
+
+        self._drain_retired_visuals()
+        rect = geometry_rect
+        if rect is None:
+            rect = self._last_rect if self._visible and not self._geometry_dirty else self._pet_physical_rect()
+        if rect is None or min(rect[2:]) <= 0:
+            return False
+        if rect != self._last_rect:
+            self._geometry_dirty = True
+        try:
+            shader = self._video_shader
+            if shader is None:
+                try:
+                    from ._video_shader import _VideoShader
+
+                    shader = self._video_shader = _VideoShader(self._dev, self._ctx)
+                except Exception:
+                    self._video_shader_failed = True
+                    raise
+
+            def render(chain: ctypes.c_void_p) -> None:
+                backbuf = self._get_backbuffer(chain)
+                try:
+                    _com_call(self._multithread, 3, None, ())  # ID3D10Multithread::Enter
+                    try:
+                        shader.render(
+                            source, src_subresource, backbuf, (content_w, content_h), (dst_w, dst_h),
+                            is_p010=is_p010, full_range=full_range, mirror=mirror,
+                            alpha_floor=alpha_floor, opacity=opacity,
+                        )
+                    finally:
+                        _com_call(self._multithread, 4, None, ())  # ID3D10Multithread::Leave
+                finally:
+                    _com_release(backbuf)
+
+            if (
+                self._visible and self._last_rect is not None and self._swapchain.value
+                and (self._last_rect[2:] != rect[2:] or self._sc_size != (dst_w, dst_h))
+            ):
+                hr = self._present_atomic_geometry_swap(render, (dst_w, dst_h), rect, *rect[2:], False)
+                _check_hr(hr, "IDXGISwapChain::Present(video)")
+            else:
+                needs_commit = self._ensure_swapchain(dst_w, dst_h) or getattr(self, "_commit_pending", False)
+                if needs_commit:
+                    self._commit_pending = True
+                matrix_key = (rect[2] / dst_w, 0.0, 0.0, rect[3] / dst_h, 0.0, 0.0)
+                if matrix_key != self._last_matrix:
+                    self._last_matrix = None
+                    matrix = _D2D_MATRIX_3X2_F(*matrix_key)
+                    _check_hr(
+                        _com_call(self._dcomp_visual, 8, ctypes.c_long,
+                                  (ctypes.POINTER(_D2D_MATRIX_3X2_F),), ctypes.byref(matrix)),
+                        "IDCompositionVisual::SetTransform(video)",
+                    )
+                    self._last_matrix = matrix_key
+                    self._commit_pending = True
+                    needs_commit = True
+                render(self._swapchain)
+                if self._geometry_dirty or rect != self._last_rect or not self._visible:
+                    if not self._sync_geometry_rect(rect):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                _check_hr(
+                    _com_call(self._swapchain, 8, ctypes.c_long, (wintypes.UINT, wintypes.UINT), 0, 0),
+                    "IDXGISwapChain::Present(video)",
+                )
+                if needs_commit:
+                    _check_hr(_com_call(self._dcomp_dev, 3, ctypes.c_long, ()), "IDCompositionDevice::Commit")
+                    self._commit_pending = False
+        except Exception as error:
+            self._last_matrix = None
+            _LOGGER.warning("DirectComposition video frame failed: %s", error)
+            return False
+        self._video_active = True
         return True
 
     def present(
@@ -658,14 +1069,65 @@ class DCompPresenter:
         if src_w <= 0 or src_h <= 0:
             return False
 
-        phys_w, phys_h = self.sync_geometry(visible=True)
+        self._drain_retired_visuals()
+
+        atomic_rect: tuple[int, int, int, int] | None = None
+        defer_move_sync = False
+        if (
+            self._visible
+            and self._last_rect is not None
+            and self._geometry_dirty
+            and self._visual_hwnd
+            and self._dcomp_dev.value
+            and self._dcomp_target.value
+            and self._swapchain.value
+        ):
+            probed = self._pet_physical_rect()
+            if probed is not None:
+                if probed[2:] != self._last_rect[2:]:
+                    atomic_rect = probed
+                    phys_w, phys_h = probed[2:]
+                else:
+                    phys_w, phys_h = probed[2:]
+                    if probed != self._last_rect:
+                        defer_move_sync = True
+                    else:
+                        self._geometry_dirty = False
+        if atomic_rect is None and not defer_move_sync:
+            if self._visible and self._last_rect is not None and not self._geometry_dirty:
+                phys_w, phys_h = self._last_rect[2:]
+            else:
+                phys_w, phys_h = self.sync_geometry(visible=True)
         if target_size is not None:
             phys_w = max(1, int(target_size[0]))
             phys_h = max(1, int(target_size[1]))
 
         for attempt in range(2):
             try:
-                needs_commit = self._ensure_swapchain(src_w, src_h)
+                if atomic_rect is not None and self._dcomp_dev.value and self._dcomp_target.value:
+                    hr_present = self._present_atomic_geometry_swap(
+                        lambda chain: self._upload_to_swapchain(chain, image),
+                        (src_w, src_h), atomic_rect, phys_w, phys_h, mirrored,
+                    )
+                    hr_u32 = hr_present & 0xFFFFFFFF
+                    if hr_present < 0:
+                        if hr_u32 in (_DXGI_ERROR_DEVICE_REMOVED, _DXGI_ERROR_DEVICE_RESET) and attempt == 0:
+                            _LOGGER.warning("DXGI device lost (%#010x); recreating DirectComposition resources", hr_u32)
+                            self._release_device_resources()
+                            self._create_device_resources()
+                            atomic_rect = None
+                            phys_w, phys_h = self.sync_geometry(visible=True)
+                            if target_size is not None:
+                                phys_w = max(1, int(target_size[0]))
+                                phys_h = max(1, int(target_size[1]))
+                            continue
+                        _check_hr(hr_present, "IDXGISwapChain::Present")
+                    self._video_active = False
+                    return True
+
+                needs_commit = self._ensure_swapchain(src_w, src_h) or getattr(self, "_commit_pending", False)
+                if needs_commit:
+                    self._commit_pending = True
                 sx = phys_w / float(src_w)
                 sy = phys_h / float(src_h)
                 matrix_key = (
@@ -684,35 +1146,14 @@ class DCompPresenter:
                         "IDCompositionVisual::SetTransform",
                     )
                     self._last_matrix = matrix_key
+                    self._commit_pending = True
                     needs_commit = True
 
-                backbuf = ctypes.c_void_p()
-                _check_hr(
-                    _com_call(
-                        self._swapchain, 9, ctypes.c_long,
-                        (wintypes.UINT, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)),
-                        0, ctypes.byref(_IID_ID3D11Texture2D), ctypes.byref(backbuf),
-                    ),
-                    "IDXGISwapChain::GetBuffer",
-                )
-                try:
-                    bits = image.constBits()
-                    pybuf = _Py_buffer()
-                    if self._api.py_get_buffer(bits, ctypes.byref(pybuf), 0) != 0:
-                        raise RuntimeError("PyObject_GetBuffer failed on QImage.constBits()")
-                    try:
-                        _com_call(
-                            self._ctx, 48, None,
-                            (
-                                ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p,
-                                ctypes.c_void_p, wintypes.UINT, wintypes.UINT,
-                            ),
-                            backbuf, 0, None, pybuf.buf, image.bytesPerLine(), 0,
-                        )
-                    finally:
-                        self._api.py_release_buffer(ctypes.byref(pybuf))
-                finally:
-                    _com_release(backbuf)
+                self._upload_to_swapchain(self._swapchain, image)
+
+                if defer_move_sync:
+                    self.sync_geometry(visible=True)
+                    defer_move_sync = False
 
                 hr_present = int(
                     _com_call(self._swapchain, 8, ctypes.c_long, (wintypes.UINT, wintypes.UINT), 0, 0)
@@ -727,6 +1168,8 @@ class DCompPresenter:
                     _check_hr(hr_present, "IDXGISwapChain::Present")
                 if needs_commit:
                     _check_hr(_com_call(self._dcomp_dev, 3, ctypes.c_long, ()), "IDCompositionDevice::Commit")
+                    self._commit_pending = False
+                self._video_active = False
                 return True
             except Exception as error:
                 if attempt == 0 and self._visual_hwnd:
@@ -734,6 +1177,11 @@ class DCompPresenter:
                     try:
                         self._release_device_resources()
                         self._create_device_resources()
+                        atomic_rect = None
+                        phys_w, phys_h = self.sync_geometry(visible=True)
+                        if target_size is not None:
+                            phys_w = max(1, int(target_size[0]))
+                            phys_h = max(1, int(target_size[1]))
                         continue
                     except Exception:
                         pass

@@ -214,7 +214,7 @@ class VoiceController(QObject):
         self._utterance_id += 1
         utterance = _Utterance(
             self._utterance_id, clip, clip.text, clip.duration_ms, now, pack.volume * clip.volume,
-            request_speech_envelope(clip.file), grant,
+            request_speech_envelope(clip.file) if speaking_action is not None else None, grant,
         )
         self._speaking_action = speaking_action
         self._utterance = utterance
@@ -458,7 +458,9 @@ class VoiceController(QObject):
         utterance.started_ms = None
         utterance.requested_ms = self._now_ms()
         try:
-            if utterance.envelope_job is None or utterance.envelope_job.cancelled():
+            if self._speaking_action is not None and (
+                utterance.envelope_job is None or utterance.envelope_job.cancelled()
+            ):
                 utterance.envelope_job = request_speech_envelope(utterance.clip.file)
             if not is_current():
                 return

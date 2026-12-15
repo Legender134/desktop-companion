@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from . import _pack_archive_io
 from ._pack_archive_io import InstallSettingsState, valid_install_transaction_id
@@ -28,6 +28,9 @@ from .product import DEFAULT_PET_ID
 from .resource_locator import resource_root
 from .tuning_catalog import TuningCatalog
 
+if TYPE_CHECKING:
+    from .settings_writer import SettingsWriter
+
 
 CURRENT_SCHEMA_VERSION = 11
 MAIN_INSTANCE_ID = "main"
@@ -37,7 +40,7 @@ _GLOBAL_SETTING_FIELDS = (
     "schema_version", "wander_enabled", "wander_intensity", "gaze_enabled", "gaze_mode",
     "autonomous_actions_enabled", "auto_form_switch_enabled", "hover_digits_enabled", "always_on_top",
     "sound_enabled", "menu_details_enabled", "auto_update_check_enabled", "animation_speed",
-    "movement_speed", "effects_quality", "ui_theme", "form_switch_mode", "form_music_mode",
+    "movement_speed", "effects_quality", "video_decode_mode", "ui_theme", "form_switch_mode", "form_music_mode",
     "voice_enabled", "voice_volume", "voice_subtitles_enabled", "voice_autoplay_enabled",
     "voice_on_click_enabled", "pack_storage_dir", "wallpaper_sync_enabled",
     "wallpaper_restore_on_exit", "wallpaper_owner_instance_id",
@@ -50,6 +53,7 @@ VALID_SPEEDS = frozenset({"slow", "normal", "fast"})
 VALID_WANDER_INTENSITIES = frozenset({"quiet", "standard", "active"})
 VALID_GAZE_MODES = frozenset({"active", "always"})
 VALID_EFFECTS_QUALITIES = frozenset({"full", "simplified"})
+VALID_VIDEO_DECODE_MODES = frozenset({"auto", "webp_only"})
 VALID_UI_THEMES = frozenset({"system", "dark", "light"})
 VALID_FORM_SWITCH_MODES = frozenset({"instant", "transition"})
 VALID_FORM_MUSIC_MODES = frozenset({"action_audio", "music_library"})
@@ -69,6 +73,10 @@ class Logger(Protocol):
 
 class _SchemaVersionError(ValueError):
     """Settings version metadata with a safe diagnostic."""
+
+
+class SettingsConflictError(OSError):
+    """Settings file changed on disk during an in-flight save."""
 
 
 @dataclass(frozen=True)
@@ -167,6 +175,7 @@ class AppSettings:
     ai_base_url: str = "https://api.openai.com/v1"
     ai_model: str = "gpt-4o-mini"
     ai_persona_overrides: dict[str, PetPersonaDefinition] = field(default_factory=dict, repr=False)
+    video_decode_mode: str = "auto"
     _primary_projection: InstanceSettings | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -268,10 +277,42 @@ class SettingsStore:
     def __init__(self, path: Path, logger: Logger | None = None) -> None:
         self.path = Path(path)
         self._logger = logger or logging.getLogger(__name__)
-        self.pet_snapshot: PetRegistrySnapshot | None = None
+        self.writer: SettingsWriter | None = None
+        self._pet_snapshot: PetRegistrySnapshot | None = None
         self._install_commit: tuple[str, Callable[[str], Event | None]] | None = None
         self._install_retirements: dict[str, Event] = {}
         self.save_generation = 0
+
+    def drain(self) -> None:
+        if self.writer is not None:
+            self.writer.drain()
+
+    @property
+    def pet_snapshot(self) -> PetRegistrySnapshot | None:
+        return self._pet_snapshot
+
+    @pet_snapshot.setter
+    def pet_snapshot(self, snapshot: PetRegistrySnapshot | None) -> None:
+        self.drain()
+        self._pet_snapshot = snapshot
+
+    def detached(self) -> SettingsStore:
+        """Capture the current immutable registry and thread-safe retirement events."""
+        if self._install_commit is not None:
+            raise RuntimeError("An install receipt requires a synchronous settings save")
+        copy = SettingsStore(self.path, self._logger)
+        copy.pet_snapshot = self.pet_snapshot
+        copy._install_retirements = self._install_retirements.copy()
+        return copy
+
+    def accept_commit(self, copy: SettingsStore) -> None:
+        # No install can interleave with an outstanding ordinary save.
+        self.save_generation += copy.save_generation
+        for key in self._install_retirements.keys() - copy._install_retirements.keys():
+            del self._install_retirements[key]
+
+    def log_post_commit_error(self, error: Exception) -> None:
+        self._logger.warning("Settings were saved before a post-commit operation failed (%s)", type(error).__name__)
 
     @contextmanager
     def using_pet_snapshot(self, snapshot: PetRegistrySnapshot) -> Iterator[None]:
@@ -287,6 +328,7 @@ class SettingsStore:
         """Bind the receipt and its rollback journal to this INI replacement."""
         if not valid_install_transaction_id(transaction_id):
             raise ValueError("Invalid pack install transaction ID")
+        self.drain()
         previous = self._install_commit
         self._install_commit = transaction_id, prepare
         try:
@@ -296,6 +338,7 @@ class SettingsStore:
 
     def read_install_state(self, *, require_readable: bool = False) -> InstallSettingsState | None:
         """Read the exact settings commit evidence without loading pet resources."""
+        self.drain()
         try:
             state, _ = self._parse_install_state(self._read_for_commit())
             return state
@@ -410,6 +453,7 @@ class SettingsStore:
         return result
 
     def load(self, *, defer_pet_validation: bool = False) -> AppSettings:
+        self.drain()
         if not self.path.exists():
             return AppSettings()
 
@@ -522,7 +566,11 @@ class SettingsStore:
             pass
         return None
 
-    def save(self, settings: AppSettings) -> None:
+    def save(self, settings: AppSettings, *, deferred: bool = False) -> None:
+        if deferred and self.writer is not None and self._install_commit is None:
+            self.writer.submit(settings)
+            return
+        self.drain()
         normalized = self._normalize(settings)
         parser = configparser.ConfigParser(interpolation=None)
         global_values = {name: str(getattr(normalized, name)) for name in _GLOBAL_SETTING_FIELDS}
@@ -605,7 +653,7 @@ class SettingsStore:
             if install_commit is not None and previous_settings is not None:
                 retirement = install_commit[1](previous_settings.digest)
             if self._read_for_commit() != original:
-                raise OSError("保存期间设置文件已变化，已保留原件。")
+                raise SettingsConflictError("保存期间设置文件已变化，已保留原件。")
             expected = temporary_path.stat()
             try:
                 _pack_archive_io.durable_pack_replace(temporary_path, self.path)
@@ -711,6 +759,8 @@ class SettingsStore:
             if effects_quality in VALID_EFFECTS_QUALITIES
             else defaults.effects_quality
         )
+        mode = section.get("video_decode_mode", defaults.video_decode_mode).strip().lower()
+        values["video_decode_mode"] = mode if mode in VALID_VIDEO_DECODE_MODES else defaults.video_decode_mode
         raw_hd = section.get("hd_pack_pets", "")
         values["hd_pack_pets"] = frozenset(
             item.strip() for item in raw_hd.split(",") if item.strip() and is_valid_pet_id(item.strip())
@@ -892,6 +942,10 @@ class SettingsStore:
                 settings.effects_quality.lower()
                 if settings.effects_quality.lower() in VALID_EFFECTS_QUALITIES
                 else AppSettings.effects_quality
+            ),
+            video_decode_mode=(
+                settings.video_decode_mode
+                if settings.video_decode_mode in VALID_VIDEO_DECODE_MODES else AppSettings.video_decode_mode
             ),
             ui_theme=(settings.ui_theme if settings.ui_theme in VALID_UI_THEMES else AppSettings.ui_theme),
             form_switch_mode=(
