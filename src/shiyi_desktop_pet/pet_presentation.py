@@ -7,7 +7,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import QPoint, QRect, QRectF
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF
 from PySide6.QtGui import QImage, QScreen
 from PySide6.QtWidgets import QApplication
 
@@ -159,6 +159,7 @@ class PetPresentation:
         self.alpha_cache = BodyAlphaCache()
         self.displayed_frame: tuple[tuple[object, ...], int, int] | None = None
         self.hover_snapshot = _EMPTY_HOVER_SNAPSHOT
+        self._hover_key: tuple[object, ...] | None = None
 
     def show_frame(
         self, frame: RenderedFrame, scale_percent: int, *, preview: bool = False,
@@ -179,36 +180,50 @@ class PetPresentation:
 
     def release_render_buffers(self) -> None:
         self.window.release_render_buffers()
+        self._hover_key = None
         self.hover_snapshot = _EMPTY_HOVER_SNAPSHOT
         self.displayed_frame = None
         self.alpha_cache.clear()
 
-    def refresh_hover_snapshot(self, cursor: QPoint) -> None:
+    def refresh_hover_snapshot(self, cursor: QPoint | QPointF) -> bool:
+        """Share one alpha sample per displayed pose across gaze and digit routing."""
         frame = self.window.current_frame
         if frame is None:
+            changed = self.hover_snapshot is not _EMPTY_HOVER_SNAPSHOT
             self.hover_snapshot = _EMPTY_HOVER_SNAPSHOT
-            return
+            self._hover_key = None
+            return changed
         body_global = self.window.body_global_rect()
-        body_w = body_global.width()
+        visible = self.window.isVisible() and not self.window.isMinimized()
+        # Visibility controls routing, independently of sampled pixel coverage.
+        inside = body_global.contains(QPointF(cursor))
+        cx, cy = float(cursor.x()), float(cursor.y())
         img_w = frame.body_image.width()
         img_h = frame.body_image.height()
-        scale = body_w / img_w if img_w > 0 else 0.0
-        hit = self.window.body_hit_test(self.window.mapFromGlobal(cursor))
-        visible = self.window.isVisible()
-        cx, cy = float(cursor.x()), float(cursor.y())
+        if frame.body_image.isNull() and frame.native_size is not None:
+            img_w, img_h = frame.native_size
+        context = self.window.body_hit_context() if self.window.body_hit_context is not None else None
+        key = (context, cx, cy, visible, body_global, img_w, img_h, self.window.surface_serial if inside else None)
+        if key == self._hover_key:
+            return False
+        context_changed = self._hover_key is None or self._hover_key[0] != context
+        self._hover_key = key
+        hit = inside and self.window.body_hit_test(QPointF(cursor) - self.window._frame_geometry().topLeft())
+        previous = self.hover_snapshot
         self.hover_snapshot = HoverSnapshot(
             alpha=b"",
             cursor_hit=hit,
             width=img_w,
             height=img_h,
             bytes_per_line=0,
-            scale=scale,
+            scale=body_global.width() / img_w if img_w > 0 else 0.0,
             window_x=body_global.x(),
             window_y=body_global.y(),
             visible=visible,
             cursor_x=cx,
             cursor_y=cy,
         )
+        return context_changed or previous != self.hover_snapshot
 
     def alpha_bytes(self, frame: RenderedFrame) -> tuple[bytes, int]:
         key = frame.identity

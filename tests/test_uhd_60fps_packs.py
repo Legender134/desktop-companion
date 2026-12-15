@@ -735,6 +735,93 @@ def test_tier_builder_rejects_failed_gates(gate):
     with pytest.raises(ValueError, match="QA"):
         build_hd_packs._require_pack_qa(report)
 
+
+def test_colab_yuanyao_stitched_reveal_preserves_both_endpoints_and_duration():
+    from tools import colab_vfi60_build as colab
+
+    action = {"frame_count": 234, "frame_durations": [42, 41, 42] * 78, "loop_close": False}
+    counts = {"standard": 108, "hd": 234, "uhd": 585}
+    plans = colab._plan_action_tiers("yuanyao", action, 234, list(counts))
+    for tier, count in counts.items():
+        plan = plans[tier]
+        assert plan["frame_count"] == count
+        assert sum(plan["frame_durations"] or [plan["frame_ms"]] * count) == 9750
+        assert (plan["positions"][0], plan["positions"][-1]) == (0, 233)
+
+
+@pytest.mark.parametrize("pet_id", ["yuanyao", "nangongwan3d", "mazhimo", "songyu", "ziling"])
+def test_colab_phase1_versions_only_opted_in_plans(tmp_path, pet_id):
+    from tools import colab_vfi60_build as colab
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"fixture")
+    act = ActionSpec("idle", "Idle", "idle", video=source)
+    raw = {"actions": {"idle": {"frame_count": 24}}}
+    tiers = ["standard", "hd", "uhd"]
+    profiles = {
+        tier: {k: colab.TIER_PROFILES[tier][pet_id][k] for k in ("target_frame_ms", "fps", "max_frames_per_action")}
+        for tier in tiers
+    }
+    info = source.stat()
+    legacy = ["phase1-v4", str(source), info.st_size, info.st_mtime_ns, raw["actions"]["idle"],
+              None, profiles, 2048, 0.5, 2000, colab._REALESRGAN_SHA256]
+    key = colab._phase1_source_key(act, raw, pet_id, tiers, 2048, 0.5, 2000)
+    expected = legacy + ["vfi-planner-v2"] if pet_id == "yuanyao" else legacy
+    assert key == colab._fingerprint(expected)
+
+
+@pytest.mark.parametrize(("case", "error"), [
+    ("omitted", None), ("valid", None), ("missing", "voice.json"), ("missing_manifest", "voice.json"),
+    ("malformed", "invalid voice.json"),
+    ("empty", "voice.json.clips"), ("unknown", "clip.actions"), ("missing_wav", "voice_second.wav"),
+    ("bad_header", "RIFF/WAVE"),
+])
+def test_colab_explicit_voice_preflight_precedes_gpu_and_output(tmp_path, monkeypatch, capsys, case, error):
+    from unittest.mock import Mock
+    from test_voice_system import _clip, _write_voice, _write_wav
+    from tools import colab_vfi60_build as colab
+
+    spec = tmp_path / "pet.yaml"
+    spec.write_text(json.dumps({
+        "id": "yuanyao", "display_name": "Yuanyao",
+        "actions": {"speak": {"role": "interaction", "label": "Speak", "video": "speak.mp4"}},
+    }), encoding="utf-8")
+    voice = tmp_path / "voice"
+    work, out = tmp_path / "work", tmp_path / "out"
+    argv = ["build", "--pet-id", "yuanyao", "--spec", str(spec), "--gpu-only",
+            "--work-root", str(work), "--out-zip-dir", str(out)]
+    if case != "omitted":
+        argv.extend(["--voice-dir", str(voice)])
+    if case not in {"omitted", "missing"}:
+        voice.mkdir()
+    if case == "malformed":
+        (voice / "voice.json").write_text("{", encoding="utf-8")
+    elif case not in {"omitted", "missing", "missing_manifest"}:
+        clips = [_clip(actions=["unknown" if case == "unknown" else "speak"]), _clip("second")]
+        _write_voice(voice, [] if case == "empty" else clips, speakingActions={"forms": {"default": "speak"}})
+        _write_wav(voice / "voice_first.wav")
+        if case == "bad_header":
+            (voice / "voice_second.wav").write_bytes(b"invalid")
+        elif case != "missing_wav":
+            _write_wav(voice / "voice_second.wav")
+    monkeypatch.setattr(sys, "argv", argv)
+    gpu = Mock(return_value={})
+    monkeypatch.setattr(colab, "_run_phase05_super_res", gpu)
+    monkeypatch.setattr(colab, "_run_phase1_vfi", Mock(return_value={}))
+    monkeypatch.setattr(colab, "_run_phase2_birefnet", Mock(return_value=({}, None)))
+    if error:
+        with pytest.raises(SystemExit) as exc:
+            colab.main()
+        assert exc.value.code == 2
+        message = capsys.readouterr().err
+        assert "--voice-dir" in message and error in message
+        gpu.assert_not_called()
+        assert not work.exists() and not out.exists()
+    else:
+        assert colab.main() == 0
+        gpu.assert_called_once()
+
+
 def test_colab_vfi_cache_requires_matching_tiers(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from tools import colab_vfi60_build as colab

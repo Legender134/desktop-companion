@@ -50,7 +50,12 @@ def _system_memory_bytes() -> int | None:
 
 
 def _default_surface_cache_bytes() -> int:
-    total = _system_memory_bytes()
+    return _surface_budget_bytes(_system_memory_bytes())
+
+
+def _surface_budget_bytes(total: int | None) -> int:
+    if total is not None and total >= 24 * 1024**3:
+        return 1280 * 1024 * 1024
     if total is not None and total >= 15 * 1024**3:
         return 896 * 1024 * 1024
     return 448 * 1024 * 1024
@@ -272,7 +277,10 @@ def _surface_entry_bytes(surface: QImage, frame: RenderedFrame | None, mask: QIm
     images = (surface,) if frame is None else (surface, frame.image, frame.body_image)
     if mask is not None:
         images = (*images, mask)
-    return sum({image.cacheKey(): image.sizeInBytes() for image in images}.values())
+    return sum({
+        image.cacheKey(): max(image.sizeInBytes(), len(getattr(image, "_strip_storage", ())))
+        for image in images
+    }.values())
 
 
 class SurfaceCache:
@@ -380,6 +388,58 @@ class SurfaceCache:
         with self._guard():
             if self._plans.pop((owner, reservation), None) is not None:
                 self._set_planned_keys_locked(self._combined_plans_locked())
+
+    def lend_resident_tail(
+        self, reservation: object, protected: Collection[_SurfaceKey], *, owner: object = None,
+    ) -> dict[_SurfaceKey, tuple[int, object]]:
+        """Pin ready return poses and lend only this owner's remaining resident claims."""
+        with self._guard():
+            requested = dict.fromkeys(protected)
+            lent = {}
+            for key, entry in tuple(self._resident.items()):
+                if key in self._planned_keys or key in requested:
+                    continue
+                if owner is None:
+                    lent[key] = entry.priority, entry.tag
+                else:
+                    claim = entry.claims.get(owner)
+                    if not claim or not claim[2]:
+                        continue
+                    lent[key] = claim[:2]
+                    self._set_claim_locked(key, entry, owner, (*claim[:2], False), resident=True)
+                    retained = [priority for priority, _, pin in entry.claims.values() if pin]
+                    if retained:
+                        self._resident[key] = replace(entry, priority=max(retained))
+                        continue
+                self._demote_locked(key, clear_claims=False)
+            # A sibling may have reserved bytes against now-evictable streams.
+            # Retain the current pose first, then only as much of the cached
+            # return prefix as fits without displacing any accepted reservation.
+            slot = owner, reservation
+            combined = self._combined_plans_locked(exclude=slot)
+            remaining = self._max_bytes - self._protected_bytes_locked(combined)
+            plan = {}
+            for key in requested:
+                entry = self._entry_locked(key)
+                if entry is None or entry.frame is None:
+                    continue
+                cost = 0 if key in self._resident or key in combined else entry.size
+                if cost <= remaining:
+                    remaining -= cost
+                    plan[key] = entry.size
+                    combined[key] = max(combined.get(key, 0), entry.size)
+            self._plans[slot] = plan
+            self._set_planned_keys_locked(combined)
+            return lent
+
+    def restore_resident_tail(
+        self, reservation: object, lent: dict[_SurfaceKey, tuple[int, object]], *,
+        owner: object = None, owner_quota: int | None = None,
+    ) -> None:
+        """Reclaim surviving pixels with the usual shared-owner and quota checks."""
+        for key, (priority, tag) in lent.items():
+            self.get_ready(key, resident=True, priority=priority, tag=tag, owner=owner, owner_quota=owner_quota)
+        self.release_stream_plan(reservation, owner=owner)
 
     def _combined_plans_locked(self, *, exclude=None) -> dict[_SurfaceKey, int]:
         combined = {}
@@ -896,6 +956,7 @@ class _StripOpeningGroup:
     keys: tuple[_SurfaceKey, ...]
     reservation: object = field(default_factory=object)
     remaining: set[int] = field(default_factory=set)
+    promotions: dict[_SurfaceKey, tuple[int, object]] = field(default_factory=dict)
     completed: bool = False
 
 
@@ -912,6 +973,8 @@ class _StripJob:
     decoded_callback: bool = False
     stagger_decode: bool = False
     pinned: bool = False
+    speculative: object | None = None
+    latency_class: object | None = None
     urgent: bool = False
     decoded: bool = False
     cancelled: bool = False
@@ -978,6 +1041,7 @@ class AsyncAtlasPreloader(QObject):
         self._active_strips: dict[int, tuple[_StripJob, list[_DetachBarrier]]] = {}
         self._shared_strip_submission: tuple[_StripJob, int] | None = None
         self._strip_latencies: deque[float] = deque(maxlen=24)
+        self._latency_classes: OrderedDict[object, deque[float]] = OrderedDict()
         self._target: tuple[int, int, bool] | None = None
         self._target_version = 0
         self._transient: tuple[_SurfaceKey, int, _ReadyFrame] | None = None
@@ -1013,16 +1077,25 @@ class AsyncAtlasPreloader(QObject):
             _discard_pixels(self._transient)
         self._transient = ready
 
-    def strip_horizon_rows(self, row_duration_ms: float) -> int:
+    def strip_horizon_rows(self, row_duration_ms: float, *, latency_class: object | None = None) -> int:
         """Keep current coverage plus time for recently observed queue-to-ready work."""
         if row_duration_ms <= 0:
             return 6
         with defer_image_disposal(), self._condition:
-            latencies = sorted(self._strip_latencies)
+            latencies = sorted(self._strip_latencies if latency_class is None
+                               else self._latency_classes.get(latency_class, ()))
         if not latencies:
             return 6
         recent_p90_ms = latencies[math.ceil(0.9 * len(latencies)) - 1]
         return min(8, max(6, 2 + math.ceil(recent_p90_ms / row_duration_ms)))
+
+    def strip_recovery_ms(self, latency_class: object) -> float:
+        """Use recent faster jobs to estimate when a newly queued row can first help."""
+        with self._condition:
+            samples = self._latency_classes.get(latency_class, ())
+            if len(samples) < 4:
+                return 0.0
+            return sorted(samples)[len(samples) // 4]
 
     def _wake_worker(self) -> None:
         session = self._decode_session
@@ -1354,6 +1427,10 @@ class AsyncAtlasPreloader(QObject):
         if not group.cache.are_frames_cached(group.keys):
             self._cancel_opening_group(PreloadCancelled("Opening runway did not publish every required frame"))
             return
+        # Pinned speculative jobs may have published unclaimed, nonresident
+        # cells. Adopt all of them only after the complete runway is protected.
+        for key, (priority, tag) in group.promotions.items():
+            group.cache.get_ready(key, resident=True, priority=priority, tag=tag)
         group.completed = True
         self._notify_preload(group.generation, group.payload, None)
 
@@ -1369,6 +1446,12 @@ class AsyncAtlasPreloader(QObject):
         with self._condition:
             group = self._opening_group
             return group is not None and group.payload == payload
+
+    def opening_ready(self, payload: object) -> bool:
+        with self._condition:
+            group = self._opening_group
+            return (group is not None and group.payload is payload and group.completed
+                    and group.cache.are_frames_cached(group.keys))
 
     def _run_strip_job(self, job: _StripJob, session: DecodeSession | None = None) -> None:
         def is_current() -> bool:
@@ -1436,7 +1519,13 @@ class AsyncAtlasPreloader(QObject):
                     self._condition.notify_all()
                 self._complete_opening_strip(job, error)
                 if decoded and not job.stagger_decode and error is None and self._strip_is_current(job):
-                    self._strip_latencies.append((monotonic() - job.queued_at) * 1000)
+                    samples = self._strip_latencies
+                    if job.latency_class is not None:
+                        samples = self._latency_classes.setdefault(job.latency_class, deque(maxlen=24))
+                        self._latency_classes.move_to_end(job.latency_class)
+                        if len(self._latency_classes) > 16:
+                            self._latency_classes.popitem(last=False)
+                    samples.append((monotonic() - job.queued_at) * 1000)
                 group = job.opening_group
                 if group is not None and group is self._opening_group:
                     group.remaining.discard(id(job))
@@ -1491,6 +1580,8 @@ class AsyncAtlasPreloader(QObject):
         pinned: bool = False,
         urgent: bool = False,
         stagger_decode: bool = False,
+        latency_class: object | None = None,
+        speculative: object | None = None,
     ) -> _StripJob:
         request = _FrameRequest(
             scale_percent, screen_dpr, self.surface_cache.epoch, resident, self._target_version,
@@ -1502,6 +1593,7 @@ class AsyncAtlasPreloader(QObject):
             stream_publish=stream_publish,
             decoded_callback=stagger_decode if decoded_callback is None else decoded_callback,
             stagger_decode=stagger_decode, pinned=pinned, urgent=urgent,
+            latency_class=latency_class, speculative=speculative,
         )
 
     def request_opening_strip_batch(
@@ -1522,6 +1614,7 @@ class AsyncAtlasPreloader(QObject):
         opening_identity: object = None,
         stagger_decode: bool = False,
         decoded_callback: bool | None = None,
+        latency_class: object | None = None,
     ) -> int:
         """Join a matching prefetch or decode the opening on the priority worker."""
         with defer_image_disposal(), self._condition:
@@ -1535,7 +1628,7 @@ class AsyncAtlasPreloader(QObject):
                 resident=resident, priority=priority, tag=tag, decode_bytes=decode_bytes,
                 surface_bytes=surface_bytes, frame_identities=frame_identities,
                 stream_publish=True, cap_to_native=cap_to_native, stagger_decode=stagger_decode,
-                decoded_callback=decoded_callback,
+                decoded_callback=decoded_callback, latency_class=latency_class,
             )
             existing = self._matching_strip_job(dedupe_key, new_job.frame)
             previous = self._opening_strip
@@ -1547,7 +1640,9 @@ class AsyncAtlasPreloader(QObject):
             self._cancel_strip_jobs(keep=existing)
 
             key = _surface_key(opening_identity, scale_percent, screen_dpr, cap_to_native)
-            if opening_identity is not None:
+            if opening_identity is not None and self.are_frames_cached(
+                frame_identities, scale_percent, screen_dpr, cap_to_native=cap_to_native
+            ):
                 ready = self.surface_cache.get_ready(key, resident=resident, priority=priority, tag=tag)
                 if ready is not None:
                     if self._decode_session is not None:
@@ -1556,6 +1651,7 @@ class AsyncAtlasPreloader(QObject):
                     self._notify_preload(self._generation, payload, None)
                     return self._generation
             job = existing if existing is not None else new_job
+            job.speculative = None
             job.opening = _StripOpening(payload, opening_identity)
             self._opening_strip = job
             if existing is None:
@@ -1608,15 +1704,25 @@ class AsyncAtlasPreloader(QObject):
             for job in jobs:
                 row = tuple(_surface_key(identity, scale_percent, screen_dpr, cap_to_native)
                             for identity in job.frame_identities)
+                if job.frame is not None and job.frame.resident:
+                    group.promotions.update(dict.fromkeys(row, (job.frame.priority, job.frame.tag)))
                 if group.cache.are_frames_cached(row):
                     continue
                 if job.decode_bytes > self.decode_budget_bytes:
                     self._cancel_opening_group(OpeningBudgetExceeded("Opening strip exceeds the available decode budget"))
                     self._wake_strip_workers()
                     return self._generation
+                existing = self._matching_strip_job(job.key, job.frame)
+                if (existing is not None and existing.pinned
+                        and set(job.frame_identities).issubset(existing.frame_identities)):
+                    # A prefetch may already be inside WebP decoding. Adopt its
+                    # publication and completion under the same condition lock.
+                    job = existing
+                job.speculative = None
                 job.opening_group = group
                 group.remaining.add(id(job))
-                self._strip_queue[job.key] = job
+                if id(job) not in self._active_strips:
+                    self._strip_queue[job.key] = job
             self._complete_opening_group(group)
             self._wake_strip_workers()
             return self._generation
@@ -1640,27 +1746,54 @@ class AsyncAtlasPreloader(QObject):
         urgent: bool = False,
         stagger_decode: bool = False,
         decoded_callback: bool | None = None,
-    ) -> None:
+        latency_class: object | None = None,
+        speculative: object | None = None,
+    ) -> bool:
         """Decode a row strip and stream-prescale its frames directly into SurfaceCache."""
         with defer_image_disposal(), self._condition:
             if self._closed:
-                return
-            self._retarget(scale_percent, screen_dpr, cap_to_native=cap_to_native)
+                return False
+            if pinned and self._target is not None and self._target[:2] == (scale_percent, round(screen_dpr * 1000)):
+                # Background work (including return-idle during a capped wide
+                # spell) must not retarget the active owner or its watch.
+                pass
+            elif speculative is not None and self._target is not None:
+                return False
+            else:
+                self._retarget(scale_percent, screen_dpr, cap_to_native=cap_to_native)
             job = self._new_strip_job(
                 dedupe_key, batch_work, scale_percent, screen_dpr,
                 resident=resident, priority=priority, tag=tag, decode_bytes=decode_bytes,
                 surface_bytes=surface_bytes, frame_identities=frame_identities,
                 stream_publish=stream_publish, cap_to_native=cap_to_native, pinned=pinned,
                 urgent=urgent, stagger_decode=stagger_decode, decoded_callback=decoded_callback,
+                latency_class=latency_class, speculative=speculative,
             )
             existing = self._matching_strip_job(dedupe_key, job.frame)
             if existing is not None:
+                if speculative is not None:
+                    return True
+                existing.speculative = None
                 existing.pinned |= pinned
                 if urgent and not existing.urgent and existing.opening is None:
                     existing.urgent = True
                     self._wake_worker()
-                return
+                return True
             self._enqueue_strip_job(job)
+            return self._strip_queue.get(job.key) is job
+
+    def cancel_speculative(self, token: object) -> None:
+        """Retire only unclaimed click work. A real request clears the token."""
+        with defer_image_disposal(), self._condition:
+            for key, job in tuple(self._strip_queue.items()):
+                if job.speculative is token:
+                    del self._strip_queue[key]
+            for job, _ in self._active_strips.values():
+                if job.speculative is token:
+                    job.cancelled = True
+            if not self._closed:
+                self._wake_strip_workers()
+            self._condition.notify_all()
 
     def _enqueue_strip_job(self, job: _StripJob) -> None:
         self._strip_queue[job.key] = job
@@ -1710,10 +1843,15 @@ class AsyncAtlasPreloader(QObject):
             )
 
     def retarget(
-        self, scale_percent: int, screen_dpr: float, *, cap_to_native: bool = False
+        self, scale_percent: int, screen_dpr: float, *, cap_to_native: bool = False,
+        preserve_alternate_cap: bool = False,
     ) -> None:
         """Drop work for obsolete display sizes and demote stale resident loops."""
         with defer_image_disposal(), self._condition:
+            target = scale_percent, round(screen_dpr * 1000), cap_to_native
+            if preserve_alternate_cap and self._target is not None and self._target[:2] == target[:2]:
+                self._target = target
+                return
             self._retarget(scale_percent, screen_dpr, cap_to_native=cap_to_native)
 
     def _retarget(self, scale_percent: int, screen_dpr: float, *, cap_to_native: bool) -> None:
@@ -1740,6 +1878,7 @@ class AsyncAtlasPreloader(QObject):
         self._cancel_opening_group(PreloadCancelled("Opening runway target changed"))
         self._replace_transient(None)
         self._strip_latencies.clear()
+        self._latency_classes.clear()
         self._frame_errors.clear()
         self._unstoreable.clear()
         self._valid_strip_keys = None

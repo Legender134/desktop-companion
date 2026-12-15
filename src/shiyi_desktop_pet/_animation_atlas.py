@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import Future
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -25,6 +25,7 @@ from ._pet_pack_files import (
     _MAX_DECODED_PIXELS,
     _MAX_ROW_STRIPS,
     _check_atlas_file_size,
+    _stat_regular_atlas_file,
 )
 from .models import ActionKey, ActionRole, PetActionLayerDefinition, PetAtlasDefinition, PetDefinition
 from ._qt_image_workers import image_operations
@@ -46,7 +47,10 @@ class _AtlasInspection(NamedTuple):
     revision: PackRevision
 
 
-_reserved_source: ContextVar[tuple[Path, int] | None] = ContextVar("reserved_atlas_source", default=None)
+_reserved_source: ContextVar[tuple[Path, int, Callable[[int], bool]] | None] = ContextVar(
+    "reserved_atlas_source", default=None,
+)
+_scaling_strip: ContextVar[bool] = ContextVar("scaling_atlas_strip", default=False)
 
 
 class AtlasFrameError(ValueError):
@@ -269,13 +273,24 @@ def _overlay_only_action(definition: PetDefinition) -> ActionKey | None:
 def _inspect_atlas_headers(
     atlases: tuple[PetAtlasDefinition, ...],
     encoded_sizes: dict[Path, int] | None = None,
+    *,
+    base: _AtlasInspection | None = None,
 ) -> dict[str, tuple[int, int]]:
     if not 1 <= len(atlases) <= _MAX_ATLASES:
         raise ValueError(f"v4 atlases must contain 1 through {_MAX_ATLASES} named atlases")
     dimensions: dict[str, tuple[int, int]] = {}
     encoded_bytes = decoded_pixels = 0
+    video_files: set[Path] = set()
     for atlas in atlases:
-        if atlas.row_strips:
+        if base is not None and atlas.key in base.dimensions:
+            width, height = base.dimensions[atlas.key]
+            decoded_pixels += width * height
+            for path in atlas.row_strips or (atlas.path,):
+                size = base.encoded_bytes[path]
+                encoded_bytes += size
+                if encoded_sizes is not None:
+                    encoded_sizes[path] = size
+        elif atlas.row_strips:
             if len(atlas.row_strips) > _MAX_ROW_STRIPS:
                 raise ValueError(f"atlas {atlas.key} exceeds {_MAX_ROW_STRIPS} row strips")
             strip_width: int | None = None
@@ -304,6 +319,18 @@ def _inspect_atlas_headers(
             if encoded_sizes is not None:
                 encoded_sizes[atlas.path] = size
             decoded_pixels += width * height
+        if atlas.video is not None:
+            # Reapply the byte budget across the merged base, HD/UHD and addon atlases.
+            for path in (atlas.video.path, atlas.video.hitmask_path):
+                if path is None or path in video_files:
+                    continue
+                video_files.add(path)
+                size = _stat_regular_atlas_file(
+                    path, f"atlas {atlas.key} video asset is missing", f"atlas {atlas.key} video asset cannot be a link",
+                )
+                encoded_bytes += size
+                if encoded_sizes is not None:
+                    encoded_sizes[path] = size
         if encoded_bytes > _MAX_ATLAS_BYTES:
             raise ValueError(f"encoded atlas files may total at most {_MAX_ATLAS_BYTES // _MIB} MiB")
         if decoded_pixels > _MAX_DECODED_PIXELS:
@@ -313,10 +340,19 @@ def _inspect_atlas_headers(
 
 
 def _inspect_atlases(
-    definition: PetDefinition, icon_atlas: str
+    definition: PetDefinition, icon_atlas: str, *,
+    previous: tuple[PetDefinition, _AtlasInspection] | None = None,
 ) -> _AtlasInspection:
     encoded_sizes: dict[Path, int] = {}
-    dimensions = _inspect_atlas_headers(definition.atlases, encoded_sizes)
+    base = None
+    if previous is not None:
+        source, inspection = previous
+        # Only an unchanged prefix from this scan may skip header decoding.
+        # Re-check every action and aggregate resource limit against the merge.
+        if (definition.atlases[:len(source.atlases)] == source.atlases
+                and inspection.revision.sources_match()):
+            base = inspection
+    dimensions = _inspect_atlas_headers(definition.atlases, encoded_sizes, base=base)
 
     atlas_map = {atlas.key: atlas for atlas in definition.atlases}
     if icon_atlas not in atlas_map:
@@ -348,6 +384,14 @@ def _inspect_atlases(
                 if layer.hit_test and action.action_id != overlay_only_action:
                     body_cells[atlas.key].add(coordinate)
     return _AtlasInspection(dimensions, body_cells, encoded_sizes, PackRevision.from_definition(definition))
+
+
+def _strip_scratch_bytes(atlas: PetAtlasDefinition, width: int) -> int:
+    """Peak extra allocation while WebP pixels and the premultiplied strip overlap."""
+    if (image_operations is not None and atlas.row_strips and width > atlas.cell_width
+            and width * atlas.cell_height * 4 >= 8 * _MIB):
+        return width * (atlas.cell_height + 1) * 4
+    return 0
 
 
 def _decode_webp_path_image(
@@ -391,6 +435,13 @@ def _decode_webp_path_image(
         raise ValueError(f"atlas {label} decoded dimensions do not match its header")
     if not image.hasAlphaChannel():
         raise ValueError(f"atlas {label} must have alpha")
+    reservation = _reserved_source.get()
+    if (_scaling_strip.get() and height == atlas.cell_height
+            and (scratch := _strip_scratch_bytes(atlas, width))
+            and (reservation is None or reservation[2](scratch))):
+        padded = image_operations.padded_strip(image)
+        if padded is not None:
+            return padded
     if image.format() != QImage.Format.Format_ARGB32_Premultiplied:
         if image_operations is not None and image.sizeInBytes() >= 8 * _MIB:
             image_operations.premultiply(image)
@@ -416,10 +467,19 @@ def _has_visible_pixel(
 ) -> bool:
     width = atlas.cell_width
     height = atlas.cell_height
-    empty_scanline = bytes(width)
     row_bytes = width * bpp
     first = row * height * stride + column * row_bytes
     mid = first + (height // 2) * stride
+    # Probe the centre and a sparse grid before allocating/copying scanlines.
+    # Thin silhouettes and isolated nonzero alpha still get a full scan.
+    if alpha[mid + (width // 2) * bpp + alpha_offset]:
+        return True
+    if width >= 64 and height >= 64:
+        for y in (4, 2, 6, 1, 3, 5, 7):
+            start = first + (height * y // 8) * stride + alpha_offset
+            if any(alpha[start:start + row_bytes:bpp * max(1, width // 32)]):
+                return True
+    empty_scanline = bytes(width)
     if bpp == 1:
         if alpha[mid:mid + width].tobytes() != empty_scanline:
             return True
@@ -545,11 +605,16 @@ class _AtlasCache:
         _check_atlas_file_size(size, path.name)
         return size
 
-    def strip_decode_bytes(self, key: str, row: int | None) -> int:
+    def strip_decode_bytes(self, key: str, row: int | None, *, scaled: bool = False) -> int:
         atlas = self.definitions[key]
         encoded = (self._encoded_size(atlas.row_strips[row]) if row is not None
                    else max(self._encoded_size(path) for path in atlas.row_strips))
-        return self.strip_pixel_size(key) * 4 + encoded
+        size = self.strip_pixel_size(key) * 4 + encoded
+        # Shared workers atomically acquire scratch only after WebP returns.
+        # Standalone admission has no shared ledger and must reserve the peak.
+        if scaled and self._shared is None:
+            size += _strip_scratch_bytes(atlas, self.dimensions[key][0])
+        return size
 
     def refresh_source_revision(self, definition: PetDefinition) -> PackRevision:
         inspected = _inspect_atlases(definition, self._icon_atlas)
@@ -677,7 +742,9 @@ class _AtlasCache:
             pixels = self.pixel_size(key) if row is None else self.strip_pixel_size(key)
 
             def read_reserved() -> QImage:
-                token = _reserved_source.set((path, encoded))
+                token = _reserved_source.set((
+                    path, encoded, lambda size: resources.try_reserve_strip_scratch(revision, cache_key, size),
+                ))
                 try:
                     return self._read(key) if row is None else self._read_strip(key, row)
                 finally:
@@ -785,6 +852,14 @@ class _AtlasCache:
             return _cell(self._strip_image(key, row), atlas, 0, column)
         return _cell(self._frame_image(key), atlas, row, column)
 
+    def decode_for_scaling(self, key: str, row: int) -> QImage:
+        """Only scaled multi-cell batches benefit from allocating a padded strip."""
+        token = _scaling_strip.set(True)
+        try:
+            return self.decode_strip_transient(key, row)
+        finally:
+            _scaling_strip.reset(token)
+
     def decode_strip_transient(self, key: str, row: int) -> QImage:
         """Decode a row strip with single-flight deduplication without forcing LRU retention."""
         if self._shared is not None:
@@ -849,7 +924,7 @@ class _AtlasCache:
         ):
             stride = source.bytesPerLine()
             offset = local_row * ch * stride + column * cw * 4
-            buf = source.constBits()
+            buf = ops.strip_bits(source) if ops is not None else source.constBits()
             # QImage advertises all ch strides, including padding after the last pixel.
             required = offset + ch * stride
             if offset >= 0 and required <= len(buf):

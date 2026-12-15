@@ -59,7 +59,21 @@
         "path": {"$ref": "#/$defs/path"},
         "cellWidth": {"type": "integer", "minimum": 1},
         "cellHeight": {"type": "integer", "minimum": 1},
-        "rowStrips": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"$ref": "#/$defs/path"}}
+        "rowStrips": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"$ref": "#/$defs/path"}},
+        "video": {"$ref": "#/$defs/videoAtlas"}
+      }
+    },
+    "videoAtlas": {
+      "type": "object", "required": ["path", "codec"], "additionalProperties": false,
+      "properties": {
+        "path": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.mp4$(?![\\s\\S])"},
+        "codec": {"enum": ["av1", "hevc", "h264"]},
+        "layout": {"const": "stackedPremulAlpha", "default": "stackedPremulAlpha"},
+        "bitDepth": {"type": "integer", "enum": [8, 10], "default": 8},
+        "colorRange": {"enum": ["full", "limited"], "default": "full"},
+        "fps": {"type": "number", "exclusiveMinimum": 0, "maximum": 1.7976931348623157e308, "default": 60},
+        "frameCount": {"type": "integer", "minimum": 1, "maximum": 2147483647, "default": 1},
+        "hitmask": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.(?:bin|hitmask)$(?![\\s\\S])"}
       }
     },
     "atlases": {

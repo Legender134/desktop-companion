@@ -16,10 +16,12 @@ from shiyi_desktop_pet.models import (
     PetTransformationDefinition,
 )
 from shiyi_desktop_pet.multiform import MultiformController, RuntimeCommandKind
+from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.settings import AppSettings, PetOverrides
 
 from app_support import FakeHook, FakeStartup, FakeTray, MemorySettingsStore, _StaticPetRegistry, _controller
 from multiform_app_support import _multiform_definition
+from pack_support import dynamic_manifest, write_fixture_atlases, write_manifest
 
 
 def _edit_runtime(app, **changes):
@@ -46,6 +48,53 @@ def test_live_interaction_weights_stop_automatic_actions_and_preserve_manual_pla
         assert app.current_action == ActionId.IDLE
         app.trigger_action(ActionId.WAVE)
         assert app.current_action == ActionId.WAVE
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize("pet_id", ["yuanyao", "otherPet"])
+def test_ghost_unveil_is_manual_only_for_yuanyao(qapp, tmp_path, pet_id):
+    manifest = dynamic_manifest(pet_id)
+    manifest["defaultForm"] = "ghostFog"
+    manifest["forms"]["ghostFog"] = manifest["forms"].pop("default")
+    manifest["forms"]["ghostFog"]["interactionActions"].append("ghostUnveil")
+    manifest["actions"]["hello"]["autoplayWeight"] = 0
+    manifest["actions"]["ghostUnveil"] = dict(
+        manifest["actions"]["manualShowcase"], autoplayWeight=0, showInMenu=True,
+    )
+    write_fixture_atlases(write_manifest(tmp_path, manifest), manifest)
+    app, *_ = _controller(
+        qapp, settings=AppSettings(pet_id=pet_id, sound_enabled=False, gaze_enabled=False),
+        pet_registry=PetRegistry(tmp_path, None),
+    )
+    try:
+        pet = app.primary_instance
+        assert "ghostUnveil" in pet.definition.forms[0].interaction_actions
+        assert pet.catalog.forms_for_action("ghostUnveil") == ("ghostFog",)
+        assert pet.catalog.definition("ghostUnveil").show_in_menu
+        assert "ghostUnveil" in dict(pet.catalog.action_menu_items("ghostFog")).values()
+        chat = pet.definition.chat_actions_by_form()["ghostFog"]
+        assert "manualShowcase" in chat  # Ordinary zero-weight interactions remain eligible.
+        assert ("ghostUnveil" in chat) == (pet_id != "yuanyao")
+        assert pet.chat_action_ids() == chat
+        fallback = dict(pet._playback.random_candidates(pet, manual=False))
+        assert fallback["hello"] == 1
+        assert ("ghostUnveil" in fallback) == (pet_id != "yuanyao")
+
+        _edit_runtime(app, action_weights={"ghostUnveil": 100, "hello": 0, "manualShowcase": 7})
+        assert pet._effective_action_weight("ghostUnveil", 0) == 100
+        expected = {"manualShowcase": 7}
+        if pet_id != "yuanyao":
+            expected["ghostUnveil"] = 100
+        assert dict(pet._playback._interaction_weights(pet, manual=False)) == expected
+        assert dict(pet._playback.random_candidates(pet, manual=False)) == expected
+        if pet_id == "yuanyao":
+            pet.play_chat_action("ghostUnveil")
+            assert pet.current_action == "rest"
+            pet.trigger_action("ghostUnveil", manual=False)
+            assert pet.current_action == "rest"
+        pet.trigger_action("ghostUnveil", manual=True, target_form="ghostFog")
+        assert pet.current_action == "ghostUnveil"
     finally:
         app.shutdown()
 

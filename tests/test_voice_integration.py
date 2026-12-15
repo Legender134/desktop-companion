@@ -719,7 +719,7 @@ def test_colab_voice_source_and_verified_archive(tmp_path, monkeypatch, explicit
             assert zipped.read("speaker/" + name) == (source / name).read_bytes()
 
 
-def test_manual_speak_and_click_coexist_with_action_sfx_while_autoplay_stays_exclusive(tmp_path, create_app):
+def test_voice_and_dedicated_audio_action_never_overlap_across_click_menu_and_manual_speak(tmp_path, create_app):
     directory = voice_fixture(tmp_path, talking=False)
     manifest = json.loads((directory / "pet.json").read_text(encoding="utf-8"))
     (directory / "audio_hello.wav").write_bytes(wav_bytes())
@@ -732,7 +732,7 @@ def test_manual_speak_and_click_coexist_with_action_sfx_while_autoplay_stays_exc
     app._audio_player.reset_mock()
     app._startup_media(lambda: app.catalog.rendered_frame("hello", 0))
 
-    # 1. Manual action with SFX executes immediately while voice is playing without deferring.
+    # 1. Single-click rolling a dedicated-audio action interrupts prior voice and suppresses click voice.
     app.dispatch_menu(MenuCommand("speak", "line"))
     assert app.voice.busy
     assert player.play.call_count == 1
@@ -740,26 +740,54 @@ def test_manual_speak_and_click_coexist_with_action_sfx_while_autoplay_stays_exc
     assert app.timeline.action == "hello"
     app._audio_player.play.assert_called_once()
     assert app._sounding_action == "hello"
-    # Single-click triggers a fresh manual click voice alongside the action SFX.
-    assert app.voice.busy
-    assert player.play.call_count == 2
+    assert not app.voice.busy
+    assert player.play.call_count == 1
 
-    # 2. While the dedicated-audio action is running, manual "说句话" ALWAYS plays immediately,
-    #    whereas software self-driven autoplay speech is strictly blocked.
+    # 2. Autoplay speech stays blocked while the dedicated-audio action is active on the timeline.
     assert not app._speak(trigger="interaction", action="hello", autoplay=True)
-    assert player.play.call_count == 2
+    assert player.play.call_count == 1
+
+    # 3. Manual "说句话" during a dedicated-audio action stops the competing action SFX immediately.
     app.dispatch_menu(MenuCommand("speak", "line"))
     assert app.voice.busy
-    assert player.play.call_count == 3
+    assert app._sounding_action is None
+    assert player.play.call_count == 2
 
-    # 3. Finishing the SFX releases ducking; once the ongoing manual voice finishes,
-    #    autoplay speech is re-enabled cleanly without overlapping two voices.
+    # 4. Triggering a dedicated-audio action from menu/hotkey while voice is speaking interrupts voice.
+    app.trigger_action("hello", from_single_click=False)
+    assert app._sounding_action == "hello"
+    assert not app.voice.busy
+    assert player.play.call_count == 2
+
+    # 5. Even if SFX finishes (or slot is denied) while the dedicated-audio action is still on timeline,
+    #    interaction autoplay remains blocked until returning to idle.
     app._on_action_audio_finished()
     assert app._sounding_action is None
     assert not app._speak(trigger="interaction", action="hello", autoplay=True)
+    app._playback.resume_base(app)
     app.voice.release_media(reset_context=True)
-    assert app._speak(trigger="interaction", action="hello", autoplay=True)
-    assert player.play.call_count == 4
+    assert app._speak(trigger="greeting", autoplay=True)
+    assert player.play.call_count == 3
+
+    # 6. Music pause/restore (_reconcile_action_audio) never bumps _timeline_serial or talks over active voice.
+    pet = app.primary_instance
+    app.voice.release_media(reset_context=True)
+    app.trigger_action("hello", from_single_click=False)
+    serial_before = pet._timeline_serial
+    pet._stop_action_audio()
+    pet._music_replaced_action = "hello"
+    app.dispatch_menu(MenuCommand("speak", "line"))
+    assert app.voice.busy
+    pet._reconcile_action_audio("hello")
+    assert pet._timeline_serial == serial_before
+    assert app.voice.busy and pet._sounding_action is None
+
+    # 7. Showcase mode blocks activation greeting autoplay.
+    app.voice.release_media(reset_context=True)
+    app._playback.resume_base(app)
+    app._playback._showcase.append((app._current_form(), []))
+    assert not app._speak(trigger="greeting", autoplay=True)
+    app._playback._showcase.clear()
 
 
 def test_instant_form_action_interrupts_speech_without_starting_a_form_change_line(tmp_path, create_app):

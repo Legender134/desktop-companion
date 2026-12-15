@@ -185,6 +185,21 @@ class VoiceClipSelector:
 
 def load_voice_pack(pack_dir: Path, pet_definition: PetDefinition) -> VoicePackDefinition | None:
     """Load the optional sidecar and validate file headers and pet references."""
+    return load_voice_pack_for_actions(
+        pack_dir,
+        forms={form.key for form in pet_definition.forms},
+        actions={action.action_id for action in pet_definition.actions},
+        finite_interactions={
+            action.action_id for action in pet_definition.actions
+            if action.role is ActionRole.INTERACTION and action.spec is not None and action.spec.loops is not None
+        },
+    )
+
+
+def load_voice_pack_for_actions(
+    pack_dir: Path, *, forms: set[str], actions: set[str], finite_interactions: set[str],
+) -> VoicePackDefinition | None:
+    """Validate the sidecar against IDs available before or after atlas packing."""
     if pack_dir.is_symlink() or pack_dir.is_junction():
         raise ValueError("voice pack directory cannot be a link or junction")
     manifest_path = pack_dir / VOICE_MANIFEST_NAME
@@ -202,12 +217,6 @@ def load_voice_pack(pack_dir: Path, pet_definition: PetDefinition) -> VoicePackD
     if not _is_int_between(document.get("schemaVersion"), 1, 1):
         raise ValueError("voice.json schemaVersion must be 1")
 
-    forms = {form.key for form in pet_definition.forms}
-    actions = {action.action_id for action in pet_definition.actions}
-    finite_interactions = {
-        action.action_id for action in pet_definition.actions
-        if action.role is ActionRole.INTERACTION and action.spec is not None and action.spec.loops is not None
-    }
     clips = document.get("clips")
     if not isinstance(clips, list) or not 1 <= len(clips) <= _MAX_CLIPS:
         raise ValueError(f"voice.json.clips must contain 1 through {_MAX_CLIPS} clips")

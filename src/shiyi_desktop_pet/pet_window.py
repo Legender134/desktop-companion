@@ -11,6 +11,7 @@ from dataclasses import replace
 import logging
 import math
 import sys
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import (
     QByteArray, QEvent, QPoint, QPointF, QRect, QRectF, QSizeF, QThreadPool, QTimer, Qt, Signal,
@@ -29,13 +30,17 @@ from PySide6.QtWidgets import QWidget
 from ._animation_atlas import AtlasFrameError
 from ._dcomp_presenter import DCompPresenter
 from .animation_catalog import AnimationCatalog
-from .async_preloader import SurfaceCache, scale_surface, surface_sizes, window_mask_image
+from .async_preloader import PreloadCancelled, SurfaceCache, scale_surface, surface_sizes, window_mask_image
 from .hit_zones import BodyHit
 from .render_resources import DecodeSession, ScopedSurfaceCache
-from .models import ActionId, RenderedFrame
+from .models import ActionId, ActionKey, RenderedFrame, VideoAtlasDefinition
+
+if TYPE_CHECKING:
+    from ._video_playback import VideoPlayback
 
 _LOGGER = logging.getLogger(__name__)
 _WM_CANCELMODE = 0x001F
+_WM_SETTINGCHANGE = 0x001A
 _WM_NCHITTEST = 0x0084
 _WM_LBUTTONDOWN = 0x0201
 _WM_LBUTTONUP = 0x0202
@@ -136,6 +141,77 @@ if sys.platform == "win32":
     _delete_object.restype = wintypes.BOOL
 
 
+class LayeredTransitionBuffer:
+    """One reusable top-down Win32 bitmap per visible raster window."""
+
+    # A 4480×2520 transition takes ~43 MiB. Larger one-offs are not retained.
+    MAX_RETAINED_BYTES = 64 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self.dc = self.bitmap = self._old_object = None
+        self.width = self.height = 0
+        self.bits = 0
+
+    def release(self) -> None:
+        if self.dc and self._old_object:
+            _select_object(self.dc, self._old_object)
+        if self.bitmap:
+            _delete_object(self.bitmap)
+        if self.dc:
+            _delete_dc(self.dc)
+        self.dc = self.bitmap = self._old_object = None
+        self.width = self.height = self.bits = 0
+
+    def ensure(self, screen_dc: int, width: int, height: int) -> bool:
+        if self.dc and width <= self.width and height <= self.height:
+            return True
+        self.release()
+        self.dc = _create_compatible_dc(screen_dc)
+        if not self.dc:
+            return False
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = width
+        bmi.bmiHeader.biHeight = -height
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = _BI_RGB
+        bits = ctypes.c_void_p()
+        self.bitmap = _create_dib_section(
+            self.dc, ctypes.byref(bmi), _DIB_RGB_COLORS, ctypes.byref(bits), None, 0
+        )
+        if self.bitmap and bits.value:
+            self._old_object = _select_object(self.dc, self.bitmap)
+            if self._old_object:
+                self.bits = bits.value
+                self.width, self.height = width, height
+                return True
+        self.release()
+        return False
+
+    def paint(self, src: QImage, phys_w: int, phys_h: int, surface_w: int, mirrored: bool) -> bool:
+        stride = self.width * 4
+        buf = (ctypes.c_ubyte * (stride * phys_h)).from_address(self.bits)
+        dib = QImage(buf, surface_w, phys_h, stride, QImage.Format.Format_ARGB32_Premultiplied)
+        painter = QPainter(dib)
+        if not painter.isActive():
+            return False
+        try:
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            if surface_w > phys_w:
+                painter.fillRect(phys_w, 0, surface_w - phys_w, phys_h, Qt.GlobalColor.transparent)
+            if mirrored:
+                painter.translate(float(phys_w), 0.0)
+                painter.scale(-1.0, 1.0)
+            if (src.width(), src.height()) != (phys_w, phys_h):
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            # Explicit pixel rectangles bypass the source DPR without detaching it.
+            painter.drawImage(QRectF(0, 0, phys_w, phys_h), src, QRectF(0, 0, src.width(), src.height()))
+        finally:
+            painted = painter.end()
+        return painted
+
+
 def _present_win32_layered_atomic(
     hwnd: int,
     phys_x: int,
@@ -146,6 +222,7 @@ def _present_win32_layered_atomic(
     *,
     mirrored: bool,
     dib_w: int | None = None,
+    buffer: LayeredTransitionBuffer | None = None,
 ) -> bool:
     """Atomically move, resize, and update a Win32 WS_EX_LAYERED window in one DWM transaction.
 
@@ -162,84 +239,46 @@ def _present_win32_layered_atomic(
         or surface_w <= 0
         or image.isNull()
     ):
+        if buffer is not None:
+            buffer.release()
         return False
     if not (_get_exstyle(hwnd, -20) & _WS_EX_LAYERED):
+        if buffer is not None:
+            buffer.release()
         return False
     screen_dc = _get_dc(None)
     if not screen_dc:
+        if buffer is not None:
+            buffer.release()
         return False
-    mem_dc = None
-    hbmp = None
-    old_obj = None
+    target = buffer or LayeredTransitionBuffer()
+    presented = False
     try:
-        mem_dc = _create_compatible_dc(screen_dc)
-        if not mem_dc:
+        if not target.ensure(screen_dc, surface_w, phys_h):
             return False
-        bmi = _BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = surface_w
-        bmi.bmiHeader.biHeight = -phys_h  # top-down DIB matching QImage scanline order
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = _BI_RGB
-        bits_ptr = ctypes.c_void_p()
-        hbmp = _create_dib_section(
-            mem_dc, ctypes.byref(bmi), _DIB_RGB_COLORS, ctypes.byref(bits_ptr), None, 0
-        )
-        if not hbmp or not bits_ptr.value:
+        if not target.paint(image, phys_w, phys_h, surface_w, mirrored):
             return False
-        old_obj = _select_object(mem_dc, hbmp)
-        src = image
-        if src.format() != QImage.Format.Format_ARGB32_Premultiplied:
-            src = src.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
-        src_1x = QImage(src)
-        if src_1x.devicePixelRatio() != 1.0:
-            src_1x.setDevicePixelRatio(1.0)
-        buf = (ctypes.c_ubyte * (surface_w * phys_h * 4)).from_address(int(bits_ptr.value))
-        dib_image = QImage(
-            buf, surface_w, phys_h, surface_w * 4, QImage.Format.Format_ARGB32_Premultiplied
-        )
-        dib_image.setDevicePixelRatio(1.0)
-        if surface_w > phys_w:
-            dib_image.fill(0)
-        painter = QPainter(dib_image)
-        try:
-            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            if mirrored:
-                painter.translate(float(phys_w), 0.0)
-                painter.scale(-1.0, 1.0)
-            if (src_1x.width(), src_1x.height()) == (phys_w, phys_h):
-                painter.drawImage(QPoint(0, 0), src_1x)
-            else:
-                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-                painter.drawImage(QRectF(0.0, 0.0, float(phys_w), float(phys_h)), src_1x)
-        finally:
-            painter.end()
-        del painter, dib_image, buf
         pt_dst = wintypes.POINT(phys_x, phys_y)
         sz_dst = wintypes.SIZE(surface_w, phys_h)
         pt_src = wintypes.POINT(0, 0)
         blend = _BLENDFUNCTION(_AC_SRC_OVER, 0, 255, _AC_SRC_ALPHA)
-        return bool(
+        presented = bool(
             _update_layered_window(
                 hwnd,
                 screen_dc,
                 ctypes.byref(pt_dst),
                 ctypes.byref(sz_dst),
-                mem_dc,
+                target.dc,
                 ctypes.byref(pt_src),
                 0,
                 ctypes.byref(blend),
                 _ULW_ALPHA,
             )
         )
+        return presented
     finally:
-        if mem_dc and old_obj:
-            _select_object(mem_dc, old_obj)
-        if hbmp:
-            _delete_object(hbmp)
-        if mem_dc:
-            _delete_dc(mem_dc)
+        if not presented or buffer is None or target.width * target.height * 4 > target.MAX_RETAINED_BYTES:
+            target.release()
         _release_dc(None, screen_dc)
 
 
@@ -258,6 +297,9 @@ class PetWindow(QWidget):
     action_requested = Signal(object)
     body_pressed = Signal()
     body_released = Signal()
+    body_anchor_changed = Signal()
+    click_preview_requested = Signal(object)
+    click_preview_cancelled = Signal()
     body_clicked = Signal(object)
     menu_requested = Signal(QPoint)
     drag_started = Signal()
@@ -269,7 +311,10 @@ class PetWindow(QWidget):
     close_requested = Signal(str)
     device_pixel_ratio_changed = Signal()
     visual_visibility_changed = Signal(bool)
+    environment_changed = Signal()
+    video_frame_available = Signal()
     _standalone_surface_ready = Signal(int, object, object)
+    _video_ready = Signal(object)
 
     def __init__(
         self,
@@ -288,6 +333,14 @@ class PetWindow(QWidget):
         self._use_window_mask = bool(use_window_mask)
         self._enable_dcomp = bool(enable_dcomp)
         self._dcomp: DCompPresenter | None = None
+        self._video_decode_mode = "auto"
+        self._video: VideoPlayback | None = None
+        self._retiring_video: VideoPlayback | None = None
+        self._retiring_videos: list[VideoPlayback] = []
+        self._waiting_video: VideoAtlasDefinition | None = None
+        self._video_opening_target: VideoAtlasDefinition | None = None
+        self._video_hit = None
+        self._video_ready.connect(self._on_video_ready, Qt.ConnectionType.QueuedConnection)
         self._dcomp_hwnd: int = 0
         self._dcomp_failed = False
         self._last_dcomp_hresult: int | None = None
@@ -296,7 +349,9 @@ class PetWindow(QWidget):
         self._current_frame: RenderedFrame | None = None
         self._tick_geometry: QRect | None = None
         self._tick_needs_present = False
-        self._frame_presented = False
+        self._presented_serial = -1
+        self._transition_buffer = LayeredTransitionBuffer()
+        self.destroyed.connect(self._transition_buffer.release)
         self._after_frame: Callable[[], None] | None = None
         self._suppress_resize_present = False
         self._force_next_repaint = False
@@ -307,6 +362,9 @@ class PetWindow(QWidget):
         self._image_body_rect = QRectF()
         self._actor_footprint = False
         self._geometry_form: str | None = None
+        self._geometry_dpr = 0.0
+        self._geometry_size = None
+        self._anchor_dirty = False
         self._form_head_ratios: dict[tuple[str, object], tuple[float, float]] = {}
         self._last_form_key: str | None = None
         self._scale_percent = 100
@@ -326,6 +384,8 @@ class PetWindow(QWidget):
         self._drag_active = False
         self._dispatching_single_click = False
         self._dispatching_body_click = False
+        self._press_feedback = False
+        self._previous_cursor: QCursor | None = None
         self.body_hit_context: Callable[[], tuple[int, str]] | None = None
         self.media_blocked_supplier: Callable[[], bool] | None = None
         self.atlas_error_handler: Callable[[AtlasFrameError], None] | None = None
@@ -365,12 +425,300 @@ class PetWindow(QWidget):
         return self._scale_percent
 
     @property
+    def scale_preview_active(self) -> bool:
+        return self._scale_preview
+
+    @property
+    def surface_serial(self) -> int:
+        return self._surface_serial
+
+    @property
     def uses_window_mask(self) -> bool:
         return self._use_window_mask
 
     @property
     def hardware_accelerated(self) -> bool:
         return self._dcomp is not None and self._dcomp.active
+
+    @property
+    def video_hw_active(self) -> bool:
+        return bool(self._video is not None and self.isVisible() and not self.isMinimized()
+                    and self.hardware_accelerated and getattr(self._dcomp, "video_active", False))
+
+    def set_video_decode_mode(self, mode: str) -> None:
+        if mode == self._video_decode_mode:
+            return
+        self._video_decode_mode = mode
+        redraw = (self._current_frame is not None and getattr(self._catalog, "has_video", False)
+                  and self.isVisible() and not self._is_media_blocked())
+        self.release_video(keep_hit=redraw)
+        if redraw:
+            self._present_current_frame()
+        if mode == "webp_only":
+            self.video_frame_available.emit()
+
+    def release_video(self, *, keep_hit: bool = False) -> None:
+        self._waiting_video = None
+        self._video_opening_target = None
+        playback, self._video = self._video, None
+        if playback is not None:
+            try:
+                self.destroyed.disconnect(playback.close)
+            except (RuntimeError, TypeError):
+                pass
+            playback.close()
+            if not playback.finished:
+                self._retiring_video = playback
+                self._retiring_videos = [p for p in self._retiring_videos if not p.finished]
+                self._retiring_videos.append(playback)
+        if self._video_hit is not None and not keep_hit:
+            self._video_hit = None
+            self._invalidate_video_input()
+
+    def wait_for_video_workers(self, deadline: float | None = None) -> bool:
+        """Wait up to *deadline* (monotonic seconds) for retiring video workers to finish."""
+        from time import monotonic
+
+        self.release_video()
+        workers = [p for p in self._retiring_videos if not p.finished]
+        if self._retiring_video is not None and not self._retiring_video.finished and self._retiring_video not in workers:
+            workers.append(self._retiring_video)
+        all_done = True
+        for playback in workers:
+            timeout = None if deadline is None else max(0.0, deadline - monotonic())
+            if not playback.join(timeout=timeout):
+                all_done = False
+        self._retiring_videos = [p for p in self._retiring_videos if not p.finished]
+        if self._retiring_video is not None and self._retiring_video.finished:
+            self._retiring_video = None
+        return all_done
+
+    def _invalidate_video_input(self) -> None:
+        # A late decoder result can change alpha under a stationary cursor without
+        # changing the pose, scale or geometry used to deduplicate hover samples.
+        self._surface_serial += 1
+        if self.isVisible() and not self._closing:
+            self.input_geometry_changed.emit(self.instance_id)
+
+    def _request_video(self, action: ActionKey, index: int) -> bool:
+        presenter = self._dcomp
+        if (self._video_decode_mode == "webp_only" or self._closing or not self.hardware_accelerated
+                or not getattr(presenter, "video_support_enabled", False)
+                or not self.isVisible() or self.isMinimized() or self._is_media_blocked()):
+            return False
+        source = self._catalog.video_cell(action, index)
+        if source is None:
+            return False
+        from .hardware_capabilities import DEFAULT_VIDEO_BREAKER
+
+        video, cell = source
+        if DEFAULT_VIDEO_BREAKER.is_tripped(video.codec):
+            return False
+        try:
+            device = presenter.d3d_device
+            from . import _video_playback as _vp_mod
+
+            if not _vp_mod.can_use_hardware_video(
+                video.codec, video.bit_depth, decode_mode=self._video_decode_mode, d3d_device=device,
+            ):
+                return False
+            if (self._video is not None and not self._video.finished
+                    and self._video.device == device):
+                if self._video.video != video:
+                    # Retarget the live worker in place so switching between video
+                    # atlases reuses Media Foundation without triggering a WebP storm.
+                    if not self._video.switch(video, cell, self._video_decode_mode, self._render_session):
+                        self.release_video(keep_hit=True)
+            if self._video is None or self._video.video != video or self._video.device != device or self._video.finished:
+                VideoPlayback = _vp_mod.VideoPlayback
+
+                # The previous pose can still be visible until the next tick commits.
+                self.release_video(keep_hit=True)
+                # ReadSample can still be in flight. Let WebP cover the handoff
+                # rather than piling up background decoders during rapid changes.
+                if self._retiring_video is not None and not self._retiring_video.finished:
+                    self._waiting_video = video
+                    return False
+                self._retiring_video = None
+                self._video = VideoPlayback(
+                    video, device, cell, self._video_decode_mode, self._render_session, self._video_ready.emit,
+                )
+                self.destroyed.connect(self._video.close)
+            return self._video.request(cell)
+        except Exception as exc:
+            DEFAULT_VIDEO_BREAKER.record_failure(video.codec, str(exc))
+            self.release_video()
+            _LOGGER.warning("Video atlas initialization failed, using WebP: %s", exc)
+            return False
+
+    def can_use_video_opening(self, action: ActionKey, index: int = 0) -> bool:
+        """Return whether *action* can open directly on GPU video without WebP strip warming."""
+        presenter = self._dcomp
+        if (self._video_decode_mode == "webp_only" or self._closing or not self.hardware_accelerated
+                or not getattr(presenter, "video_support_enabled", False)
+                or not self.isVisible() or self.isMinimized() or self._is_media_blocked()
+                or not getattr(self._catalog, "has_video", False)):
+            return False
+        source = self._catalog.video_cell(action, index)
+        if source is None:
+            return False
+        video, _ = source
+        if video.hitmask_path is None:
+            return False
+        from .hardware_capabilities import can_use_hardware_video
+
+        return can_use_hardware_video(
+            video.codec, video.bit_depth, decode_mode=self._video_decode_mode, d3d_device=presenter.d3d_device,
+        )
+
+    def cancel_video_opening(self) -> None:
+        target = self._video_opening_target
+        self._video_opening_target = None
+        if target is not None and self._video is not None and self._video.video == target:
+            if self._current_frame is None or self._video_source(self._current_frame) != (target, self._video.index):
+                self.release_video(keep_hit=True)
+
+    def prepare_video_opening(self, action: ActionKey, index: int, quality: str) -> tuple[bool, RenderedFrame | None]:
+        """Claim an opening pose on GPU video so WebP prefix strips do not decode unnecessarily."""
+        if not self.can_use_video_opening(action, index):
+            return False, None
+        source = self._catalog.video_cell(action, index)
+        if source is None:
+            return False, None
+        pose = self.video_pose(action, index, quality)
+        if pose is not None:
+            self._video_opening_target = None
+            return True, pose
+        if (self._video is not None and not self._video.finished
+                and not self._video.mask_failed and self._video.video == source[0]):
+            self._video_opening_target = source[0]
+            return True, None
+        self._video_opening_target = None
+        return False, None
+
+    def is_video_opening_in_flight(self, action: ActionKey, index: int = 0) -> bool:
+        source = self._catalog.video_cell(action, index)
+        return bool(
+            source is not None and self._video is not None and not self._video.finished
+            and not self._video.mask_failed
+            and self._video.video == source[0] and self._video_decode_mode != "webp_only"
+        )
+
+    def video_pose(self, action: ActionKey, index: int, quality: str) -> RenderedFrame | None:
+        """Skip WebP decoding only if this exact GPU pose has its own input mask."""
+        if self._request_video(action, index) and self._video.mask is not None:
+            return self._catalog.make_strip_rendered_frame(action, index, quality, QImage())
+        return None
+
+    @property
+    def video_pending(self) -> bool:
+        playback = self._video
+        if playback is None or playback.finished or playback.mask_failed or playback.index == playback.target:
+            return False
+        return bool(playback.mask is not None or playback.video.hitmask_path is not None)
+
+    def is_video_pending_for(self, action: ActionKey, index: int) -> bool:
+        """Return whether the exact (action, index) GPU video pose is actively decoding."""
+        if not self.video_pending or self._video_decode_mode == "webp_only":
+            return False
+        source = self._catalog.video_cell(action, index)
+        if source is None:
+            return False
+        playback = self._video
+        return bool(
+            playback is not None and playback.video == source[0] and playback.target == source[1]
+        )
+
+    def _on_video_ready(self, playback: VideoPlayback) -> None:
+        if playback is self._retiring_video and playback.finished:
+            self._retiring_video = None
+            waiting, self._waiting_video = self._waiting_video, None
+            if (waiting is not None and self._video is None and not self._closing and not self.presentation_active
+                    and self._current_frame is not None and self._video_decode_mode == "auto"
+                    and getattr(self._catalog, "has_video", False) and self.isVisible()
+                    and not self._is_media_blocked()
+                    and (source := self._video_source(self._current_frame)) and source[0] == waiting):
+                self._present_current_frame()
+            return
+        if playback is not self._video or self._closing or not self.isVisible() or self._is_media_blocked():
+            return
+        if self.presentation_active:
+            QTimer.singleShot(0, self, lambda p=playback: self._on_video_ready(p))
+            return
+        from .hardware_capabilities import DEFAULT_VIDEO_BREAKER
+
+        if DEFAULT_VIDEO_BREAKER.is_tripped(playback.video.codec):
+            if self._current_frame is not None:
+                self._present_current_frame()
+            self.video_frame_available.emit()
+        elif playback.finished or (self._video_opening_target == playback.video and playback.mask_failed):
+            # Failed or completed without delivering a mask/frame; notify pending video openings to fall back.
+            self.video_frame_available.emit()
+        elif (self._video_opening_target == playback.video
+              and playback.has_ready(playback.target)):
+            # A claimed video opening decoded its target frame; hand off cleanly without waiting on a timer.
+            self.video_frame_available.emit()
+        elif (self._current_frame is not None
+              and self._video_source(self._current_frame) == (playback.video, playback.target)):
+            # The opening WebP may already be displayed while MF warms up.
+            if not self.video_hw_active or playback.index != playback.target:
+                self._present_current_frame()
+        elif self.video_pending or (playback.index != playback.target and playback.mask is None):
+            self.video_frame_available.emit()
+
+    def _video_source(self, frame: RenderedFrame) -> tuple[VideoAtlasDefinition, int] | None:
+        identity = frame.identity
+        if len(identity) == 5 and identity[0] == self._catalog.pet_id and type(identity[3]) is int:
+            return self._catalog.video_cell(identity[1], identity[3])
+        return None
+
+    def _present_video(self, frame: RenderedFrame) -> bool:
+        source = self._video_source(frame)
+        if source is None:
+            if not (
+                self._video_opening_target is not None
+                and self._video is not None
+                and self._video.video == self._video_opening_target
+            ):
+                self.release_video()
+            return False
+        video, cell = source
+        if self._video_opening_target is not None:
+            if video == self._video_opening_target:
+                self._video_opening_target = None
+            elif self._video is not None and self._video.video == self._video_opening_target:
+                # Never let a repaint of the outgoing frame steal the pending opening's decoder.
+                return False
+        if not self._request_video(frame.identity[1], frame.identity[3]):
+            if self._video is not None:
+                from .hardware_capabilities import DEFAULT_VIDEO_BREAKER
+
+                if DEFAULT_VIDEO_BREAKER.is_tripped(self._video.video.codec):
+                    self.release_video()
+            return False
+        playback = self._video
+        gpu = playback.frame
+        try:
+            if gpu.height % 2:
+                raise ValueError("Invalid stacked alpha height")
+            _, _, width, height = surface_sizes(frame, self._scale_percent, self.devicePixelRatioF())
+            layer = self._catalog.definition(frame.identity[1]).layers[0]
+            if not self._dcomp.present_video_frame(
+                gpu.texture, gpu.subresource_index, content_w=gpu.width, content_h=gpu.height // 2,
+                dst_w=width, dst_h=height, is_p010=gpu.is_p010, full_range=video.color_range == "full",
+                mirror=frame.canonical_x_flipped, opacity=layer.opacity_percent / 100,
+            ):
+                raise RuntimeError("DirectComposition rejected the video frame")
+            if playback.mask is not None:
+                self._video_hit = playback.mask, cell
+            return True
+        except Exception as exc:
+            from .hardware_capabilities import DEFAULT_VIDEO_BREAKER
+
+            DEFAULT_VIDEO_BREAKER.record_failure(video.codec, str(exc))
+            self.release_video()
+            _LOGGER.warning("Video presentation failed, using WebP: %s", exc)
+            return False
 
     @property
     def presentation_backend(self) -> str:
@@ -453,6 +801,7 @@ class PetWindow(QWidget):
         return True
 
     def _teardown_dcomp(self, *, permanent: bool = False) -> None:
+        self.release_video()
         self._dcomp_hit_timer.stop()
         presenter, self._dcomp = self._dcomp, None
         self._dcomp_hwnd = 0
@@ -476,6 +825,13 @@ class PetWindow(QWidget):
         presenter.set_click_through(not self.body_hit_test(local_pos))
 
     def _poll_dcomp_state(self) -> None:
+        # Another pet can trip this codec while this window holds a stationary pose.
+        if (self._video is not None and self.isVisible() and not self.presentation_active
+                and not self._is_media_blocked()):
+            from .hardware_capabilities import DEFAULT_VIDEO_BREAKER
+
+            if DEFAULT_VIDEO_BREAKER.is_tripped(self._video.video.codec):
+                self._present_current_frame()
         if self._dcomp is not None and self._dcomp.active and self.isVisible():
             self._dcomp.repair_zorder()
             self._sync_dcomp_click_through()
@@ -508,7 +864,7 @@ class PetWindow(QWidget):
 
     def _dcomp_frame_key(self) -> tuple[object, ...] | None:
         frame = self._current_frame
-        if frame is None or self._scaled_image.isNull():
+        if frame is None or (self._scaled_image.isNull() and not self.video_hw_active):
             return None
         return (
             frame.identity,
@@ -525,6 +881,33 @@ class PetWindow(QWidget):
         if self.isVisible() and self._dcomp_eligible():
             self._ensure_dcomp()
         presenter = self._dcomp
+        frame = self._current_frame
+        previous_hit = self._video_hit
+        self._video_hit = None
+        if frame is not None and getattr(self._catalog, "has_video", False) and self.isVisible():
+            presented = self._present_video(frame)
+            if presented:
+                if previous_hit != self._video_hit:
+                    self._invalidate_video_input()
+                self._dcomp_presented_key = self._dcomp_frame_key()
+                self._finish_frame_presentation()
+                return
+            if self._scaled_image.isNull() and not self._is_media_blocked():
+                # A GPU-only pose lost its decoder or device. Recover this cell, retaining
+                # the geometry already chosen by the action clock and the presentation tick.
+                try:
+                    restored, surface = self._scaled_surface(
+                        frame, self._scale_percent, self.devicePixelRatioF(),
+                    )
+                except PreloadCancelled:
+                    # A retiring pack must not overwrite its successor's surface.
+                    return
+                if self._current_frame is not frame:
+                    # The atlas error handler already displayed a safe idle pose.
+                    return
+                self._current_frame, self._scaled_image = restored, surface
+            if previous_hit is not None:
+                self._invalidate_video_input()
         if (
             presenter is not None
             and presenter.active
@@ -563,9 +946,11 @@ class PetWindow(QWidget):
             return False
         hwnd = int(self.effectiveWinId() or 0)
         if not hwnd:
+            self._transition_buffer.release()
             return False
         win_rect = wintypes.RECT()
         if not _get_window_rect(hwnd, ctypes.byref(win_rect)):
+            self._transition_buffer.release()
             return False
         old_rect = self.geometry()
         dpr = max(1.0, float(self.devicePixelRatioF()))
@@ -580,7 +965,8 @@ class PetWindow(QWidget):
         pre_w = phys_w - 1 if (phys_w > 1 and phys_w - 1 != old_phys_w) else phys_w + 1
         mirrored = bool(getattr(self._current_frame, "mirrored", False))
         return _present_win32_layered_atomic(
-            hwnd, phys_x, phys_y, phys_w, phys_h, self._scaled_image, mirrored=mirrored, dib_w=pre_w
+            hwnd, phys_x, phys_y, phys_w, phys_h, self._scaled_image, mirrored=mirrored, dib_w=pre_w,
+            buffer=self._transition_buffer,
         )
 
     def _confirm_single_click(self) -> None:
@@ -597,16 +983,39 @@ class PetWindow(QWidget):
         finally:
             self._dispatching_body_click = False
             self._dispatching_single_click = False
+            if hit is not None:
+                self.click_preview_cancelled.emit()
 
     def cancel_pending_click(self) -> None:
         """Discard the delayed single-click action when another intent takes over."""
         self._single_click_timer.stop()
+        if self._pending_body_hit is not None:
+            self.click_preview_cancelled.emit()
         self._pending_body_hit = None
         self._pressed_body_hit = None
+        if not self._drag_active:
+            self._set_press_feedback(False)
+
+    def _set_press_feedback(self, pressed: bool) -> None:
+        if self._press_feedback == pressed:
+            return
+        self._press_feedback = pressed
+        if pressed:
+            self._previous_cursor = self.cursor() if self.testAttribute(Qt.WidgetAttribute.WA_SetCursor) else None
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self._previous_cursor is None:
+            self.unsetCursor()
+        else:
+            self.setCursor(self._previous_cursor)
+            self._previous_cursor = None
+        if not self.hardware_accelerated and self.isVisible() and not self._closing:
+            self.update()
 
     def begin_close(self) -> None:
         """Retire pointer interactions and release any live scale preview."""
         self._closing = True
+        self.release_video()
+        self._transition_buffer.release()
         self._discard_frame_presentation()
         self.cancel_pending_click()
         self._clear_drag_state()
@@ -615,6 +1024,7 @@ class PetWindow(QWidget):
 
     def release_render_buffers(self) -> None:
         """Release the hidden window's composited pixels without scheduling a paint."""
+        self._transition_buffer.release()
         self._discard_frame_presentation()
         self.cancel_pending_click()
         self._teardown_dcomp(permanent=False)
@@ -630,6 +1040,8 @@ class PetWindow(QWidget):
 
     def set_render_session(self, session: DecodeSession) -> None:
         previous = self._render_session
+        if previous is not session:
+            self.release_video()
         if previous is not None and previous is not session:
             previous.set_visible(False)
         if previous is None or self._surface_cache is not previous.surface_cache:
@@ -642,6 +1054,13 @@ class PetWindow(QWidget):
     def _is_media_blocked(self) -> bool:
         supplier = self.media_blocked_supplier
         return bool(supplier()) if supplier is not None else False
+
+    def _cap_to_native(self, frame: RenderedFrame, scale: int, dpr: float) -> bool:
+        identity = frame.action_identity
+        if (len(identity) > 1 and hasattr(self._catalog, "caps_strip_surface")
+                and identity[0] == self._catalog.pet_id):
+            return self._catalog.caps_strip_surface(identity[1], scale, dpr, hardware=self.hardware_accelerated)
+        return self.hardware_accelerated
 
     def _scale_preview_surface(
         self, frame: RenderedFrame, scale_percent: int, screen_dpr: float
@@ -658,13 +1077,15 @@ class PetWindow(QWidget):
         if self.hardware_accelerated:
             # DirectComposition scales the existing texture on GPU with zero CPU resampling.
             return base
-        _, _, width, height = surface_sizes(frame, scale_percent, screen_dpr)
+        _, _, width, height = surface_sizes(
+            frame, scale_percent, screen_dpr, cap_to_native=self._cap_to_native(frame, scale_percent, screen_dpr)
+        )
         if (base.width(), base.height()) != (width, height):
             scaled = base.scaled(
                 width,
                 height,
                 Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+                Qt.TransformationMode.FastTransformation,
             )
             if not scaled.isNull():
                 base = scaled
@@ -682,10 +1103,11 @@ class PetWindow(QWidget):
         *,
         preview: bool = False,
     ) -> tuple[RenderedFrame, QImage]:
-        if preview:
+        gpu_only = frame.image.isNull() and frame.native_size is not None
+        if preview and not gpu_only:
             return frame, self._scale_preview_surface(frame, scale_percent, screen_dpr)
         self._preview_base_image = None
-        cap_to_native = self.hardware_accelerated
+        cap_to_native = self._cap_to_native(frame, scale_percent, screen_dpr)
         identity = frame.identity
         catalog = self._catalog
         action = identity[1] if len(identity) > 1 else None
@@ -693,7 +1115,8 @@ class PetWindow(QWidget):
         cached = self._surface_cache.get(
             canonical or identity, scale_percent, screen_dpr, cap_to_native=cap_to_native
         )
-        if cached is not None:
+        # A canonical cached strip already includes all the pixels needed for hit testing.
+        if cached is not None and (canonical is not None or not gpu_only):
             if canonical is not None:
                 frame = replace(frame, image=cached, body_image=cached)
             return frame, cached
@@ -711,12 +1134,16 @@ class PetWindow(QWidget):
                     if strip_source is None:
                         canonical = None
                         source = catalog.rehydrate_frame(frame)
+                        if gpu_only:
+                            frame = source
                     else:
                         source = strip_source
                 except AtlasFrameError as error:
                     if self.atlas_error_handler is None:
                         raise
                     self.atlas_error_handler(error)
+                    if gpu_only:
+                        return frame, QImage()
                     degraded = True
         scaled = scale_surface(
             source,
@@ -779,7 +1206,8 @@ class PetWindow(QWidget):
         """Standalone preview windows have no PetInstance to request their new surface."""
         self._surface_serial += 1
         serial = self._surface_serial
-        scale, dpr, cap = self._scale_percent, self.devicePixelRatioF(), self.hardware_accelerated
+        scale, dpr = self._scale_percent, self.devicePixelRatioF()
+        cap = self._cap_to_native(frame, scale, dpr)
         canonical = self._canonical_surface_key(frame)
         cached = self._surface_cache.get(canonical or frame.identity, scale, dpr, cap_to_native=cap)
         if cached is not None:
@@ -823,7 +1251,7 @@ class PetWindow(QWidget):
                 _LOGGER.warning("Could not resize preview surface: %s", error)
             return
         key, frame, surface, mask, scale, dpr, cap = result
-        if dpr == self.devicePixelRatioF() and cap == self.hardware_accelerated:
+        if dpr == self.devicePixelRatioF() and cap == self._cap_to_native(frame, scale, dpr):
             self._surface_cache.put(key, scale, dpr, surface, cap_to_native=cap)
             self.set_frame(frame, scale, prescaled=surface, prescaled_mask=mask)
 
@@ -844,23 +1272,60 @@ class PetWindow(QWidget):
         self._discard_frame_presentation()
         self._surface_serial += 1
         previous = self._current_frame
+        self._video_hit = None
+        if self._video is not None and self._video.mask is not None:
+            if self._video_source(frame) == (self._video.video, self._video.index):
+                self._video_hit = self._video.mask, self._video.index
         form_key = self.body_hit_context()[1] if self.body_hit_context is not None else self._last_form_key
-        if (self._actor_footprint and self._tick_geometry is not None and prescaled is not None
-                and previous is not None and frame.native_size is not None and not preview and not self._scale_preview
+        screen_dpr = max(1.0, float(self.devicePixelRatioF()))
+        gpu_only_fast = (
+            frame.image.isNull() and self._video_hit is not None
+            and not preview and not self._scale_preview
+            and previous is not None and self._scaled_image.isNull()
+            and self._scale_percent == scale_percent and self._geometry_form == form_key
+            and self._geometry_dpr == screen_dpr
+            and self._frame_geometry().size() == self._geometry_size
+            and (self._actor_footprint or not self._use_window_mask)
+            and self._scaled_mask is None and prescaled_mask is None
+            and previous.identity[:3] == frame.identity[:3] and previous.native_size == frame.native_size
+            and previous.body_rect == frame.body_rect and previous.anchor == frame.anchor
+            and previous.mirrored == frame.mirrored
+            and previous.canonical_x_flipped == frame.canonical_x_flipped and previous.pixel_ratio == frame.pixel_ratio
+        )
+        if gpu_only_fast:
+            self._current_frame = frame
+            if self._tick_geometry is not None:
+                self._tick_needs_present = True
+            else:
+                self._commit_presentation(self.geometry(), True)
+            return
+        if (prescaled is not None and not preview and not self._scale_preview
+                and previous is not None and not prescaled.isNull() and not self._scaled_image.isNull()
                 and self._scale_percent == scale_percent and self._geometry_form == form_key
+                and self._geometry_dpr == screen_dpr == prescaled.devicePixelRatio() == self._scaled_image.devicePixelRatio()
+                and prescaled.size() == self._scaled_image.size() and self._frame_geometry().size() == self._geometry_size
+                and (self._actor_footprint or not self._use_window_mask)
+                and self._scaled_mask is None and prescaled_mask is None
+                and (frame.native_size is not None or previous.image.size() == frame.image.size())
                 and previous.identity[:3] == frame.identity[:3] and previous.native_size == frame.native_size
                 and previous.body_rect == frame.body_rect and previous.anchor == frame.anchor
+                and previous.mirrored == frame.mirrored
                 and previous.canonical_x_flipped == frame.canonical_x_flipped and previous.pixel_ratio == frame.pixel_ratio):
             self._current_frame = frame
             self._scaled_image = prescaled
-            self._tick_needs_present = True
+            if self._tick_geometry is not None:
+                self._tick_needs_present = True
+            else:
+                self._commit_presentation(self.geometry(), True)
             return
         anchor_global = self.global_anchor() if preserve_anchor else None
 
         self._scale_percent = scale_percent
         self._scale_preview = preview
-        screen_dpr = max(1.0, float(self.devicePixelRatioF()))
-        if prescaled is not None:
+        if frame.image.isNull() and self._video_hit is not None:
+            self._preview_base_image = None
+            self._scaled_image = QImage()
+        elif prescaled is not None:
             if not preview:
                 self._preview_base_image = None
             self._scaled_image = prescaled
@@ -878,7 +1343,10 @@ class PetWindow(QWidget):
             frame.body_rect.width() * logical_scale,
             frame.body_rect.height() * logical_scale,
         )
-        self._geometry_form = form_key
+        previous_body = self._scaled_body_rect
+        old_form, self._geometry_form = self._geometry_form, form_key
+        self._geometry_dpr = screen_dpr
+        self._geometry_size = QRect(0, 0, width, height).size()
         actor_rect = self._catalog.actor_rect(frame, form_key) if hasattr(self._catalog, "actor_rect") else None
         self._actor_footprint = actor_rect is not None
         if actor_rect is not None:
@@ -886,6 +1354,9 @@ class PetWindow(QWidget):
             self._scaled_body_rect = QRectF(actor_rect.topLeft() * factor, actor_rect.size() * factor)
         else:
             self._scaled_body_rect = self._image_body_rect
+        if (previous_body != self._scaled_body_rect or old_form != form_key or previous is None
+                or previous.action_identity[:2] != frame.action_identity[:2]):
+            self._anchor_dirty = True
 
         self._scaled_mask = None
         if self._use_window_mask and actor_rect is None:
@@ -959,20 +1430,20 @@ class PetWindow(QWidget):
 
     @property
     def frame_presented(self) -> bool:
-        return self._frame_presented
+        return self._presented_serial == self._surface_serial
 
     def after_frame_presented(self, callback: Callable[[], None]) -> None:
         """Run once after the current surface is drawn, unless it is discarded first."""
         self._after_frame = callback
 
     def _discard_frame_presentation(self) -> None:
-        self._frame_presented = False
+        self._presented_serial = -1
         self._after_frame = None
 
     def _finish_frame_presentation(self) -> None:
         if self._closing or not self.isVisible() or self.isMinimized() or self.frame_pending:
             return
-        self._frame_presented = True
+        self._presented_serial = self._surface_serial
         callback, self._after_frame = self._after_frame, None
         if callback is not None:
             callback()
@@ -996,7 +1467,11 @@ class PetWindow(QWidget):
                 self._force_next_repaint = False
         elif geometry_changed and self.hardware_accelerated and self.isVisible():
             self._dcomp.sync_geometry(visible=True)
-        if geometry_changed or needs_present:
+        if self._anchor_dirty:
+            self._anchor_dirty = False
+            if not geometry_changed:
+                self.body_anchor_changed.emit()
+        if geometry_changed:
             self.input_geometry_changed.emit(self.instance_id)
 
     def flush_opening_pose(self) -> None:
@@ -1008,9 +1483,7 @@ class PetWindow(QWidget):
                 self._commit_presentation(rect, dirty)
             finally:
                 self._tick_geometry = self.geometry()
-            if not dirty:
-                return
-        if self.isVisible() and not self.hardware_accelerated and not self._actor_footprint:
+        if self.isVisible() and not self.hardware_accelerated and not self.frame_presented:
             self.repaint()
 
     def pet_position(self) -> QPointF:
@@ -1136,6 +1609,11 @@ class PetWindow(QWidget):
             return None
         u = (local_position.x() - body.x()) / body_w
         v = (local_position.y() - body.y()) / body_h
+        if self._video_hit is not None:
+            mask, index = self._video_hit
+            if not mask.hit_test(index, u, v, mirrored=frame.canonical_x_flipped):
+                return None
+            return int(u * frame.body_rect.width()), int(v * frame.body_rect.height())
         image = self._scaled_image if self._actor_footprint and frame.image is frame.body_image else frame.body_image
         if not (0 <= u < 1 and 0 <= v < 1) or image.isNull():
             return None
@@ -1163,10 +1641,11 @@ class PetWindow(QWidget):
                 nx = 1 - nx
         else:
             x, y = pixel
+            size = frame.body_rect.size() if self._video_hit is not None else frame.body_image.size()
             if frame.canonical_x_flipped:
-                x = frame.body_image.width() - 1 - x
-            nx = (x + 0.5) / frame.body_image.width()
-            ny = (y + 0.5) / frame.body_image.height()
+                x = size.width() - 1 - x
+            nx = (x + 0.5) / size.width()
+            ny = (y + 0.5) / size.height()
         return BodyHit(
             self.instance_id, generation, form_id, nx, ny,
             (position.x(), position.y()), zone_eligible=not transition,
@@ -1174,6 +1653,7 @@ class PetWindow(QWidget):
 
     def set_catalog(self, catalog: AnimationCatalog) -> None:
         """Replace the active catalog without recreating the window."""
+        self.release_video()
         self.cancel_pending_click()
         self._discard_frame_presentation()
         self._surface_serial += 1
@@ -1190,6 +1670,8 @@ class PetWindow(QWidget):
                 session.surface_cache if revision == session.revision else ScopedSurfaceCache(session.resources, revision)
             )
         self._catalog = catalog
+        self._geometry_size = None
+        self._anchor_dirty = True
         self._actor_footprint = False
         self._preview_base_image = None
         self._form_head_ratios.clear()
@@ -1199,7 +1681,10 @@ class PetWindow(QWidget):
     def raise_(self) -> None:
         super().raise_()
         if self._dcomp is not None and self._dcomp.active and self.isVisible():
-            self._dcomp.sync_geometry(visible=True, force_zorder=True)
+            if self._dcomp._visible:
+                self._dcomp.repair_zorder()
+            else:
+                self._dcomp.sync_geometry(visible=True, force_zorder=True)
         if self.isVisible():
             self.stacking_changed.emit(self.instance_id)
 
@@ -1210,14 +1695,21 @@ class PetWindow(QWidget):
         if self._dcomp_eligible() and self._ensure_dcomp():
             if self._dcomp is not None:
                 self._dcomp.sync_geometry(visible=True, force_zorder=True)
-            if self._current_frame is not None and not self._scaled_image.isNull():
+            if self._current_frame is not None and (
+                not self._scaled_image.isNull() or getattr(self._catalog, "has_video", False)
+            ):
                 self._present_current_frame()
+        elif (self._current_frame is not None and self._scaled_image.isNull()
+              and getattr(self._catalog, "has_video", False)):
+            self._present_current_frame()
         elif self._actor_footprint:
             self._sync_raster_input()
         self.stacking_changed.emit(self.instance_id)
         self.visual_visibility_changed.emit(not self.isMinimized())
 
     def hideEvent(self, event: QEvent) -> None:
+        self.release_video()
+        self._transition_buffer.release()
         self._discard_frame_presentation()
         self._surface_serial += 1
         self._restore_raster_input()
@@ -1234,15 +1726,24 @@ class PetWindow(QWidget):
 
     def moveEvent(self, event: QEvent) -> None:
         super().moveEvent(event)
+        if self._suppress_resize_present and self.hardware_accelerated and hasattr(self._dcomp, "invalidate_geometry"):
+            self._dcomp.invalidate_geometry()
         if not self._suppress_resize_present:
-            if self.hardware_accelerated and self.isVisible():
-                self._dcomp.sync_geometry(visible=True)
+            if self._dcomp_hwnd and self.hardware_accelerated and self.isVisible():
+                probed = self._dcomp._pet_physical_rect() if hasattr(self._dcomp, "_pet_physical_rect") else None
+                last_rect = getattr(self._dcomp, "_last_rect", None)
+                if probed is not None and last_rect is not None and probed[2:] != last_rect[2:]:
+                    self._dcomp.invalidate_geometry()
+                else:
+                    self._dcomp.sync_geometry(visible=True)
             self.input_geometry_changed.emit(self.instance_id)
 
     def resizeEvent(self, event: QEvent) -> None:
         super().resizeEvent(event)
+        if self.hardware_accelerated and hasattr(self._dcomp, "invalidate_geometry"):
+            self._dcomp.invalidate_geometry()
         if not self._suppress_resize_present and self.hardware_accelerated and self.isVisible():
-            if self._current_frame is not None and not self._scaled_image.isNull():
+            if self._current_frame is not None and (not self._scaled_image.isNull() or self._video is not None):
                 self._present_current_frame()
             else:
                 self._dcomp.sync_geometry(visible=True)
@@ -1259,7 +1760,9 @@ class PetWindow(QWidget):
     def nativeEvent(self, event_type: QByteArray, message: int) -> tuple[bool, int]:
         if sys.platform == "win32" and event_type == b"windows_generic_MSG":
             native = wintypes.MSG.from_address(int(message))
-            if native.message in (_WM_LBUTTONDOWN, _WM_LBUTTONDBLCLK):
+            if native.message == _WM_SETTINGCHANGE:
+                self.environment_changed.emit()
+            elif native.message in (_WM_LBUTTONDOWN, _WM_LBUTTONDBLCLK):
                 self._native_left_up_pending = False
                 self._queued_native_presses.append((native.time, False))
             elif native.message == _WM_LBUTTONUP:
@@ -1311,6 +1814,8 @@ class PetWindow(QWidget):
             self.visual_visibility_changed.emit(visible)
             self.input_geometry_changed.emit(self.instance_id)
         elif event.type() == QEvent.Type.DevicePixelRatioChange:
+            if self.hardware_accelerated and hasattr(self._dcomp, "invalidate_geometry"):
+                self._dcomp.invalidate_geometry()
             if self._render_session is not None:
                 self.device_pixel_ratio_changed.emit()
             elif self._current_frame is not None:
@@ -1343,6 +1848,8 @@ class PetWindow(QWidget):
         if not painter.isActive():
             return
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        if self._press_feedback:
+            painter.setOpacity(0.9)
         mirrored = bool(getattr(self._current_frame, "mirrored", False))
         surface_size = self._scaled_image.deviceIndependentSize()
         if (
@@ -1381,6 +1888,7 @@ class PetWindow(QWidget):
                 self._pending_press_position = QPointF(event.globalPosition())
                 self._pending_press_offset = position - self._scaled_body_rect.topLeft()
                 self._drag_active = False
+                self._set_press_feedback(True)
                 self.body_pressed.emit()
                 event.accept()
                 return
@@ -1402,7 +1910,6 @@ class PetWindow(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        self.input_geometry_changed.emit(self.instance_id)
         offset = self._pending_press_offset
         press_position = self._pending_press_position
         if offset is not None and press_position is not None:
@@ -1427,6 +1934,7 @@ class PetWindow(QWidget):
             self.drag_moved.emit(target)
             event.accept()
             return
+        self.input_geometry_changed.emit(self.instance_id)
         super().mouseMoveEvent(event)
 
     def leaveEvent(self, event: QEvent) -> None:
@@ -1450,6 +1958,8 @@ class PetWindow(QWidget):
                     QGuiApplication.styleHints().mouseDoubleClickInterval()
                 )
                 self.body_released.emit()
+                if self._pending_body_hit is hit:
+                    self.click_preview_requested.emit(hit)
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -1467,6 +1977,7 @@ class PetWindow(QWidget):
             self.drag_cancelled.emit()
 
     def _clear_drag_state(self) -> None:
+        self._set_press_feedback(False)
         self._pending_press_offset = None
         self._pending_press_position = None
         self._pressed_body_hit = None

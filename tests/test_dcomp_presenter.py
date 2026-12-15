@@ -465,3 +465,119 @@ def test_dcomp_zorder_follows_raise_and_recovers_from_drift(qtbot):
     finally:
         window.close()
         other.close()
+
+
+def test_pet_instance_dcomp_default_and_env_overrides(monkeypatch):
+    from shiyi_desktop_pet import pet_instance
+
+    monkeypatch.setattr(pet_instance.sys, "platform", "win32")
+    monkeypatch.setattr(
+        pet_instance.ctypes, "WinDLL",
+        lambda name: SimpleNamespace(GetSystemMetrics=lambda metric: 0),
+    )
+    monkeypatch.delenv("DESKTOP_COMPANION_DCOMP", raising=False)
+    assert pet_instance._dcomp_enabled() is True
+
+    for disabled in ("0", "false", "OFF", "no"):
+        monkeypatch.setenv("DESKTOP_COMPANION_DCOMP", disabled)
+        assert pet_instance._dcomp_enabled() is False
+
+    monkeypatch.setattr(
+        pet_instance.ctypes, "WinDLL",
+        lambda name: SimpleNamespace(GetSystemMetrics=lambda metric: 1),
+    )
+    monkeypatch.delenv("DESKTOP_COMPANION_DCOMP", raising=False)
+    assert pet_instance._dcomp_enabled() is False
+
+    monkeypatch.setenv("DESKTOP_COMPANION_DCOMP", "1")
+    assert pet_instance._dcomp_enabled() is True
+
+    monkeypatch.setattr(pet_instance.sys, "platform", "linux")
+    assert pet_instance._dcomp_enabled() is False
+
+
+def test_dcomp_repair_zorder_never_resizes_or_moves_visual(monkeypatch):
+    from shiyi_desktop_pet import _dcomp_presenter as mod
+
+    calls = []
+    presenter = object.__new__(DCompPresenter)
+    presenter._api = SimpleNamespace(
+        user32=SimpleNamespace(
+            SetWindowPos=lambda *args: calls.append(args) or True,
+            GetWindow=lambda hwnd, relation: 999,
+        )
+    )
+    presenter._closed = False
+    presenter._visible = True
+    presenter._pet_hwnd = 1
+    presenter._visual_hwnd = 2
+    presenter._last_rect = (10, 20, 100, 120)
+    presenter._retired_visuals = []
+    monkeypatch.setattr(presenter, "sync_geometry", lambda **kw: (_ for _ in ()).throw(AssertionError("must not call sync_geometry")))
+
+    presenter.repair_zorder()
+    assert len(calls) == 1
+    hwnd, after, x, y, w, h, flags = calls[0]
+    assert (hwnd, after, x, y, w, h) == (2, 1, 0, 0, 0, 0)
+    assert flags & mod._SWP_NOMOVE
+    assert flags & mod._SWP_NOSIZE
+    assert not (flags & mod._SWP_NOZORDER)
+
+
+def test_dcomp_atomic_geometry_swap_never_moves_old_visual_and_drains_retired(qtbot):
+    if not _is_windows_gui():
+        pytest.skip("Windows GUI DirectComposition test")
+    from shiyi_desktop_pet import _dcomp_presenter as mod
+
+    catalog = AnimationCatalog.load_default()
+    window = PetWindow(catalog, use_window_mask=False, enable_dcomp=True)
+    qtbot.addWidget(window)
+    idle_frame = _asymmetric_frame(160, 200, pixel_ratio=1.0)
+    wide_frame = _asymmetric_frame(480, 300, pixel_ratio=1.0)
+    window.set_frame(idle_frame, 100, preserve_anchor=False)
+    window.move(400, 260)
+    window.show()
+    QApplication.processEvents()
+
+    api = mod._Win32Api.get()
+    orig_swp = api.user32.SetWindowPos
+    swp_calls: list[tuple[int, int]] = []
+
+    def traced_swp(hwnd, after, x, y, w, h, flags):
+        swp_calls.append((int(hwnd), int(window._dcomp._visual_hwnd if window._dcomp else 0)))
+        return orig_swp(hwnd, after, x, y, w, h, flags)
+
+    try:
+        assert window.hardware_accelerated and window._dcomp is not None
+        anchor_before = window.global_anchor()
+        hwnds = [window._dcomp.visual_hwnd]
+        api.user32.SetWindowPos = traced_swp
+
+        for target_frame in (wide_frame, idle_frame, wide_frame, idle_frame):
+            old_hwnd = window._dcomp.visual_hwnd
+            swp_calls.clear()
+            with window.presentation_tick():
+                window.set_frame(target_frame, 100, preserve_anchor=True)
+            new_hwnd = window._dcomp.visual_hwnd
+            assert new_hwnd != old_hwnd
+            # The old visual HWND must never be moved/resized while holding its old swapchain.
+            assert all(called_hwnd != old_hwnd for called_hwnd, _ in swp_calls)
+            assert window.global_anchor() == anchor_before
+            pet_rect = wintypes.RECT()
+            vis_rect = wintypes.RECT()
+            assert api.user32.GetWindowRect(int(window.winId()), ctypes.byref(pet_rect))
+            assert api.user32.GetWindowRect(new_hwnd, ctypes.byref(vis_rect))
+            assert (pet_rect.left, pet_rect.top, pet_rect.right, pet_rect.bottom) == (
+                vis_rect.left, vis_rect.top, vis_rect.right, vis_rect.bottom
+            )
+            assert int(api.user32.GetWindow(int(window.winId()), mod._GW_HWNDNEXT)) == new_hwnd
+            hwnds.append(new_hwnd)
+
+        # Retired visuals drain automatically via the coarse timer without leaking HWNDs.
+        qtbot.waitUntil(lambda: all(not api.user32.IsWindow(h) for h in hwnds[:-1]), timeout=1000)
+        assert api.user32.IsWindow(hwnds[-1])
+    finally:
+        api.user32.SetWindowPos = orig_swp
+        window.close()
+        QApplication.processEvents()
+    assert all(not api.user32.IsWindow(h) for h in hwnds)

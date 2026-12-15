@@ -24,6 +24,7 @@ from .async_preloader import (
     PreloadCancelled,
     SurfaceCache,
     _discard_pixels,
+    _surface_budget_bytes,
     _system_memory_bytes,
     defer_image_disposal,
 )
@@ -87,6 +88,10 @@ class PackRevision:
         for atlas in definition.atlases:
             paths.add(atlas.path.resolve())
             paths.update(path.resolve() for path in atlas.row_strips)
+            if atlas.video is not None:
+                paths.add(atlas.video.path.resolve())
+                if atlas.video.hitmask_path is not None:
+                    paths.add(atlas.video.hitmask_path.resolve())
         stamps = tuple(_file_stamp(path) for path in sorted(paths))
         fingerprint = hashlib.sha256(repr((definition, stamps)).encode("utf-8")).hexdigest()
         directories = tuple(sorted({path.parent for path in paths}))
@@ -232,6 +237,23 @@ class ScopedSurfaceCache:
     def release_stream_plan(self, reservation: object) -> None:
         with defer_image_disposal(), self._lock:
             self._cache.release_stream_plan(reservation, owner=self._owner)
+
+    def lend_resident_tail(self, reservation, protected):
+        with defer_image_disposal(), self._lock:
+            if self._closed or not self._resources.is_valid(self._revision):
+                return {}
+            return self._cache.lend_resident_tail(
+                reservation, tuple(((self._revision, key[0]), *key[1:]) for key in protected), owner=self._owner,
+            )
+
+    def restore_resident_tail(self, reservation, lent):
+        with defer_image_disposal(), self._lock:
+            if self._closed or not self._resources.is_valid(self._revision):
+                self._cache.release_stream_plan(reservation, owner=self._owner)
+                return
+            self._cache.restore_resident_tail(
+                reservation, lent, owner=self._owner, owner_quota=self.resident_budget_bytes,
+            )
 
     def get(self, identity: object, scale_percent: int, screen_dpr: float, *, cap_to_native: bool = False) -> QImage | None:
         with defer_image_disposal(), self._lock:
@@ -425,7 +447,7 @@ class SharedRenderResources:
         memory = self.memory_bytes
         high_memory = memory is not None and memory >= 15 * 1024**3
         low_memory = memory is not None and memory <= 8 * 1024**3
-        surface_budget = (896 if high_memory else 448) * 1024**2
+        surface_budget = _surface_budget_bytes(memory)
         decode_budget = (800 if high_memory else 384 if low_memory else 544) * 1024**2
         self.surface_cache = SurfaceCache(surface_budget if surface_cache_bytes is None else surface_cache_bytes)
         self.decode_budget_bytes = decode_budget if decode_budget_bytes is None else max(1, decode_budget_bytes)
@@ -868,6 +890,17 @@ class SharedRenderResources:
         if owned_bytes and self._decode_bytes + wanted_bytes > self.decode_budget_bytes:
             raise DecodeBudgetBusy("Atlas composition is waiting for another reader's decode budget")
 
+    def try_reserve_strip_scratch(self, revision: PackRevision, key: object, amount: int) -> bool:
+        """Charge a short conversion overlap to the live read without waiting."""
+        with self._condition:
+            reading = self._inflight.get((revision, key))
+            if (reading is None or reading.finished or not reading.held or amount <= 0
+                    or self._decode_bytes + amount > self.decode_budget_bytes):
+                return False
+            self._decode_bytes += amount
+            reading.held += amount
+            return True
+
     def read_image(
         self, revision: PackRevision, key: object, amount: int, read: Callable[[], QImage], *,
         keep_for_composition: bool = False, cache_raw: bool = True,
@@ -938,6 +971,15 @@ class SharedRenderResources:
                     reading.held = amount
             image = read()
             with defer_image_disposal(), self._condition:
+                # The source WebP pixels have been released. Charge only the
+                # padded image for the remainder of a shared composition lease.
+                storage = getattr(image, "_strip_storage", None)
+                retained = len(storage) if storage is not None else amount
+                if 0 < retained < reading.held:
+                    self._decode_bytes -= reading.held - retained
+                    reading.held = retained
+                    self._condition.notify_all()
+                    self._admit_strips_locked()
                 reading.image = image
                 if reading.cache_raw and not reading.seeded:
                     reading.seeded = self._seed_raw_locked(revision, key, image)

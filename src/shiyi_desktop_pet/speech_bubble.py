@@ -10,7 +10,7 @@ from PySide6.QtGui import (
     QColor, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen,
     QTextCursor, QTextDocument, QTextOption,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from .ui.placement import work_area_for
 from .ui.theme import make_theme, platform_hints, reduced_motion
@@ -28,6 +28,21 @@ _RADIUS = 11
 _FADE_MS = 180
 _STREAM_LINES = 4
 _STREAM_PREVIEW_CHARS = 512
+_SUBTITLE_POINT_SIZE = 11.0
+
+
+def prewarm_subtitle_font() -> None:
+    """Resolve CJK fallback metrics and the first text layout on the GUI thread."""
+    font = QApplication.font("QWidget")
+    font.setPointSizeF(_SUBTITLE_POINT_SIZE)
+    text = "桌面灵伴向你问好。江南的月色，今晚真美！"
+    metrics = QFontMetricsF(font)
+    document = QTextDocument()
+    document.setDefaultFont(font)
+    document.setDocumentMargin(0)
+    document.setPlainText(text)
+    document.setTextWidth(min(_MAX_WIDTH - 2 * _PADDING_X, ceil(metrics.horizontalAdvance(text)) + 1))
+    document.size()
 
 
 class SpeechBubbleWindow(QWidget):
@@ -83,6 +98,8 @@ class SpeechBubbleWindow(QWidget):
         hints.colorSchemeChanged.connect(self._restyle)
         hints.accessibility().contrastPreferenceChanged.connect(self._restyle)
         self._pet.installEventFilter(self)
+        if hasattr(self._pet, "body_anchor_changed"):
+            self._pet.body_anchor_changed.connect(self.reanchor)
 
     def _connect_screen(self, screen) -> None:
         self._screen_areas = None
@@ -168,7 +185,7 @@ class SpeechBubbleWindow(QWidget):
         if not self._text:
             return
         font = self.font()
-        font.setPointSizeF(11.0)
+        font.setPointSizeF(_SUBTITLE_POINT_SIZE)
         self._document.setDefaultFont(font)
         metrics = QFontMetricsF(font, self)
         self._preferred_width = ceil(max(map(metrics.horizontalAdvance, self._text.splitlines() or [""])))
@@ -185,11 +202,6 @@ class SpeechBubbleWindow(QWidget):
                     self._refresh_font()
                 case QEvent.Type.Move | QEvent.Type.Resize | QEvent.Type.Show | QEvent.Type.WindowStateChange:
                     self.reanchor()
-                case QEvent.Type.Paint:
-                    # A frame can move its body within an unchanged union window.
-                    anchor_rect = self._anchor_body_rect()
-                    if anchor_rect != self._body:
-                        self.reanchor()
         return False
 
     def _anchor_body_rect(self) -> QRect:

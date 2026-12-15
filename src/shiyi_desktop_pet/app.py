@@ -44,6 +44,7 @@ from .audio_arbitration import MusicOwner, SfxArbitrator, VoiceArbitrator
 from .audio_player import ActionAudioPlayer, path_in_pack
 from .autoplay import AutoplayBucketScheduler
 from .feedback_service import FeedbackController
+from .frame_scheduler import FrameScheduler
 from .gaze import cursor_angle
 from .hd_pack_service import (
     HdPackController, PackFileAccess, PackFileChange, PackInstallTransaction, cleanup_previous_packs,
@@ -90,8 +91,10 @@ from .render_resources import DirectoryReadUnavailable, RenderCapacity, SharedRe
 from .resource_locator import resource_root
 from .secret_store import SecretStore, create_default_secret_store
 from .settings import (AppSettings, InstanceSettings, PetOverrides, SettingsStore, VALID_UI_THEMES, clamp_scale_percent,
-                       is_valid_instance_id, validate_ai_settings)
+                       VALID_VIDEO_DECODE_MODES, is_valid_instance_id, validate_ai_settings)
+from .settings_writer import SettingsWriter
 from .single_instance import SingleInstanceGuard
+from .speech_bubble import prewarm_subtitle_font
 from .startup import StartupManager
 from .tray_controller import TrayController
 from .tuning_controller import AppSettingsController
@@ -202,12 +205,14 @@ class DesktopPetApplication:
     ) -> None:
         self._host_root = QObject()
         self._snapshot_cursor: QPoint | None = None
+        self._last_input_snapshot: InputSnapshot | None = None
         self._snapshot_timer = QTimer(self._host_root)
         self._snapshot_timer.setSingleShot(True)
         self._snapshot_timer.timeout.connect(self._flush_input_snapshot)
         self.instance_router = InstanceRouter()
         self._starting_instances: set[str] = set()
         self._startup_loops: set[QEventLoop] = set()
+        self._subtitle_font_warmed = False
         self._shut_down = False
         self._shutdown_complete = False
         self._shutdown_running = False
@@ -296,6 +301,7 @@ class DesktopPetApplication:
             pet_registry.render_resources = self.render_resources
         self._clock = QElapsedTimer()
         self._clock.start()
+        self._frame_scheduler = FrameScheduler(self._host_root, now_ns=self._clock.nsecsElapsed)
         rng = random or Random()
         primary = None
         migrate_primary = False
@@ -340,7 +346,11 @@ class DesktopPetApplication:
         self._settings_save_timer = QTimer(self._host_root)
         self._settings_save_timer.setSingleShot(True)
         self._settings_save_timer.setInterval(300)
-        self._settings_save_timer.timeout.connect(self._flush_settings)
+        self._settings_save_timer.timeout.connect(self._queue_settings)
+        self._settings_writer = None
+        if isinstance(settings_store, SettingsStore):
+            self._settings_writer = SettingsWriter(settings_store, self._host_root)
+            self._settings_writer.completed.connect(self._settings_written)
         music_root = (
             self.settings_store.path.parent / "music"
             if isinstance(self.settings_store, SettingsStore)
@@ -983,6 +993,16 @@ class DesktopPetApplication:
         target = self.instance_router.resolve_target(command.instance_id)
         if command.instance_id is not None and target is None:
             return
+        if command.kind == "video_decode_mode":
+            if command.value not in VALID_VIDEO_DECODE_MODES:
+                raise ValueError(f"unsupported video decode mode: {command.value}")
+            updated = replace(self._settings, video_decode_mode=command.value)
+            self._save_settings(updated)
+            self._settings = updated
+            for pet in self.instances.values():
+                pet.window.set_video_decode_mode(updated.video_decode_mode)
+            self.ui.refresh(force=True)
+            return
         if command.kind == "ui_theme":
             if command.value not in VALID_UI_THEMES:
                 raise ValueError(f"unsupported UI theme: {command.value}")
@@ -1098,7 +1118,7 @@ class DesktopPetApplication:
                 continue
             if (self.music.paused or self.music.form_music_mode == "action_audio" or
                     (owner is not None and (owner.kind != "form" or owner.instance_id != instance.instance_id))):
-                instance._on_timeline_action_started(action)
+                instance._reconcile_action_audio(action)
         if owner is None or owner.kind != "form":
             return
         pet = self.instance_router.get(owner.instance_id)
@@ -1114,7 +1134,7 @@ class DesktopPetApplication:
         pet = self.instance_router.get(owner.instance_id)
         if (pet is not None and self.music.is_failed_track(owner, token) and pet.generation == owner.generation
                 and pet.stable_form_id == owner.form_id and pet._music_replaced_action is not None):
-            pet._on_timeline_action_started(pet._music_replaced_action)
+            pet._reconcile_action_audio(pet._music_replaced_action)
 
     def _sync_music_ducking(self) -> None:
         self.music.set_ducked(self.voice_arbitrator.active_audio or self.sfx_arbitrator.has_active_sfx())
@@ -1153,18 +1173,27 @@ class DesktopPetApplication:
     def _flush_input_snapshot(self) -> None:
         self._publish_input_snapshot(self._snapshot_cursor)
 
+    def _input_needs_refresh(self) -> bool:
+        previous = self._last_input_snapshot
+        return (previous is None or self._snapshot_timer.isActive()
+                or previous.panel_blocks_digits != self.ui.focus_blocks_digits
+                or any(hit.body_hit for hit in previous.visible_hits))
+
     def _publish_input_snapshot(self, cursor: QPoint | None = None) -> None:
         self._snapshot_timer.stop()
         self._snapshot_cursor = None
         hook = vars(self).get("hook")
         if hook is not None and hasattr(hook, "set_input_snapshot"):
             if self._shut_down:
-                hook.set_input_snapshot(InputSnapshot())
-                return
-            point = cursor if cursor is not None else self._cursor_position()
-            hook.set_input_snapshot(self.instance_router.publish_snapshot(
-                QPointF(point), panel_blocks_digits=self.ui.focus_blocks_digits
-            ))
+                snapshot = InputSnapshot()
+            else:
+                point = cursor if cursor is not None else self._cursor_position()
+                snapshot = self.instance_router.publish_snapshot(
+                    QPointF(point), panel_blocks_digits=self.ui.focus_blocks_digits
+                )
+            if snapshot != self._last_input_snapshot:
+                hook.set_input_snapshot(snapshot)
+                self._last_input_snapshot = snapshot
 
     @property
     def settings(self) -> AppSettings:
@@ -1261,6 +1290,11 @@ class DesktopPetApplication:
         self._startup_loops.add(loop)
         try:
             self.render_resources.schedule(loop, load, strip=False, priority=0)
+            if not getattr(self, "_subtitle_font_warmed", False):
+                # Qt caches fallback font engines per thread. Prime the GUI cache
+                # while the worker scans media, before the first visible pose.
+                self._subtitle_font_warmed = True
+                prewarm_subtitle_font()
             # GUI events dispatched while we wait must not enter a provisional reload batch.
             Context().run(loop.exec)
         finally:
@@ -1329,6 +1363,8 @@ class DesktopPetApplication:
         raise ValueError("no valid desktop-pet packs are available")
 
     def _publish_pets(self, snapshot: PetRegistrySnapshot) -> None:
+        if self._settings_writer is not None:
+            self._settings_writer.drain()
         publish = getattr(self.pet_registry, "publish_snapshot", None)
         if publish is not None:
             publish(snapshot)
@@ -1346,10 +1382,7 @@ class DesktopPetApplication:
         # Defer saving a fallback until a complete scan can resolve the ID.
         return available is None and pet_id.lower() in snapshot.unavailable_pet_ids
 
-    def _save_settings(
-        self, settings: AppSettings | None = None, *, snapshot: PetRegistrySnapshot | None = None,
-        preserve_deferred: bool = True,
-    ) -> None:
+    def _settings_for_save(self, settings: AppSettings | None, preserve_deferred: bool) -> AppSettings:
         self._require_gui_thread()
         if settings is None:
             settings = self._settings
@@ -1361,7 +1394,16 @@ class DesktopPetApplication:
                     deferred[instance.instance_id] = replace(record, pet_id=instance.deferred_pet_id)
             if deferred:
                 settings = replace(settings, instances=settings.instances | deferred)
+        return settings
+
+    def _save_settings(
+        self, settings: AppSettings | None = None, *, snapshot: PetRegistrySnapshot | None = None,
+        preserve_deferred: bool = True,
+    ) -> None:
+        settings = self._settings_for_save(settings, preserve_deferred)
         store = self.settings_store
+        if self._settings_writer is not None:
+            self._settings_writer.drain()
         scope = (store.using_pet_snapshot(snapshot)
                  if snapshot is not None and isinstance(store, SettingsStore) else nullcontext())
         previous_save = store.save_generation if isinstance(store, SettingsStore) else None
@@ -1381,6 +1423,23 @@ class DesktopPetApplication:
     def _schedule_save_settings(self) -> None:
         if not self._shut_down:
             self._settings_save_timer.start()
+
+    def _queue_settings(self) -> None:
+        if self._settings_writer is None or self._shut_down:
+            self._flush_settings()
+            return
+        try:
+            self.settings_store.save(self._settings_for_save(None, True), deferred=True)
+        except Exception as error:
+            self._settings_written(error)
+
+    def _settings_written(self, error: Exception | None) -> None:
+        if error is not None:
+            self.logger.warning("Could not save application settings: %s", error)
+            if not self._shut_down and not self._settings_save_timer.isActive():
+                self.ui._status(f"设置尚未保存 · {error}")
+        elif not self._shut_down and not self._settings_save_timer.isActive():
+            self.tuning.settings_saved()
 
     def _flush_settings(self) -> None:
         self._settings_save_timer.stop()
@@ -1694,6 +1753,7 @@ class DesktopPetApplication:
         step("save timer", self._settings_save_timer.stop)
         step("preview timer", self._preview_warmup.stop)
         step("update timer", self._update_check_timer.stop)
+        step("frame scheduler", self._frame_scheduler.close)
         for pet in tuple(self.instance_router.instances.values()):
             if not step(f"begin {pet.instance_id}", pet.begin_close):
                 step(f"hide {pet.instance_id}", pet.window.hide)
@@ -1737,6 +1797,8 @@ class DesktopPetApplication:
             self._hide_for_shutdown(hook_deadline=deadline)
             step("screens", self._disconnect_screens)
             step("ui", self.ui.shutdown)
+            if self._settings_writer is not None:
+                step("settings writer", self._settings_writer.close)
             step("settings", self._flush_settings)
             if self._preview_job is not None:
                 step("preview", self._preview_job[2].cancel)

@@ -32,6 +32,7 @@ from .models import (
     PetFormDefinition,
     PetTransformationDefinition,
     RenderedFrame,
+    VideoAtlasDefinition,
 )
 from .render_resources import DecodeBudgetExceeded
 from .pet_registry import PetDefinition, PetRegistry
@@ -139,6 +140,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
             render_resources.bind_catalog(self, reload=reload_revision)
         self._atlas_dimensions = self._atlas_cache.dimensions
         self._atlas_definitions = self._atlas_cache.definitions
+        self.has_video = any(atlas.video is not None for atlas in definition.atlases)
         self._icon_image = self._atlas_cache.icon()
         self._atlas_size = self._atlas_dimensions[first_atlas.key]
         self.columns = self._atlas_size[0] // first_atlas.cell_width
@@ -355,6 +357,39 @@ class AnimationCatalog(_LayeredAnimationFrames):
         definition = self._action_map.get(action)
         return bool(definition and definition.wide_canvas and definition.role is ActionRole.INTERACTION
                     and len(definition.layers) == 1)
+
+    def caps_strip_surface(
+        self, action: ActionKey, scale_percent: int, screen_dpr: float, *, hardware: bool = False,
+    ) -> bool:
+        """Share equivalent strip pixels across raster startup and DComp activation."""
+        if hardware:
+            if self._simple_strip_layer(action, "full") is None:
+                return True
+        elif not self.is_wide_action(action):
+            return False
+        definition = self.definition(action)
+        atlas = self._atlas_definitions[definition.layers[0].atlas_id]
+        w, h = atlas.cell_width, atlas.cell_height
+        ratio = definition.pixel_ratio or self.pixel_ratio
+        tw, th = self._scaled_physical_size(w, h, ratio, scale_percent, screen_dpr)
+        return tw > w or th > h
+
+    def parallel_strip_decode(self, action: ActionKey, atlas_id: str) -> bool:
+        if self.pack_tier == "uhd" or self.is_wide_action(action):
+            return True
+        spec = self.spec(action)
+        cols = self._atlas_dimensions[atlas_id][0] // self._atlas_definitions[atlas_id].cell_width
+        return spec.cycle_ms * cols < 220 * spec.frame_count
+
+    def needs_strip_prefix(self, action: ActionKey, quality: str) -> bool:
+        simple = self._simple_strip_layer(action, quality)
+        if simple is None:
+            return False
+        atlas_id = simple[1].atlas_id
+        return self.pack_tier == "uhd" or (
+            self._atlas_cache.strip_pixel_size(atlas_id) >= _ASYNC_PRELOAD_STRIP_PIXELS
+            and self.parallel_strip_decode(action, atlas_id)
+        )
 
     def actor_rect(self, frame: RenderedFrame, form_key: str | None) -> QRectF | None:
         """Actor footprint on the displayed canvas, in unscaled logical pixels."""
@@ -831,7 +866,8 @@ class AnimationCatalog(_LayeredAnimationFrames):
                     cw, ch = atlas.cell_width, atlas.cell_height
                     pixel_ratio = max(1.0, float(definition.pixel_ratio or self.pixel_ratio))
                     phys_w, phys_h = self._scaled_physical_size(
-                        cw, ch, pixel_ratio, scale_percent, screen_dpr, cap_to_native=cap_to_native
+                        cw, ch, pixel_ratio, scale_percent, screen_dpr,
+                        cap_to_native=cap_to_native or self.is_wide_action(action),
                     )
                     if phys_w * phys_h * 4 <= _SURFACE_CACHE_BYTES:
                         row, col = self._cell_coordinates(layer, local_index)
@@ -869,6 +905,23 @@ class AnimationCatalog(_LayeredAnimationFrames):
                             canonical_x_flipped=canonical_x_flipped,
                         )
         return self._get_rendered_frame(action, index, effects_quality, retain=False)
+
+    def video_cell(self, action: ActionKey, index: int) -> tuple[VideoAtlasDefinition, int] | None:
+        """The MP4 follows WebP cells in row-major order, including frameMap and mirrorOf."""
+        definition = self._action_map.get(action)
+        if not self.has_video or definition is None or len(definition.layers) != 1:
+            return None
+        layer = definition.layers[0]
+        atlas = self._atlas_definitions[layer.atlas_id]
+        if (atlas.video is None or not layer.hit_test or not layer.opacity_percent
+                or not 0 <= index < self.spec(action).frame_count):
+            return None
+        local = _local_frame_index(layer, index)
+        if local is None:
+            return None
+        row, column = self._cell_coordinates(layer, local)
+        cell = row * (self._atlas_dimensions[layer.atlas_id][0] // atlas.cell_width) + column
+        return (atlas.video, cell) if cell < atlas.video.frame_count else None
 
     def _simple_strip_layer(
         self, action: ActionKey, effects_quality: str
@@ -954,11 +1007,11 @@ class AnimationCatalog(_LayeredAnimationFrames):
     def make_strip_rendered_frame(
         self, action: ActionKey, index: int, effects_quality: str, surface: QImage
     ) -> RenderedFrame:
-        """Wrap a canonical unmirrored strip surface with *action*'s identity, anchor and mirror flag."""
+        """Wrap a canonical cell or a GPU-only pose with its identity, anchor and mirror flag."""
         definition = self._action_map[action]
         layer = definition.layers[0]
         atlas = self._atlas_definitions[layer.atlas_id]
-        cw, ch = atlas.cell_width, atlas.cell_height
+        cw, ch = _scaled_layer_size(atlas.cell_width, atlas.cell_height, layer.scale_percent)
         pixel_ratio = max(1.0, float(definition.pixel_ratio or self.pixel_ratio))
         local_index = _local_frame_index(layer, index)
         pos_x, pos_y = _layer_position(layer)
@@ -985,8 +1038,8 @@ class AnimationCatalog(_LayeredAnimationFrames):
             canonical_x_flipped=mirrored,
         )
 
-    def strip_decode_bytes(self, atlas_id: str, row: int | None = None) -> int:
-        return self._atlas_cache.strip_decode_bytes(atlas_id, row)
+    def strip_decode_bytes(self, atlas_id: str, row: int | None = None, *, scaled: bool = False) -> int:
+        return self._atlas_cache.strip_decode_bytes(atlas_id, row, scaled=scaled)
 
     def strip_surface_bytes(
         self,
@@ -1006,7 +1059,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
         cols = max(1, self._atlas_dimensions[layer.atlas_id][0] // cw)
         pixel_ratio = max(1.0, float(definition.pixel_ratio or self.pixel_ratio))
         phys_w, phys_h = self._scaled_physical_size(
-            cw, ch, pixel_ratio, scale_percent, screen_dpr, cap_to_native=cap_to_native
+            cw, ch, pixel_ratio, scale_percent, screen_dpr, cap_to_native=cap_to_native or self.is_wide_action(action)
         )
         return max(1, phys_w * phys_h * 4 * cols)
 
@@ -1041,16 +1094,16 @@ class AnimationCatalog(_LayeredAnimationFrames):
         )
 
     def opening_strip_cells(
-        self, action: ActionKey, effects_quality: str,
+        self, action: ActionKey, effects_quality: str, *, row_count: int = 4,
     ) -> dict[tuple[str, int], tuple[tuple[object, ...], ...]]:
-        """Group the first four rows' worth of valid authored poses by source row."""
+        """Group the opening prefix's valid authored poses by source row."""
         simple = self._simple_strip_layer(action, effects_quality)
         if simple is None:
             return {}
         definition, layer = simple
         atlas = self._atlas_definitions[layer.atlas_id]
         columns = self._atlas_dimensions[layer.atlas_id][0] // atlas.cell_width
-        limit = 4 * columns
+        limit = max(1, row_count) * columns
         rows: dict[tuple[str, int], list[tuple[object, ...]]] = {}
         for index in range(self.spec(action).frame_count):
             key = self._strip_cell_key(definition, layer, index)
@@ -1092,7 +1145,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
         cols = max(1, self._atlas_dimensions[layer.atlas_id][0] // cw)
         pixel_ratio = max(1.0, float(definition.pixel_ratio or self.pixel_ratio))
         phys_w, phys_h = self._scaled_physical_size(
-            cw, ch, pixel_ratio, scale_percent, screen_dpr, cap_to_native=cap_to_native
+            cw, ch, pixel_ratio, scale_percent, screen_dpr, cap_to_native=cap_to_native or self.is_wide_action(action)
         )
         strip_surface_bytes = max(1, phys_w * phys_h * 4 * cols)
         avail = _SURFACE_CACHE_BYTES if available_stream_bytes is None else max(1, available_stream_bytes)
@@ -1209,6 +1262,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
         use_canonical_mirror: bool = False,
         on_decoded: Callable[[], None] | None = None,
         is_cell_useful: Callable[[int, object], bool] | None = None,
+        contains_ready_key: Callable[[object], bool] | None = None,
     ) -> list[tuple[object, RenderedFrame, QImage]]:
         """Decode one row strip transiently and stream-scale its frames for SurfaceCache."""
         simple = self._simple_strip_layer(action, effects_quality)
@@ -1224,13 +1278,22 @@ class AnimationCatalog(_LayeredAnimationFrames):
         cw, ch = atlas.cell_width, atlas.cell_height
         pixel_ratio = max(1.0, float(definition.pixel_ratio or self.pixel_ratio))
         phys_w, phys_h = self._scaled_physical_size(
-            cw, ch, pixel_ratio, scale_percent, screen_dpr, cap_to_native=cap_to_native
+            cw, ch, pixel_ratio, scale_percent, screen_dpr, cap_to_native=cap_to_native or self.is_wide_action(action)
         )
         if phys_w * phys_h * 4 > _SURFACE_CACHE_BYTES:
             raise DecodeBudgetExceeded(
                 f"Display surface {phys_w} x {phys_h} for {action} exceeds the render budget"
             )
-        strip = self._atlas_cache.decode_strip_transient(atlas_id, row)
+        if is_current is not None and not is_current():
+            return []
+        if contains_ready_key is not None and all(
+            contains_ready_key(key) for key in self.row_frame_identities(
+                action, atlas_id, row, effects_quality, canonical=use_canonical_mirror,
+            )
+        ):
+            return []
+        strip = (self._atlas_cache.decode_strip_transient(atlas_id, row) if (cw, ch) == (phys_w, phys_h)
+                 else self._atlas_cache.decode_for_scaling(atlas_id, row))
         if on_decoded is not None:
             on_decoded()
         if is_current is not None and not is_current():
@@ -1249,6 +1312,8 @@ class AnimationCatalog(_LayeredAnimationFrames):
             identity = self.pet_id, action, effects_quality, fidx, ((atlas_id, lidx),)
             pub_key = self._strip_cell_key(definition, layer, fidx) if use_canonical_mirror else identity
             if is_cell_useful is not None and not is_cell_useful(fidx, pub_key):
+                continue
+            if contains_ready_key is not None and contains_ready_key(pub_key):
                 continue
             surface = self._atlas_cache.scale_strip_cell(
                 strip, atlas, 0, col, phys_w, phys_h, mirror=scale_mirror

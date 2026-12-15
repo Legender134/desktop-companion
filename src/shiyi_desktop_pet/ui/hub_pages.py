@@ -9,11 +9,16 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QStyleOptionViewItem, QWidget,
 )
 
-from ..menu_controller import SHOWCASE_DESCRIPTION, MenuCommand
+from ..menu_controller import SHOWCASE_DESCRIPTION, VIDEO_DECODE_OPTIONS, MenuCommand
 from ..models import ActionRole
 from ..pet_store_service import CloudPetEntry
 from ..product import PRODUCT_NAME, PRODUCT_VERSION
 from ..resource_locator import resource_path
+from ..resource_monitor import (
+    ProcessResourceSampler,
+    format_backend_label,
+    format_memory_bytes,
+)
 from ..storage_service import format_storage_size, format_usage_total
 from ..update_service import format_size
 from .gaze_compass import GazeCompassWidget
@@ -1323,6 +1328,7 @@ class DisplayPage(HubPage):
         pair.addWidget(system, 1)
 
         self._add_wallpaper_settings()
+        self._add_resource_monitor_card()
         self._add_storage_card()
 
         about = surface()
@@ -1440,6 +1446,113 @@ class DisplayPage(HubPage):
         message = self.state.app.wallpaper_sync.message
         self.wallpaper_message.setText(message)
         self.wallpaper_message.setVisible(bool(message))
+
+    def _add_resource_monitor_card(self):
+        self._resource_sampler = ProcessResourceSampler()
+        self._resource_hud_btn = self.button(
+            "桌面悬浮监控",
+            self.hub.manager.toggle_resource_hud,
+            name="toggleResourceHud",
+            checked=self.hub.manager.resource_hud_visible,
+        )
+        self._resource_hud_btn.setToolTip("在桌面显示可拖拽的实时 CPU / 内存 / 显存监控浮窗")
+        card, layout = self.group("实时资源占用", accessory=self._resource_hud_btn)
+        card.setObjectName("resourceMonitorCard")
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 2, 0, 2)
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(6)
+
+        def metric_box(r, c, title_text, obj_name):
+            box = QWidget()
+            v = column(box, 0, 2)
+            v.addWidget(label(title_text, "caption"))
+            val = label("—", "heading")
+            val.setObjectName(obj_name)
+            val.setStyleSheet("font-size: 15px;")
+            v.addWidget(val)
+            grid.addWidget(box, r, c)
+            return val
+
+        self._res_cpu = metric_box(0, 0, "CPU 占用", "displayResCpu")
+        self._res_vram = metric_box(0, 1, "独显显存 (VRAM)", "displayResVram")
+        self._res_ram = metric_box(1, 0, "进程内存 (RAM)", "displayResRam")
+        self._res_cache = metric_box(1, 1, "帧缓存 / 上限", "displayResCache")
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+        self._res_detail = label("", "caption", wrap=True)
+        self._res_detail.setObjectName("displayResDetail")
+        layout.addWidget(self._res_detail)
+        self._res_video = label("", "caption", wrap=True)
+        self._res_video.setObjectName("displayResVideo")
+        layout.addWidget(self._res_video)
+        layout.addWidget(label("视频解码引擎", "caption"))
+        self.segments(layout, "video_decode_mode", VIDEO_DECODE_OPTIONS, self.state.settings.video_decode_mode)
+        self.body.addWidget(card)
+
+        self._resource_timer = QTimer(self)
+        self._resource_timer.setInterval(1000)
+        self._resource_timer.timeout.connect(self._refresh_resource_monitor)
+        sampler = self._resource_sampler
+        self.destroyed.connect(lambda *_: sampler.close())
+        self._refresh_resource_monitor()
+
+    def _sync_resource_hud_toggle(self):
+        btn = getattr(self, "_resource_hud_btn", None)
+        if btn is not None:
+            btn.setChecked(self.hub.manager.resource_hud_visible)
+
+    def _refresh_resource_monitor(self):
+        sampler = getattr(self, "_resource_sampler", None)
+        if sampler is None:
+            return
+        snap = sampler.sample(self.state.app)
+        self._res_cpu.setText(f"{snap.cpu_percent:.1f}%")
+        self._res_vram.setText(format_memory_bytes(snap.vram_dedicated_bytes))
+        self._res_ram.setText(format_memory_bytes(snap.ram_working_set_bytes))
+        used = format_memory_bytes(snap.surface_cache_bytes)
+        cap = format_memory_bytes(snap.surface_cache_budget_bytes) if snap.surface_cache_budget_bytes else "—"
+        self._res_cache.setText(f"{used} / {cap}")
+        backend = format_backend_label(snap)
+        shared = format_memory_bytes(snap.vram_shared_bytes)
+        priv = format_memory_bytes(snap.ram_private_bytes)
+        resident = format_memory_bytes(snap.resident_cache_bytes)
+        self._res_detail.setText(
+            f"渲染模式：{backend} · 共享显存 {shared} · 私有内存 {priv} · 常驻待机缓存 {resident} · 活跃灵伴 {snap.pet_count} 只"
+        )
+        status = "正在硬解视频" if snap.video_hw_active else "当前使用 WebP" if snap.pet_count else "待机"
+        self._res_video.setText(f"{snap.hw_summary} · {status}")
+        self._sync_resource_hud_toggle()
+
+    def _cleanup_resource_monitor(self, *_):
+        timer = getattr(self, "_resource_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
+        sampler = getattr(self, "_resource_sampler", None)
+        if sampler is not None:
+            self._resource_sampler = None
+            sampler.close()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        timer = getattr(self, "_resource_timer", None)
+        if timer is not None:
+            self._refresh_resource_monitor()
+            if not timer.isActive():
+                timer.start()
+
+    def hideEvent(self, event):
+        timer = getattr(self, "_resource_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
+        super().hideEvent(event)
 
     def _add_storage_card(self):
         app = self.state.app

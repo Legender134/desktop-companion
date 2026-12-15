@@ -22,6 +22,28 @@ if TYPE_CHECKING:
 _MOVEMENT_SPEED = {"slow": 75.0, "normal": 120.0, "fast": 180.0}
 
 
+def motion_delay_ms(app: PetRuntime, started_ms: int, now_ms: int, pose_delay_ms: int) -> int:
+    """Wake for either the next screen sample or the next authored pose.
+
+    Phase-lock samples to the start of travel, so a pose boundary (or a late
+    callback) cannot shift the next sample. Keep fractional periods until the
+    final projection onto the integer playback timeline, e.g. 160 Hz produces
+    boundaries at 6, 13, 19, 25 ms. Geometry remains under Qt's control.
+    """
+    window = getattr(app, "window", None)
+    screen = window.screen() if window is not None else None
+    refresh = screen.refreshRate() if screen is not None else 0.0
+    if not math.isfinite(refresh) or refresh <= 0:
+        return 16 if pose_delay_ms > 18 else pose_delay_ms
+    period = 1000.0 / min(165.0, refresh)
+    elapsed = max(0, now_ms - started_ms)
+    # The current tick already sampled geometry. Do not wake again 1 ms
+    # later when the media and display round a shared boundary differently.
+    sample = math.floor((elapsed + 1.5) / period) + 1
+    until_sample = math.floor(sample * period + 0.5) - elapsed
+    return pose_delay_ms if pose_delay_ms - until_sample <= 1 else until_sample
+
+
 def movement_speed(app: PetRuntime) -> float:
     speed = _MOVEMENT_SPEED.get(app._settings.movement_speed, _MOVEMENT_SPEED["normal"])
     return speed * getattr(app, "scale_percent", app._settings.scale_percent) / 100.0

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import stat
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -35,6 +36,20 @@ def _check_atlas_file_size(size: int, label: str) -> None:
         raise ValueError(f"encoded atlas {label} may be at most {_MAX_SINGLE_ATLAS_FILE_BYTES // (1024 * 1024)} MiB")
 
 
+def _stat_regular_atlas_file(path: Path, missing_msg: str, link_msg: str) -> int:
+    """Validate a regular non-symlink atlas file and return its byte size in one syscall."""
+    try:
+        info = path.stat(follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        raise ValueError(missing_msg) from None
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError(link_msg)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(missing_msg)
+    _check_atlas_file_size(info.st_size, path.name)
+    return info.st_size
+
+
 def is_valid_pet_id(value: object) -> bool:
     # Existing settings may store IDs from earlier pack formats.
     return isinstance(value, str) and _PERSISTED_PET_ID.fullmatch(value) is not None
@@ -43,6 +58,11 @@ def is_valid_pet_id(value: object) -> bool:
 def _declared_pack_files(definition: PetDefinition) -> tuple[Path, ...]:
     files = {definition.manifest_path, *(atlas.path for atlas in definition.atlases)}
     files.update(path for atlas in definition.atlases for path in atlas.row_strips)
+    for atlas in definition.atlases:
+        if atlas.video is not None:
+            files.add(atlas.video.path)
+            if atlas.video.hitmask_path is not None:
+                files.add(atlas.video.hitmask_path)
     files.update(action.audio_path for action in definition.actions if action.audio_path is not None)
     if definition.voice_pack is not None:
         files.update(definition.voice_pack.files)

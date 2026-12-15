@@ -12,15 +12,15 @@ import sys
 import sysconfig
 
 from PySide6 import QtGui, __version__ as pyside_version
-from PySide6.QtCore import QMetaType, Qt, qVersion
-from PySide6.QtGui import QColor, QImage
+from PySide6.QtCore import QByteArray, QMetaType, Qt, qVersion
+from PySide6.QtGui import QColor, QImage, QPainter
 from shiboken6 import getCppPointer
 
 
 class _QtImageOperations:
     def __init__(self):
         image_type = QMetaType(QMetaType.Type.QImage)
-        if (image_type.sizeOf(), image_type.alignOf()) != (24, 8):
+        if ctypes.sizeof(ctypes.c_void_p) != 8 or (image_type.sizeOf(), image_type.alignOf()) != (24, 8):
             raise ValueError("unsupported QImage layout")
         self.storage = ctypes.c_uint64 * 3
         self.library = ctypes.CDLL(str(Path(QtGui.__file__).with_name("Qt6Gui.dll")))
@@ -33,6 +33,11 @@ class _QtImageOperations:
                                   None, pointer, pointer, integer, integer, integer, integer)
         self.move = self._method("??4QImage@@QEAAAEAV0@$$QEAV0@@Z", None, pointer, pointer)
         self.destroy = self._method("??1QImage@@UEAA@XZ", None, pointer)
+        self._draw = self._method(
+            "?drawImage@QPainter@@QEAAXHHAEBVQImage@@HHHHV?$QFlags@W4ImageConversionFlag@Qt@@@@@Z",
+            None, pointer, integer, integer, pointer, integer, integer, integer, integer, integer,
+        )
+        self._bits = self._method("?constBits@QImage@@QEBAPEBEXZ", pointer, pointer)
 
     def _method(self, name, result, *args):
         method = getattr(self.library, name)
@@ -42,6 +47,47 @@ class _QtImageOperations:
 
     def premultiply(self, image):
         self.convert(getCppPointer(image)[0], QImage.Format.Format_ARGB32_Premultiplied.value, 0)
+
+    def padded_strip(self, source: QImage) -> QImage | None:
+        """Premultiply into owned storage with room for the final view's full stride."""
+        if source.format() != QImage.Format.Format_ARGB32 or source.devicePixelRatio() != 1:
+            return None
+        width, height = source.width(), source.height()
+        stride = width * 4
+        try:
+            storage = QByteArray()
+            # resize alone can round growth up to the next power of two.
+            storage.reserve((height + 1) * stride)
+            storage.resize((height + 1) * stride)
+            data = memoryview(storage)
+        except (MemoryError, OverflowError):
+            return None
+        if len(data) != (height + 1) * stride:
+            return None
+        data[-stride:] = bytes(stride)
+        # PySide retains the buffer for the lifetime of the QImage data, including
+        # shallow copies. Keep the larger view available on the original wrapper.
+        result = QImage(data, width, height, stride, QImage.Format.Format_ARGB32_Premultiplied)
+        if result.isNull():
+            return None
+        painter = QPainter(result)
+        if not painter.isActive():
+            return None
+        try:
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            self._draw(getCppPointer(painter)[0], 0, 0, getCppPointer(source)[0], 0, 0, width, height, 0)
+        finally:
+            painter.end()
+        result._strip_storage = data
+        return result
+
+    def strip_bits(self, image: QImage) -> memoryview:
+        data = getattr(image, "_strip_storage", None)
+        if (data is not None and self._bits(getCppPointer(image)[0])
+                == ctypes.addressof(ctypes.c_char.from_buffer(data))):
+            return data
+        # A detach or replacement invalidates the backing allocation's association.
+        return image.constBits()
 
     def pixels(self, method, source, *args):
         # MSVC x64 passes the storage for a by-value QImage result immediately
@@ -96,4 +142,7 @@ def verify_native_image_operations() -> bool:
     scaled = ops.pixels(ops.scale, crop, 3, 2, aspect.value, transform.value)
     if scaled.isNull() or scaled != crop.scaled(3, 2, aspect, transform):
         raise ValueError("native QImage bridge smooth scale failed")
+    padded = ops.padded_strip(image.convertToFormat(QImage.Format.Format_ARGB32))
+    if padded is None or padded != image or len(ops.strip_bits(padded)) != 5 * image.bytesPerLine():
+        raise ValueError("native QImage bridge padded premultiplication failed")
     return True
