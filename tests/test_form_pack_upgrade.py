@@ -380,8 +380,8 @@ def test_burst_ui_hotkey_wander_and_edge_reversal_use_current_form(qapp, peer_pa
         app.window.menu_requested.emit(app.window.body_global_rect().center().toPoint())
         popover = app.ui.popover
         left = popover.findChild(QAbstractButton, "move_blueDashLeft")
-        assert left.text() == "左遁"
-        assert popover.findChild(QAbstractButton, "move_blueDashRight").text() == "右遁"
+        assert left.text() == "疾左"
+        assert popover.findChild(QAbstractButton, "move_blueDashRight").text() == "疾右"
         assert popover.findChild(QAbstractButton, "move_dashRight") is None
         left.click()
         assert app.current_action == "blueDashLeft"

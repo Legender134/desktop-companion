@@ -133,7 +133,7 @@ def test_popover_rebind_cancels_scale_and_routes_to_clicked_instance(make_app):
     second.window.menu_requested.emit(second.window.body_global_rect().center().toPoint())
     pop = app.ui.popover
     assert pop.state.instance is second and first.window.scale_percent == original
-    button(pop, "scale_150").click()
+    pop.findChild(ScaleControl).spinbox.setValue(150)
     assert second.scale_percent == 150 and first.scale_percent == original
     button(pop, "chat").click()
     assert app.ui.chat_input.state.instance is second
@@ -197,8 +197,9 @@ def test_gallery_instances_tray_and_empty_desktop(make_app, qtbot):
     assert any("召唤到桌面后可用" in item.text() for item in hub.page.findChildren(QLabel))
     hub.show_page("full_settings")
     assert hub.page.target_id and hub.page.action_rows
-    assert app.ui.open_hub("about") is hub and hub.page_key == "display"
+    assert app.ui.open_hub("about") is hub and hub.page_key == "updates_feedback"
     assert hub.page.about_card.isVisible()
+    hub.show_page("display")
     button(hub.page, "ui_theme_dark").click()
     assert app.settings.ui_theme == "dark"
     assert button(hub.page, "restoreWallpaper").isEnabled()
@@ -405,16 +406,16 @@ def test_opening_release_is_consumed_before_target_even_if_delivered_to_pet(make
     qapp.sendEvent(c.window, release)
     assert release.isAccepted() and not p._first_release and p.isVisible()
     original = c.settings.scale_percent
-    click(p, "scale_150", qtbot)
-    click(p, "act_waving", qtbot)
-    click(p, "wander", qtbot)
-    assert original == 100 and c.settings.scale_percent == 150 and c.settings.wander_enabled
-    assert p is c.ui.popover and p.isVisible()
-    assert button(p.scroll.widget(), "scale_150").isChecked()
     from PySide6.QtWidgets import QSlider, QSpinBox
     slider = p.scroll.widget().findChild(QSlider, "scaleSlider")
     spin = p.scroll.widget().findChild(QSpinBox, "scaleSpinBox")
     assert slider is not None and spin is not None
+    spin.setValue(150)
+    click(p, "act_waving", qtbot)
+    click(p, "wander", qtbot)
+    assert original == 100 and c.settings.scale_percent == 150 and c.settings.wander_enabled
+    assert p is c.ui.popover and p.isVisible()
+    assert spin.value() == 150
     c.preview_scale(225)
     assert c.window.scale_percent == 225 and c.settings.scale_percent == 150
     spin.setValue(275)
@@ -486,7 +487,9 @@ def test_gallery_use_button_commits_then_marks_active_and_diagnostics_expand(mak
     click(hub.page, "pet_ziling", qtbot)
     assert c.catalog.pet_id == "shiyi" and hub.browsing == "ziling"
     click(hub.page, "usePet", qtbot)
-    assert c.catalog.pet_id == "ziling" and not button(hub.page, "usePet").isEnabled()
+    assert c.catalog.pet_id == "ziling"
+    assert hub.page.findChild(QAbstractButton, "usePet") is None
+    assert hub.page.findChild(QLabel, "exhibitStatusBadge").text() == "当前控制中"
     click(hub.page, "issues", qtbot)
     assert any("broken" in line.text() and "invalid manifest" in line.text()
                for line in hub.page.findChildren(QLabel))
@@ -934,7 +937,8 @@ def test_display_about_system_switch_and_real_pixel_sizes(make_app, qtbot, monke
     c = make_app("songyu")
     c.dispatch_menu(MenuCommand("about"))
     h = c.ui.hub
-    assert h.page_key == "display" and h.page.findChild(QWidget, "aboutCard") is not None
+    assert h.page_key == "updates_feedback" and h.page.findChild(QWidget, "aboutCard") is not None
+    h.show_page("display")
     assert "444×573" in button(h.page, "scale_150").toolTip()
     assert "888×1146" in button(h.page, "scale_300").toolTip()
     slider = h.page.findChild(QSlider, "scaleSlider")
@@ -989,6 +993,8 @@ def test_failed_ui_settings_write_keeps_effective_preference(make_app, monkeypat
 
 
 def test_quick_center_and_scale_update_placement_while_actions_keep_it_stable(make_app, qtbot):
+    from shiyi_desktop_pet.ui.widgets import ScaleControl
+
     c = make_app()
     c.window.move(8, 12)
     p = quick(c)
@@ -997,7 +1003,7 @@ def test_quick_center_and_scale_update_placement_while_actions_keep_it_stable(ma
     assert p.geometry() == original
     click(p.scroll.widget(), "center", qtbot)
     assert p._body == c.window.body_global_rect().toAlignedRect()
-    click(p.scroll.widget(), "scale_150", qtbot)
+    p.findChild(ScaleControl).spinbox.setValue(150)
     assert p._body == c.window.body_global_rect().toAlignedRect()
     assert p.isVisible()
 
@@ -1072,6 +1078,7 @@ def test_optional_effects_and_packaged_notices_are_reachable(make_app, qtbot, mo
     opened = []
     monkeypatch.setattr(coordinator.sys, "_MEIPASS", str(tmp_path), raising=False)
     monkeypatch.setattr(coordinator.QDesktopServices, "openUrl", lambda url: opened.append(url) or True)
+    hub.show_page("updates_feedback")
     click(hub.page, "notices", qtbot)
     assert Path(opened[0].toLocalFile()) == notice
 

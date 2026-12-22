@@ -8,7 +8,7 @@ from ..ai_conversation import MAX_CHAT_INPUT_CHARS
 from ..diagnostic_redaction import redact_draft_credentials
 from .placement import place_popover_near_pet
 from .theme import stylesheet
-from .widgets import ElidedLabel, SpiritPillButton, column, label, row, surface
+from .widgets import ElidedLabel, SpiritPillButton, column, label, row, set_label_role, surface
 
 
 _ENTER = (Qt.Key.Key_Return, Qt.Key.Key_Enter)
@@ -78,6 +78,8 @@ class PetChatInput(QWidget):
         self._drafts = {}
         self._pending = None
         self._notice = ""
+        self._notice_tone = "info"
+        self._handed_off_to_hub = False
         self._closed = False
         self._pet = self._instance.window
         self._body = None
@@ -105,13 +107,23 @@ class PetChatInput(QWidget):
         composer = row(gap=5)
         composer.addWidget(self.edit, 1)
         self.send = SpiritPillButton("发送", self._submit, name="petChatSend", role="primary")
+        self.stop = SpiritPillButton("停止", self._stop, name="petChatStop")
+        self.stop.hide()
         composer.addWidget(self.send)
+        composer.addWidget(self.stop)
         body.addLayout(composer)
-        self.status = label("", "warning", wrap=True)
+        self.status = label("", "info", wrap=True)
         self.status.hide()
         body.addWidget(self.status)
+        saved_draft = manager.pop_saved_quick_draft(self._scope)
+        if saved_draft:
+            self.edit.setText(redact_draft_credentials(saved_draft))
         self.edit.textChanged.connect(self._update_controls)
         self._pet.installEventFilter(self)
+        self._body_anchor_connected = False
+        if hasattr(self._pet, "body_anchor_changed"):
+            self._pet.body_anchor_changed.connect(self._on_body_anchor_changed)
+            self._body_anchor_connected = True
         self.service.changed.connect(self._conversation_changed)
         self.service.scopeChanged.connect(self._scope_changed)
         self.refresh()
@@ -145,6 +157,7 @@ class PetChatInput(QWidget):
             self._scope, self._pending = scope, None
             restored = self._drafts.pop(scope, "")
             self._notice = "已恢复此服务的快捷草稿。" if restored else "聊天服务或账户已变更，请重新输入。"
+            self._notice_tone = "info" if restored else "warning"
             # clear() is undoable, even when a previous send left the field empty.
             self.edit.setText(redact_draft_credentials(restored))
             self._update_controls()
@@ -185,10 +198,13 @@ class PetChatInput(QWidget):
                 failed = snapshot.incomplete
                 if failed is None:
                     self._notice = "已收到回复，可打开「对话记录」查看。"
+                    self._notice_tone = "success"
                 elif failed.reason == "cancelled":
                     self._notice = "回复已停止。"
+                    self._notice_tone = "warning"
                 else:
                     self._notice = self._error_text(failed.reason)
+                    self._notice_tone = "error"
                     if not self.edit.text():
                         self.edit.setText(text)
                     else:
@@ -213,15 +229,27 @@ class PetChatInput(QWidget):
         snapshot = self.service.snapshot(self._pet_id)
         problem = self.edit.length_error()
         self.send.setEnabled(not snapshot.busy and not problem)
+        self.stop.setVisible(snapshot.busy)
+        self.stop.setEnabled(snapshot.busy)
         notice = self._notice
+        tone = self._notice_tone
         if snapshot.busy:
             here = snapshot.bubble_instance_id == self.state.instance_id
             notice = "正在回复…" if here else "等待回复，可在「对话记录」中查看。"
-        message = problem or notice
+            tone = "info"
+        if problem:
+            message, tone = problem, "error"
+        else:
+            message = notice
+        set_label_role(self.status, tone)
         if message != self.status.text():
             self.status.setText(message)
             self.status.setVisible(bool(message))
             self.reanchor()
+
+    def _stop(self):
+        if self._is_current():
+            self.service.cancel(self._pet_id)
 
     def _submit(self):
         text = self.edit.text()
@@ -246,6 +274,7 @@ class PetChatInput(QWidget):
             self._conversation_changed(self._pet_id)
         else:
             self._notice = self._error_text(snapshot.error_code)
+            self._notice_tone = "error"
             self._update_controls()
 
     def draft(self):
@@ -276,6 +305,10 @@ class PetChatInput(QWidget):
             size.setHeight(self.sizeHint().height())
         self.setGeometry(place_popover_near_pet(body, body.center(), size, areas, minimum_size=size))
 
+    def _on_body_anchor_changed(self):
+        if not self._closed and self._anchor_rect() != self._body:
+            self.reanchor()
+
     def eventFilter(self, watched, event):
         if watched is self._pet:
             match event.type():
@@ -285,7 +318,7 @@ class PetChatInput(QWidget):
                     self.close()
                 case QEvent.Type.Show | QEvent.Type.Move | QEvent.Type.Resize | QEvent.Type.DevicePixelRatioChange:
                     self.reanchor()
-                case QEvent.Type.Paint:
+                case QEvent.Type.Paint if not self._body_anchor_connected:
                     if self._anchor_rect() != self._body:
                         self.reanchor()
         return False
@@ -298,9 +331,23 @@ class PetChatInput(QWidget):
             super().keyPressEvent(event)
 
     def closeEvent(self, event):
+        if not self._handed_off_to_hub and self._is_current():
+            text = redact_draft_credentials(self.edit.text())
+            if text.strip():
+                self.manager.save_quick_draft(self._scope, text)
+            for scope, draft in self._drafts.items():
+                cleaned = redact_draft_credentials(draft)
+                if cleaned.strip():
+                    self.manager.save_quick_draft(scope, cleaned)
         self._closed = True
         self._pending = None
         self._drafts.clear()
         self._pet.removeEventFilter(self)
+        if self._body_anchor_connected:
+            try:
+                self._pet.body_anchor_changed.disconnect(self._on_body_anchor_changed)
+            except (RuntimeError, TypeError):
+                pass
+            self._body_anchor_connected = False
         self.dismissed.emit()
         super().closeEvent(event)

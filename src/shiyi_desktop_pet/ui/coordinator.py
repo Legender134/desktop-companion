@@ -3,10 +3,12 @@
 from pathlib import Path
 from dataclasses import replace
 import sys
+import threading
 
 from PySide6.QtCore import QMetaObject, QObject, Qt, QUrl, Slot
 from PySide6.QtGui import QDesktopServices
 
+from ..resource_monitor import ProcessResourceSampler
 from .state import UIState
 from .theme import platform_hints, prepare_surface_fonts
 
@@ -25,6 +27,9 @@ class CompanionUIManager(QObject):
         self.in_command = False
         self.focus_blocks_digits = False
         self._revisions = {}
+        self._saved_quick_drafts = {}
+        self._shared_sampler = None
+        self._hw_probe_started = False
         self._pending = False
         self._stopped = False
         hints = platform_hints()
@@ -36,7 +41,61 @@ class CompanionUIManager(QObject):
             hints.accessibility().contrastPreferenceChanged.connect(self._appearance_changed),
             app.qapp.paletteChanged.connect(self._appearance_changed),
             app.music.stateChanged.connect(self.runtime_changed),
+            app.ai_conversation.scopeChanged.connect(self._prune_saved_quick_drafts),
         ]
+
+    def _prune_saved_quick_drafts(self):
+        service = self.app.ai_conversation
+        for scope in tuple(self._saved_quick_drafts):
+            if scope[-1] != service.credential_generation(scope[1]):
+                del self._saved_quick_drafts[scope]
+
+    def save_quick_draft(self, scope, text):
+        if scope is None:
+            return
+        service = self.app.ai_conversation
+        if scope[-1] != service.credential_generation(scope[1]):
+            self._saved_quick_drafts.pop(scope, None)
+            return
+        if text:
+            self._saved_quick_drafts[scope] = text
+        else:
+            self._saved_quick_drafts.pop(scope, None)
+
+    def pop_saved_quick_draft(self, scope):
+        self._prune_saved_quick_drafts()
+        return self._saved_quick_drafts.pop(scope, "")
+
+    def redact_saved_quick_drafts(self, *secrets):
+        from ..diagnostic_redaction import redact_draft_credentials
+        if not any(secrets):
+            return
+        for scope, text in tuple(self._saved_quick_drafts.items()):
+            cleaned = redact_draft_credentials(text, extra_secrets=secrets)
+            if cleaned:
+                self._saved_quick_drafts[scope] = cleaned
+            else:
+                self._saved_quick_drafts.pop(scope, None)
+
+    def shared_resource_sampler(self) -> ProcessResourceSampler:
+        if self._shared_sampler is None:
+            self._shared_sampler = ProcessResourceSampler()
+            self._prewarm_hardware_probe()
+        return self._shared_sampler
+
+    def _prewarm_hardware_probe(self) -> None:
+        if self._hw_probe_started or self._stopped:
+            return
+        self._hw_probe_started = True
+        from ..hardware_capabilities import probe_hardware_capabilities
+
+        def _worker():
+            try:
+                probe_hardware_capabilities()
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, name="hw-cap-probe", daemon=True).start()
 
     def state_for(self, instance_id):
         return UIState(self.app, instance_id)
@@ -77,6 +136,10 @@ class CompanionUIManager(QObject):
         self.close_popover()
         composer = self.chat_input
         drafts = composer.drafts_for_hub() if composer is not None and page == "chat" else ()
+        if composer is not None and page == "chat":
+            composer._handed_off_to_hub = True
+            for scope, _ in drafts:
+                self._saved_quick_drafts.pop(scope, None)
         if self.hub is not None and self.hub.state.instance_id != instance_id:
             self.hub.select_instance(instance_id)
         if self.hub is None:
@@ -84,7 +147,7 @@ class CompanionUIManager(QObject):
             self.hub = CompanionHubWindow(self, self.state_for(instance_id), tuning=self.app.tuning)
             self.hub.dismissed.connect(self._hub_closed)
         if isinstance(page, str):
-            self.hub.show_page("display" if page == "about" else page)
+            self.hub.show_page("updates_feedback" if page == "about" else page)
             if page == "chat" and instance is not None:
                 self.hub.page.select_pet(instance.pet_id)
             for draft in drafts:
@@ -96,7 +159,7 @@ class CompanionUIManager(QObject):
         self.hub.show()
         self.hub.raise_()
         self.hub.activateWindow()
-        if page == "about":
+        if page == "about" and getattr(self.hub.page, "about_card", None) is not None:
             self.hub.scroll.ensureWidgetVisible(self.hub.page.about_card)
         self._remember(self.hub)
         return self.hub
@@ -379,15 +442,18 @@ class CompanionUIManager(QObject):
             if changed or (direction_changed and (
                 surface is self.popover or (surface is self.hub and surface.page_key == "behavior")
             )):
-                surface.refresh()
+                if surface is self.popover:
+                    surface.refresh(force=force)
+                else:
+                    surface.refresh()
             elif direction_changed and surface is self.hub:
                 surface.sync_direction()
 
-    def _status(self, message):
+    def _status(self, message, *, tone="info"):
         if self.hub:
-            self.hub.set_status(message)
+            self.hub.set_status(message, tone=tone)
         if self.popover:
-            self.popover.set_status(message)
+            self.popover.set_status(message, tone=tone)
 
     def run(self, command, *, instance_id=None):
         if self._stopped or self.in_command:
@@ -408,7 +474,7 @@ class CompanionUIManager(QObject):
             if command.kind in {"pet", "pack_tier_mode", "hd_pack_mode"}:
                 if command.kind == "pet" and instance is not None and command.value == instance.catalog.pet_id:
                     return
-                self._status("正在切换灵伴…" if command.kind == "pet" else "正在切换资源画质…")
+                self._status("正在切换灵伴…" if command.kind == "pet" else "正在切换资源画质…", tone="info")
                 if self.popover:
                     self.popover.repaint()
                 if self.hub:
@@ -418,7 +484,7 @@ class CompanionUIManager(QObject):
         except Exception as error:
             self.app.logger.exception("Companion UI command failed: %s", command.kind)
             self.refresh(force=True)
-            self._status(f"操作未完成 · {error}")
+            self._status(f"操作未完成 · {error}", tone="error")
         finally:
             self.in_command = False
 
@@ -426,7 +492,7 @@ class CompanionUIManager(QObject):
         root = Path(sys._MEIPASS) if hasattr(sys, "_MEIPASS") else Path(__file__).resolve().parents[3]
         path = root / "THIRD_PARTY_NOTICES.md"
         if not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
-            self._status("未能打开第三方开源声明。")
+            self._status("未能打开第三方开源声明。", tone="error")
 
     def shutdown(self):
         self._stopped = True
@@ -440,5 +506,9 @@ class CompanionUIManager(QObject):
         for connection in self._connections:
             QObject.disconnect(connection)
         self._connections.clear()
+        if self._shared_sampler is not None:
+            self._shared_sampler.close()
+            self._shared_sampler = None
         self._revisions.clear()
+        self._saved_quick_drafts.clear()
         self.focus_blocks_digits = False

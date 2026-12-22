@@ -23,19 +23,19 @@ from .widgets import (
 
 class BurstAudioButton(SpiritPillButton):
     def __init__(self, theme, callback):
-        super().__init__("遁光音", callback, name="burst_audio", role="subtle", theme=theme,
-                         detail="同时切换当前形态向左和向右的遁光音效，适用于当前角色的所有实例。")
-        self.setFixedSize(64, 22)
-        self.setStyleSheet("font-size: 11px; text-align: left; padding-left: 5px;")
+        super().__init__("疾行音", callback, name="burst_audio", role="burstAudio", theme=theme,
+                         detail="同时切换当前形态向左和向右的疾行音效，适用于当前角色的所有实例。")
+        fm = self.fontMetrics()
+        self.setMinimumSize(max(64, fm.horizontalAdvance("疾行音") + 32), max(24, fm.height() + 6))
         self.set_audio_state(muted=False, sound_enabled=True)
 
     def set_audio_state(self, *, muted, sound_enabled):
         if muted:
-            self.hint = "遁光音已静音（点击恢复音效）"
+            self.hint = "疾行音已静音（点击恢复音效）"
         elif sound_enabled:
-            self.hint = "遁光音已开启（点击静音）"
+            self.hint = "疾行音已开启（点击静音）"
         else:
-            self.hint = "全局声音已关（点顶栏恢复）· 遁光音预设为开启"
+            self.hint = "全局声音已关（点顶栏恢复）· 疾行音预设为开启"
         self.setAccessibleName(self.hint)
         self.setToolTip(self.hint)
         unchanged = (muted, sound_enabled) == (self._audio_muted, self._sound_enabled)
@@ -140,7 +140,16 @@ class PetQuickPopover(GlassPanel):
         self._burst_ids = ()
         self._sound_button = None
         self._resource_button = None
-        self._resource_sampler = ProcessResourceSampler()
+        self._scale_control = None
+        self._toggle_buttons = {}
+        self._speak_button = None
+        self._chat_button = None
+        self._form_mode_button = None
+        self._music_status_label = None
+        self._music_toggle_btn = None
+        self._music_mode_btns = {}
+        self._struct_sig = None
+        self._resource_sampler = manager.shared_resource_sampler()
         self._resource_timer = QTimer(self)
         self._resource_timer.setInterval(1000)
         self._resource_timer.timeout.connect(self._update_resource_summary)
@@ -273,12 +282,93 @@ class PetQuickPopover(GlassPanel):
 
     def _toggle(self, text, key, **kwargs):
         enabled = getattr(self.state.settings, key)
-        return self._button(text, self.state.toggle_command(key), checked=enabled, **kwargs)
+        initial = self.state.toggle_command(key)
+        full = self._descriptions.get((initial.kind, initial.target or initial.value))
+        if full:
+            kwargs["detail"] = (kwargs.get("detail", "") + "\n" + full).strip()
+        btn = self._button(text, callback=lambda k=key: self.run(self.state.toggle_command(k)),
+                           checked=enabled, **kwargs)
+        self._toggle_buttons[key] = btn
+        return btn
 
-    def refresh(self):
+    def _compute_struct_sig(self):
+        s = self.state
+        cfg = s.settings
+        owner = cfg.wallpaper_owner_instance_id or s.app.instance_router.primary_instance_id
+        return (
+            s.theme(),
+            s.instance_id,
+            s.pet_id,
+            s.form,
+            id(s.catalog),
+            id(s.snapshot),
+            tuple((p.instance_id, p.pet_id) for p in s.app.instances.values()),
+            s.has_voice,
+            s.has_music,
+            s.has_form_music,
+            s.can_import_music,
+            len(s.form_music_tracks),
+            cfg.wallpaper_sync_enabled,
+            owner == s.instance_id if cfg.wallpaper_sync_enabled else None,
+            s.has_multiple_forms and s.instance.multiform.exit_requested,
+            self._expanded_actions,
+            self._all_forms,
+            s.wander_reason,
+            s.gaze_here,
+            cfg.menu_details_enabled,
+            cfg.ai_enabled,
+        )
+
+    def _sync_in_place(self):
+        s = self.state
+        cfg = s.settings
+        for key, btn in self._toggle_buttons.items():
+            checked = getattr(cfg, key)
+            btn.setChecked(checked)
+            if key == "auto_form_switch_enabled":
+                btn.setText("自动" if checked else "锁定")
+                btn.setIcon(icon("unlock" if checked else "lock", self.theme.accent))
+                btn.hint = "锁定当前形态" if checked else "允许自动切换形态"
+        if self._speak_button is not None:
+            self._speak_button.setEnabled(cfg.voice_enabled or cfg.voice_subtitles_enabled)
+        if self._form_mode_button is not None:
+            mode = cfg.form_switch_mode
+            next_mode = "instant" if mode == "transition" else "transition"
+            labels = dict(FORM_SWITCH_MODES)
+            self._form_mode_button.setText(labels[mode])
+            self._form_mode_button.setChecked(mode == "transition")
+            self._form_mode_button.hint = f"改用{labels[next_mode]}"
+        if self._scale_control is not None:
+            self._scale_control.sync_value(cfg.scale_percent)
+        if self._music_status_label is not None:
+            track = s.current_music_track
+            if s.music_playing and track is not None:
+                artist = f" - {track.artist}" if track.artist else ""
+                status = f"♪ 《{track.title}》{artist}"
+            elif s.music_paused and track is not None:
+                status = f"已暂停 · 《{track.title}》"
+            else:
+                status = f"内置 {len(s.form_music_tracks)} 首"
+            self._music_status_label.setText(f"{s.form_music_label} · {status}")
+        if self._music_toggle_btn is not None:
+            track = s.current_music_track
+            toggle_label = "暂停" if s.music_playing else ("继续" if (s.music_paused and track is not None) else "播放")
+            self._music_toggle_btn.setText(toggle_label)
+            self._music_toggle_btn.setChecked(s.music_playing)
+            self._music_toggle_btn.hint = f"{toggle_label}内置背景音乐"
+        for mode_key, btn in self._music_mode_btns.items():
+            btn.setChecked(s.form_music_mode == mode_key)
+        self._sync_audio()
+        self._sync_resource_hud_state()
+
+    def refresh(self, *, force=False):
         if self._rebuilding:
             self._refresh_pending = True
             return
+        if not force and self.scroll.widget() is not None and self.whisper is not None:
+            if self._compute_struct_sig() == self._struct_sig:
+                self._sync_in_place()
+                return
         self._refresh_pending = False
         self._rebuilding = True
         try:
@@ -312,10 +402,12 @@ class PetQuickPopover(GlassPanel):
             self._all_forms = False
             self._last_hint = ("灵犀低语", "指向控件可查看作用与参数。")
         theme = state.theme()
+        built_sig = self._compute_struct_sig()
         if theme != getattr(self, "theme", None):
             self.set_theme(theme)
             self.setStyleSheet(stylesheet(theme) + f"""
                 QPushButton {{ padding: 3px 5px; }}
+                QPushButton[role="segment"] {{ padding: 3px 4px; }}
                 QPushButton[actionPill="true"] {{ border-radius: 7px; }}
                 QPushButton[role="quiet"] {{ padding: 3px; }}
                 QPushButton[role="subtle"] {{ color: {theme.muted}; background: {theme.elevated}; }}
@@ -331,6 +423,14 @@ class PetQuickPopover(GlassPanel):
         self._burst_ids = ()
         self._sound_button = None
         self._resource_button = None
+        self._scale_control = None
+        self._toggle_buttons.clear()
+        self._speak_button = None
+        self._chat_button = None
+        self._form_mode_button = None
+        self._music_status_label = None
+        self._music_toggle_btn = None
+        self._music_mode_btns.clear()
         self._header(layout)
         if state.has_voice:
             self._primary_actions(layout)
@@ -358,6 +458,7 @@ class PetQuickPopover(GlassPanel):
             previous.hide()
             previous.deleteLater()
         self.scroll.setWidget(content)
+        self._struct_sig = built_sig
         for button in content.findChildren(SpiritPillButton):
             button.hinted.connect(self._hint)
         self._sync_audio()
@@ -392,7 +493,7 @@ class PetQuickPopover(GlassPanel):
         if self.whisper.expanded and not self._rebuilding:
             self._resize_to_contents()
 
-    def set_status(self, message):
+    def set_status(self, message, *, tone="info"):
         if self.whisper is None:
             return
         if message:
@@ -411,26 +512,29 @@ class PetQuickPopover(GlassPanel):
         content.ensurePolished()
         self.scroll.ensurePolished()
         body_layout = content.layout()
+        body_layout.setContentsMargins(0, 0, 0, 0)
         margins = self._layout.contentsMargins()
         sides = margins.left() + margins.right()
         borders = margins.top() + margins.bottom() + self._rule.height()
         normal_gap, compact_gap = 5, 3
         scrollbar = self.scroll.verticalScrollBar().sizeHint().width()
+        scroll_gutter = max(scrollbar, 5) + 4
         min_width = sides + max(body_layout.minimumSize().width() + scrollbar,
                                 self.whisper.minimumSizeHint().width())
 
-        def non_scroll_height(compact):
+        def non_scroll_height(compact, width):
             gap = compact_gap if compact else normal_gap
-            return borders + 2*gap + self.whisper.preferred_height(compact=compact)
+            return borders + 2*gap + self.whisper.preferred_height(compact=compact, width=max(1, width - sides))
 
-        min_height = non_scroll_height(True) + self.scroll.minimumSizeHint().height()
+        min_height = non_scroll_height(True, min_width) + self.scroll.minimumSizeHint().height()
 
-        def natural_height(width, *, compact=False, scrolling=False):
-            viewport = max(1, width - sides - (scrollbar if scrolling else 0))
+        def natural_height(width, *, compact=False, scrolling=False, gutter=False):
+            extra = scroll_gutter if (scrolling and gutter) else (scrollbar if scrolling else 0)
+            viewport = max(1, width - sides - extra)
             content_height = body_layout.heightForWidth(viewport)
             if content_height < 0:
                 content_height = content.sizeHint().height()
-            return non_scroll_height(compact) + content_height
+            return non_scroll_height(compact, width) + content_height
 
         if self._user_moved and self._manual_pos is not None:
             area = work_area_for(
@@ -444,9 +548,14 @@ class PetQuickPopover(GlassPanel):
             width = min(max_width, max(self.preferred_width, min_width))
             compact = max_height < natural_height(width)
             scrolling = max_height < natural_height(width, compact=compact)
-            height = min(max_height, natural_height(width, compact=compact, scrolling=scrolling))
+            use_gutter = False
+            if scrolling and width + scroll_gutter <= max_width:
+                width = max(width, self.preferred_width + scroll_gutter)
+                use_gutter = True
+            body_layout.setContentsMargins(0, 0, 4 if use_gutter else 0, 0)
+            height = min(max_height, natural_height(width, compact=compact, scrolling=scrolling, gutter=use_gutter))
             self._layout.setSpacing(compact_gap if compact else normal_gap)
-            self.whisper.set_compact(compact)
+            self.whisper.set_compact(compact, width=max(1, width - sides))
             rect = self._clamp_manual_rect(self._manual_pos, QSize(width, height), areas)
             self._manual_pos = rect.topLeft()
             self.setGeometry(rect)
@@ -460,11 +569,20 @@ class PetQuickPopover(GlassPanel):
         width = rect.width()
         compact = rect.height() < natural_height(width)
         scrolling = rect.height() < natural_height(width, compact=compact)
-        height = natural_height(width, compact=compact, scrolling=scrolling)
+        use_gutter = False
+        if scrolling and width >= self.preferred_width:
+            widened = min(area.width(), max(width, self.preferred_width + scroll_gutter, min_width + 4))
+            probe = place_popover_near_pet(self._body, self._point, QSize(widened, rect.height()), areas,
+                                           minimum_size=QSize(min_width, min_height))
+            if probe.width() >= widened:
+                width = widened
+                use_gutter = True
+        body_layout.setContentsMargins(0, 0, 4 if use_gutter else 0, 0)
+        height = natural_height(width, compact=compact, scrolling=scrolling, gutter=use_gutter)
         self._layout.setSpacing(compact_gap if compact else normal_gap)
-        self.whisper.set_compact(compact)
+        self.whisper.set_compact(compact, width=max(1, width - sides))
         rect = place_popover_near_pet(self._body, self._point, QSize(width, height), areas,
-                                      minimum_size=QSize(width, min_height))
+                                      minimum_size=QSize(min(width, area.width()), min_height))
         self.setGeometry(rect)
 
     def _header(self, layout):
@@ -498,7 +616,12 @@ class PetQuickPopover(GlassPanel):
                          hint="打开灵伴主控台", detail="浏览灵伴、选择动作和调整行为。"),
         ))
         for b in tools:
-            b.setFixedSize(62 if b.objectName() == "hub" else 23, 27)
+            if b.objectName() == "hub":
+                min_w = max(62, b.fontMetrics().horizontalAdvance(b.text()) + 24)
+                b.setMinimumSize(min_w, 27)
+                b.setFixedHeight(27)
+            else:
+                b.setFixedSize(23, 27)
             b.setAccessibleName(b.hint)
             top.addWidget(b)
         if s.has_multiple_forms and s.instance.multiform.exit_requested:
@@ -534,12 +657,18 @@ class PetQuickPopover(GlassPanel):
         mode = s.settings.form_switch_mode
         next_mode = "instant" if mode == "transition" else "transition"
         labels = dict(FORM_SWITCH_MODES)
-        bar.addWidget(self._button(
-            labels[mode], MenuCommand("form_switch_mode", next_mode), name="form_switch_mode",
+        self._form_mode_button = self._button(
+            labels[mode],
+            callback=lambda: self.run(MenuCommand(
+                "form_switch_mode",
+                "instant" if self.state.settings.form_switch_mode == "transition" else "transition",
+            )),
+            name="form_switch_mode",
             checked=mode == "transition", hint=f"改用{labels[next_mode]}",
             detail="完整过渡播放换形动画，直接切换立即显示目标形态。",
             scope="换形方式适用于全部灵伴。",
-        ))
+        )
+        bar.addWidget(self._form_mode_button)
         content.addLayout(bar)
         flow = FlowLayout()
         for form in s.forms:
@@ -567,36 +696,42 @@ class PetQuickPopover(GlassPanel):
             status = f"已暂停 · 《{track.title}》"
         else:
             status = f"内置 {len(s.form_music_tracks)} 首"
-        bar.addWidget(ElidedLabel(f"{s.form_music_label} · {status}", "caption"), 1)
+        self._music_status_label = ElidedLabel(f"{s.form_music_label} · {status}", "caption")
+        bar.addWidget(self._music_status_label, 1)
         content.addLayout(bar)
         flow = FlowLayout()
         if s.has_form_music:
-            flow.addWidget(self._button(
+            action_audio_btn = self._button(
                 "动作原声",
                 MenuCommand("form_music_mode", "action_audio"),
                 name="form_music_action_audio",
                 checked=s.form_music_mode == "action_audio",
-                hint="抚琴时播放动作自带原声，不自动切入曲库音乐",
-                detail="使用抚琴动作本身的古筝音效，关闭进入形态时的自动播放曲库。",
-            ))
-            flow.addWidget(self._button(
+                hint="奏乐形态时播放动作自带原声，不自动切入曲库音乐",
+                detail="使用动作本身的原声，关闭进入形态时的自动播放曲库。",
+            )
+            self._music_mode_btns["action_audio"] = action_audio_btn
+            flow.addWidget(action_audio_btn)
+            library_btn = self._button(
                 "曲库伴奏",
                 MenuCommand("form_music_mode", "music_library"),
                 name="form_music_library",
                 checked=s.form_music_mode == "music_library",
-                hint="抚琴时播放曲库音乐，完整播完一首后再退出抚琴形态",
-                detail="自动从曲库选曲伴奏并静音动作古筝原声，保证整曲完整播放完毕后才自然收琴。",
-            ))
+                hint="奏乐形态时播放曲库音乐，完整播完一首后再退出形态",
+                detail="自动从曲库选曲伴奏并静音动作原声，保证整曲完整播放完毕后才自然退出形态。",
+            )
+            self._music_mode_btns["music_library"] = library_btn
+            flow.addWidget(library_btn)
         toggle_label = "暂停" if s.music_playing else ("继续" if (s.music_paused and track is not None) else "播放")
-        flow.addWidget(self._button(
+        self._music_toggle_btn = self._button(
             toggle_label, MenuCommand("music_toggle"), name="music_toggle",
             checked=s.music_playing,
             hint=f"{toggle_label}内置背景音乐",
-            detail="播放或暂停《凡人修仙传》内置原声与本地导入曲目。",
-        ))
+            detail="播放或暂停内置原声与本地导入曲目。",
+        )
+        flow.addWidget(self._music_toggle_btn)
         flow.addWidget(self._button(
             "换一首", MenuCommand("music_next"), name="music_next", symbol="random",
-            hint="随机切换下一首曲目", detail="从《凡人修仙传》内置曲库与已导入曲目中随机切歌。",
+            hint="随机切换下一首曲目", detail="从内置曲库与已导入曲目中随机切歌。",
         ))
         if s.can_import_music:
             flow.addWidget(self._button(
@@ -628,6 +763,7 @@ class PetQuickPopover(GlassPanel):
         if s.has_voice:
             speak = self._button("说句话", MenuCommand("speak"), name="speak")
             speak.setEnabled(s.settings.voice_enabled or s.settings.voice_subtitles_enabled)
+            self._speak_button = speak
             primary.addWidget(speak)
             voice = row(gap=4)
             voice.addWidget(self._toggle("角色语音", "voice_enabled", name="voice_enabled",
@@ -636,8 +772,18 @@ class PetQuickPopover(GlassPanel):
                                          name="voice_subtitles_enabled",
                                          scope="语音字幕设置适用于全部灵伴。"), 1)
             layout.addLayout(voice)
-        primary.addWidget(self._button("聊天", callback=lambda: self.manager.open_chat_input(s.instance_id),
-                                       name="chat", hint="与当前灵伴聊天"))
+        ai_on = s.settings.ai_enabled
+        self._chat_button = self._button(
+            "聊天",
+            callback=lambda: self.manager.open_chat_input(s.instance_id),
+            name="chat",
+            role="" if ai_on else "subtle",
+            hint="与当前灵伴聊天" if ai_on else "AI 对话未启用，点击前往设置",
+            detail="" if ai_on else "点击打开主控台「AI 对话」页启用并配置服务。",
+        )
+        if not ai_on:
+            self._chat_button.setToolTip("AI 对话未启用，点击前往设置")
+        primary.addWidget(self._chat_button)
 
     def _actions(self, layout):
         s = self.state
@@ -752,12 +898,16 @@ class PetQuickPopover(GlassPanel):
         mute = not all(action in muted for action in action_ids)
         self.tuning.edit(pet_id, muted_actions=dict.fromkeys(action_ids, mute))
         if not self.tuning.settings.sound_enabled and self._sound_button is not None and not reduced_motion():
-            self._sound_button.setStyleSheet(f"border-color: {self.theme.warning}; background: {self.theme.warning_bg};")
+            self._sound_button.setProperty("soundFlash", True)
+            self._sound_button.style().unpolish(self._sound_button)
+            self._sound_button.style().polish(self._sound_button)
             self._sound_flash.start()
 
     def _clear_sound_flash(self):
         if self._sound_button is not None:
-            self._sound_button.setStyleSheet("")
+            self._sound_button.setProperty("soundFlash", False)
+            self._sound_button.style().unpolish(self._sound_button)
+            self._sound_button.style().polish(self._sound_button)
 
     def _expand_actions(self):
         self._expanded_actions = not self._expanded_actions
@@ -799,11 +949,13 @@ class PetQuickPopover(GlassPanel):
             minimum=SCALE_MIN,
             maximum=SCALE_MAX,
             compact=True,
+            show_presets=False,
         )
-        scale_scope = "桌宠大小仅影响当前桌面实例。"
+        scale_scope = "灵伴大小仅影响当前桌面实例。"
         scale_control.slider.setAccessibleDescription(scale_scope)
         scale_control.spinbox.setAccessibleDescription(scale_scope)
         scale_control.hinted.connect(lambda hint, detail: self._hint(hint, f"{detail}\n{scale_scope}"))
+        self._scale_control = scale_control
         layout.addWidget(scale_control)
 
     def _pets(self, layout):
@@ -822,20 +974,19 @@ class PetQuickPopover(GlassPanel):
             strip.addWidget(b, 1)
         layout.addLayout(strip)
         desktop = row(gap=4)
-        desktop.addWidget(self._button("召唤更多", callback=lambda: self.open_hub("gallery"), name="openGallery"), 1)
+        desktop.addWidget(self._button("更多灵伴", callback=lambda: self.open_hub("gallery"), name="openGallery"), 1)
         desktop.addWidget(self._button("收回桌面", MenuCommand("close_instance"), name="dismissPet"), 1)
         layout.addLayout(desktop)
         self._resource_button = self._button(
             format_compact_summary(self._resource_sampler.sample(s.app, include_capabilities=False)),
             callback=self.manager.toggle_resource_hud,
             name="resourceMonitor",
-            role="subtle",
+            role="resourcePill",
             checked=self.manager.resource_hud_visible,
             hint="点击开启/关闭桌面实时资源悬浮窗",
             detail="实时显示本进程 CPU、内存、独显显存占用与合成方式，点击可固定到桌面悬浮监控。",
             elide=True,
         )
-        self._resource_button.setStyleSheet("font-size: 11px;")
         layout.addWidget(self._resource_button)
 
     def _sync_resource_hud_state(self):
@@ -945,7 +1096,6 @@ class PetQuickPopover(GlassPanel):
 
     def closeEvent(self, event):
         self._resource_timer.stop()
-        self._resource_sampler.close()
         self._clear_drag()
         self._disarm_quit()
         for connection in self._tuning_connections:

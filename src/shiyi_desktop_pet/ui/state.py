@@ -45,7 +45,7 @@ def capabilities(pet: PetDefinition) -> tuple[str, ...]:
         labels.append("形态曲库")
     burst_directions = {a.direction for a in pet.actions if a.role == ActionRole.BURST_MOVE}
     if burst_directions:
-        labels.append("双向遁光" if len(burst_directions) == 2 else "遁光")
+        labels.append("双向疾行" if len(burst_directions) == 2 else "疾行")
     if not labels:
         labels.append("桌面互动")
     return tuple(labels)
@@ -142,7 +142,7 @@ class UIState:
     @property
     def form_music_label(self) -> str:
         cfg = self.music_config
-        return cfg.label if cfg is not None else "凡人音乐"
+        return cfg.label if cfg is not None else "背景音乐"
 
     @property
     def form_music_tracks(self):
@@ -238,7 +238,7 @@ class UIState:
             for action in actions:
                 if action.show_in_menu:
                     burst = action.role == ActionRole.BURST_MOVE
-                    items.append((action.action_id, f"{arrow}遁" if burst else f"向{arrow}"))
+                    items.append((action.action_id, f"疾{arrow}" if burst else f"向{arrow}"))
         items.insert(len([a for a in left if a.show_in_menu]), (self.catalog.idle_action_for(form), "待机"))
         return tuple(items)
 

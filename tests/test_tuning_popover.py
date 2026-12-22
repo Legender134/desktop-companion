@@ -85,7 +85,7 @@ def test_burst_audio_toggles_both_directions_in_current_form(make_app, qtbot):
     app = make_app("ziling", form_switch_mode="instant")
     popover = quick(app)
     burst = button(popover, "burst_audio")
-    assert (burst.width(), burst.height()) == (64, 22)
+    assert burst.width() >= 64 and burst.height() >= 22
     original = app.current_action
     qtbot.mouseClick(burst, LEFT)
     assert popover.tuning.overrides("ziling").muted_actions == {"burstLeft", "burstRight"}
@@ -117,7 +117,7 @@ def test_burst_audio_toggle_tracks_only_playable_directions(
     app, *_ = burst_app(location="center")
     pet = app.pet_registry.snapshot.by_id("burstTest")
     labels = capabilities(pet)
-    assert ("遁光" if one_direction else "双向遁光") in labels
+    assert ("疾行" if one_direction else "双向疾行") in labels
 
     popover = quick(app)
     audio_button = button(popover, "burst_audio")

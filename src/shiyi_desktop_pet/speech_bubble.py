@@ -71,6 +71,11 @@ class SpeechBubbleWindow(QWidget):
         self._text = ""
         self._streaming = False
         self._stream_preview = False
+        self._pending_stream_text: str | None = None
+        self._stream_timer = QTimer(self)
+        self._stream_timer.setSingleShot(True)
+        self._stream_timer.setInterval(33)
+        self._stream_timer.timeout.connect(self._flush_stream_text)
         self._preview_top = 0.0
         self._body = QRect()
         self._layout_limit = 0
@@ -125,6 +130,8 @@ class SpeechBubbleWindow(QWidget):
 
     def show_text(self, text: str) -> None:
         self._hold.stop()
+        self._stream_timer.stop()
+        self._pending_stream_text = None
         self._streaming = self._stream_preview = False
         self._set_text(text)
 
@@ -132,18 +139,39 @@ class SpeechBubbleWindow(QWidget):
         self.dismiss()
         self._streaming = self._stream_preview = True
 
+    def _flush_stream_text(self) -> None:
+        pending = self._pending_stream_text
+        self._pending_stream_text = None
+        if pending is not None and pending != self._text:
+            self._set_text(pending)
+
     def update_stream(self, text: str) -> None:
         """Show the latest cumulative assistant text in the desktop preview."""
-        if self._streaming:
-            preview = text[-_STREAM_PREVIEW_CHARS:]
-            if preview != self._text:
-                self._set_text(preview)
+        if not self._streaming:
+            return
+        preview = text[-_STREAM_PREVIEW_CHARS:]
+        if preview == self._text and self._pending_stream_text is None:
+            return
+        if not self.isVisible():
+            self._stream_timer.stop()
+            self._pending_stream_text = None
+            self._set_text(preview)
+            return
+        self._pending_stream_text = preview
+        if not self._stream_timer.isActive():
+            self._stream_timer.start()
 
     def end_stream(self, text: str | None = None, *, hold_ms: int | None = None) -> None:
         if not self._streaming:
             return
+        self._stream_timer.stop()
         if text is not None:
-            self.update_stream(text)
+            self._pending_stream_text = None
+            preview = text[-_STREAM_PREVIEW_CHARS:]
+            if preview != self._text:
+                self._set_text(preview)
+        else:
+            self._flush_stream_text()
         self._streaming = False
         if hold_ms is not None and self._text:
             self._hold.start(max(0, hold_ms))
@@ -162,6 +190,8 @@ class SpeechBubbleWindow(QWidget):
 
     def dismiss(self, *, fade: bool = False) -> None:
         self._hold.stop()
+        self._stream_timer.stop()
+        self._pending_stream_text = None
         self._streaming = False
         if fade and self.isVisible() and self._text and not reduced_motion():
             self._fade.setStartValue(self._opacity)

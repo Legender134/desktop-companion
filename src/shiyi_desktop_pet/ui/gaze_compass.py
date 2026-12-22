@@ -52,12 +52,12 @@ class GazeCompassWidget(QWidget):
             p.setPen(QPen(QColor(t.accent if major else t.muted), 1.5 if major else 1))
             p.drawLine(at(angle, r-(8 if major else 4)), at(angle, r))
         f = QFont(self.font())
-        f.setPixelSize(10)
+        f.setPixelSize(12)
         p.setFont(f)
         p.setPen(QColor(t.muted))
         for angle in (0, 90, 180, 270):
-            pt = at(angle, r+13)
-            p.drawText(QRectF(pt.x()-15, pt.y()-8, 30, 16), CENTER, f"{angle}°")
+            pt = at(angle, r+14)
+            p.drawText(QRectF(pt.x()-18, pt.y()-9, 36, 18), CENTER, f"{angle}°")
         if self.preview:
             side = r * .86
             fitted_image(p, self.preview.avatar, QRectF(center.x()-side/2, center.y()-side/2, side, side))

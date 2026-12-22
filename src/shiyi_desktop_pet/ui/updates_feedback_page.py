@@ -6,8 +6,8 @@ from dataclasses import replace
 import logging
 import re
 
-from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import QFrame, QLineEdit, QPlainTextEdit
 
 from ..diagnostic_redaction import redact_draft_credentials
@@ -15,11 +15,12 @@ from ..feedback_service import FEEDBACK_CATEGORIES, MAX_FEEDBACK_CHARS
 from ..menu_controller import MenuCommand
 from ..pet_store_service import PetStoreTaskState
 from ..product import PRODUCT_NAME, PRODUCT_VERSION
+from ..resource_locator import resource_path
 from ..update_service import _validate_http_url, format_size
 from .hub_pages import DownloadProgress, HubPage
 from .widgets import (
     ElidedLabel, FlowLayout, SegmentedPill, SpiritPillButton, TIER_NAMES, ToggleSwitch, column, label, row,
-    tier_tooltip,
+    set_label_role, surface, tier_tooltip,
 )
 
 
@@ -36,7 +37,8 @@ class UpdatesFeedbackPage(HubPage):
 
     def __init__(self, hub):
         super().__init__(hub, "更新与反馈")
-        self.add_storage_bar()
+        self.head.addWidget(self.button("存储设置", hub.open_storage_settings,
+                                        name="updatesStorageLink", symbol="folder", role="quiet"))
         self._updater = getattr(self.state.app, "updater", None)
         self._feedback = getattr(self.state.app, "feedback_client", None)
         self._hd_packs = getattr(self.state.app, "hd_packs", None)
@@ -49,6 +51,7 @@ class UpdatesFeedbackPage(HubPage):
         self._build_addon_packs_section()
         self._build_music_packs_section()
         self._build_feedback_section()
+        self._build_about_section()
         self.body.addStretch()
         self.sync()
 
@@ -84,7 +87,7 @@ class UpdatesFeedbackPage(HubPage):
         self.update_message = label("点击右上角按钮可随时检查是否有新版本发布。", "caption", wrap=True)
         self.update_message.setObjectName("updateMessage")
         layout.addWidget(self.update_message)
-        self.folder_error = label("无法打开更新目录，请检查目录权限后重试。", "warning", wrap=True)
+        self.folder_error = label("无法打开更新目录，请检查目录权限后重试。", "error", wrap=True)
         self.folder_error.setObjectName("updatesFolderError")
         self.folder_error.hide()
         layout.addWidget(self.folder_error)
@@ -196,15 +199,14 @@ class UpdatesFeedbackPage(HubPage):
             symbol="restore",
             role="quiet",
         )
-        card, layout = self.group("16:9 横幅大招扩展包", gap=8, accessory=self.refresh_addon_btn)
+        card, layout = self.group("16:9 横幅大招扩展包", gap=6, accessory=self.refresh_addon_btn)
         card.setObjectName("addonPacksCard")
-        layout.addWidget(
-            label(
-                "全屏 16:9 宽幅大招扩展包可按需下载，安装后立即生效，无需重启。",
-                "caption",
-                wrap=True,
-            )
+        self.addon_desc_label = label(
+            "全屏 16:9 宽幅大招扩展包可按需下载，安装后立即生效，无需重启。",
+            "caption",
+            wrap=True,
         )
+        layout.addWidget(self.addon_desc_label)
         self.addon_status_label = label("", "caption", wrap=True)
         self.addon_status_label.setObjectName("addonPacksStatus")
         layout.addWidget(self.addon_status_label)
@@ -220,15 +222,14 @@ class UpdatesFeedbackPage(HubPage):
             symbol="restore",
             role="quiet",
         )
-        card, layout = self.group("官方原声音乐包", gap=8, accessory=self.refresh_music_btn)
+        card, layout = self.group("官方原声音乐包", gap=6, accessory=self.refresh_music_btn)
         card.setObjectName("musicPacksCard")
-        layout.addWidget(
-            label(
-                "独立下载原声曲库（不占安装包体积），安装后即可在动作与罗盘、宋玉古筝形态随时点播；未下载时仍可导入本地曲目。",
-                "caption",
-                wrap=True,
-            )
+        self.music_desc_label = label(
+            "独立下载原声曲库（不占安装包体积），安装后即可在动作与罗盘、奏乐形态随时点播；未下载时仍可导入本地曲目。",
+            "caption",
+            wrap=True,
         )
+        layout.addWidget(self.music_desc_label)
         self.music_status_label = label("", "caption", wrap=True)
         self.music_status_label.setObjectName("musicPacksStatus")
         layout.addWidget(self.music_status_label)
@@ -259,7 +260,7 @@ class UpdatesFeedbackPage(HubPage):
         card.setObjectName("feedbackCard")
         layout.addWidget(
             label(
-                "遇到异常、想提新功能建议，或想许愿新的桌面灵伴？直接提交即可同步记录到杭州服务器。",
+                "遇到异常、想提新功能建议，或想许愿新的桌面灵伴？直接提交即可同步反馈给开发者。",
                 "caption",
                 wrap=True,
             )
@@ -283,17 +284,18 @@ class UpdatesFeedbackPage(HubPage):
 
         self.content_edit = QPlainTextEdit()
         self.content_edit.setObjectName("feedbackContent")
+        self.content_edit.setAccessibleName("反馈内容")
         self.content_edit.setPlaceholderText("请描述你遇到的问题、复现步骤，或希望新增的功能与灵伴想法…")
         self.content_edit.setMinimumHeight(104)
         self.content_edit.setMaximumHeight(168)
         self.content_edit.setPlainText(self.hub.feedback_content)
-        self._on_content_changed()
         self.content_edit.textChanged.connect(self._on_content_changed)
         layout.addWidget(self.content_edit)
 
         layout.addWidget(label("联系方式（选填）", "caption"))
         self.contact_edit = QLineEdit()
         self.contact_edit.setObjectName("feedbackContact")
+        self.contact_edit.setAccessibleName("联系方式（选填）")
         self.contact_edit.setPlaceholderText("QQ / 微信 / 邮箱（选填，方便回访处理进展）")
         self.contact_edit.setText(self.hub.feedback_contact)
         self.contact_edit.textChanged.connect(self._on_contact_changed)
@@ -304,7 +306,7 @@ class UpdatesFeedbackPage(HubPage):
         diag_words.addWidget(label("附带环境与近期运行日志"))
         diag_words.addWidget(
             label(
-                "包含软件版本、Windows 系统信息、当前灵伴 ID 及脱敏日志片段，帮助更快定位问题。",
+                "包含软件版本、Windows 系统信息、当前灵伴信息及脱敏日志片段，帮助更快定位问题。",
                 "caption",
                 wrap=True,
             )
@@ -321,6 +323,11 @@ class UpdatesFeedbackPage(HubPage):
         layout.addLayout(diag_row)
 
         submit_bar = row(gap=10)
+        self.feedback_status = label("", "info", wrap=True)
+        self.feedback_status.setObjectName("feedbackStatus")
+        submit_bar.addWidget(self.feedback_status, 1)
+        self.diag_disclosure = label("", "caption")
+        submit_bar.addWidget(self.diag_disclosure)
         self.submit_btn = self.button(
             "提交反馈",
             self._submit_feedback,
@@ -329,11 +336,48 @@ class UpdatesFeedbackPage(HubPage):
             role="primary",
         )
         submit_bar.addWidget(self.submit_btn)
-        self.feedback_status = label("", "accent", wrap=True)
-        self.feedback_status.setObjectName("feedbackStatus")
-        submit_bar.addWidget(self.feedback_status, 1)
         layout.addLayout(submit_bar)
         self.body.addWidget(card)
+        self._on_content_changed()
+
+    def _build_about_section(self) -> None:
+        about = surface()
+        self.about_card = about
+        about.setObjectName("aboutCard")
+        about_layout = column(about, 12, 6)
+        identity = row(gap=10)
+        mark = label("")
+        mark.setPixmap(self.hub.windowIcon().pixmap(QSize(42, 42), self.devicePixelRatioF()))
+        identity.addWidget(mark)
+        brand = column(gap=2)
+        brand.addWidget(label(f"{PRODUCT_NAME} v{PRODUCT_VERSION}", "heading"))
+        self._about_badges = FlowLayout()
+        self._about_pet_names = ()
+        brand.addLayout(self._about_badges)
+        self._sync_about_badges()
+        identity.addLayout(brand, 1)
+        about_layout.addLayout(identity)
+        links = row()
+        links.addWidget(self.button("打开灵伴目录", MenuCommand("open_pets_directory"), symbol="folder", role="quiet"))
+        links.addWidget(self.button("第三方开源声明", self.hub.manager.open_notices, name="notices", symbol="book", role="quiet"))
+        links.addStretch()
+        about_layout.addLayout(links)
+        self.body.addWidget(about)
+
+    def _sync_about_badges(self) -> None:
+        names = tuple(pet.display_name for pet in self.state.snapshot.pets)
+        if names == getattr(self, "_about_pet_names", ()):
+            return
+        self._about_pet_names = names
+        while self._about_badges.count():
+            item = self._about_badges.takeAt(0)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+        for name in names:
+            self._about_badges.addWidget(ElidedLabel(name, "tag"))
 
     def _choose_category(self, value: str) -> None:
         if self.category_picker.isEnabled():
@@ -344,6 +388,7 @@ class UpdatesFeedbackPage(HubPage):
         if self.diag_switch.isEnabled():
             self._save_feedback_edit("feedback_include_diagnostics", not self.hub.feedback_include_diagnostics)
         self.diag_switch.setChecked(self.hub.feedback_include_diagnostics)
+        self.diag_disclosure.setText("将附带脱敏日志" if self.hub.feedback_include_diagnostics else "不含诊断日志")
 
     def _save_feedback_edit(self, field, value) -> None:
         hub = self.hub
@@ -363,9 +408,10 @@ class UpdatesFeedbackPage(HubPage):
         self._save_feedback_edit("feedback_content", value)
         length = len(value.strip())
         self.char_count.setText(f"{length} / {MAX_FEEDBACK_CHARS}")
-        self.char_count.setProperty("role", "warning" if length > MAX_FEEDBACK_CHARS else "caption")
-        self.char_count.style().unpolish(self.char_count)
-        self.char_count.style().polish(self.char_count)
+        set_label_role(self.char_count, "error" if length > MAX_FEEDBACK_CHARS else "caption")
+        if hasattr(self, "submit_btn"):
+            busy = self._feedback is not None and self._feedback.snapshot.submitting
+            self.submit_btn.setEnabled(not busy and bool(length))
 
     def _check_updates(self) -> None:
         if self._updater is not None:
@@ -418,6 +464,7 @@ class UpdatesFeedbackPage(HubPage):
         # Redacting a long credential can shorten the cached copy. Enforce the
         # same limit as the counter on the text the user actually sees.
         if len(self.content_edit.toPlainText().strip()) > MAX_FEEDBACK_CHARS:
+            set_label_role(self.feedback_status, "error")
             self.feedback_status.setText(f"反馈内容不能超过 {MAX_FEEDBACK_CHARS} 字。")
             return
         revision = hub.feedback_revision
@@ -441,11 +488,13 @@ class UpdatesFeedbackPage(HubPage):
             self.diag_switch.update()
         self.auto_check_switch.setChecked(bool(self.state.settings.auto_update_check_enabled))
         self.diag_switch.setChecked(self.hub.feedback_include_diagnostics)
+        self.diag_disclosure.setText("将附带脱敏日志" if self.hub.feedback_include_diagnostics else "不含诊断日志")
         self._sync_update_section()
         self._sync_hd_packs_section()
         self._sync_addon_packs_section()
         self._sync_music_packs_section()
         self._sync_feedback_section()
+        self._sync_about_badges()
 
     def _sync_update_section(self) -> None:
         if self._updater is None:
@@ -525,7 +574,7 @@ class UpdatesFeedbackPage(HubPage):
         hd = self._hd_packs
         self.refresh_hd_btn.setEnabled(not hd.catalog_loading)
         if hd.catalog_loading:
-            self.hd_status_label.setText("正在获取杭州服务器资源包清单…")
+            self.hd_status_label.setText("正在获取云端资源包清单…")
             self.hd_status_label.setProperty("role", "caption")
         elif hd.catalog_error:
             self.hd_status_label.setText(hd.catalog_error)
@@ -612,8 +661,6 @@ class UpdatesFeedbackPage(HubPage):
                 pet_groups.append((pid, signature, (pid, pet, display_name, tier_items)))
         empty = "" if hd.catalog_loading or hd.catalog_error else "点击右上角“刷新列表”查看可用的轻享 / 原画 / 母带资源包。"
         for inner, (pid, pet_meta, display_name, tier_items) in self._changed_cards(self.hd_list_layout, pet_groups, empty):
-            inner.addWidget(ElidedLabel(display_name, "heading"))
-            status = FlowLayout(spacing=6)
             active_tier = pet_meta.pack_tier if pet_meta is not None else None
             busy_item = next((t for t in tier_items if t[6].phase in busy_phases), None)
             if busy_item is not None:
@@ -628,15 +675,17 @@ class UpdatesFeedbackPage(HubPage):
                 status_text = "未下载"
             status_tag = label(status_text, "tag")
             status_tag.setObjectName(f"petPackStatus_{pid}")
-            status.addWidget(status_tag)
+
+            update_tags = []
             for _pid, tier, entry, installed, _active, has_update, task, _ctrl, _conflict in tier_items:
                 if installed and entry is not None and has_update and task.phase not in busy_phases:
                     update_tag = label(f"{TIER_NAMES[tier]}有新版", "accent")
                     update_tag.setObjectName(f"updates{tier.title()}UpdateTag_{pid}")
-                    status.addWidget(update_tag)
-            inner.addLayout(status)
+                    update_tags.append(update_tag)
 
-            actions = FlowLayout(spacing=6)
+            action_buttons = []
+            progress_entries = []
+            error_messages = []
             for _pid, tier, entry, installed, current_active, has_update, task, controller, conflict in tier_items:
                 tier_label = TIER_NAMES[tier]
                 prefix = {"hd": "hdPack", "uhd": "uhdPack", "standard": "standardPack"}[tier]
@@ -654,9 +703,9 @@ class UpdatesFeedbackPage(HubPage):
 
                 updatable = installed and entry is not None and has_update and task.phase not in busy_phases
                 if task.phase in busy_phases:
-                    self.track_progress(controller, pid, tier, inner, f"{prefix}Progress_{pid}")
+                    progress_entries.append((controller, pid, tier, f"{prefix}Progress_{pid}"))
                     if task.phase == "downloading":
-                        actions.addWidget(
+                        action_buttons.append(
                             self.button(
                                 f"取消{tier_label}",
                                 lambda p=pid, t=tier, owner=controller: self.cancel_task(owner, p, t),
@@ -666,7 +715,7 @@ class UpdatesFeedbackPage(HubPage):
                         )
                     continue
                 if task.phase == "error" and task.message:
-                    inner.addWidget(_pack_details(f"{tier_label}：{task.message}", "warning"))
+                    error_messages.append(f"{tier_label}：{task.message}")
 
                 if installed:
                     if updatable:
@@ -683,16 +732,17 @@ class UpdatesFeedbackPage(HubPage):
                             size_formatter=format_size,
                         )
                         upd_btn.setToolTip(upd_tip)
+                        upd_btn.setAccessibleName(f"{display_name} · 更新{tier_label}")
                         upd_btn.setAccessibleDescription(upd_tip)
                         upd_btn.setEnabled(not conflict)
-                        actions.addWidget(upd_btn)
+                        action_buttons.append(upd_btn)
                     use_btn = self.button(
                         tier_label,
                         MenuCommand("pack_tier_mode", tier, pid),
                         name=f"{prefix}Use{tier.title()}_{pid}",
                         symbol="check" if using else "",
                         checked=using,
-                        role="" if (using or updatable) else "",
+                        role="",
                     )
                     use_btn.setEnabled(not using)
                     use_tip = tier_tooltip(
@@ -702,8 +752,9 @@ class UpdatesFeedbackPage(HubPage):
                         size_formatter=format_size,
                     )
                     use_btn.setToolTip(use_tip)
+                    use_btn.setAccessibleName(f"{display_name} · {tier_label}")
                     use_btn.setAccessibleDescription(use_tip)
-                    actions.addWidget(use_btn)
+                    action_buttons.append(use_btn)
                     if tier != "standard" or not (pet_meta and pet_meta.is_bundled):
                         remove_cmd = (
                             MenuCommand("hd_pack_remove", None, pid)
@@ -717,8 +768,10 @@ class UpdatesFeedbackPage(HubPage):
                             size_formatter=format_size,
                         )
                         rm_btn.setToolTip(rm_tip)
+                        if not self.hub.arm_store.is_armed(f"{prefix}Remove_{pid}"):
+                            rm_btn.setAccessibleName(f"{display_name} · 删除{tier_label}")
                         rm_btn.setAccessibleDescription(rm_tip)
-                        actions.addWidget(rm_btn)
+                        action_buttons.append(rm_btn)
                 elif entry is not None:
                     dl_btn = self.button(
                         f"下载{tier_label}",
@@ -733,10 +786,35 @@ class UpdatesFeedbackPage(HubPage):
                         size_formatter=format_size,
                     )
                     dl_btn.setToolTip(dl_tip)
+                    dl_btn.setAccessibleName(f"{display_name} · 下载{tier_label}")
                     dl_btn.setAccessibleDescription(dl_tip)
                     dl_btn.setEnabled(not conflict)
-                    actions.addWidget(dl_btn)
-            inner.addLayout(actions)
+                    action_buttons.append(dl_btn)
+
+            inline_compact = not update_tags and len(action_buttons) <= 2 and not progress_entries and not error_messages
+            head_row = row(gap=8)
+            head_row.addWidget(ElidedLabel(display_name, "heading"), 1)
+            head_row.addWidget(status_tag, 0, Qt.AlignmentFlag.AlignVCenter)
+            if inline_compact:
+                for btn in action_buttons:
+                    head_row.addWidget(btn)
+                inner.addLayout(head_row)
+            else:
+                inner.addLayout(head_row)
+                if update_tags:
+                    updates_flow = FlowLayout(spacing=6)
+                    for tag_widget in update_tags:
+                        updates_flow.addWidget(tag_widget)
+                    inner.addLayout(updates_flow)
+                for ctrl_obj, p_id, p_tier, p_name in progress_entries:
+                    self.track_progress(ctrl_obj, p_id, p_tier, inner, p_name)
+                for msg in error_messages:
+                    inner.addWidget(_pack_details(msg, "warning"))
+                if action_buttons:
+                    actions = FlowLayout(spacing=6)
+                    for btn in action_buttons:
+                        actions.addWidget(btn)
+                    inner.addLayout(actions)
 
     def _changed_cards(self, layout, rows, empty):
         """Keep unaffected cards, including their pending delete buttons.
@@ -796,6 +874,7 @@ class UpdatesFeedbackPage(HubPage):
         self.addon_status_label.style().polish(self.addon_status_label)
 
         entries = ctrl.all_known_entries()
+        self.addon_desc_label.setVisible(bool(entries or ctrl.catalog_loading or ctrl.catalog_error))
         local_pets = {pet.pet_id: pet for pet in self.state.snapshot.pets}
         rows = []
         for entry in entries:
@@ -807,7 +886,7 @@ class UpdatesFeedbackPage(HubPage):
             pet_name = local_pets[entry.pet_id].display_name if pet_present else entry.pet_id
             signature = (entry, installed, has_update, t_sig, pet_present, pet_name)
             rows.append((entry.key, signature, (entry, installed, has_update, task, pet_present, pet_name)))
-        empty = "" if ctrl.catalog_loading or ctrl.catalog_error else "暂无可用的横幅大招扩展包，点击右上角“刷新列表”查看云端目录。"
+        empty = "" if ctrl.catalog_loading or ctrl.catalog_error else "暂无可用扩展包 · 点击右上角“刷新列表”查看云端目录"
         for inner, data in self._changed_cards(self.addon_list_layout, rows, empty):
             entry, installed, has_update, task, pet_present, pet_name = data
             inner.addWidget(ElidedLabel(f"{pet_name} · {entry.display_name}", "heading"))
@@ -870,6 +949,7 @@ class UpdatesFeedbackPage(HubPage):
                             f"更新「{entry.display_name}」"
                             + (f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else "")
                         )
+                        upd_btn.setAccessibleName(f"更新 {pet_name} · {entry.display_name}")
                         actions.addWidget(upd_btn)
                     rm_btn = self.button(
                         "删除",
@@ -878,6 +958,8 @@ class UpdatesFeedbackPage(HubPage):
                         role="quiet",
                     )
                     rm_btn.setToolTip(f"删除本地扩展包「{entry.display_name}」（点击两次确认）")
+                    if not self.hub.arm_store.is_armed(f"addonPackRemove_{entry.pet_id}_{entry.addon_id}"):
+                        rm_btn.setAccessibleName(f"删除 {pet_name} · {entry.display_name}")
                     actions.addWidget(rm_btn)
                 elif entry.download_url:
                     dl_btn = self.button(
@@ -891,6 +973,7 @@ class UpdatesFeedbackPage(HubPage):
                         f"下载「{entry.display_name}」"
                         + (f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else "")
                     )
+                    dl_btn.setAccessibleName(f"下载 {pet_name} · {entry.display_name}")
                     actions.addWidget(dl_btn)
             actions.addStretch()
             inner.addLayout(actions)
@@ -914,6 +997,7 @@ class UpdatesFeedbackPage(HubPage):
         self.music_status_label.style().polish(self.music_status_label)
 
         entries = ctrl.all_known_entries()
+        self.music_desc_label.setVisible(bool(entries or ctrl.catalog_loading or ctrl.catalog_error))
         rows = []
         for entry in entries:
             installed = ctrl.is_installed(entry.pack_id)
@@ -921,7 +1005,7 @@ class UpdatesFeedbackPage(HubPage):
             task = ctrl.task_for(entry.pack_id)
             t_sig = replace(task, bytes_downloaded=0, bytes_total=None, message="") if task.phase == "downloading" else task
             rows.append((entry.pack_id, (entry, installed, has_update, t_sig), (entry, installed, has_update, task)))
-        empty = "" if ctrl.catalog_loading or ctrl.catalog_error else "暂无可用的官方音乐包，点击右上角“刷新列表”查看云端目录。"
+        empty = "" if ctrl.catalog_loading or ctrl.catalog_error else "暂无可用官方音乐包 · 未下载时仍可在动作页导入本地曲目"
         for inner, (entry, installed, has_update, task) in self._changed_cards(self.music_list_layout, rows, empty):
             inner.addWidget(ElidedLabel(entry.display_name, "heading"))
             status = FlowLayout(spacing=6)
@@ -978,6 +1062,7 @@ class UpdatesFeedbackPage(HubPage):
                             f"更新「{entry.display_name}」"
                             + (f"（{format_size(entry.size_bytes)}）" if entry.size_bytes else "")
                         )
+                        upd_btn.setAccessibleName(f"更新 {entry.display_name}")
                         actions.addWidget(upd_btn)
                     rm_btn = self.button(
                         "删除",
@@ -986,6 +1071,8 @@ class UpdatesFeedbackPage(HubPage):
                         role="quiet",
                     )
                     rm_btn.setToolTip(f"删除本地音乐包「{entry.display_name}」（点击两次确认）")
+                    if not self.hub.arm_store.is_armed(f"musicPackRemove_{entry.pack_id}"):
+                        rm_btn.setAccessibleName(f"删除 {entry.display_name}")
                     actions.addWidget(rm_btn)
                 elif entry.download_url:
                     dl_btn = self.button(
@@ -999,6 +1086,7 @@ class UpdatesFeedbackPage(HubPage):
                         f"下载「{entry.display_name}」"
                         + (f"（{entry.track_count} 首 · {format_size(entry.size_bytes)}）" if entry.size_bytes else "")
                     )
+                    dl_btn.setAccessibleName(f"下载 {entry.display_name}")
                     actions.addWidget(dl_btn)
             actions.addStretch()
             inner.addLayout(actions)
@@ -1008,7 +1096,8 @@ class UpdatesFeedbackPage(HubPage):
             return
         snap = self._feedback.snapshot
         busy = snap.submitting
-        self.submit_btn.setEnabled(not busy)
+        has_content = bool(self.content_edit.toPlainText().strip())
+        self.submit_btn.setEnabled(not busy and has_content)
         self.submit_btn.setText("提交中…" if busy else "提交反馈")
         self.content_edit.setEnabled(not busy)
         self.contact_edit.setEnabled(not busy)
@@ -1017,9 +1106,7 @@ class UpdatesFeedbackPage(HubPage):
 
         if snap.last_error:
             self.feedback_status.setText(snap.last_error)
-            self.feedback_status.setProperty("role", "warning")
+            set_label_role(self.feedback_status, "error")
         else:
             self.feedback_status.setText(snap.last_message)
-            self.feedback_status.setProperty("role", "accent")
-        self.feedback_status.style().unpolish(self.feedback_status)
-        self.feedback_status.style().polish(self.feedback_status)
+            set_label_role(self.feedback_status, "success" if snap.last_message else "info")

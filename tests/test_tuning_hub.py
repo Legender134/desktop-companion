@@ -204,6 +204,9 @@ def test_target_switch_keeps_active_pet_and_collapses_shiyi(make_app, qtbot, qap
     assert page.width() <= hub.scroll.viewport().width()
     assert runner.columns[-1].geometry().right() < runner.width()
     page.reset_pet_button.click()
+    assert page.reset_pet_button.property("armed") is True
+    assert page.tuning.overrides("shiyi").count == 2
+    page.reset_pet_button.click()
     assert not page.tuning.overrides("shiyi").count
     assert hub.tuning_badge.isHidden() and app.catalog.pet_id == "ziling"
 
@@ -255,6 +258,8 @@ def test_filters_batch_and_readonly_transition_audio(make_app, qtbot):
     assert _shown(page) and all(row.entry.audio_ids and row.entry.form == "whiteForm" for row in _shown(page))
     expected = {key for row in _shown(page) for key in row.entry.ids}
     click(page, "tuningBatch_mute", qtbot)
+    assert button(page, "tuningBatch_mute").property("armed") is True
+    click(page, "tuningBatch_mute", qtbot)
     assert page.tuning.overrides("ziling").muted_actions == expected
     click(page, "tuningBatch_unmute", qtbot)
     assert not page.tuning.overrides("ziling").muted_actions
@@ -274,7 +279,9 @@ def test_filters_batch_and_readonly_transition_audio(make_app, qtbot):
     click(page, "tuningFilter_custom", qtbot)
     assert _shown(page) == [burst]
     click(page, "tuningBatch_weights", qtbot)
+    click(page, "tuningBatch_weights", qtbot)
     assert not page.tuning.overrides("ziling").action_weights and _shown(page) == [burst]
+    click(page, "tuningBatch_defaults", qtbot)
     click(page, "tuningBatch_defaults", qtbot)
     assert not _shown(page) and page.empty.isVisible()
     assert not page.tuning.overrides("ziling").count

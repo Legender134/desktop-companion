@@ -15,7 +15,7 @@ def _assert_empty(page):
     assert page.matrix_header is None and page.form_guard is None
     assert not page.form_filter.count() and not page.search.text()
     assert not page.form_filter.isEnabled() and not page.search.isEnabled()
-    assert not page.reset_pet_button.isEnabled() and not page.voice_preview.isEnabled()
+    assert not page.reset_pet_button.isEnabled() and not page.voice_link.isVisible()
     assert all(not control.isEnabled() for control in page.batch_buttons.values())
     assert page.empty_target.isVisible()
     assert page.empty_target.findChild(QLabel).text() == "暂无可配置的灵伴，请先前往灵伴馆安装资源"
@@ -54,7 +54,11 @@ def test_ui_r02_r27_lost_target_discards_rows_and_recovers_filtered_batch_scope(
     old_form = page.form_rows["default"]
     old_row = page.action_rows[0]
     page.search.setText("whiteBurstRight")
-    button(page, "tuningBatch_mute").click()
+    mute_btn = button(page, "tuningBatch_mute")
+    mute_btn.click()
+    assert mute_btn.property("armed") is True
+    assert not page.tuning.overrides("ziling").muted_actions
+    mute_btn.click()
     before = page.tuning.overrides("ziling")
     assert before.muted_actions == {"whiteBurstLeft", "whiteBurstRight"}
 
@@ -83,5 +87,6 @@ def test_ui_r02_r27_lost_target_discards_rows_and_recovers_filtered_batch_scope(
     page.search.setText("pipaCast")
     assert len(page._visible_rows) == 1
     assert page.filter_scope.text() == f"当前显示 1 / {total} 项，批量操作仅影响当前显示项"
+    button(page, "tuningBatch_mute").click()
     button(page, "tuningBatch_mute").click()
     assert page.tuning.overrides("ziling").muted_actions == before.muted_actions | {"pipaCast"}

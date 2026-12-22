@@ -130,7 +130,7 @@ class _FormRow(QFrame):
         self.key, self.display_name = key, name
         self.setObjectName(f"tuningForm_{key}")
         self.setProperty("tuningFormRow", True)
-        self.setFixedHeight(38)
+        self.setMinimumHeight(max(38, self.fontMetrics().height() + 18))
         contents = row(self, 8)
         contents.setContentsMargins(4, 0, 2, 0)
         title = QWidget()
@@ -184,12 +184,21 @@ class _FormRow(QFrame):
 class _ColorDot(QWidget):
     def __init__(self, tint, size=7):
         super().__init__()
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self._tint = tint
         self.setFixedSize(size, size)
-        self.set_tint(tint)
 
     def set_tint(self, tint):
-        self.setStyleSheet(f"background: {tint}; border-radius: {self.width() // 2}px;")
+        if tint != self._tint:
+            self._tint = tint
+            self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(self._tint))
+        painter.drawEllipse(QRectF(self.rect()))
+        painter.end()
 
 
 class _AudioButton(SpiritPillButton):
@@ -223,8 +232,8 @@ class _AudioButton(SpiritPillButton):
 
 _ROLE_LABELS = {
     "interaction": "互动",
-    "move": "御风",
-    "burst": "遁光",
+    "move": "移动",
+    "burst": "疾行",
     "idle": "待机",
     "flight": "起落",
     "transition": "换形",
@@ -239,7 +248,10 @@ class _MatrixLine(QFrame):
         super().__init__()
         self.columns = columns
         self.setProperty("tuningMatrixHeader" if header else "tuningMatrixRow", True)
-        self.setFixedHeight(26 if header else 40)
+        if header:
+            self.setMinimumHeight(max(26, self.fontMetrics().height() + 8))
+        else:
+            self.setMinimumHeight(max(40, self.fontMetrics().height() * 2 + 8))
         contents = row(self, 6)
         contents.setContentsMargins(5, 0, 5, 0)
         minimums = (115 if show_form else 148, 59, 34, 100, 53, 54)

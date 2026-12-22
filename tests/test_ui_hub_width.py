@@ -49,7 +49,7 @@ def test_ui_fix_long_role_name_keeps_display_controls_reachable(long_pet_name, q
     hub = _minimum_hub(app, "display", qapp)
     page = hub.page
     for key in ("scale_200", "scale_300", "ui_theme_system", "ui_theme_dark", "ui_theme_light",
-                "startup_enabled", "menu_details_enabled", "bindWallpaper_pet", "bindWallpaper_form", "notices"):
+                "startup_enabled", "menu_details_enabled", "bindWallpaper_pet", "bindWallpaper_form"):
         _assert_reachable(hub, button(page, key), qapp)
     assert name in button(page, "bindWallpaper_pet").toolTip()
 
@@ -58,10 +58,14 @@ def test_ui_fix_long_role_name_keeps_display_controls_reachable(long_pet_name, q
     _assert_reachable(hub, owners, qapp)
     assert name in owners.currentText() and name in owners.toolTip()
     dimensions = next(item for item in page.findChildren(QLabel) if item.text().startswith(f"{name} ·"))
-    about = next(item for item in page.about_card.findChildren(QLabel) if item.text() == name)
-    for title in (dimensions, about):
-        _assert_reachable(hub, title, qapp)
-        assert name in title.toolTip()
+    _assert_reachable(hub, dimensions, qapp)
+    assert name in dimensions.toolTip()
+    hub.show_page("updates_feedback")
+    qapp.processEvents()
+    _assert_reachable(hub, button(hub.page, "notices"), qapp)
+    about = next(item for item in hub.page.about_card.findChildren(QLabel) if item.text() == name)
+    _assert_reachable(hub, about, qapp)
+    assert name in about.toolTip()
 
 
 def test_ui_fix_long_role_name_keeps_tuning_controls_reachable(long_pet_name, qapp):
@@ -129,6 +133,8 @@ def test_ui_r21_long_address_is_copyable_and_keeps_chat_controls_reachable(make_
     app.save_ai_settings(ai_enabled=True, ai_provider_id="custom", ai_base_url=base, ai_model="fixture")
     hub = _minimum_hub(app, "chat", qapp)
     assert hub.page.target.currentText() == pet_name
+    button(hub.page, "chatServiceToggle").click()
+    qapp.processEvents()
     for name in ("chatActiveDestination", "chatDraftDestination"):
         line = hub.page.findChild(QLineEdit, name)
         _assert_reachable(hub, line, qapp)

@@ -383,25 +383,15 @@ def test_voice_settings_at_top_of_both_hub_pages_and_follow_selected_target(tmp_
     hub.show_page("full_settings")
     qapp.processEvents()
     page = hub.page
-    bar = page.findChild(QWidget, "tuningVoiceBar")
-    header = page.findChild(QWidget, "tuningTarget")
-    assert page.layout().indexOf(bar) == page.layout().indexOf(header) + 1
-    assert bar.isVisible() and viewport.rect().contains(QRect(bar.mapTo(viewport, QPoint()), bar.size()))
-    for key in ("voice_enabled", "voice_on_click_enabled", "voice_subtitles_enabled"):
-        assert bar.findChild(QAbstractButton, key).isChecked() == getattr(app.settings, key)
-    bar.findChild(QAbstractButton, "voice_on_click_enabled").click()
-    assert app.settings.voice_on_click_enabled
-    bar.findChild(QAbstractButton, "voice_preview").click()
-    assert player.play.call_count == 1
-    app.dispatch_menu(MenuCommand("voice_volume", 0.36))
-    assert "36%" in bar.findChild(QLabel, "tuningVoiceVolume").text()
+    voice_link = page.findChild(QAbstractButton, "tuningOpenVoice")
+    assert voice_link is not None and voice_link.isVisible()
     page.choose_target("silent")
-    assert not bar.isVisible()
+    assert not voice_link.isVisible()
     app.dispatch_menu(MenuCommand("pet", "silent"))
     page.choose_target("speaker")
-    assert bar.isVisible() and app.catalog.pet_id == "silent"
-    assert bar.findChild(QAbstractButton, "voice_enabled").isEnabled()
-    hub.show_page("behavior")
+    assert voice_link.isVisible() and app.catalog.pet_id == "silent"
+    voice_link.click()
+    assert hub.page_key == "behavior"
     assert hub.page.findChild(QAbstractButton, "voice_enabled") is None
 
 
