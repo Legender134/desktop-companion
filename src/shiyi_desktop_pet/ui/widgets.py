@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QScrollArea, QSlider, QSpinBox, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
 )
 
-from ..storage_service import StorageUsageCache, format_storage_size, format_usage_total
 from .icons import glyph, icon
 from .theme import Theme, blend, make_theme, reduced_motion
 
@@ -177,53 +176,6 @@ def surface():
     item = QFrame()
     item.setProperty("role", "surface")
     return item
-
-
-class StorageBar(QFrame):
-    """Compact managed usage summary and storage-directory shortcut."""
-
-    def __init__(self, usage_cache: StorageUsageCache, change_directory, *, theme: Theme):
-        super().__init__()
-        self._usage_cache = usage_cache
-        self.setObjectName("storageBar")
-        self.setProperty("role", "surface")
-
-        details = column(gap=3)
-        self.path = ElidedLabel("", "caption")
-        self.path.setObjectName("storageBarPath")
-        self.summary = label("", "caption", wrap=True)
-        self.summary.setObjectName("storageBarSummary")
-        details.addWidget(self.path)
-        details.addWidget(self.summary)
-        self.change_button = SpiritPillButton(
-            "更改目录", change_directory, name="storageBarChangeDirectory", symbol="folder", theme=theme,
-        )
-        self.change_button.setAccessibleName("更改目录")
-        layout = row(self, 10)
-        layout.setContentsMargins(12, 9, 12, 9)
-        layout.addLayout(details, 1)
-        layout.addWidget(self.change_button)
-        self._usage_cache.changed.connect(self._sync_measurement)
-        self._sync_measurement()
-        self._usage_cache.request()
-
-    def set_migrating(self, migrating: bool) -> None:
-        self.change_button.setEnabled(not migrating)
-
-    def _sync_measurement(self) -> None:
-        path = f"当前目录：{self._usage_cache.root}"
-        self.path.setText(path)
-        self.path.setToolTip(path)
-        self.path.setAccessibleName(path)
-        measurement = self._usage_cache.measurement
-        if measurement is None:
-            self.summary.setText("正在统计资源占用和磁盘剩余空间…")
-            return
-        used = (format_usage_total(measurement.usage, self._usage_cache.last_complete_usage)
-                if measurement.usage is not None else "无法读取")
-        free = (format_storage_size(measurement.free_bytes)
-                if measurement.free_bytes is not None else "无法读取")
-        self.summary.setText(f"受管资源占用 {used} · 所在卷剩余 {free}")
 
 
 def fitted_image(painter, image, box):
