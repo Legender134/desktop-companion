@@ -28,8 +28,7 @@ from .state import FORM_SWITCH_MODES, INTENSITIES, SCALE_MAX, SCALE_MIN, SCALES,
 from .theme import THEME_OPTIONS
 from .widgets import (
     CENTER, LEFT, TIER_NAMES, ElidedLabel, FigurePlate, FlowLayout, PetChoiceButton, ScaleControl, SegmentedPill,
-    SpiritPillButton, StorageBar, ToggleSwitch, _plain_tooltip, column, label, row, set_label_role, surface,
-    tier_tooltip,
+    SpiritPillButton, ToggleSwitch, _plain_tooltip, column, label, row, set_label_role, surface, tier_tooltip,
 )
 
 
@@ -89,17 +88,6 @@ class HubPage(QWidget):
         self.head = row(gap=6)
         self.head.addWidget(label(title, "title"), 1)
         self.body.addLayout(self.head)
-
-    def add_storage_bar(self):
-        cache = getattr(self.state.app, "storage_usage_cache", None)
-        if cache is None:
-            return
-        self.storage_bar = StorageBar(
-            cache, lambda: self.hub.run(MenuCommand("change_storage_directory")), theme=self.theme,
-        )
-        migration = self.hub.storage_migration
-        self.storage_bar.set_migrating(migration is not None and migration.is_busy)
-        self.body.addWidget(self.storage_bar)
 
     def button(self, text, command, *, name="", symbol="", role="", checked=None, elide=False,
                confirm_text=None, confirm_key=None):
@@ -625,12 +613,6 @@ class GalleryPage(HubPage):
         ), 1)
         bio.addLayout(switch_row)
 
-    def _add_hd_mode(self, bio, pet_id, using_hd):
-        self._add_tier_mode(
-            bio, pet_id, (("default", "轻享"), ("hd", "原画")),
-            "hd" if using_hd else "default",
-        )
-
     def _add_uhd_action(self, actions, pet_id, variant, download, *, update=False):
         title = "更新母带" if update else "下载母带"
         action = "Update" if update else "Download"
@@ -1097,7 +1079,6 @@ class ActionsPage(HubPage):
             active_row = -1
             for idx, item in enumerate(shown):
                 is_current = track is not None and track.id == item.id
-                prefix = "♪ " if is_current else ""
                 artist_part = f" · {item.artist}" if item.artist else ""
                 if item.duration_ms > 0:
                     mins, secs = divmod(item.duration_ms // 1000, 60)
@@ -1105,7 +1086,9 @@ class ActionsPage(HubPage):
                 else:
                     dur_part = ""
                 badge = " [自导]" if item.is_custom else (" [主题曲]" if item.category == "vocal" else "")
-                row_item = QListWidgetItem(f"{prefix}{item.title}{artist_part}{badge}{dur_part}")
+                row_item = QListWidgetItem(f"{item.title}{artist_part}{badge}{dur_part}")
+                if is_current:
+                    row_item.setIcon(icon("sound", self.theme.accent))
                 row_item.setSizeHint(QSize(0, item_height))
                 row_item.setData(Qt.ItemDataRole.UserRole, item.id)
                 track_list.addItem(row_item)

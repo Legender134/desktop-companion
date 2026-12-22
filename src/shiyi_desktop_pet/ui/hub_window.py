@@ -438,11 +438,8 @@ class CompanionHubWindow(QWidget):
         if self.storage_migration is None:
             return
         state = self.storage_migration.state
-        storage_bar = getattr(self.page, "storage_bar", None)
-        if storage_bar is not None:
-            storage_bar.set_migrating(self.storage_migration.is_busy)
-            if self.storage_migration.is_busy:
-                self.set_status(state.message, tone="info")
+        if self.storage_migration.is_busy:
+            self.set_status(state.message, tone="info")
         if isinstance(self.page, DisplayPage):
             if state.phase in {"copying", "switching", "cleaning"}:
                 self.page.sync_storage()
