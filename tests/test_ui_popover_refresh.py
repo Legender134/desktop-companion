@@ -87,18 +87,20 @@ def test_ui_r23_restores_slider_and_spinbox_focus_through_keyboard_commits(make_
     for step in range(1, 4):
         qtbot.keyClick(current.slider, Qt.Key.Key_Right)
         renewed = popover.scroll.widget().findChild(ScaleControl)
-        assert renewed is not current and renewed.slider.hasFocus()
-        assert app.settings.scale_percent == original_scale + step * renewed.slider.singleStep()
+        assert renewed is current and renewed.slider.hasFocus()
+        expected = original_scale + step * renewed.slider.singleStep()
+        assert renewed.slider.value() == expected
+        qtbot.waitUntil(lambda target=expected: app.settings.scale_percent == target, timeout=1000)
+        assert popover.scroll.widget().findChild(ScaleControl) is current and current.slider.hasFocus()
         viewport = popover.scroll.viewport()
-        assert viewport.rect().contains(renewed.slider.mapTo(viewport, renewed.slider.rect().center()))
-        current = renewed
+        assert viewport.rect().contains(current.slider.mapTo(viewport, current.slider.rect().center()))
 
     current.spinbox.setFocus()
     current.spinbox.selectAll()
     qtbot.keyClicks(current.spinbox, "181")
     qtbot.keyClick(current.spinbox, Qt.Key.Key_Return)
     renewed = popover.scroll.widget().findChild(ScaleControl)
-    assert renewed is not current and renewed.spinbox.hasFocus()
+    assert renewed is current and renewed.spinbox.hasFocus()
     assert renewed.spinbox.value() == app.settings.scale_percent == 181
 
 

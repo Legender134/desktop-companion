@@ -51,8 +51,11 @@ def test_popover_form_badge_and_single_action_fit(monkeypatch, make_app, qtbot, 
     assert interaction.text() == "瑶琴清韵"
     assert interaction.width() >= content.width() - 4
     assert idle.width() < interaction.width() / 2
-    scale = button(content, "scale_100")
-    assert scale.height() <= scale.sizeHint().height() + 4
+    from shiyi_desktop_pet.ui.widgets import ScaleControl
+
+    scale = content.findChild(ScaleControl)
+    assert scale is not None and scale.presets is None
+    assert scale.spinbox.height() <= scale.spinbox.sizeHint().height() + 4
 
     click(content, "restore", qtbot)
     assert commands[-1] == MenuCommand("form", c.catalog.default_form)
@@ -140,7 +143,10 @@ def test_hub_browses_all_forms_and_plays_actions_in_their_form(make_app, qtbot):
 
     item = next(i for i in items if i.data(Qt.ItemDataRole.UserRole) == "blowTea")
     hub.page.action_list.setCurrentItem(item)
+    assert "帧" not in hub.page.detail.text() and "播放" in hub.page.detail.text()
+    click(hub.page, "actionDetails", qtbot)
     assert "帧" in hub.page.detail.text()
+    click(hub.page, "actionDetails", qtbot)
     click(hub.page, "playAction", qtbot)
     assert (c.multiform.current_form, c.current_action) == ("default", "blowTea")
     assert button(hub.page, "action_scope_all").isChecked()

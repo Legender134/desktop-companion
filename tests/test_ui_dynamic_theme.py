@@ -69,9 +69,11 @@ def test_ui_r22_combo_colors_are_readable_across_hub_pages(qapp, qtbot, make_app
     _check_combo(qapp, qtbot, owner, hub.theme)
 
     hub.show_page("chat")
+    hub.page._show_provider()
     for combo in (hub.page.target, hub.page.provider):
-        hub.scroll.ensureWidgetVisible(combo)
-        _check_combo(qapp, qtbot, combo, hub.theme)
+        if combo.isVisible():
+            hub.scroll.ensureWidgetVisible(combo)
+            _check_combo(qapp, qtbot, combo, hub.theme)
 
     hub.show_page("full_settings")
     _check_combo(qapp, qtbot, hub.page.form_filter, hub.page.target_theme)

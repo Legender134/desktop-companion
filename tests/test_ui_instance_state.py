@@ -131,7 +131,6 @@ def test_ui_r27_scope_labels_match_runtime_settings(make_app):
     hub = app.ui.open_hub("full_settings", instance_id=first.instance_id)
     page = hub.page
     texts = [item.text() for item in page.findChildren(QLabel)]
-    assert "角色语音 · 全部灵伴" in texts
     assert any("形态权重适用于当前角色的所有实例" in text for text in texts)
     assert any("动作权重和单独静音适用于当前角色的所有实例" in text for text in texts)
 
@@ -141,9 +140,12 @@ def test_ui_r27_scope_labels_match_runtime_settings(make_app):
     assert first._effective_action_weight("pipaCast", 1) == second._effective_action_weight("pipaCast", 1) == 37
     assert all(pet._action_has_dedicated_audio("pipaCast") for pet in (first, second))
     button(page, "tuningBatch_mute").click()
+    button(page, "tuningBatch_mute").click()
     assert not any(pet._action_has_dedicated_audio("pipaCast") for pet in (first, second))
 
-    button(page, "voice_subtitles_enabled").click()
+    button(page, "tuningOpenVoice").click()
+    assert hub.page_key == "behavior"
+    button(hub.page, "voice_subtitles_enabled").click()
     assert not first.settings.voice_subtitles_enabled and not second.settings.voice_subtitles_enabled
     hub.show_page("display")
     assert "当前桌面实例" in button(hub.page, "always_on_top").accessibleDescription()
@@ -151,7 +153,7 @@ def test_ui_r27_scope_labels_match_runtime_settings(make_app):
     assert first.scale_percent == 150 and second.scale_percent != 150
     hub.show_page("behavior")
     texts = [item.text() for item in hub.page.findChildren(QLabel)]
-    assert any("自动换形和动作音效适用于全部灵伴" in text for text in texts)
+    assert any("行为与声音偏好适用于全部灵伴" in text for text in texts)
     hub.close()
 
     popover = quick(app)

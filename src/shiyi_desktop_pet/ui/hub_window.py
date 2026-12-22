@@ -1,8 +1,8 @@
 """Single non-modal, resizable companion control room."""
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QComboBox, QScrollArea, QWidget
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import QComboBox, QLineEdit, QPlainTextEdit, QScrollArea, QWidget
 
 from ..menu_controller import MenuCommand
 from ..product import PRODUCT_NAME
@@ -10,9 +10,9 @@ from ..resource_locator import resource_path
 from .chat_page import AIChatPage
 from .full_settings_page import FullSettingsPage
 from .hub_pages import ActionsPage, BehaviorPage, DisplayPage, GalleryPage
-from .theme import apply_native_frame, stylesheet
+from .theme import STATUS_TONES, apply_native_frame, stylesheet
 from .updates_feedback_page import UpdatesFeedbackPage
-from .widgets import ElidedLabel, Portrait, SpiritPillButton, column, label, row, rule
+from .widgets import ConfirmArmStore, ElidedLabel, Portrait, SpiritPillButton, column, label, row, rule, set_label_role
 
 
 PAGES = (
@@ -21,7 +21,7 @@ PAGES = (
     ("behavior", "行为与声音", "behavior", BehaviorPage),
     ("chat", "AI 对话", "feedback", AIChatPage),
     ("display", "显示与系统", "display", DisplayPage),
-    ("full_settings", "完全设置", "sliders", FullSettingsPage),
+    ("full_settings", "高级调校", "sliders", FullSettingsPage),
     ("updates_feedback", "更新与反馈", "update", UpdatesFeedbackPage),
 )
 
@@ -69,11 +69,15 @@ class CompanionHubWindow(QWidget):
         self.chat_drafts = {}
         self.persona_drafts = {}
         self.quick_drafts = {}
+        self.arm_store = ConfirmArmStore(self)
         self._chat_scope_connection = self.state.app.ai_conversation.scopeChanged.connect(self._forget_old_accounts)
         self.rail = None
         self._rail_signature = None
+        self._compact_rail = False
         self.nav = {}
         self.page = None
+        self._shortcuts = []
+        self._install_shortcuts()
         self.outer = row(self, 0)
         right = column(gap=0)
         self.outer.addLayout(right, 1)
@@ -156,8 +160,9 @@ class CompanionHubWindow(QWidget):
             """)
             apply_native_frame(self, theme)
         instance_choices = tuple((i.instance_id, i.catalog.display_name) for i in self.state.app.instances.values())
+        self._compact_rail = self.width() <= 740
         signature = (self.theme, self.state.instance_id, self.state.pet_id, self.state.form_label,
-                     id(self.state.snapshot), instance_choices)
+                     id(self.state.snapshot), instance_choices, self._compact_rail)
         if signature != self._rail_signature:
             self._rail_signature = signature
             self._build_rail(instance_choices)
@@ -166,7 +171,47 @@ class CompanionHubWindow(QWidget):
             self.update_update_badge()
         self.show_page(self.page_key, keep_scroll=True)
 
+    def _install_shortcuts(self):
+        close_sc = QShortcut(QKeySequence("Ctrl+W"), self)
+        close_sc.setContext(Qt.ShortcutContext.WindowShortcut)
+        close_sc.activated.connect(self.close)
+        self._shortcuts.append(close_sc)
+        for index, (key, _, _, _) in enumerate(PAGES, 1):
+            sc = QShortcut(QKeySequence(f"Ctrl+{index}"), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(lambda k=key: self.show_page(k))
+            self._shortcuts.append(sc)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        want_compact = self.width() <= 740
+        if self.rail is not None and want_compact != self._compact_rail:
+            self._compact_rail = want_compact
+            instance_choices = tuple((i.instance_id, i.catalog.display_name) for i in self.state.app.instances.values())
+            self._rail_signature = (self.theme, self.state.instance_id, self.state.pet_id, self.state.form_label,
+                                    id(self.state.snapshot), instance_choices, self._compact_rail)
+            self._build_rail(instance_choices)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            if self.arm_store.has_armed():
+                self.arm_store.disarm_all()
+                event.accept()
+                return
+            focused = self.focusWidget()
+            if isinstance(focused, (QLineEdit, QPlainTextEdit)):
+                focused.clearFocus()
+                event.accept()
+                return
+            self.close()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _build_rail(self, instance_choices):
+        compact = self._compact_rail
+        focus = self.focusWidget()
+        rail_focus_name = focus.objectName() if (focus is not None and self.rail is not None and self.rail.isAncestorOf(focus)) else ""
         if self.rail is not None:
             self.outer.removeWidget(self.rail)
             self.rail.hide()
@@ -174,30 +219,38 @@ class CompanionHubWindow(QWidget):
         self.rail = QWidget()
         self.rail.setObjectName("rail")
         self.rail.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.rail.setFixedWidth(160)
-        rail = column(self.rail, 12, 6)
-        brand = row(gap=7)
+        self.rail.setFixedWidth(64 if compact else 160)
+        rail = column(self.rail, 8 if compact else 12, 6)
+        brand = row(gap=0 if compact else 7)
         mark = label("")
         mark.setPixmap(self.windowIcon().pixmap(QSize(30, 30), self.devicePixelRatioF()))
-        brand.addWidget(mark)
-        identity = column(gap=0)
-        identity.addWidget(label(PRODUCT_NAME, "heading"))
-        identity.addWidget(label("灵伴主控台", "caption"))
-        brand.addLayout(identity, 1)
+        mark.setToolTip(f"{PRODUCT_NAME} · 灵伴主控台")
+        if compact:
+            brand.addStretch()
+            brand.addWidget(mark)
+            brand.addStretch()
+        else:
+            brand.addWidget(mark)
+            identity = column(gap=0)
+            identity.addWidget(label(PRODUCT_NAME, "heading"))
+            identity.addWidget(label("灵伴主控台", "caption"))
+            brand.addLayout(identity, 1)
         rail.addLayout(brand)
         rail.addSpacing(8)
         self.nav.clear()
-        for key, title, symbol, _ in PAGES:
-            b = SpiritPillButton(title, lambda k=key: self.show_page(k), name=f"nav_{key}",
+        for idx, (key, title, symbol, _) in enumerate(PAGES, 1):
+            b = SpiritPillButton("" if compact else title, lambda k=key: self.show_page(k), name=f"nav_{key}",
                                  symbol=symbol, theme=self.theme, checked=self.page_key == key, role="nav")
+            b.setProperty("compact", compact)
             b.setAccessibleName(title)
+            b.setToolTip(f"{title} (Ctrl+{idx})")
             b.setEnabled(self.state.instance is not None or key != "behavior")
             b.setIconSize(QSize(19, 19))
             self.nav[key] = b
             rail.addWidget(b)
             if key == "full_settings":
                 badge_layout = row(b, 0)
-                badge_layout.setContentsMargins(0, 0, 7, 0)
+                badge_layout.setContentsMargins(0, 0, 3 if compact else 7, 0)
                 badge_layout.addStretch()
                 self.tuning_badge = label("", "tag")
                 self.tuning_badge.setObjectName("tuningOverrideBadge")
@@ -205,7 +258,7 @@ class CompanionHubWindow(QWidget):
                 badge_layout.addWidget(self.tuning_badge, 0, Qt.AlignmentFlag.AlignVCenter)
             if key == "updates_feedback":
                 badge_layout = row(b, 0)
-                badge_layout.setContentsMargins(0, 0, 7, 0)
+                badge_layout.setContentsMargins(0, 0, 3 if compact else 7, 0)
                 badge_layout.addStretch()
                 self.update_badge = label("", "tag")
                 self.update_badge.setObjectName("updateAvailableBadge")
@@ -215,7 +268,7 @@ class CompanionHubWindow(QWidget):
         self.update_update_badge()
         rail.addStretch()
         rail.addWidget(rule())
-        if len(instance_choices) > 1:
+        if len(instance_choices) > 1 and not compact:
             picker = QComboBox()
             picker.setObjectName("hubInstancePicker")
             picker.setAccessibleName("当前控制的桌面灵伴")
@@ -227,21 +280,39 @@ class CompanionHubWindow(QWidget):
             picker.activated.connect(lambda index: self.select_instance(picker.itemData(index)))
             rail.addWidget(picker)
         if self.state.instance is not None:
-            rail.addWidget(label("桌面使用中", "accent"))
-            current = row(gap=6)
-            current.addWidget(Portrait(self.state.preview(self.state.pet_id), self.state.catalog.display_name,
-                                       self.theme, 34))
-            identity = column(gap=1)
-            identity.addWidget(ElidedLabel(self.state.catalog.display_name, "heading"))
-            identity.addWidget(ElidedLabel(self.state.form_label, "caption"))
-            current.addLayout(identity, 1)
+            if not compact:
+                rail.addWidget(label("桌面使用中", "accent"))
+            current = row(gap=0 if compact else 6)
+            portrait = Portrait(self.state.preview(self.state.pet_id), self.state.catalog.display_name,
+                                self.theme, 34)
+            portrait.setToolTip(f"桌面使用中：{self.state.catalog.display_name} · {self.state.form_label}")
+            if compact:
+                current.addStretch()
+                current.addWidget(portrait)
+                current.addStretch()
+            else:
+                current.addWidget(portrait)
+                identity = column(gap=1)
+                identity.addWidget(ElidedLabel(self.state.catalog.display_name, "heading"))
+                identity.addWidget(ElidedLabel(self.state.form_label, "caption"))
+                current.addLayout(identity, 1)
             rail.addLayout(current)
         rail.addSpacing(5)
-        quit_button = SpiritPillButton("退出桌面灵伴", lambda: self.run(MenuCommand("quit")),
+        quit_button = SpiritPillButton("" if compact else "退出桌面灵伴", None,
                                       name="quit", role="quiet", symbol="exit", theme=self.theme)
+        quit_button.setProperty("compact", compact)
         quit_button.setAccessibleName("退出桌面灵伴")
+        quit_button.setToolTip("退出桌面灵伴")
+        self.arm_store.bind(
+            quit_button, "hub_quit", lambda: self.run(MenuCommand("quit")),
+            confirm_text="确认" if compact else "再点退出",
+        )
         rail.addWidget(quit_button)
         self.outer.insertWidget(0, self.rail)
+        if rail_focus_name:
+            target = self.rail.findChild(QWidget, rail_focus_name)
+            if target is not None and target.isEnabled():
+                target.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def run(self, command):
         self.manager.run(command, instance_id=self.state.instance_id)
@@ -255,7 +326,7 @@ class CompanionHubWindow(QWidget):
                 if scope[-1] != service.credential_generation(scope[1]):
                     del drafts[scope]
 
-    def show_page(self, key, *, keep_scroll=False):
+    def show_page(self, key, *, keep_scroll=False, force_rebuild=False):
         if key == "tuning":
             key = "full_settings"
         if key == "behavior" and self.state.instance is None:
@@ -264,15 +335,9 @@ class CompanionHubWindow(QWidget):
         self.page_key = key
         for name, button in self.nav.items():
             button.setChecked(name == key)
-        if page_type is FullSettingsPage and isinstance(self.page, FullSettingsPage):
-            self.page.sync()
-            return
-        if page_type is UpdatesFeedbackPage and isinstance(self.page, UpdatesFeedbackPage):
-            self.page.sync()
-            return
-        if page_type is AIChatPage and isinstance(self.page, AIChatPage):
-            self.page.sync()
-            return
+        if not force_rebuild and isinstance(self.page, page_type) and hasattr(self.page, "sync"):
+            if self.page.sync() is not False:
+                return
         position = self.scroll.verticalScrollBar().value() if keep_scroll else 0
         focus = self.focusWidget()
         focus_name = focus.objectName() if focus else ""
@@ -285,6 +350,12 @@ class CompanionHubWindow(QWidget):
         self.page = page_type(self)
         self.scroll.setWidget(self.page)
         self.page.show()
+        self.page.ensurePolished()
+        for child in self.page.findChildren(QWidget):
+            child.ensurePolished()
+        if self.page.layout() is not None:
+            self.page.layout().invalidate()
+            self.page.layout().activate()
         self.scroll.verticalScrollBar().setValue(position)
         if keep_scroll and focus_name:
             target = self.page.findChild(QWidget, focus_name)
@@ -295,7 +366,7 @@ class CompanionHubWindow(QWidget):
         count = self.tuning.overrides(self.tuning_target).count if self.tuning is not None else 0
         self.tuning_badge.setText(str(count))
         self.tuning_badge.setVisible(bool(count))
-        self.nav["full_settings"].setAccessibleName(f"完全设置 · {count} 项自定义" if count else "完全设置")
+        self.nav["full_settings"].setAccessibleName(f"高级调校 · {count} 项自定义" if count else "高级调校")
 
     def update_update_badge(self):
         has_update = bool(self.updater is not None and self.updater.has_update)
@@ -347,7 +418,7 @@ class CompanionHubWindow(QWidget):
         if isinstance(self.page, UpdatesFeedbackPage):
             self.page.sync()
         elif isinstance(self.page, GalleryPage) and controller is not self.music_packs:
-            self.show_page("gallery", keep_scroll=True)
+            self.show_page("gallery", keep_scroll=True, force_rebuild=True)
         elif isinstance(self.page, ActionsPage) and controller is self.music_packs:
             self.page.sync_music_catalog()
 
@@ -356,12 +427,12 @@ class CompanionHubWindow(QWidget):
         if wallpapers is None:
             return
         if wallpapers.message:
-            self.set_status(wallpapers.message)
+            self.set_status(wallpapers.message, tone="info")
         if isinstance(self.page, (GalleryPage, ActionsPage)):
             if (asset_id := wallpapers.progress_asset_id) is not None:
                 self.page.update_wallpaper_progress(wallpapers, asset_id)
             else:
-                self.show_page(self.page_key, keep_scroll=True)
+                self.show_page(self.page_key, keep_scroll=True, force_rebuild=True)
 
     def _storage_changed(self):
         if self.storage_migration is None:
@@ -371,12 +442,12 @@ class CompanionHubWindow(QWidget):
         if storage_bar is not None:
             storage_bar.set_migrating(self.storage_migration.is_busy)
             if self.storage_migration.is_busy:
-                self.set_status(state.message)
+                self.set_status(state.message, tone="info")
         if isinstance(self.page, DisplayPage):
             if state.phase in {"copying", "switching", "cleaning"}:
                 self.page.sync_storage()
             else:
-                self.show_page("display", keep_scroll=True)
+                self.show_page("display", keep_scroll=True, force_rebuild=True)
 
     def _overrides_changed(self, pet_id):
         if pet_id == self.tuning_target:
@@ -405,6 +476,12 @@ class CompanionHubWindow(QWidget):
         self.browsing_pet_id = pet_id
         self.show_page("gallery", keep_scroll=keep_scroll)
 
+    def open_storage_settings(self):
+        self.show_page("display")
+        card = getattr(self.page, "storage_card", None)
+        if card is not None:
+            self.scroll.ensureWidgetVisible(card)
+
     def browse_store(self, pet_id):
         if self.pet_store.entry_for(pet_id) is not None:
             self.browse(pet_id, keep_scroll=False)
@@ -427,7 +504,10 @@ class CompanionHubWindow(QWidget):
 
     def choose_music_category(self, category):
         self.music_category = category
-        self.show_page("actions", keep_scroll=True)
+        if isinstance(self.page, ActionsPage):
+            self.page.sync_music_catalog()
+        else:
+            self.show_page("actions", keep_scroll=True)
 
     def choose_action_scope(self, scope):
         all_forms = scope == "all"
@@ -435,7 +515,9 @@ class CompanionHubWindow(QWidget):
             self.all_forms = all_forms
             self.show_page("actions", keep_scroll=True)
 
-    def set_status(self, message):
+    def set_status(self, message, *, tone="info"):
+        role = tone if tone in STATUS_TONES else "info"
+        set_label_role(self.status, role)
         self.status.setText(message)
         self.status.setVisible(bool(message))
 
@@ -448,6 +530,7 @@ class CompanionHubWindow(QWidget):
             self.page.sync_hook()
 
     def closeEvent(self, event):
+        self.arm_store.disarm_all()
         if isinstance(self.page, AIChatPage):
             self.page.discard_typed_key()
         self.disconnect(self._chat_scope_connection)

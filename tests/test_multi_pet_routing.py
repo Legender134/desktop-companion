@@ -143,7 +143,9 @@ def test_right_click_commands_target_the_selected_window(two_pets, qtbot):
     _click_button(qtbot, popup, "act_waving")
     assert primary.current_action == "idle"
     assert secondary.current_action == "waving"
-    _click_button(qtbot, popup, "scale_150")
+    from shiyi_desktop_pet.ui.widgets import ScaleControl
+
+    popup.findChild(ScaleControl).spinbox.setValue(150)
     assert primary.window.scale_percent == app.settings.scale_percent == 100
     assert secondary.window.scale_percent == 150
 

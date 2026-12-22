@@ -1,8 +1,8 @@
 """AI conversation, provider credentials, and per-pet persona settings."""
 
-from PySide6.QtCore import QObject, QSignalBlocker
+from PySide6.QtCore import QObject, QSignalBlocker, Qt
 from PySide6.QtGui import QTextCursor
-from PySide6.QtWidgets import QCheckBox, QComboBox, QFormLayout, QLineEdit, QPlainTextEdit, QSizePolicy
+from PySide6.QtWidgets import QComboBox, QFormLayout, QLineEdit, QPlainTextEdit, QSizePolicy, QWidget
 
 from ..diagnostic_redaction import redact_draft_credentials, redact_sensitive_text, registered_secrets_snapshot
 from ..llm_provider import LLMProviderError, PROVIDER_PRESETS, valid_bearer_key, validate_base_url
@@ -11,7 +11,7 @@ from ..secret_store import SecretStoreError, SessionSecretStore, WindowsSecretSt
 from ..settings import validate_ai_settings
 from .chat_input import ChatMessageEdit
 from .hub_pages import HubPage
-from .widgets import SpiritPillButton, label, row
+from .widgets import SpiritPillButton, ToggleSwitch, column, label, row, set_label_role
 
 
 _ERROR_TEXT = {
@@ -21,7 +21,7 @@ _ERROR_TEXT = {
     "disabled": "请先在下方启用 AI 聊天。",
     "empty_input": "请输入消息。",
     "input_too_long": "消息过长，请缩短后重试。",
-    "invalid_config": "请检查服务地址和模型 ID。",
+    "invalid_config": "请检查接口地址和模型名称。",
     "stale_target": "该桌面灵伴已变更，请重新选择。",
     "connect_timeout": "连接聊天服务超时。",
     "read_timeout": "等待聊天服务回复超时。",
@@ -34,15 +34,22 @@ _ERROR_TEXT = {
 }
 
 
-def _field(form, title, name, *, maximum=None, multiline=False):
+def _field(form, title, name, *, maximum=None, multiline=False, placeholder=""):
     editor = QPlainTextEdit() if multiline else QLineEdit()
     editor.setObjectName(name)
     editor.setAccessibleName(title)
+    if placeholder:
+        editor.setPlaceholderText(placeholder)
     if multiline:
-        editor.setFixedHeight(70)
+        min_h = max(70, editor.fontMetrics().lineSpacing() * 3 + 16)
+        editor.setMinimumHeight(min_h)
+        editor.setMaximumHeight(max(110, min_h + 36))
     elif maximum is not None:
         editor.setMaxLength(maximum)
-    form.addRow(title, editor)
+    title_lbl = label(title)
+    title_lbl.setMinimumWidth(68)
+    title_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    form.addRow(title_lbl, editor)
     return editor
 
 
@@ -55,6 +62,7 @@ class _DestinationLine(QLineEdit):
         super().__init__()
         self.setObjectName(name)
         self.setAccessibleName(accessible_name)
+        self.setProperty("role", "infoField")
         self.setReadOnly(True)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setToolTip("选中文字即可复制完整地址。")
@@ -79,7 +87,7 @@ def _parse_mapping(text):
 
 class AIChatPage(HubPage):
     def __init__(self, hub):
-        super().__init__(hub, "聊天")
+        super().__init__(hub, "AI 对话")
         self.app = self.state.app
         self.service = self.app.ai_conversation
         self.store = self.app.secret_store
@@ -98,6 +106,8 @@ class AIChatPage(HubPage):
         self._conversation_status = ""
         self._transcript_text = ""
         self._control_theme = None
+        self._service_expanded = not self.app.settings.ai_enabled
+        self._persona_expanded = False
         self.head.addWidget(self.button("服务设置", self._show_provider, name="chatProviderJump", role="quiet"))
         self._build_conversation()
         self._build_provider()
@@ -111,6 +121,19 @@ class AIChatPage(HubPage):
 
     def _build_conversation(self):
         frame, layout = self.group("对话")
+        self.disabled_banner = QWidget()
+        self.disabled_banner.setObjectName("chatDisabledBanner")
+        banner_layout = column(self.disabled_banner, 6, 8)
+        banner_layout.addWidget(label("AI 对话尚未启用", "heading"))
+        banner_layout.addWidget(label("在下方配置服务商与模型并开启开关后，即可在此页或桌面快捷框与灵伴对话。", "caption", wrap=True))
+        banner_actions = row()
+        banner_actions.addWidget(self.button("前往配置服务", self._show_provider, name="chatOpenConfig", role="primary"))
+        banner_actions.addStretch()
+        banner_layout.addLayout(banner_actions)
+        layout.addWidget(self.disabled_banner)
+
+        self.conversation_body = QWidget()
+        conv = column(self.conversation_body, 0, 6)
         target = row()
         target.addWidget(label("聊天对象"))
         self.target = QComboBox()
@@ -119,16 +142,16 @@ class AIChatPage(HubPage):
         self.target.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.target.currentIndexChanged.connect(self._target_changed)
         target.addWidget(self.target, 1)
-        layout.addLayout(target)
+        conv.addLayout(target)
         self.destination = _DestinationLine("chatActiveDestination", "当前生效服务及回复位置")
-        layout.addWidget(self.destination)
+        conv.addWidget(self.destination)
         self.transcript = QPlainTextEdit()
         self.transcript.setObjectName("chatTranscript")
         self.transcript.setAccessibleName("本次会话的对话记录")
         self.transcript.setReadOnly(True)
         self.transcript.setPlaceholderText("对话记录保留在本次会话中")
-        self.transcript.setMinimumHeight(156)
-        layout.addWidget(self.transcript)
+        self.transcript.setMinimumHeight(180)
+        conv.addWidget(self.transcript)
         composer = row(gap=5)
         self.message = ChatMessageEdit()
         self.message.setObjectName("chatMessage")
@@ -136,60 +159,85 @@ class AIChatPage(HubPage):
         self.message.textChanged.connect(self._sync_composer)
         self.send = self.button("发送", self._send, name="chatSend", role="primary")
         self.stop = self.button("停止", self._stop, name="chatStop")
-        self.clear = self.button("清空记录", self._clear_history, name="chatClearHistory", role="quiet")
+        self.clear = self.button("清空记录", self._clear_history, name="chatClearHistory", role="quiet",
+                                 confirm_text="再点清空", confirm_key="chatClearHistory")
         composer.addWidget(self.message, 1)
         for button in (self.send, self.stop, self.clear):
             composer.addWidget(button)
-        layout.addLayout(composer)
+        conv.addLayout(composer)
         drafts = row()
         self.quick_draft = self.button("切换到快捷草稿", self._restore_quick_draft,
                                        name="chatRestoreQuickDraft", role="quiet")
         self.quick_draft.hide()
         drafts.addWidget(self.quick_draft)
         drafts.addStretch()
-        layout.addLayout(drafts)
+        conv.addLayout(drafts)
         self.chat_status = label("", "warning", wrap=True)
         self.chat_status.setObjectName("chatStatus")
-        layout.addWidget(self.chat_status)
+        conv.addWidget(self.chat_status)
+        layout.addWidget(self.conversation_body)
         self.body.addWidget(frame)
 
     def _build_provider(self):
-        self.provider_group, layout = self.group("聊天服务")
-        self.enabled = QCheckBox("启用 AI 聊天，并允许将聊天内容发送至下方服务地址")
+        self.service_toggle = self.button(
+            "收起" if self._service_expanded else "展开设置",
+            self._toggle_service_panel,
+            name="chatServiceToggle",
+            role="quiet",
+        )
+        self.provider_group, layout = self.group("聊天服务", accessory=self.service_toggle)
+        self.service_summary = label("", "caption", wrap=True)
+        self.service_summary.setObjectName("chatServiceSummary")
+        layout.addWidget(self.service_summary)
+        self.service_body = QWidget()
+        body = column(self.service_body, 0, 6)
+        enable_row = row(gap=8)
+        enable_words = column(gap=2)
+        enable_words.addWidget(label("启用 AI 聊天"))
+        enable_words.addWidget(label("开启后允许将当前消息、灵伴角色设定及近期对话发送至下方服务地址。", "caption", wrap=True))
+        enable_row.addLayout(enable_words, 1)
+        self.enabled = ToggleSwitch("启用 AI 聊天，并允许将聊天内容发送至下方服务地址", False, self.theme, lambda: None)
         self.enabled.setObjectName("chatEnabled")
-        layout.addWidget(self.enabled)
-        layout.addWidget(label("发送内容包括当前消息、所选灵伴的角色设定和该会话近期完整对话。", "caption", wrap=True))
+        enable_row.addWidget(self.enabled)
+        body.addLayout(enable_row)
         fields = QFormLayout()
+        fields.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        fields.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.provider = QComboBox()
         self.provider.setAccessibleName("服务商")
         self.provider.setObjectName("chatProvider")
         for provider_id, preset in PROVIDER_PRESETS.items():
             self.provider.addItem(preset.label, provider_id)
-        fields.addRow("服务商", self.provider)
-        self.base_url = _field(fields, "服务基础地址", "chatBaseURL", maximum=2048)
-        self.model = _field(fields, "模型 ID", "chatModel", maximum=256)
+        provider_lbl = label("服务商")
+        provider_lbl.setMinimumWidth(68)
+        provider_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        fields.addRow(provider_lbl, self.provider)
+        self.base_url = _field(fields, "接口地址", "chatBaseURL", maximum=2048)
+        self.model = _field(fields, "模型名称", "chatModel", maximum=256)
         self.key = _field(fields, "API 密钥", "chatAPIKey", maximum=4096)
         self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key.setPlaceholderText("输入新密钥")
-        layout.addLayout(fields)
+        self.key.setPlaceholderText("输入新密钥（留空则保持当前密钥不变）")
+        body.addLayout(fields)
         self.draft_destination = _DestinationLine("chatDraftDestination", "编辑中的消息发送地址")
-        layout.addWidget(self.draft_destination)
+        body.addWidget(self.draft_destination)
         self.pending_status = label("尚未应用的修改。请保存聊天服务后再发送。", "warning", wrap=True)
         self.pending_status.setObjectName("chatPendingConfig")
         self.pending_status.hide()
-        layout.addWidget(self.pending_status)
+        body.addWidget(self.pending_status)
         self.key_status = label("", "caption", wrap=True)
         self.key_status.setObjectName("chatKeyStatus")
-        layout.addWidget(self.key_status)
+        body.addWidget(self.key_status)
         controls = row()
-        controls.addWidget(self.button("保存聊天服务", self._save_config, name="chatSaveConfig", role="primary"))
-        controls.addWidget(self.button("保存密钥", self._save_key, name="chatSaveKey"))
-        controls.addWidget(self.button("清除密钥", self._clear_key, name="chatClearKey", role="quiet"))
+        controls.addWidget(self.button("保存服务设置", self._save_config, name="chatSaveConfig", role="primary"))
+        controls.addWidget(self.button("清除密钥", self._clear_key, name="chatClearKey", role="quiet",
+                                       confirm_text="再点清除", confirm_key="chatClearKey"))
         controls.addStretch()
-        layout.addLayout(controls)
-        self.provider_status = label("", "warning", wrap=True)
+        body.addLayout(controls)
+        self.provider_status = label("", "info", wrap=True)
         self.provider_status.setObjectName("chatProviderStatus")
-        layout.addWidget(self.provider_status)
+        body.addWidget(self.provider_status)
+        layout.addWidget(self.service_body)
+        self._apply_service_fold()
         self.body.addWidget(self.provider_group)
         self.enabled.toggled.connect(self._show_draft)
         self.provider.currentIndexChanged.connect(self._apply_preset)
@@ -201,29 +249,64 @@ class AIChatPage(HubPage):
         self.key.editingFinished.connect(self._finish_key_edit)
 
     def _build_persona(self):
-        self.persona_group, layout = self.group("灵伴角色设定")
+        self.persona_toggle = self.button(
+            "收起" if self._persona_expanded else "展开设定",
+            self._toggle_persona_panel,
+            name="chatPersonaToggle",
+            role="quiet",
+        )
+        self.persona_group, layout = self.group("灵伴角色设定", accessory=self.persona_toggle)
+        self.persona_body = QWidget()
+        body = column(self.persona_body, 0, 6)
         fields = QFormLayout()
+        fields.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        fields.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.persona_fields = {
             "name": _field(fields, "称呼", "chatPersonaName", maximum=64),
             "style": _field(fields, "语气", "chatPersonaStyle", multiline=True),
             "background": _field(fields, "背景", "chatPersonaBackground", multiline=True),
             "greeting": _field(fields, "问候语", "chatPersonaGreeting", maximum=256),
-            "actionHints": _field(fields, "动作标签", "chatPersonaActions", multiline=True),
-            "moodActions": _field(fields, "情绪标签", "chatPersonaMoods", multiline=True),
+            "actionHints": _field(fields, "动作标签", "chatPersonaActions", multiline=True,
+                                  placeholder="可选，例如：打招呼 = waving"),
+            "moodActions": _field(fields, "情绪标签", "chatPersonaMoods", multiline=True,
+                                  placeholder="可选，例如：happy = jumping"),
         }
-        layout.addLayout(fields)
-        layout.addWidget(label("动作和情绪标签每行填写一组“标签 = 动作 ID”。", "caption", wrap=True))
+        body.addLayout(fields)
+        body.addWidget(label("动作和情绪标签每行填写一组「标签 = 动作名」（可选）。", "caption", wrap=True))
         controls = row()
         controls.addWidget(self.button("保存角色设定", self._save_persona, name="chatSavePersona"))
-        controls.addWidget(self.button("恢复默认", self._reset_persona, name="chatResetPersona", role="quiet"))
+        controls.addWidget(self.button("恢复默认", self._reset_persona, name="chatResetPersona", role="quiet",
+                                       confirm_text="再点恢复", confirm_key="chatResetPersona"))
         controls.addStretch()
-        layout.addLayout(controls)
-        self.persona_status = label("", "warning", wrap=True)
+        body.addLayout(controls)
+        self.persona_status = label("", "info", wrap=True)
         self.persona_status.setObjectName("chatPersonaStatus")
-        layout.addWidget(self.persona_status)
+        body.addWidget(self.persona_status)
+        layout.addWidget(self.persona_body)
+        self._apply_persona_fold()
         self.body.addWidget(self.persona_group)
 
+    def _apply_service_fold(self):
+        self.service_body.setVisible(self._service_expanded)
+        self.service_summary.setVisible(not self._service_expanded)
+        self.service_toggle.setText("收起" if self._service_expanded else "展开设置")
+
+    def _toggle_service_panel(self):
+        self._service_expanded = not self._service_expanded
+        self._apply_service_fold()
+
+    def _apply_persona_fold(self):
+        self.persona_body.setVisible(self._persona_expanded)
+        self.persona_toggle.setText("收起" if self._persona_expanded else "展开设定")
+
+    def _toggle_persona_panel(self):
+        self._persona_expanded = not self._persona_expanded
+        self._apply_persona_fold()
+
     def _show_provider(self):
+        if not self._service_expanded:
+            self._service_expanded = True
+            self._apply_service_fold()
         self.hub.scroll.ensureWidgetVisible(self.provider_group)
         self.enabled.setFocus()
 
@@ -346,6 +429,8 @@ class AIChatPage(HubPage):
             self.theme = theme
             for button in self.findChildren(SpiritPillButton):
                 button.set_theme(theme)
+            self.enabled.theme = theme
+            self.enabled.update()
         self._sync_targets(self.hub.chat_pet_id)
         # Preserve text under its previous owner before loading new provider fields.
         self._bind_editor()
@@ -394,6 +479,8 @@ class AIChatPage(HubPage):
         settings = self.app.settings
         snapshot = self.service.snapshot(self.pet_id) if self.pet_id else None
         busy = snapshot is not None and snapshot.busy
+        self.disabled_banner.setVisible(not settings.ai_enabled)
+        self.conversation_body.setVisible(settings.ai_enabled)
         if settings.ai_enabled:
             endpoint = redact_sensitive_text(settings.ai_base_url.rstrip("/"))
             preset = PROVIDER_PRESETS.get(settings.ai_provider_id)
@@ -408,8 +495,10 @@ class AIChatPage(HubPage):
                 desktop_reply = instance is not None and instance.voice.voice_subtitles_enabled
             delivery = "桌面字幕与此页显示回复" if desktop_reply else "在此页显示回复"
             self.destination.setText(f"当前生效服务  {delivery} · {provider} · {model} · {endpoint}/chat/completions")
+            self.service_summary.setText(f"已启用 · {provider} · {model}")
         else:
             self.destination.setText("当前生效服务  AI 聊天尚未启用")
+            self.service_summary.setText("未启用 · 展开进行服务与密钥配置")
         self.stop.setEnabled(busy)
         self.clear.setEnabled(bool(snapshot and (snapshot.messages or snapshot.incomplete or busy)))
         lines = []
@@ -430,8 +519,14 @@ class AIChatPage(HubPage):
         self._conversation_status = "等待回复…" if busy else (
             _ERROR_TEXT.get(error, "聊天服务请求失败，请检查服务设置后重试。") if error else ""
         )
+        self._conversation_tone = "info" if busy else ("warning" if error == "cancelled" else ("error" if error else "info"))
         self._sync_composer()
         self._update_transcript("\n\n".join(lines))
+
+    def _set_status_label(self, target, text, tone="info"):
+        set_label_role(target, tone)
+        target.setText(text)
+        target.setVisible(bool(text))
 
     def _can_send(self):
         scope = self._scope_for_target()
@@ -442,11 +537,14 @@ class AIChatPage(HubPage):
     def _sync_composer(self):
         self.message.setEnabled(self.app.settings.ai_enabled and self._scope_for_target() is not None)
         self.send.setEnabled(self._can_send())
-        status = self.message.length_error() or (
-            "聊天服务有尚未应用的修改，发送已暂停。" if self._pending_config else self._conversation_status
-        )
-        self.chat_status.setText(status)
-        self.chat_status.setVisible(bool(status))
+        length_err = self.message.length_error()
+        if length_err:
+            status, tone = length_err, "error"
+        elif self._pending_config:
+            status, tone = "聊天服务有尚未应用的修改，发送已暂停。", "warning"
+        else:
+            status, tone = self._conversation_status, getattr(self, "_conversation_tone", "info")
+        self._set_status_label(self.chat_status, status, tone)
 
     def _update_transcript(self, text):
         previous = self._transcript_text
@@ -529,13 +627,16 @@ class AIChatPage(HubPage):
             if binding is not None and self._typed_key_binding != binding:
                 self.discard_typed_key()
         self._pending_config = not self._draft_is_applied()
+        if self._pending_config and not self._service_expanded:
+            self._service_expanded = True
+            self._apply_service_fold()
         self.pending_status.setVisible(self._pending_config)
         self._sync_composer()
         try:
             provider, base, _ = self._draft_values()
             origin = normalize_origin(base)
         except (LLMProviderError, SecretStoreError, ValueError):
-            self.draft_destination.setText("请输入有效且不含密钥的服务地址和模型 ID。")
+            self.draft_destination.setText("请输入有效且不含密钥的接口地址和模型名称。")
             self.key_status.clear()
             self._key_binding = None
             return
@@ -552,7 +653,7 @@ class AIChatPage(HubPage):
         preset = PROVIDER_PRESETS.get(provider)
         missing = "需配置密钥" if preset and preset.requires_api_key else "未配置密钥（可选）"
         if isinstance(self.store, WindowsSecretStore):
-            storage = "已安全保存 (DPAPI)" if present else "支持 Windows DPAPI 加密保存"
+            storage = "已本机加密保存" if present else "支持本机加密保存"
         elif isinstance(self.store, SessionSecretStore):
             storage = "仅本次会话"
         else:
@@ -569,13 +670,17 @@ class AIChatPage(HubPage):
             self.app.save_ai_settings(ai_enabled=self.enabled.isChecked(), ai_provider_id=provider,
                                       ai_base_url=base, ai_model=model)
         except (LLMProviderError, ValueError):
-            self.provider_status.setText("请检查服务地址和模型 ID。密钥应填入独立的密钥框。")
+            self._set_status_label(self.provider_status, "请检查接口地址和模型名称。密钥应填入独立的密钥框。", "error")
             return
         except OSError:
-            self.provider_status.setText("无法保存聊天服务设置。")
+            self._set_status_label(self.provider_status, "无法保存聊天服务设置。", "error")
             return
         self.sync()
-        self.provider_status.setText("已保存聊天服务设置。")
+        if self.key.text().strip():
+            if self._save_key():
+                self._set_status_label(self.provider_status, "已保存聊天服务设置与密钥。", "success")
+            return
+        self._set_status_label(self.provider_status, "已保存聊天服务设置。", "success")
 
     def _applied_binding(self):
         settings = self.app.settings
@@ -587,7 +692,7 @@ class AIChatPage(HubPage):
     def _check_credential_binding(self, provider, origin):
         if (provider, origin) == self._applied_binding():
             return True
-        self.provider_status.setText("请先保存聊天服务，再操作此服务地址的密钥。")
+        self._set_status_label(self.provider_status, "请先保存聊天服务，再操作此服务地址的密钥。", "warning")
         return False
 
     def _draft_key_binding(self, *, exclude=""):
@@ -674,6 +779,7 @@ class AIChatPage(HubPage):
         quick = self.hub.manager.chat_input
         if quick is not None:
             quick.redact_drafts(*secrets)
+        self.hub.manager.redact_saved_quick_drafts(*secrets)
 
     def discard_typed_key(self, *secrets):
         self._redact_drafts(self._draft_secret(), *secrets)
@@ -687,21 +793,21 @@ class AIChatPage(HubPage):
     def _save_key(self):
         secret = self.key.text().strip()
         if not secret:
-            self.provider_status.setText("请输入要保存的密钥。")
-            return
+            self._set_status_label(self.provider_status, "请输入要保存的密钥。", "warning")
+            return False
         if not valid_bearer_key(secret):
-            self.provider_status.setText("密钥只能包含无空格的 ASCII 可见字符。")
-            return
+            self._set_status_label(self.provider_status, "密钥只能包含无空格的 ASCII 可见字符。", "error")
+            return False
         try:
             provider, base, _ = self._draft_values()
             origin = normalize_origin(base)
             if not self._check_credential_binding(provider, origin):
-                return
+                return False
             if self._typed_key_binding != (provider, origin):
                 self.discard_typed_key()
                 self._show_draft()
-                self.provider_status.setText("此密钥对应的服务地址已变更，请重新输入。")
-                return
+                self._set_status_label(self.provider_status, "此密钥对应的服务地址已变更，请重新输入。", "warning")
+                return False
             # Also protect the plan already in use when replacing its key.
             settings = self.app.settings
             public_values = [settings.ai_provider_id, settings.ai_base_url, settings.ai_model]
@@ -717,11 +823,12 @@ class AIChatPage(HubPage):
             old_secrets = registered_secrets_snapshot()
             self.service.change_credentials(provider, lambda: self.store.set_secret(provider, secret, origin=origin))
         except (LLMProviderError, SecretStoreError, ValueError):
-            self.provider_status.setText("无法保存密钥。请检查服务地址并从公开字段中移除密钥。")
-            return
+            self._set_status_label(self.provider_status, "无法保存密钥。请检查接口地址并从公开字段中移除密钥。", "error")
+            return False
         self.discard_typed_key(*old_secrets)
         self._show_draft(reload_key=True)
-        self.provider_status.setText("已保存密钥。")
+        self._set_status_label(self.provider_status, "已保存密钥。", "success")
+        return True
 
     def _clear_key(self):
         try:
@@ -733,11 +840,11 @@ class AIChatPage(HubPage):
             if saved is not None:
                 self.service.change_credentials(provider, lambda: self.store.delete_secret(provider, origin=origin))
         except (LLMProviderError, SecretStoreError, ValueError):
-            self.provider_status.setText("无法清除此服务地址的密钥。")
+            self._set_status_label(self.provider_status, "无法清除此服务地址的密钥。", "error")
             return
         self.discard_typed_key(saved)
         self._show_draft(reload_key=True)
-        self.provider_status.setText("已清除此服务地址的密钥。")
+        self._set_status_label(self.provider_status, "已清除此服务地址的密钥。", "success")
 
     def _persist_persona(self):
         if self._persona_signature is None:
@@ -794,18 +901,18 @@ class AIChatPage(HubPage):
                 if error.code == "alias_conflict"
                 else "动作映射中包含当前角色无法用于聊天的动作。"
             )
-            self.persona_status.setText(message)
+            self._set_status_label(self.persona_status, message, "error")
             return
         except ValueError:
-            self.persona_status.setText("请检查角色设定长度、内容和动作 ID。")
+            self._set_status_label(self.persona_status, "请检查角色设定长度、内容和动作 ID。", "error")
             return
         except OSError:
-            self.persona_status.setText("无法保存角色设定。")
+            self._set_status_label(self.persona_status, "无法保存角色设定。", "error")
             return
         self.hub.persona_drafts.pop(self.pet_id, None)
         self._persona_signature = None
         self._sync_persona()
-        self.persona_status.setText("已保存此灵伴的角色设定。")
+        self._set_status_label(self.persona_status, "已保存此灵伴的角色设定。", "success")
 
     def _reset_persona(self):
         if not self.pet_id:
@@ -813,9 +920,9 @@ class AIChatPage(HubPage):
         try:
             self.app.save_ai_persona(self.pet_id, None)
         except (OSError, ValueError):
-            self.persona_status.setText("无法恢复默认角色设定。")
+            self._set_status_label(self.persona_status, "无法恢复默认角色设定。", "error")
             return
         self.hub.persona_drafts.pop(self.pet_id, None)
         self._persona_signature = None
         self._sync_persona()
-        self.persona_status.setText("已恢复此灵伴的默认角色设定。")
+        self._set_status_label(self.persona_status, "已恢复此灵伴的默认角色设定。", "success")

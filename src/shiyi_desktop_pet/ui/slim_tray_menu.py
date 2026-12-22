@@ -21,7 +21,7 @@ class SlimTrayMenu(QMenu):
         self.header.setEnabled(False)
         self.addSeparator()
         self.open_hub = self.addAction("打开灵伴主控台…", self._open_hub)
-        self.desktop_menu = self.addMenu("桌面灵伴")
+        self.desktop_menu = self.addMenu("桌面实例")
         self._desktop_signature = None
         self.center = self.addAction("回到屏幕中央", lambda: self._run(MenuCommand("center")))
         self.speak = self.addAction("说句话", lambda: self._run(MenuCommand("speak")))
@@ -79,7 +79,7 @@ class SlimTrayMenu(QMenu):
             entry = menu.addMenu(f"{n} · {name}")
             entry.setObjectName(instance_id)
             for title, command in (
-                ("置前聚焦", MenuCommand("focus_instance", instance_id=instance_id)),
+                ("召唤到前台", MenuCommand("focus_instance", instance_id=instance_id)),
                 ("隐藏" if visible else "显示", MenuCommand("instance_visible", not visible, instance_id=instance_id)),
                 ("收回桌面", MenuCommand("close_instance", instance_id=instance_id)),
             ):

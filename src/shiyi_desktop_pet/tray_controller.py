@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from time import monotonic
 
 from PySide6.QtCore import QObject, QPoint
 from PySide6.QtGui import QIcon, QImage, QPainter, QPixmap
@@ -53,6 +54,7 @@ class TrayController(QObject):
         super().__init__(parent)
         self._pet_window = pet_window
         self._on_activate = on_activate
+        self._last_trigger_at = 0.0
         self.menu = menu if menu is not None else menu_controller.create_menu()
         self.available = bool(QSystemTrayIcon.isSystemTrayAvailable())
         self.tray_icon: QSystemTrayIcon | None = None
@@ -100,7 +102,12 @@ class TrayController(QObject):
         return True
 
     def _activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        if reason != QSystemTrayIcon.ActivationReason.DoubleClick:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self._last_trigger_at = monotonic()
+        elif reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            if monotonic() - self._last_trigger_at < 0.4:
+                return
+        else:
             return
         if self._on_activate is not None:
             self._on_activate()

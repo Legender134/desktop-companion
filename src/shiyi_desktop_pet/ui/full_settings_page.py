@@ -42,7 +42,7 @@ def _percentages(weights):
 _FILTERS = (
     ("all", "全部"),
     ("interaction", "互动"),
-    ("movement", "位移与遁光"),
+    ("movement", "位移与疾行"),
     ("audio", "仅看有音效"),
     ("custom", "仅看已修改 ●"),
 )
@@ -53,8 +53,8 @@ class FullSettingsPage(HubPage):
     """Keep controls mounted while remote overrides and slider previews arrive."""
 
     def __init__(self, hub):
-        super().__init__(hub, "完全设置")
-        self.setAccessibleName("完全设置")
+        super().__init__(hub, "高级调校")
+        self.setAccessibleName("高级调校")
         self.tuning = hub.tuning
         self.target_id = None
         self.catalog = None
@@ -69,11 +69,11 @@ class FullSettingsPage(HubPage):
         self._visible_rows = []
         self.matrix_header = None
         self._quick_filter = "all"
+        self._hide_fixed = False
         _retire(self.head.takeAt(0).widget())
         self.body.removeItem(self.head)
         self.body.setSpacing(10)
         self._make_target_header()
-        self._make_voice_bar()
         self._make_empty_state()
         self.forms_frame, self.forms_layout = self.group("形态轮换权重", gap=3)
         self.body.addWidget(self.forms_frame)
@@ -106,11 +106,14 @@ class FullSettingsPage(HubPage):
         button.setToolTip(text)
         return button
 
-    def _compact_button(self, text, callback, *, name, checked=None, role="", symbol=""):
-        button = self.button(text, callback, name=name, checked=checked, role=role, symbol=symbol)
+    def _compact_button(self, text, callback, *, name, checked=None, role="", symbol="",
+                        confirm_text=None, confirm_key=None):
+        button = self.button(text, callback, name=name, checked=checked, role=role, symbol=symbol,
+                             confirm_text=confirm_text, confirm_key=confirm_key)
         font = button.font()
         font.setPixelSize(12)
-        width = max(38, QFontMetrics(font).horizontalAdvance(text) + (31 if symbol else 16))
+        probe = max((text, confirm_text or ""), key=lambda t: QFontMetrics(font).horizontalAdvance(t))
+        width = max(38, QFontMetrics(font).horizontalAdvance(probe) + (31 if symbol else 16))
         button.setFixedSize(width, 25)
         button.setProperty("tuningCompact", True)
         if symbol:
@@ -142,8 +145,13 @@ class FullSettingsPage(HubPage):
         self.stats.setObjectName("tuningPetStats")
         details.addWidget(self.stats)
         identity.addLayout(details, 1)
+        self.voice_link = self.button("语音设置", lambda: self.hub.show_page("behavior"),
+                                      name="tuningOpenVoice", role="quiet", symbol="volume")
+        self.voice_link.setToolTip("前往「行为与声音」管理语音与字幕")
+        identity.addWidget(self.voice_link)
         self.reset_pet_button = self.button("恢复此灵伴默认", self._reset_pet,
-                                            name="tuningResetPet", role="quiet", symbol="restore")
+                                            name="tuningResetPet", role="quiet", symbol="restore",
+                                            confirm_text="再点恢复", confirm_key="tuningResetPet")
         identity.addWidget(self.reset_pet_button)
         header_layout.addLayout(identity)
 
@@ -154,37 +162,6 @@ class FullSettingsPage(HubPage):
         header_layout.addWidget(self.target_picker)
         self.body.addWidget(header)
         self.target_header = header
-
-    def _make_voice_bar(self):
-        self.voice_bar = surface()
-        self.voice_bar.setObjectName("tuningVoiceBar")
-        controls = row(self.voice_bar, gap=4)
-        controls.setContentsMargins(8, 5, 8, 5)
-        controls.addWidget(label("角色语音 · 全部灵伴", "caption"))
-        self.voice_toggles = {}
-        for key, title in (("voice_enabled", "播放语音"), ("voice_on_click_enabled", "左键点击说话"),
-                           ("voice_subtitles_enabled", "语音字幕")):
-            button = self._compact_button(title, lambda k=key: self.hub.run(self.state.toggle_command(k)),
-                                          name=key, checked=False)
-            self.voice_toggles[key] = button
-            controls.addWidget(button)
-        self.voice_preview = self._compact_button("试听一句", MenuCommand("speak"), name="voice_preview")
-        controls.addWidget(self.voice_preview)
-        controls.addStretch()
-        self.voice_volume = label("", "caption")
-        self.voice_volume.setToolTip("语音音量适用于全部灵伴。")
-        self.voice_volume.setObjectName("tuningVoiceVolume")
-        controls.addWidget(self.voice_volume)
-        self.body.addWidget(self.voice_bar)
-
-    def _sync_voice_bar(self, settings, is_active):
-        self.voice_bar.setVisible(self.catalog.pet.has_voice)
-        if self.catalog.pet.has_voice:
-            for key, button in self.voice_toggles.items():
-                button.setChecked(getattr(settings, key))
-            self.voice_volume.setText(f"音量 {round(settings.voice_volume * 100)}%")
-            self.voice_preview.setEnabled(is_active and (settings.voice_enabled or settings.voice_subtitles_enabled))
-            self.voice_preview.setToolTip("" if is_active else "使用此灵伴后可试听语音")
 
     def _sync_target_picker(self):
         pets = self.state.snapshot.pets if self.catalog is not None else ()
@@ -243,23 +220,34 @@ class FullSettingsPage(HubPage):
         self.search = QLineEdit()
         self.search.setObjectName("tuningSearch")
         self.search.setAccessibleName("搜索动作")
-        self.search.setPlaceholderText("搜索名称或动作 ID")
+        self.search.setPlaceholderText("搜索动作名称")
         self.search.setClearButtonEnabled(True)
         self.search.setMinimumWidth(90)
         self.search.setFixedHeight(26)
         self.search.textChanged.connect(self._update_filters)
         edit_bar.addWidget(self.search, 1)
         self.batch_buttons = {}
+        confirm_labels = {"mute": "再点静音", "weights": "再点重置", "defaults": "再点恢复"}
         for key, title in (("unmute", "全部开声"), ("mute", "全部静音"),
                            ("weights", "重置权重"), ("defaults", "全部恢复默认")):
-            button = self._compact_button(title, lambda k=key: self._batch(k), name=f"tuningBatch_{key}")
+            button = self._compact_button(
+                title, lambda k=key: self._batch(k), name=f"tuningBatch_{key}",
+                confirm_text=confirm_labels.get(key), confirm_key=f"tuningBatch_{key}",
+            )
             edit_bar.addWidget(button)
             self.batch_buttons[key] = button
         contents.addLayout(edit_bar)
 
+        scope_row = row(gap=8)
         self.filter_scope = label("", "caption", wrap=True)
         self.filter_scope.setObjectName("tuningFilterScope")
-        contents.addWidget(self.filter_scope)
+        scope_row.addWidget(self.filter_scope, 1)
+        self.hide_fixed_btn = self._compact_button(
+            "隐藏固定动作", self._toggle_hide_fixed, name="tuningHideFixed", checked=False, role="quiet",
+        )
+        self.hide_fixed_btn.setToolTip("隐藏常驻待机、起落衔接、换形过渡等不可调权重的系统动作")
+        scope_row.addWidget(self.hide_fixed_btn)
+        contents.addLayout(scope_row)
         contents.addWidget(label("动作权重和单独静音适用于当前角色的所有实例。", "caption", wrap=True))
 
         self.rows_frame = QWidget()
@@ -309,7 +297,7 @@ class FullSettingsPage(HubPage):
 
     def _set_target_available(self, available):
         self.empty_target.setVisible(not available)
-        for group in (self.target_header, self.matrix, self.forms_frame, self.voice_bar, self.single_form):
+        for group in (self.target_header, self.matrix, self.forms_frame, self.single_form):
             group.setEnabled(available)
             if not available:
                 group.hide()
@@ -324,6 +312,8 @@ class FullSettingsPage(HubPage):
             self.form_filter.clear()
             self.search.clear()
         self._quick_filter = "all"
+        self._hide_fixed = False
+        self.hide_fixed_btn.setChecked(False)
         for key, button in self.quick_buttons.items():
             button.setChecked(key == "all")
         self.avatar.preview = None
@@ -332,10 +322,9 @@ class FullSettingsPage(HubPage):
         self.pet_name.setText("")
         self.stats.setText("")
         self.single_form.setText("")
-        self.voice_volume.clear()
         self.filter_scope.clear()
         self.reset_pet_button.setEnabled(False)
-        self.voice_preview.setEnabled(False)
+        self.voice_link.setVisible(False)
         for button in self.batch_buttons.values():
             button.setEnabled(False)
         self._set_target_available(False)
@@ -354,7 +343,7 @@ class FullSettingsPage(HubPage):
         self.avatar.name = catalog.pet.display_name
         self.avatar.setAccessibleName(catalog.pet.display_name)
         self.avatar.update()
-        self.pet_name.setText(f"完全设置 · {catalog.pet.display_name}")
+        self.pet_name.setText(f"高级调校 · {catalog.pet.display_name}")
         self._sync_target_picker()
 
         multi = len(forms) > 1
@@ -431,6 +420,7 @@ class FullSettingsPage(HubPage):
 
     def _rebuild_rows(self):
         headers = tuple(label(title, "caption") for title in ("动作名称", "所属形态", "音效", "触发权重", "触发概率", "操作"))
+        headers[4].setToolTip("同形态、同调度池内的相对概率占比（总计 100%）。实际触发还受方向、空间与冷却约束。")
         for index in (2, 4, 5):
             headers[index].setAlignment(CENTER)
         self.matrix_header = _MatrixLine(headers, len(self.form_names) > 1, header=True)
@@ -522,6 +512,13 @@ class FullSettingsPage(HubPage):
             target = entry.form
         self.hub.run(MenuCommand(entry.command_kind, action, target))
 
+    def _toggle_hide_fixed(self):
+        if not self._has_current_target():
+            return
+        self._hide_fixed = not self._hide_fixed
+        self.hide_fixed_btn.setChecked(self._hide_fixed)
+        self._update_filters()
+
     def _select_quick_filter(self, key):
         if not self._has_current_target():
             return
@@ -551,6 +548,8 @@ class FullSettingsPage(HubPage):
                 matches = matches and entry.role == "interaction"
             elif self._quick_filter == "custom":
                 matches = matches and item.modified
+            if self._hide_fixed:
+                matches = matches and (item.weight is not None)
             if item.isHidden() == matches:
                 item.setVisible(matches)
             if matches:
@@ -664,7 +663,7 @@ class FullSettingsPage(HubPage):
         settings = self.state.settings
         self.global_mute.setVisible(not settings.sound_enabled)
         is_active = self.target_id == active
-        self._sync_voice_bar(settings, is_active)
+        self.voice_link.setVisible(self.catalog.pet.has_voice and self.state.instance is not None)
         for key, button in self.rotation_buttons.items():
             button.setChecked(settings.auto_form_switch_enabled == (key == "auto"))
             button.setEnabled(is_active)

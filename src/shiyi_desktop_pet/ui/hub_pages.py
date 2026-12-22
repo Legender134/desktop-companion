@@ -1,11 +1,12 @@
 """The companion gallery and control-room pages."""
 
 import sys
+from time import monotonic
 
-from PySide6.QtCore import QTimer, QRect, QSize, Qt
+from PySide6.QtCore import QSignalBlocker, QTimer, QRect, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter
 from PySide6.QtWidgets import (
-    QComboBox, QFrame, QGridLayout, QListWidget, QListWidgetItem, QProgressBar, QSlider, QStyle,
+    QComboBox, QFrame, QGridLayout, QListWidget, QListWidgetItem, QProgressBar, QSizePolicy, QSlider, QStyle,
     QStyledItemDelegate, QStyleOptionViewItem, QWidget,
 )
 
@@ -27,7 +28,8 @@ from .state import FORM_SWITCH_MODES, INTENSITIES, SCALE_MAX, SCALE_MIN, SCALES,
 from .theme import THEME_OPTIONS
 from .widgets import (
     CENTER, LEFT, TIER_NAMES, ElidedLabel, FigurePlate, FlowLayout, PetChoiceButton, ScaleControl, SegmentedPill,
-    SpiritPillButton, StorageBar, ToggleSwitch, _plain_tooltip, column, label, row, surface, tier_tooltip,
+    SpiritPillButton, StorageBar, ToggleSwitch, _plain_tooltip, column, label, row, set_label_role, surface,
+    tier_tooltip,
 )
 
 
@@ -99,30 +101,27 @@ class HubPage(QWidget):
         self.storage_bar.set_migrating(migration is not None and migration.is_busy)
         self.body.addWidget(self.storage_bar)
 
-    def button(self, text, command, *, name="", symbol="", role="", checked=None, elide=False):
+    def button(self, text, command, *, name="", symbol="", role="", checked=None, elide=False,
+               confirm_text=None, confirm_key=None):
         callback = command if callable(command) else lambda: self.hub.run(command)
-        destructive = getattr(command, "kind", None) in {
+        cmd_kind = getattr(command, "kind", None)
+        destructive_delete = cmd_kind in {
             "hd_pack_remove", "store_remove_variant", "store_remove_pet",
-            "addon_pack_remove", "music_pack_remove",
+            "addon_pack_remove", "music_pack_remove", "music_remove",
         }
-        b = SpiritPillButton(text, None if destructive else callback, name=name, role=role, checked=checked,
+        if confirm_text is None:
+            if destructive_delete:
+                confirm_text = "确认删除？"
+            elif cmd_kind == "reset_storage_directory":
+                confirm_text = "再点恢复"
+        needs_confirm = bool(confirm_text)
+        b = SpiritPillButton(text, None if needs_confirm else callback, name=name, role=role, checked=checked,
                              symbol=symbol, theme=self.theme, elide=elide)
-        if destructive:
-            timer = QTimer(b)
-            timer.setSingleShot(True)
-            timer.timeout.connect(lambda: b.setText(text))
-
-            def confirm():
-                if timer.isActive():
-                    timer.stop()
-                    b.setText(text)
-                    callback()
-                else:
-                    b.setText("确认删除？")
-                    timer.start(3000)
-
-            b.clicked.connect(confirm)
-        b.setAccessibleName(text)
+        if text:
+            b.setAccessibleName(text)
+        if needs_confirm:
+            key = confirm_key or name or f"{type(self).__name__}:{cmd_kind}:{text}"
+            self.hub.arm_store.bind(b, key, callback, confirm_text=confirm_text)
         return b
 
     def cancel_task(self, controller, pet_id, tier):
@@ -239,8 +238,9 @@ class GalleryPage(HubPage):
         self.store_heading = None
         self.head.addWidget(self.button("刷新" if self.store is not None else "重新扫描", self._refresh,
                                         name="rescan", symbol="restore", role="quiet"))
-        self.head.addWidget(self.button("打开宠物目录", MenuCommand("open_pets_directory"), symbol="folder", role="quiet"))
-        self.add_storage_bar()
+        self.head.addWidget(self.button("存储设置", hub.open_storage_settings,
+                                        name="galleryStorageLink", symbol="folder", role="quiet"))
+        self.head.addWidget(self.button("打开灵伴目录", MenuCommand("open_pets_directory"), symbol="folder", role="quiet"))
 
         missing = getattr(s.app, "_migrated_missing_pet_id", None)
         if self.store is not None and missing:
@@ -266,16 +266,39 @@ class GalleryPage(HubPage):
         self.body.addLayout(collection)
         self._add_pet_grid(s.snapshot.pets)
         if s.snapshot.issues:
-            diagnostic = self.button(f"{len(s.snapshot.issues)} 个无效宠物包　{'收起' if hub.show_issues else '查看原因'}",
-                                     hub.toggle_issues, name="issues", symbol="info")
-            diagnostic.setStyleSheet(f"color: {self.theme.warning}; text-align: left")
+            diagnostic = self.button(f"{len(s.snapshot.issues)} 个无效灵伴包　{'收起' if hub.show_issues else '查看原因'}",
+                                     hub.toggle_issues, name="issues", symbol="info", role="warningAction")
             self.body.addWidget(diagnostic)
             if hub.show_issues:
                 for issue in s.snapshot.issues:
                     self.body.addWidget(label(f"{issue.pet_directory.name} · {issue.message}", "warning", wrap=True))
         if self.store is not None:
             self._add_store_section(tuple(item for item in self.store.catalog if item.pet_id not in local_ids))
+        if len(local_ids) <= 1 and (
+            self.store is None
+            or (not self.store.catalog and not self.store.catalog_loading and not self.store.catalog_error)
+        ):
+            self.body.addWidget(
+                label("更多灵伴可放入灵伴目录，或点击右上角“刷新”查看云端灵伴。", "caption", wrap=True)
+            )
         self.body.addStretch()
+        self._struct_sig = self._compute_struct_sig()
+
+    def _compute_struct_sig(self):
+        s = self.state
+        return (
+            self.hub.theme,
+            s.instance_id,
+            s.pet_id,
+            self.hub.browsing_pet_id,
+            id(s.snapshot),
+            tuple((p.instance_id, p.pet_id) for p in s.app.instances.values()),
+            self.hub.show_issues,
+            getattr(s.app, "_migrated_missing_pet_id", None),
+        )
+
+    def sync(self):
+        return self._compute_struct_sig() == self._struct_sig
 
     def _refresh(self):
         self.hub.run(MenuCommand("refresh_pets"))
@@ -304,7 +327,7 @@ class GalleryPage(HubPage):
                                      name="galleryDismissMigration", role="quiet"))
         self.body.addWidget(frame)
 
-    def _exhibit(self, pet, preview, theme, subtitle, tags):
+    def _exhibit(self, pet, preview, theme, subtitle, tags, *, badge=""):
         exhibit = surface()
         exhibit.setObjectName("exhibit")
         exhibit.setMinimumHeight(244)
@@ -316,8 +339,16 @@ class GalleryPage(HubPage):
         bio.addStretch()
         bio.addLayout(content)
         bio.addStretch()
-        content.addWidget(label(subtitle, "accent", wrap=True))
-        content.addWidget(label(pet.display_name, "name", wrap=True))
+        if subtitle:
+            content.addWidget(label(subtitle, "accent", wrap=True))
+        title_line = row(gap=8)
+        title_line.addWidget(label(pet.display_name, "name", wrap=True))
+        if badge:
+            badge_lbl = label(badge, "tag")
+            badge_lbl.setObjectName("exhibitStatusBadge")
+            title_line.addWidget(badge_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_line.addStretch()
+        content.addLayout(title_line)
         description = label(pet.description, wrap=True)
         description.setObjectName("biography")
         content.addWidget(description)
@@ -366,24 +397,24 @@ class GalleryPage(HubPage):
             tags += ("原画",)
         if uhd_update or hd_update or std_update:
             tags += ("有新版",)
-        bio = self._exhibit(pet, s.preview(pet_id), s.theme(pet_id), "浏览中", tags)
+        live = s.instance_for_pet(pet_id)
+        badge = "当前控制中" if (s.instance is not None and s.pet_id == pet_id) else (
+            "桌面使用中" if live is not None else ""
+        )
+        bio = self._exhibit(pet, s.preview(pet_id), s.theme(pet_id), "", tags, badge=badge)
         actions = FlowLayout(spacing=8)
         bio.addLayout(actions)
 
-        live = s.instance_for_pet(pet_id)
         if live is None:
             actions.addWidget(self.button("召唤到桌面", MenuCommand("summon_pet", pet_id),
                                           name="summonPet" if s.instance else "usePet", role="primary"))
         else:
-            actions.addWidget(self.button("置前聚焦", MenuCommand("focus_instance", instance_id=live.instance_id),
+            actions.addWidget(self.button("召唤到前台", MenuCommand("focus_instance", instance_id=live.instance_id),
                                           name="focusPet", role="primary"))
             actions.addWidget(self.button("收回桌面", MenuCommand("close_instance", instance_id=live.instance_id),
                                           name="dismissPet"))
-        if s.instance is not None:
-            use = self.button("当前控制中" if s.pet_id == pet_id else "替换当前灵伴",
-                              MenuCommand("pet", pet_id), name="usePet", role="quiet")
-            use.setEnabled(s.pet_id != pet_id)
-            actions.addWidget(use)
+        if s.instance is not None and s.pet_id != pet_id:
+            actions.addWidget(self.button("替换当前灵伴", MenuCommand("pet", pet_id), name="usePet", role="quiet"))
 
         store_task = store.tasks.get(pet_id) if store is not None else None
         hd_task = hd_packs.task_for(pet_id) if hd_packs is not None else None
@@ -750,12 +781,15 @@ class ActionsPage(HubPage):
                     if action.show_in_menu:
                         self.body.addWidget(label(action.label))
             self.body.addStretch()
+            self._struct_sig = self._compute_struct_sig()
             return
         self.head.addWidget(self.button("随机动作", s.random_command, name="random", symbol="random"))
         showcase = self.button("动作展示", MenuCommand("showcase"), name="showcase", symbol="showcase")
         showcase.setToolTip(SHOWCASE_DESCRIPTION)
         showcase.setAccessibleDescription(SHOWCASE_DESCRIPTION)
         self.head.addWidget(showcase)
+        self._last_clicked_track_id = None
+        self._last_clicked_at = 0.0
         if hub.wallpapers is not None and hub.wallpapers.catalog.for_pet(s.pet_id):
             downloads = FlowLayout(spacing=6)
             self.body.addLayout(downloads)
@@ -764,18 +798,24 @@ class ActionsPage(HubPage):
             self._form_controls()
         self._music_index = self.body.count()
         self._music_panel = None
+        self._music_sig = None
         self.sync_music_catalog()
 
         main = row(gap=10)
         self.body.addLayout(main)
-        details_button = self.button("参数详解", s.toggle_command("menu_details_enabled"),
-                                     name="actionDetails", role="quiet", checked=s.settings.menu_details_enabled)
-        actions, group = self.group("动作目录", accessory=details_button)
+        self._details_button = self.button("参数详解", s.toggle_command("menu_details_enabled"),
+                                           name="actionDetails", role="quiet", checked=s.settings.menu_details_enabled)
+        actions, group = self.group("动作目录", accessory=self._details_button)
         main.addWidget(actions, 3)
         if s.has_multiple_forms:
-            group.addWidget(SegmentedPill((("current", "当前形态"), ("all", "全部形态")),
-                                         "all" if hub.all_forms else "current",
-                                         hub.choose_action_scope, key="action_scope"))
+            scope_bar = row(gap=8)
+            scope_bar.addWidget(label("筛选范围", "caption"))
+            scope_pill = SegmentedPill((("current", "当前形态"), ("all", "全部形态")),
+                                       "all" if hub.all_forms else "current",
+                                       hub.choose_action_scope, key="action_scope")
+            scope_bar.addWidget(scope_pill)
+            scope_bar.addStretch()
+            group.addLayout(scope_bar)
         forms = tuple(form.key for form in s.forms) if hub.all_forms else (s.form,)
         interactions = tuple(dict.fromkeys(
             action for form in forms for action in s.interactions_for(form)
@@ -797,8 +837,11 @@ class ActionsPage(HubPage):
         if hub.all_forms:
             self.action_list.setItemDelegate(_ActionFormDelegate(self.theme, self.action_list))
         ids = ids_by_category[hub.category]
-        item_height = max(27, self.fontMetrics().height() + 7)
-        self.action_list.setFixedHeight(item_height * max(1, min(5, len(ids))) + 2)
+        item_height = max(28, self.fontMetrics().height() + 8)
+        visible_rows = max(4, min(10, len(ids)))
+        self.action_list.setMinimumHeight(item_height * visible_rows + 4)
+        self.action_list.setMaximumHeight(item_height * max(visible_rows, min(14, len(ids))) + 4)
+        self.action_list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         for action in ids:
             d = s.catalog.definition(action)
             item = QListWidgetItem(d.label)
@@ -813,7 +856,7 @@ class ActionsPage(HubPage):
                 item.setData(Qt.ItemDataRole.AccessibleTextRole, f"{d.label} · {owner}")
                 item.setToolTip(f"{d.label} · {owner}")
             self.action_list.addItem(item)
-        group.addWidget(self.action_list)
+        group.addWidget(self.action_list, 1)
         self.detail = label("", "caption", wrap=True)
         self.detail.setObjectName("actionParameters")
         group.addWidget(self.detail)
@@ -844,6 +887,48 @@ class ActionsPage(HubPage):
                 control.addWidget(label(f"{s.form_label}期间暂停注视。恢复常态后可使用罗盘。", "caption", wrap=True))
                 control.addStretch()
         self.body.addStretch()
+        self._struct_sig = self._compute_struct_sig()
+
+    def _compute_struct_sig(self):
+        s = self.state
+        return (
+            self.hub.theme,
+            s.instance_id,
+            s.pet_id,
+            s.form,
+            id(s.catalog) if s.instance is not None else None,
+            self.hub.all_forms,
+            self.hub.category,
+        )
+
+    def _compute_music_sig(self):
+        s = self.state
+        if s.instance is None:
+            return None
+        track = s.current_music_track
+        return (
+            s.has_music,
+            s.music_config,
+            s.can_import_music,
+            s.form_music_mode,
+            track.id if track is not None else None,
+            s.music_paused,
+            s.music_playing,
+            tuple(t.id for t in s.form_music_tracks),
+            getattr(self.hub, "music_category", "all"),
+        )
+
+    def sync(self):
+        if self._compute_struct_sig() != getattr(self, "_struct_sig", None):
+            return False
+        if self.state.instance is None:
+            return True
+        self._details_button.setChecked(self.state.settings.menu_details_enabled)
+        self._select(self.action_list.currentRow())
+        if self._compute_music_sig() != self._music_sig:
+            self.sync_music_catalog()
+        self.sync_direction()
+        return True
 
     def _form_controls(self):
         s = self.state
@@ -865,6 +950,7 @@ class ActionsPage(HubPage):
         # Replace only the music section so the active pointer gesture keeps its target.
         if self.state.instance is None:
             return
+        self._music_sig = self._compute_music_sig()
         previous = self._music_panel
         self._music_panel = self._form_music_controls() if self.state.has_music else self._music_pack_download_prompt()
         if previous is not None:
@@ -900,7 +986,7 @@ class ActionsPage(HubPage):
         if s.has_form_music:
             mode_row = FlowLayout(spacing=6)
             mode_row.addWidget(self.button(
-                "抚琴动作原声",
+                "动作原声",
                 MenuCommand("form_music_mode", "action_audio"),
                 name="hubFormMusicActionAudio",
                 checked=s.form_music_mode == "action_audio",
@@ -1027,12 +1113,20 @@ class ActionsPage(HubPage):
                     active_row = idx
             if active_row >= 0:
                 track_list.setCurrentRow(active_row)
-            track_list.itemClicked.connect(
-                lambda li: self.hub.run(MenuCommand("music_select", li.data(Qt.ItemDataRole.UserRole)))
-            )
-            track_list.itemActivated.connect(
-                lambda li: self.hub.run(MenuCommand("music_select", li.data(Qt.ItemDataRole.UserRole)))
-            )
+            def _select_track(li, *, from_activate=False):
+                track_id = li.data(Qt.ItemDataRole.UserRole)
+                now = monotonic()
+                if (
+                    track_id == self._last_clicked_track_id
+                    and (now - self._last_clicked_at) < 0.4
+                ):
+                    return
+                self._last_clicked_track_id = track_id
+                self._last_clicked_at = now
+                self.hub.run(MenuCommand("music_select", track_id))
+
+            track_list.itemClicked.connect(lambda li: _select_track(li, from_activate=False))
+            track_list.itemActivated.connect(lambda li: _select_track(li, from_activate=True))
             group.addWidget(track_list)
             if custom_tracks:
                 custom_flow = FlowLayout(spacing=6)
@@ -1069,10 +1163,10 @@ class ActionsPage(HubPage):
         can_import = self.state.can_import_music
         if not entries and not can_import:
             return
-        title = "凡人音乐　·　按需下载官方原声曲库" if entries else "凡人音乐"
+        title = "原声音乐 · 按需下载官方原声曲库" if entries else "原声音乐"
         panel, group = self.group(title)
         if entries:
-            group.addWidget(label("官方原声曲库已拆分为独立音乐包，下载后可随时点播或供宋玉古筝形态自动奏乐；也可直接导入本地音乐。", "caption", wrap=True))
+            group.addWidget(label("官方原声曲库已拆分为独立音乐包，下载后可随时点播或供奏乐形态自动伴奏；也可直接导入本地音乐。", "caption", wrap=True))
         controls = FlowLayout(spacing=6)
         for entry in entries:
             task = music_ctrl.task_for(entry.pack_id)
@@ -1114,10 +1208,19 @@ class ActionsPage(HubPage):
             return
         action = item.data(Qt.ItemDataRole.UserRole)
         self.hub.selected_action = action
-        text = self.state.action_detail(action)
         if self.state.settings.menu_details_enabled:
+            text = self.state.action_detail(action)
             spec = self.state.catalog.spec(action)
             text += f"。每帧 {min(spec.durations)}–{max(spec.durations)} 毫秒，末帧停留 {spec.hold_ms} 毫秒。"
+        else:
+            definition = self.state.catalog.definition(action)
+            spec = self.state.catalog.spec(action)
+            parts = []
+            if definition.audio_path:
+                parts.append("含专属音效")
+            parts.append("循环播放" if spec.loops else "单次播放")
+            parts.append("双击条目或点击下方按钮可在桌面播放")
+            text = " · ".join(parts)
         self.detail.setText(text)
 
     def _play(self):
@@ -1158,7 +1261,7 @@ class _ActionFormDelegate(QStyledItemDelegate):
         if not styled.icon.isNull():
             area.adjust(styled.decorationSize.width() + 5, 0, 0, 0)
         font = QFont(styled.font)
-        font.setPixelSize(11)
+        font.setPixelSize(12)
         metrics = QFontMetrics(font)
         owner = index.data(ActionsPage._FORM_LABEL_ROLE)
         owner = metrics.elidedText(owner, Qt.TextElideMode.ElideRight, max(0, area.width() // 2 - 10))
@@ -1185,6 +1288,16 @@ class BehaviorPage(HubPage):
     def __init__(self, hub):
         super().__init__(hub, "行为与声音")
         s, cfg = self.state, self.state.settings
+        self._switches = {}
+        self._segments = {}
+        self._voice_preview = None
+        self._voice_slider = None
+        self._voice_pct = None
+        self._voice_debounce = None
+        self._wander_summary = None
+        self._wander_freq_label = None
+        self._auto_summary = None
+        self.body.addWidget(label("以下行为与声音偏好适用于全部灵伴。", "caption", wrap=True))
         if s.has_voice:
             self._add_voice_settings()
         grid = QGridLayout()
@@ -1192,30 +1305,45 @@ class BehaviorPage(HubPage):
         grid.setSpacing(9)
         self.body.addLayout(grid)
         wander, w = self.group("漫游与移动")
-        w.addWidget(label("闲逛偏好适用于全部灵伴。", "caption", wrap=True))
         reason = s.wander_reason
-        self.setting(w, "自动闲逛", reason or "空闲时在屏幕内走动。", "wander_enabled")
-        self.segments(w, "wander_intensity", INTENSITIES, cfg.wander_intensity, enabled=cfg.wander_enabled and not reason)
+        self._switches["wander_enabled"], self._wander_summary = self._setting_with_summary(
+            w, "自动闲逛", reason or "空闲时在屏幕内走动。", "wander_enabled",
+        )
+        self._wander_freq_label = label(
+            "闲逛频率" if (cfg.wander_enabled and not reason) else "闲逛频率（开启自动闲逛后可调）", "caption",
+        )
+        w.addWidget(self._wander_freq_label)
+        self._segments["wander_intensity"] = self.segments(
+            w, "wander_intensity", INTENSITIES, cfg.wander_intensity, enabled=cfg.wander_enabled and not reason,
+        )
         w.addWidget(label("移动速度", "caption"))
-        self.segments(w, "movement_speed", SPEEDS, cfg.movement_speed)
+        self._segments["movement_speed"] = self.segments(w, "movement_speed", SPEEDS, cfg.movement_speed)
         w.addStretch()
         grid.addWidget(wander, 0, 0)
         mind, m = self.group("目光与自主")
-        m.addWidget(label("注视、自主行为、自动换形和动作音效适用于全部灵伴。", "caption", wrap=True))
         if s.any_gaze:
             gaze = self.setting(m, "鼠标注视", "目光随鼠标移动。" if s.gaze_here else "驻留形态暂停注视。", "gaze_enabled")
             gaze.setEnabled(s.gaze_here)
-            self.segments(m, "gaze_mode", (("active", "移动时注视"), ("always", "始终注视")),
-                          cfg.gaze_mode, enabled=cfg.gaze_enabled and s.gaze_here)
+            self._switches["gaze_enabled"] = gaze
+            self._segments["gaze_mode"] = self.segments(
+                m, "gaze_mode", (("active", "移动时注视"), ("always", "始终注视")),
+                cfg.gaze_mode, enabled=cfg.gaze_enabled and s.gaze_here,
+            )
         paused = cfg.wander_enabled or (cfg.gaze_enabled and s.gaze_here and cfg.gaze_mode == "always")
-        self.setting(m, "自主小动作", "闲逛或始终注视期间暂停。" if paused else "安静时偶尔做一个小动作。",
-                     "autonomous_actions_enabled")
+        self._switches["autonomous_actions_enabled"], self._auto_summary = self._setting_with_summary(
+            m, "自主小动作", "闲逛或始终注视期间暂停。" if paused else "安静时偶尔做一个小动作。",
+            "autonomous_actions_enabled",
+        )
         if s.has_multiple_forms or s.catalog.has_transformations:
-            self.setting(m, "自动切换形态", "按灵伴设定的驻留时间和规则切换形态。", "auto_form_switch_enabled")
+            self._switches["auto_form_switch_enabled"] = self.setting(
+                m, "自动切换形态", "按灵伴设定的驻留时间和规则切换形态。", "auto_form_switch_enabled",
+            )
             m.addWidget(label("切换形态方式", "caption"))
-            self.segments(m, "form_switch_mode", FORM_SWITCH_MODES, cfg.form_switch_mode)
+            self._segments["form_switch_mode"] = self.segments(
+                m, "form_switch_mode", FORM_SWITCH_MODES, cfg.form_switch_mode,
+            )
         if s.catalog.has_audio:
-            self.setting(m, "动作音效", "随动作播放灵伴的原声。", "sound_enabled")
+            self._switches["sound_enabled"] = self.setting(m, "动作音效", "随动作播放灵伴的原声。", "sound_enabled")
         m.addStretch()
         grid.addWidget(mind, 0, 1)
         for col in (0, 1):
@@ -1223,11 +1351,13 @@ class BehaviorPage(HubPage):
         keys, k = self.group("悬停数字快捷键")
         self.hook_status = label("", "accent")
         self.hook_status.setObjectName("hookStatus")
-        self.setting(k, "启用数字键", "鼠标指向灵伴实体时，按已分配的数字键触发动作。组合键和未分配的数字键交给前台应用。",
-                     "hover_digits_enabled",
-                     enabled=s.app._settings.hover_digits_enabled,
-                     callback=lambda: hub.run(MenuCommand("toggle", not s.app._settings.hover_digits_enabled,
-                                                                  "hover_digits_enabled")))
+        self._switches["hover_digits_enabled"] = self.setting(
+            k, "启用数字键", "鼠标指向灵伴实体时，按已分配的数字键触发动作。组合键和未分配的数字键交给前台应用。",
+            "hover_digits_enabled",
+            enabled=s.app._settings.hover_digits_enabled,
+            callback=lambda: hub.run(MenuCommand("toggle", not self.state.app._settings.hover_digits_enabled,
+                                                 "hover_digits_enabled")),
+        )
         k.addWidget(self.hook_status)
         self.sync_hook()
         matrix = QGridLayout()
@@ -1258,18 +1388,89 @@ class BehaviorPage(HubPage):
         k.addWidget(double_click_hint)
         self.body.addWidget(keys)
         self.body.addStretch()
+        self._struct_sig = self._compute_struct_sig()
+
+    def _setting_with_summary(self, layout, title, summary, key):
+        bar = row()
+        words = column(gap=2)
+        words.addWidget(label(title))
+        summary_label = label(summary, "caption", wrap=True)
+        words.addWidget(summary_label)
+        bar.addLayout(words, 1)
+        enabled = getattr(self.state.settings, key)
+        switch = ToggleSwitch(title, enabled, self.theme, lambda: self.hub.run(self.state.toggle_command(key)))
+        switch.setObjectName(key)
+        switch.setAccessibleDescription(summary)
+        bar.addWidget(switch)
+        layout.addLayout(bar)
+        return switch, summary_label
+
+    def _compute_struct_sig(self):
+        s = self.state
+        return (
+            self.hub.theme,
+            s.instance_id,
+            s.pet_id,
+            s.form,
+            id(s.catalog) if s.instance is not None else None,
+        )
+
+    def sync(self):
+        if self._compute_struct_sig() != self._struct_sig or self.state.instance is None:
+            return False
+        s, cfg = self.state, self.state.settings
+        for key in ("voice_enabled", "voice_on_click_enabled", "voice_subtitles_enabled", "voice_autoplay_enabled",
+                    "wander_enabled", "gaze_enabled", "autonomous_actions_enabled",
+                    "auto_form_switch_enabled", "sound_enabled"):
+            if key in self._switches:
+                self._switches[key].setChecked(getattr(cfg, key))
+        if "hover_digits_enabled" in self._switches:
+            self._switches["hover_digits_enabled"].setChecked(s.app._settings.hover_digits_enabled)
+        if self._voice_preview is not None:
+            self._voice_preview.setEnabled(cfg.voice_enabled or cfg.voice_subtitles_enabled)
+        if self._voice_slider is not None and not self._voice_slider.isSliderDown() and not self._voice_debounce.isActive():
+            vol = round(cfg.voice_volume * 100)
+            self._last_committed_volume = vol
+            with QSignalBlocker(self._voice_slider):
+                self._voice_slider.setValue(vol)
+            self._voice_pct.setText(f"{vol}%")
+        reason = s.wander_reason
+        if self._wander_summary is not None:
+            self._wander_summary.setText(reason or "空闲时在屏幕内走动。")
+        if self._wander_freq_label is not None:
+            self._wander_freq_label.setText(
+                "闲逛频率" if (cfg.wander_enabled and not reason) else "闲逛频率（开启自动闲逛后可调）"
+            )
+        if "wander_intensity" in self._segments:
+            self._segments["wander_intensity"].set_current(cfg.wander_intensity)
+            self._segments["wander_intensity"].setEnabled(cfg.wander_enabled and not reason)
+        if "movement_speed" in self._segments:
+            self._segments["movement_speed"].set_current(cfg.movement_speed)
+        if "gaze_enabled" in self._switches:
+            self._switches["gaze_enabled"].setEnabled(s.gaze_here)
+        if "gaze_mode" in self._segments:
+            self._segments["gaze_mode"].set_current(cfg.gaze_mode)
+            self._segments["gaze_mode"].setEnabled(cfg.gaze_enabled and s.gaze_here)
+        if self._auto_summary is not None:
+            paused = cfg.wander_enabled or (cfg.gaze_enabled and s.gaze_here and cfg.gaze_mode == "always")
+            self._auto_summary.setText("闲逛或始终注视期间暂停。" if paused else "安静时偶尔做一个小动作。")
+        if "form_switch_mode" in self._segments:
+            self._segments["form_switch_mode"].set_current(cfg.form_switch_mode)
+        self.sync_hook()
+        return True
 
     def _add_voice_settings(self):
         cfg = self.state.settings
         preview = self.button("试听一句", MenuCommand("speak"), name="voice_preview", role="quiet")
         preview.setEnabled(cfg.voice_enabled or cfg.voice_subtitles_enabled)
+        self._voice_preview = preview
         panel, layout = self.group("角色语音", accessory=preview)
-        layout.addWidget(label("语音、音量和字幕设置适用于全部灵伴。", "caption", wrap=True))
-        self.setting(layout, "播放语音", "", "voice_enabled")
-        self.setting(layout, "左键点击说话", "轻点桌面灵伴时说一句话。", "voice_on_click_enabled")
-        self.setting(layout, "语音字幕", "在灵伴上方显示对白。", "voice_subtitles_enabled")
-        self.setting(layout, "互动自动说话", "在合适的互动或形态切换时播放语音。", "voice_autoplay_enabled")
+        self._switches["voice_enabled"] = self.setting(layout, "播放语音", "", "voice_enabled")
+        self._switches["voice_on_click_enabled"] = self.setting(layout, "左键点击说话", "轻点桌面灵伴时说一句话。", "voice_on_click_enabled")
+        self._switches["voice_subtitles_enabled"] = self.setting(layout, "语音字幕", "在灵伴上方显示对白。", "voice_subtitles_enabled")
+        self._switches["voice_autoplay_enabled"] = self.setting(layout, "互动自动说话", "在合适的互动或形态切换时播放语音。", "voice_autoplay_enabled")
 
+        layout.addSpacing(6)
         controls = row()
         controls.addWidget(label("语音音量"))
         slider = QSlider(Qt.Orientation.Horizontal)
@@ -1278,87 +1479,140 @@ class BehaviorPage(HubPage):
         slider.setRange(0, 100)
         slider.setTracking(False)
         slider.setValue(round(cfg.voice_volume * 100))
-        theme = self.theme
-        slider.setStyleSheet(f"""
-            QSlider::groove:horizontal {{ height: 4px; border-radius: 2px; background: {theme.line}; }}
-            QSlider::sub-page:horizontal {{ background: {theme.accent}; border-radius: 2px; }}
-            QSlider::handle:horizontal {{
-                background: {theme.accent}; width: 12px; margin: -5px 0; border-radius: 7px;
-                border: 1px solid {theme.panel};
-            }}
-            QSlider::handle:horizontal:focus, QSlider::handle:horizontal:hover {{ border-color: {theme.text}; }}
-        """)
         controls.addWidget(slider, 1)
         percentage = label(f"{slider.value()}%", "caption")
         percentage.setFixedWidth(percentage.fontMetrics().horizontalAdvance("100%") + 6)
         percentage.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         controls.addWidget(percentage)
+        self._voice_slider = slider
+        self._voice_pct = percentage
+        self._voice_debounce = QTimer(self)
+        self._voice_debounce.setSingleShot(True)
+        self._voice_debounce.setInterval(200)
+        self._last_committed_volume = slider.value()
         slider.sliderMoved.connect(lambda value: percentage.setText(f"{value}%"))
 
-        def commit_volume(value):
-            percentage.setText(f"{value}%")
-            self.hub.run(MenuCommand("voice_volume", value / 100))
+        def commit_volume(value=None):
+            self._voice_debounce.stop()
+            val = slider.sliderPosition() if value is None else value
+            percentage.setText(f"{val}%")
+            if val == self._last_committed_volume:
+                return
+            self._last_committed_volume = val
+            self.hub.run(MenuCommand("voice_volume", val / 100))
 
-        slider.valueChanged.connect(commit_volume)
+        self._voice_debounce.timeout.connect(lambda: commit_volume(slider.value()))
+        slider.sliderReleased.connect(lambda: commit_volume(slider.sliderPosition()))
+
+        def on_volume_changed(value):
+            percentage.setText(f"{value}%")
+            if not slider.isSliderDown() and value != self._last_committed_volume:
+                self._voice_debounce.start()
+
+        slider.valueChanged.connect(on_volume_changed)
         layout.addLayout(controls)
         self.body.addWidget(panel)
 
     def sync_hook(self):
-        self.hook_status.setText(self.hub.manager.hook_status())
+        status = self.hub.manager.hook_status()
+        if "不可用" in status:
+            role = "warning"
+        elif "监听中" in status:
+            role = "success"
+        elif "面板输入中" in status:
+            role = "info"
+        else:
+            role = "caption"
+        set_label_role(self.hook_status, role)
+        self.hook_status.setText(status)
 
 
 class DisplayPage(HubPage):
     def __init__(self, hub):
-        super().__init__(hub, "显示、系统与关于")
+        super().__init__(hub, "显示与系统")
         s, cfg = self.state, self.state.settings
+        self._switches = {}
+        self._segments = {}
+        self._scale_control = None
+        self._wallpaper_owners = None
         pair = row(gap=9)
         if s.instance is None:
-            self.body.addWidget(label("桌宠尺寸与窗口设置 · 召唤到桌面后可用", "caption"))
+            self.body.addWidget(label("灵伴尺寸与窗口设置 · 召唤到桌面后可用", "caption"))
         else:
             self._add_instance_controls(pair)
         self.body.addLayout(pair)
         system, settings = self.group("系统与界面")
         settings.addWidget(label("界面主题", "caption"))
-        self.segments(settings, "ui_theme", THEME_OPTIONS, cfg.ui_theme)
+        self._segments["ui_theme"] = self.segments(settings, "ui_theme", THEME_OPTIONS, cfg.ui_theme)
         startup = hub.manager.startup_enabled()
-        self.setting(settings, "开机启动", "登录 Windows 后唤醒灵伴。", "startup_enabled", enabled=startup,
-                     callback=lambda: hub.run(MenuCommand("toggle", not startup, "startup_enabled")))
-        self.setting(settings, "参数详解", "默认展开动作与浮窗说明。", "menu_details_enabled")
+        self._switches["startup_enabled"] = self.setting(
+            settings, "开机启动", "登录 Windows 后唤醒灵伴。", "startup_enabled", enabled=startup,
+            callback=lambda: hub.run(MenuCommand("toggle", not hub.manager.startup_enabled(), "startup_enabled")),
+        )
+        self._switches["menu_details_enabled"] = self.setting(
+            settings, "参数详解", "默认展开动作与浮窗说明。", "menu_details_enabled",
+        )
         settings.addStretch()
         pair.addWidget(system, 1)
 
         self._add_wallpaper_settings()
         self._add_resource_monitor_card()
         self._add_storage_card()
-
-        about = surface()
-        self.about_card = about
-        about.setObjectName("aboutCard")
-        about_layout = column(about, 12, 6)
-        identity = row(gap=10)
-        mark = label("")
-        mark.setPixmap(QIcon(str(resource_path("app.ico"))).pixmap(QSize(42, 42), self.devicePixelRatioF()))
-        identity.addWidget(mark)
-        brand = column(gap=2)
-        brand.addWidget(label(f"{PRODUCT_NAME} v{PRODUCT_VERSION}", "heading"))
-        badges = FlowLayout()
-        for pet in s.snapshot.pets:
-            badges.addWidget(ElidedLabel(pet.display_name, "tag"))
-        brand.addLayout(badges)
-        identity.addLayout(brand, 1)
-        about_layout.addLayout(identity)
-        links = row()
-        links.addWidget(self.button("打开宠物目录", MenuCommand("open_pets_directory"), symbol="folder", role="quiet"))
-        links.addWidget(self.button("第三方开源声明", hub.manager.open_notices, name="notices", symbol="book", role="quiet"))
-        links.addStretch()
-        about_layout.addLayout(links)
-        self.body.addWidget(about)
         self.body.addStretch()
+        self._struct_sig = self._compute_struct_sig()
+
+    def _compute_struct_sig(self):
+        s, cfg = self.state, self.state.settings
+        return (
+            self.hub.theme,
+            s.instance_id,
+            s.pet_id,
+            s.form,
+            id(s.catalog) if s.instance is not None else None,
+            tuple((p.instance_id, p.pet_id) for p in s.app.instances.values()),
+            tuple(sorted(cfg.wallpaper_bindings.items())),
+            bool(getattr(s.app, "is_custom_storage", False)),
+            getattr(s.app, "storage_fallback_reason", ""),
+            str(s.app.active_storage_root()),
+        )
+
+    def sync(self):
+        if self._compute_struct_sig() != self._struct_sig:
+            return False
+        s, cfg = self.state, self.state.settings
+        if self._scale_control is not None:
+            self._scale_control.sync_value(cfg.scale_percent)
+        for key, value in (
+            ("animation_speed", cfg.animation_speed),
+            ("effects_quality", cfg.effects_quality),
+            ("ui_theme", cfg.ui_theme),
+            ("video_decode_mode", cfg.video_decode_mode),
+        ):
+            if key in self._segments:
+                self._segments[key].set_current(value)
+        for key in ("always_on_top", "menu_details_enabled", "wallpaper_sync_enabled", "wallpaper_restore_on_exit"):
+            if key in self._switches:
+                self._switches[key].setChecked(getattr(cfg, key))
+        if "startup_enabled" in self._switches:
+            self._switches["startup_enabled"].setChecked(self.hub.manager.startup_enabled())
+        if self._wallpaper_owners is not None:
+            owner = cfg.wallpaper_owner_instance_id
+            idx = self._wallpaper_owners.findData(owner)
+            if idx < 0:
+                return False
+            with QSignalBlocker(self._wallpaper_owners):
+                self._wallpaper_owners.setCurrentIndex(idx)
+            self._wallpaper_owners.setToolTip(_plain_tooltip(self._wallpaper_owners.currentText()))
+        if hasattr(self, "wallpaper_message"):
+            self._sync_wallpaper_message()
+        self._sync_resource_hud_toggle()
+        self.sync_storage()
+        return True
 
     def _add_instance_controls(self, pair):
         s, cfg = self.state, self.state.settings
-        scales, layout = self.group("桌宠尺寸")
-        layout.addWidget(ScaleControl(
+        scales, layout = self.group("灵伴尺寸")
+        self._scale_control = ScaleControl(
             cfg.scale_percent,
             s.scale_label,
             lambda n: self.hub.manager.run(MenuCommand("scale", n), instance_id=s.instance_id),
@@ -1368,20 +1622,25 @@ class DisplayPage(HubPage):
             presets=SCALES,
             minimum=SCALE_MIN,
             maximum=SCALE_MAX,
-        ))
+        )
+        layout.addWidget(self._scale_control)
         dimensions = row()
         dimensions.addWidget(ElidedLabel(f"{s.catalog.display_name} · {s.form_label}", "caption"), 1)
         dimensions.addWidget(label("支持 50%–300% 滑动或输入数字", "caption"))
         layout.addLayout(dimensions)
-        layout.addWidget(label("桌宠尺寸仅影响当前桌面实例。", "caption"))
+        layout.addWidget(label("灵伴尺寸仅影响当前桌面实例。", "caption"))
         self.body.addWidget(scales)
         display, d = self.group("动画与窗口")
         d.addWidget(label("动画速度", "caption"))
-        self.segments(d, "animation_speed", SPEEDS, cfg.animation_speed)
+        self._segments["animation_speed"] = self.segments(d, "animation_speed", SPEEDS, cfg.animation_speed)
         if s.catalog.has_optional_effects:
             d.addWidget(label("特效质量", "caption"))
-            self.segments(d, "effects_quality", (("full", "完整"), ("simplified", "精简")), cfg.effects_quality)
-        self.setting(d, "始终置顶", "仅影响当前桌面实例，使其显示在其他普通窗口上方。", "always_on_top")
+            self._segments["effects_quality"] = self.segments(
+                d, "effects_quality", (("full", "完整"), ("simplified", "精简")), cfg.effects_quality,
+            )
+        self._switches["always_on_top"] = self.setting(
+            d, "始终置顶", "仅影响当前桌面实例，使其显示在其他普通窗口上方。", "always_on_top",
+        )
         center = self.button("回到屏幕中央", MenuCommand("center"), name="center", symbol="center")
         center.setToolTip("仅移动当前桌面实例。")
         center.setAccessibleDescription(center.toolTip())
@@ -1400,10 +1659,14 @@ class DisplayPage(HubPage):
             ("wallpaper_restore_on_exit", "退出时恢复原壁纸", ""),
         ):
             enabled = getattr(settings, key)
-            self.setting(layout, title, detail, key, enabled=enabled,
-                         callback=lambda k=key, v=enabled: self.hub.run(MenuCommand(k, not v)))
+            self._switches[key] = self.setting(
+                layout, title, detail, key, enabled=enabled,
+                callback=lambda k=key: self.hub.run(MenuCommand(k, not getattr(self.state.settings, k))),
+            )
         owners = QComboBox()
+        owners.setObjectName("wallpaperOwnerCombo")
         owners.setAccessibleName("跟随的灵伴实例")
+        self._wallpaper_owners = owners
         owners.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         owners.setMinimumContentsLength(8)
         owners.addItem("跟随主灵伴", "")
@@ -1418,8 +1681,11 @@ class DisplayPage(HubPage):
         owners.setToolTip(_plain_tooltip(owners.currentText()))
         owners.currentTextChanged.connect(lambda text: owners.setToolTip(_plain_tooltip(text)))
         owners.activated.connect(lambda i: self.hub.run(MenuCommand("wallpaper_owner_instance_id", owners.itemData(i))))
-        layout.addWidget(owners)
-        layout.addWidget(self.button("立即恢复原壁纸", MenuCommand("restore_wallpaper"), name="restoreWallpaper"))
+        layout.addWidget(label("联动对象", "caption"))
+        owner_bar = row(gap=8)
+        owner_bar.addWidget(owners, 1)
+        owner_bar.addWidget(self.button("立即恢复原壁纸", MenuCommand("restore_wallpaper"), name="restoreWallpaper"))
+        layout.addLayout(owner_bar)
         bindings = (
             ("pet", self.state.catalog.display_name, self.state.pet_id),
             ("form", self.state.form_label, f"{self.state.pet_id}:{self.state.form}"),
@@ -1448,7 +1714,7 @@ class DisplayPage(HubPage):
         self.wallpaper_message.setVisible(bool(message))
 
     def _add_resource_monitor_card(self):
-        self._resource_sampler = ProcessResourceSampler()
+        self._resource_sampler = self.hub.manager.shared_resource_sampler()
         self._resource_hud_btn = self.button(
             "桌面悬浮监控",
             self.hub.manager.toggle_resource_hud,
@@ -1458,45 +1724,75 @@ class DisplayPage(HubPage):
         self._resource_hud_btn.setToolTip("在桌面显示可拖拽的实时 CPU / 内存 / 显存监控浮窗")
         card, layout = self.group("实时资源占用", accessory=self._resource_hud_btn)
         card.setObjectName("resourceMonitorCard")
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 2, 0, 2)
-        grid.setHorizontalSpacing(16)
-        grid.setVerticalSpacing(6)
+        summary_grid = QGridLayout()
+        summary_grid.setContentsMargins(0, 2, 0, 2)
+        summary_grid.setHorizontalSpacing(14)
+        summary_grid.setVerticalSpacing(4)
 
-        def metric_box(r, c, title_text, obj_name):
+        def metric_box(target_grid, r, c, title_text, obj_name):
             box = QWidget()
             v = column(box, 0, 2)
             v.addWidget(label(title_text, "caption"))
-            val = label("—", "heading")
+            val = label("—", "metric")
             val.setObjectName(obj_name)
-            val.setStyleSheet("font-size: 15px;")
             v.addWidget(val)
-            grid.addWidget(box, r, c)
+            target_grid.addWidget(box, r, c)
             return val
 
-        self._res_cpu = metric_box(0, 0, "CPU 占用", "displayResCpu")
-        self._res_vram = metric_box(0, 1, "独显显存 (VRAM)", "displayResVram")
-        self._res_ram = metric_box(1, 0, "进程内存 (RAM)", "displayResRam")
-        self._res_cache = metric_box(1, 1, "帧缓存 / 上限", "displayResCache")
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        layout.addLayout(grid)
+        self._res_cpu = metric_box(summary_grid, 0, 0, "CPU 占用", "displayResCpu")
+        self._res_ram = metric_box(summary_grid, 0, 1, "进程内存 (RAM)", "displayResRam")
+        self._res_vram = metric_box(summary_grid, 0, 2, "独显显存 (VRAM)", "displayResVram")
+        for col_idx in range(3):
+            summary_grid.setColumnStretch(col_idx, 1)
+        layout.addLayout(summary_grid)
+
+        self._resource_details_expanded = False
+        details_head = row(gap=6)
+        self._resource_details_toggle = self.button(
+            "展开性能与解码详情",
+            self._toggle_resource_details,
+            name="displayResourceDetailsToggle",
+            role="quiet",
+        )
+        details_head.addWidget(self._resource_details_toggle)
+        details_head.addStretch()
+        layout.addLayout(details_head)
+
+        self._resource_details_box = QWidget()
+        self._resource_details_box.setObjectName("displayResourceDetailsBox")
+        details_layout = column(self._resource_details_box, 0, 6)
+        cache_row = row(gap=8)
+        cache_row.addWidget(label("帧缓存 / 上限", "caption"))
+        self._res_cache = label("—", "caption")
+        self._res_cache.setObjectName("displayResCache")
+        cache_row.addWidget(self._res_cache)
+        cache_row.addStretch()
+        details_layout.addLayout(cache_row)
         self._res_detail = label("", "caption", wrap=True)
         self._res_detail.setObjectName("displayResDetail")
-        layout.addWidget(self._res_detail)
+        details_layout.addWidget(self._res_detail)
         self._res_video = label("", "caption", wrap=True)
         self._res_video.setObjectName("displayResVideo")
-        layout.addWidget(self._res_video)
-        layout.addWidget(label("视频解码引擎", "caption"))
-        self.segments(layout, "video_decode_mode", VIDEO_DECODE_OPTIONS, self.state.settings.video_decode_mode)
+        details_layout.addWidget(self._res_video)
+        details_layout.addWidget(label("视频解码引擎", "caption"))
+        self._segments["video_decode_mode"] = self.segments(
+            details_layout, "video_decode_mode", VIDEO_DECODE_OPTIONS, self.state.settings.video_decode_mode,
+        )
+        self._resource_details_box.hide()
+        layout.addWidget(self._resource_details_box)
         self.body.addWidget(card)
 
         self._resource_timer = QTimer(self)
         self._resource_timer.setInterval(1000)
         self._resource_timer.timeout.connect(self._refresh_resource_monitor)
-        sampler = self._resource_sampler
-        self.destroyed.connect(lambda *_: sampler.close())
         self._refresh_resource_monitor()
+
+    def _toggle_resource_details(self):
+        self._resource_details_expanded = not self._resource_details_expanded
+        self._resource_details_box.setVisible(self._resource_details_expanded)
+        self._resource_details_toggle.setText(
+            "收起性能与解码详情" if self._resource_details_expanded else "展开性能与解码详情"
+        )
 
     def _sync_resource_hud_toggle(self):
         btn = getattr(self, "_resource_hud_btn", None)
@@ -1532,10 +1828,7 @@ class DisplayPage(HubPage):
                 timer.stop()
             except RuntimeError:
                 pass
-        sampler = getattr(self, "_resource_sampler", None)
-        if sampler is not None:
-            self._resource_sampler = None
-            sampler.close()
+        self._resource_sampler = None
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1570,7 +1863,7 @@ class DisplayPage(HubPage):
         badge_text = "盘符离线 · 已回退" if fallback_reason else ("自定义路径" if is_custom else "默认路径")
         badge = label(badge_text, "tag")
         badge.setObjectName("storageModeBadge")
-        card, layout = self.group("灵宠资源存储", accessory=badge)
+        card, layout = self.group("灵伴资源存储", accessory=badge)
         self.storage_card = card
         card.setObjectName("storageCard")
 
@@ -1658,7 +1951,7 @@ class DisplayPage(HubPage):
             breakdown = f"（共 {usage.pack_count} 个资源包 · {' · '.join(parts)}）" if parts else ""
             usage_text = f"当前总占用：{format_storage_size(usage.total_bytes)}{breakdown}"
         else:
-            usage_text = "当前总占用：0 B（尚未下载云端资源包，配置文件 settings.ini 仍保存在默认目录）"
+            usage_text = "当前总占用：0 B（尚未下载云端资源包，个人配置仍保存在默认目录）"
         self.storage_usage_label.setText(usage_text)
 
     def _sync_storage_progress(self, mig_state):

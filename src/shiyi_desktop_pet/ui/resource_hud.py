@@ -30,7 +30,7 @@ class ResourceHudWindow(GlassPanel):
         )
         self.manager = manager
         self.state = state
-        self._sampler = ProcessResourceSampler()
+        self._sampler = manager.shared_resource_sampler()
         self._drag_press_global: QPoint | None = None
         self._drag_origin: QPoint | None = None
         self._dragging = False
@@ -44,8 +44,7 @@ class ResourceHudWindow(GlassPanel):
 
         outer = column(self, self.shadow_margin + 10, 6)
         header = row(gap=6)
-        self.title_label = label("实时资源占用", "heading")
-        self.title_label.setStyleSheet("font-size: 13px;")
+        self.title_label = label("实时资源占用", "hudTitle")
         header.addWidget(self.title_label)
         self.backend_badge = label("GPU", "tag")
         self.backend_badge.setObjectName("resourceHudBackend")
@@ -55,6 +54,7 @@ class ResourceHudWindow(GlassPanel):
             "×", self.close, name="resourceHudClose", role="quiet",
             hint="关闭悬浮资源监控", theme=state.theme(),
         )
+        self.close_button.setAccessibleName("关闭悬浮资源监控")
         self.close_button.setFixedSize(22, 22)
         self.close_button.setCursor(Qt.CursorShape.ArrowCursor)
         header.addWidget(self.close_button)
@@ -87,9 +87,8 @@ class ResourceHudWindow(GlassPanel):
         cell = QWidget()
         layout = column(cell, 0, 1)
         layout.addWidget(label(caption, "caption"))
-        val = label("—", "heading")
+        val = label("—", "hudMetric")
         val.setObjectName(name)
-        val.setStyleSheet("font-size: 14px;")
         layout.addWidget(val)
         grid.addWidget(cell, row_idx, col_idx)
         return val
@@ -170,7 +169,6 @@ class ResourceHudWindow(GlassPanel):
     def closeEvent(self, event) -> None:
         self._timer.stop()
         self._clear_drag()
-        self._sampler.close()
         self.dismissed.emit()
         super().closeEvent(event)
 

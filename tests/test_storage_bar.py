@@ -2,7 +2,7 @@ from hashlib import sha256
 from pathlib import Path
 from threading import Event, current_thread
 
-from PySide6.QtWidgets import QFileDialog
+from PySide6.QtWidgets import QAbstractButton, QFileDialog
 
 from app_support import _controller
 from shiyi_desktop_pet import storage_service
@@ -26,20 +26,27 @@ def test_hub_storage_bars_share_background_usage_and_refresh_on_completion(qapp,
             return measure(path)
 
         monkeypatch.setattr(storage_service, "measure_storage_usage", observed_measure)
+        # Gallery and Updates link cleanly to Display's canonical storage card without duplicate bars.
         hub = app.ui.open_hub("gallery")
-        gallery_bar = hub.page.storage_bar
-        assert hub.page.body.itemAt(1).widget() is gallery_bar
-        assert str(root) in gallery_bar.path.text()
-        qtbot.waitUntil(lambda: "受管资源占用 2 B" in gallery_bar.summary.text())
-        gallery_summary = gallery_bar.summary.text()
-        assert "所在卷剩余" in gallery_summary
-
-        hub.show_page("updates_feedback")
-        updates_bar = hub.page.storage_bar
-        assert hub.page.body.itemAt(1).widget() is updates_bar
-        assert updates_bar.summary.text() == gallery_summary
+        assert getattr(hub.page, "storage_bar", None) is None
+        gallery_link = hub.page.findChild(QAbstractButton, "galleryStorageLink")
+        assert gallery_link is not None
+        gallery_link.click()
+        assert hub.page_key == "display"
+        display_page = hub.page
+        assert str(root) in display_page.storage_card.findChild(object, "storagePathLabel").text()
+        qtbot.waitUntil(lambda: "2 B" in display_page.storage_usage_label.text())
         assert len(scans) == 1
         assert scans[0][1] is not current_thread()
+
+        hub.show_page("updates_feedback")
+        assert getattr(hub.page, "storage_bar", None) is None
+        updates_link = hub.page.findChild(QAbstractButton, "updatesStorageLink")
+        assert updates_link is not None
+        updates_link.click()
+        assert hub.page_key == "display"
+        display_page = hub.page
+        assert len(scans) == 1
 
         initial_measurement = app.storage_usage_cache.measurement
         app.pet_store.progress_pet_id = "shiyi"
@@ -62,7 +69,7 @@ def test_hub_storage_bars_share_background_usage_and_refresh_on_completion(qapp,
         obj.write_bytes(image)
         app.wallpapers.assetCompleted.emit("wallpaper", "request", str(obj))
         total = format_storage_size(len(image) + index.stat().st_size)
-        qtbot.waitUntil(lambda: f"受管资源占用 {total}" in updates_bar.summary.text())
+        qtbot.waitUntil(lambda: total in hub.page.storage_usage_label.text())
         assert len(scans) == 2
 
         pack = root / "pets" / "fixture" / "pet.json"
@@ -70,18 +77,18 @@ def test_hub_storage_bars_share_background_usage_and_refresh_on_completion(qapp,
         pack.write_bytes(b"test pack bytes")
         app.pet_store.packInstalled.emit("fixture", "standard")
         installed_total = format_storage_size(len(image) + index.stat().st_size + pack.stat().st_size)
-        qtbot.waitUntil(lambda: f"受管资源占用 {installed_total}" in updates_bar.summary.text())
+        qtbot.waitUntil(lambda: installed_total in hub.page.storage_usage_label.text())
         assert len(scans) == 3
         pack.unlink()
         app.pet_store.record_variant_removed("fixture", "standard")
-        qtbot.waitUntil(lambda: f"受管资源占用 {total}" in updates_bar.summary.text())
+        qtbot.waitUntil(lambda: total in hub.page.storage_usage_label.text())
         assert len(scans) == 4
 
         destination = tmp_path / "custom"
         destination.mkdir()
         assert app.switch_pack_storage(destination, migrate_existing=False)
-        qtbot.waitUntil(lambda: "受管资源占用 0 B" in updates_bar.summary.text())
-        assert str(destination) in updates_bar.path.text()
+        qtbot.waitUntil(lambda: "0 B" in hub.page.storage_usage_label.text())
+        assert str(destination) in hub.page.storage_card.findChild(object, "storagePathLabel").text()
         assert [path for path, _ in scans] == [root] * 4 + [destination]
 
         picker_calls = []
@@ -91,13 +98,15 @@ def test_hub_storage_bars_share_background_usage_and_refresh_on_completion(qapp,
             return ""
 
         monkeypatch.setattr(QFileDialog, "getExistingDirectory", choose_directory)
-        updates_bar.change_button.click()
+        hub.page.storage_change_btn.click()
         assert picker_calls == [(hub, str(destination))]
 
-        # Gallery and its directory shortcut remain usable with no pet window.
+        # Storage settings remain reachable with no pet window.
         assert app.close_instance(app.primary_instance.instance_id)
         empty_hub = app.ui.open_hub("gallery")
-        empty_hub.page.storage_bar.change_button.click()
+        empty_hub.page.findChild(QAbstractButton, "galleryStorageLink").click()
+        assert empty_hub.page_key == "display"
+        empty_hub.page.storage_change_btn.click()
         assert picker_calls[-1] == (empty_hub, str(destination))
         assert len(picker_calls) == 2
         assert len(scans) == 5

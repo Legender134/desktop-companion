@@ -2,11 +2,13 @@
 
 from html import escape
 from math import ceil
+from time import monotonic
+import weakref
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, Signal, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractButton, QFrame, QHBoxLayout, QLabel, QLayout, QPushButton, QSizePolicy,
+    QAbstractButton, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLayout, QPushButton, QSizePolicy,
     QScrollArea, QSlider, QSpinBox, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
 )
 
@@ -25,6 +27,97 @@ def label(text, role="", *, wrap=False):
     item.setProperty("role", role)
     item.setWordWrap(wrap)
     return item
+
+
+def set_label_role(item: QWidget, role: str) -> None:
+    """Update a widget's dynamic `role` stylesheet property cleanly."""
+    if item.property("role") == role:
+        return
+    item.setProperty("role", role)
+    item.style().unpolish(item)
+    item.style().polish(item)
+    item.update()
+
+
+class ConfirmArmStore(QObject):
+    """Persist two-step confirmation state across page rebuilds on an owner window."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._entries: dict[str, tuple[float, QTimer, weakref.ReferenceType | None, str, str]] = {}
+
+    def is_armed(self, key: str) -> bool:
+        entry = self._entries.get(key)
+        if entry is None:
+            return False
+        deadline = entry[0]
+        if monotonic() >= deadline:
+            self.disarm(key)
+            return False
+        return True
+
+    def disarm(self, key: str) -> None:
+        entry = self._entries.pop(key, None)
+        if entry is None:
+            return
+        _, timer, ref, normal_text, normal_a11y = entry
+        timer.stop()
+        timer.deleteLater()
+        btn = ref() if ref is not None else None
+        if btn is not None:
+            self._apply_visual(btn, False, normal_text, normal_a11y, "")
+
+    def has_armed(self) -> bool:
+        return any(self.is_armed(key) for key in tuple(self._entries))
+
+    def disarm_all(self, *, except_key: str | None = None) -> None:
+        for key in tuple(self._entries):
+            if key != except_key:
+                self.disarm(key)
+
+    @staticmethod
+    def _apply_visual(btn: QAbstractButton, armed: bool, normal_text: str, normal_a11y: str, confirm_text: str) -> None:
+        try:
+            btn.setText(confirm_text if armed else normal_text)
+            btn.setAccessibleName(f"{normal_a11y}（{confirm_text}）" if armed else normal_a11y)
+            btn.setProperty("armed", armed)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            btn.update()
+        except RuntimeError:
+            pass
+
+    def bind(
+        self,
+        button: QAbstractButton,
+        key: str,
+        callback,
+        *,
+        confirm_text: str = "确认删除？",
+        timeout_ms: int = 3000,
+    ) -> None:
+        normal_text = button.text()
+        normal_a11y = button.accessibleName() or normal_text
+        if self.is_armed(key):
+            deadline, timer, _, _, _ = self._entries[key]
+            self._entries[key] = (deadline, timer, weakref.ref(button), normal_text, normal_a11y)
+            self._apply_visual(button, True, normal_text, normal_a11y, confirm_text)
+
+        def on_click(_checked=False):
+            if self.is_armed(key):
+                self.disarm(key)
+                callback()
+                return
+            self.disarm_all(except_key=key)
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda k=key: self.disarm(k))
+            deadline = monotonic() + timeout_ms / 1000.0
+            self._entries[key] = (deadline, timer, weakref.ref(button), normal_text, normal_a11y)
+            self._apply_visual(button, True, normal_text, normal_a11y, confirm_text)
+            timer.start(timeout_ms)
+
+        button.clicked.connect(on_click)
 
 
 def _plain_tooltip(text):
@@ -289,7 +382,7 @@ class SpiritPillButton(QPushButton):
         if elide:
             self.setSizePolicy(QSizePolicy.Policy.Preferred, self.sizePolicy().verticalPolicy())
         self.hint, self.detail = hint or text, detail
-        self.setAccessibleName(name or text or hint)
+        self.setAccessibleName(text or hint or name)
         self.setAccessibleDescription(detail or self.hint)
         self.setProperty("role", role)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -443,7 +536,7 @@ class SpiritPillButton(QPushButton):
             area.setRight(hit.left() - 5)
         p.setPen(color)
         font = QFont(self.font())
-        font.setPixelSize(11)
+        font.setPixelSize(12)
         p.setFont(font)
         badge_width = p.fontMetrics().horizontalAdvance(self.badge)
         p.drawText(area, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self.badge)
@@ -465,27 +558,30 @@ class PetChoiceButton(SpiritPillButton):
         self.setAccessibleName(f"{pet.display_name} {status}".strip())
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMinimumWidth(0)
-        self.setFixedHeight(49 if compact else 80)
+        line_h = self.fontMetrics().height()
+        self.setFixedHeight(max(49, 25 + line_h + 7) if compact else max(100, 52 + line_h * 2 + 16))
 
     def sizeHint(self):
-        return QSize(56 if self.compact else 106, self.height())
+        return QSize(56 if self.compact else 112, self.height())
 
     def paintEvent(self, event):
         super().paintEvent(event)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        side = 25 if self.compact else 36
-        box = QRectF((self.width()-side)/2, 3 if self.compact else 5, side, side)
+        side = 25 if self.compact else 52
+        box = QRectF((self.width()-side)/2, 3 if self.compact else 8, side, side)
         draw_portrait(p, box, self.preview, self.display_name, self.theme)
         p.setPen(QColor(self.theme.accent if self.isChecked() else self.theme.text))
-        name_box = QRectF(3, box.bottom()+1, self.width()-6, 18)
+        line_h = max(18, p.fontMetrics().height() + 2)
+        name_box = QRectF(3, box.bottom() + (2 if self.compact else 4), self.width()-6, line_h)
         p.drawText(name_box, CENTER, p.fontMetrics().elidedText(self.display_name, Qt.TextElideMode.ElideRight, int(name_box.width())))
         if self.status:
             font = QFont(self.font())
-            font.setPixelSize(11)
+            font.setPixelSize(12)
             p.setFont(font)
             p.setPen(QColor(self.theme.muted))
-            p.drawText(name_box.translated(0, 17), CENTER, self.status)
+            p.drawText(name_box.translated(0, line_h - 1), CENTER,
+                       p.fontMetrics().elidedText(self.status, Qt.TextElideMode.ElideRight, int(name_box.width())))
 
 
 class ToggleSwitch(QAbstractButton):
@@ -495,7 +591,7 @@ class ToggleSwitch(QAbstractButton):
         self.setAccessibleName(name)
         self.setCheckable(True)
         self.setChecked(checked)
-        self.setFixedSize(43, 26)
+        self.setFixedSize(46, 28)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.clicked.connect(lambda _=False: callback())
@@ -505,23 +601,44 @@ class ToggleSwitch(QAbstractButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         t = self.theme
         checked = self.isChecked()
-        track = t.accent if checked and self.isEnabled() else t.elevated
-        p.setPen(QPen(QColor(t.accent if self.hasFocus() else t.line), 1))
+        enabled = self.isEnabled()
+        if enabled:
+            track = t.accent_fill if checked else blend(t.elevated, t.line, .65 if t.dark else .42)
+            border = t.accent_fill if checked else t.line
+            knob = t.on_accent_fill if checked else (t.text if t.dark else t.panel)
+        elif checked:
+            track = blend(t.panel, t.accent_fill, .35)
+            border = blend(t.panel, t.accent_fill, .48)
+            knob = blend(t.panel, t.text, .55)
+        else:
+            track = t.canvas
+            border = blend(t.canvas, t.line, .55)
+            knob = t.disabled_text
+        if self.hasFocus() and enabled:
+            p.setPen(QPen(QColor(t.text), 1.8))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(1.5, 2.5, 43, 23), 11.5, 11.5)
+        p.setPen(QPen(QColor(border), 1))
         p.setBrush(QColor(track))
-        p.drawRoundedRect(QRectF(2, 3, 39, 20), 10, 10)
+        p.drawRoundedRect(QRectF(3.5, 4, 39, 20), 10, 10)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(t.on_accent if checked and self.isEnabled() else t.muted))
-        p.drawEllipse(QRectF(23 if checked else 5, 6, 14, 14))
+        p.setBrush(QColor(knob))
+        p.drawEllipse(QRectF(24.5 if checked else 6.5, 7, 14, 14))
 
 
-class SegmentedPill(QWidget):
+class SegmentedPill(QFrame):
     def __init__(self, options, current, callback, *, key, hints=None, detail=None, tooltips=None):
         super().__init__()
-        layout = row(self, 3)
+        self.setProperty("role", "segmentTrack")
+        layout = row(self, 2)
+        layout.setContentsMargins(2, 2, 2, 2)
         self.buttons = []
         self._values = []
+        self._callback = callback
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(False)
         for value, text in options:
-            button = SpiritPillButton(text, checked=current == value,
+            button = SpiritPillButton(text, checked=current == value, role="segment",
                                       name=f"{key}_{value}", hint=hints(value) if hints else text,
                                       detail=detail(value) if detail else "")
             button.clicked.connect(lambda checked=False, b=button, v=value: None if b.isChecked() else callback(v))
@@ -532,9 +649,27 @@ class SegmentedPill(QWidget):
                     button.setToolTip(tip)
                     button.setAccessibleDescription(tip)
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            button.installEventFilter(self)
+            self._group.addButton(button)
             layout.addWidget(button, 1)
             self.buttons.append(button)
             self._values.append(value)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.KeyPress and watched in self.buttons:
+            key = event.key()
+            if key in (Qt.Key.Key_Left, Qt.Key.Key_Right) and self.isEnabled():
+                idx = self.buttons.index(watched)
+                step = -1 if key == Qt.Key.Key_Left else 1
+                nxt = (idx + step) % len(self.buttons)
+                target = self.buttons[nxt]
+                if target.isEnabled():
+                    target.setFocus(Qt.FocusReason.OtherFocusReason)
+                    if not target.isChecked():
+                        self._callback(self._values[nxt])
+                event.accept()
+                return True
+        return super().eventFilter(watched, event)
 
     def set_current(self, current):
         for button, value in zip(self.buttons, self._values):
@@ -664,15 +799,27 @@ class WhisperBar(QWidget):
         self.set_compact(False)
         self._render_hint()
 
-    def _details_height(self, compact):
-        return self.technical.fontMetrics().lineSpacing() * (2 if compact else 4) + 4
+    def _details_height(self, compact, width=None):
+        line_h = self.technical.fontMetrics().lineSpacing()
+        max_h = line_h * (2 if compact else 4) + 4
+        if not self.expanded:
+            return max_h
+        avail = (width if width is not None else self.details_area.viewport().width()) - 2
+        if avail <= 20:
+            avail = 290
+        needed = self.technical.heightForWidth(avail)
+        if needed <= 0:
+            needed = line_h
+        return max(line_h + 4, min(max_h, needed + 4))
 
-    def preferred_height(self, *, compact=False):
-        details = self.layout().spacing() + self._details_height(compact) if self.expanded else 0
+    def preferred_height(self, *, compact=False, width=None):
+        details = self.layout().spacing() + self._details_height(compact, width=width) if self.expanded else 0
         return self.toolbar.height() + details
 
-    def set_compact(self, compact):
-        self.details_area.setFixedHeight(self._details_height(compact))
+    def set_compact(self, compact, *, width=None):
+        self._compact = compact
+        self._width_hint = width
+        self.details_area.setFixedHeight(self._details_height(compact, width=width))
 
     def set_hint(self, summary, detail):
         self._hint = summary, detail
@@ -684,16 +831,20 @@ class WhisperBar(QWidget):
         if self.quit_button.armed:
             summary = f"再点一次暂别{self.pet_name} · 3秒后自动取消"
             detail = self.quit_button.detail
-            size = 9 if len(self.pet_name) > 2 else 10
-            self.summary.setStyleSheet(f"color: {self.theme.danger_fg}; background: {self.theme.danger_bg};"
-                                       f"font-size: {size}px; padding: 3px 1px; border-radius: 4px;")
-        elif summary == self.quit_button.hint:
-            self.summary.setStyleSheet("font-size: 11px;")
+            new_state = "armed"
         else:
-            self.summary.setStyleSheet("")
+            new_state = ""
+        if self.summary.property("whisperState") != new_state:
+            self.summary.setProperty("whisperState", new_state)
+            self.summary.style().unpolish(self.summary)
+            self.summary.style().polish(self.summary)
         self.summary.setText(summary)
         self.technical.setText(detail or summary)
         self.details_area.setVisible(self.expanded)
+        if self.expanded:
+            self.details_area.setFixedHeight(
+                self._details_height(getattr(self, "_compact", False), width=getattr(self, "_width_hint", None))
+            )
         self.details_area.verticalScrollBar().setValue(0)
 
 
@@ -836,6 +987,7 @@ class ScaleControl(QWidget):
         minimum: int = 50,
         maximum: int = 300,
         compact: bool = False,
+        show_presets: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -853,6 +1005,10 @@ class ScaleControl(QWidget):
         self._maximum = maximum
         self._compact = compact
         self._last_committed = min(maximum, max(minimum, int(current)))
+        self._commit_timer = QTimer(self)
+        self._commit_timer.setSingleShot(True)
+        self._commit_timer.setInterval(200)
+        self._commit_timer.timeout.connect(self._flush_debounced_commit)
 
         outer = column(self, 0, 5 if compact else 8)
 
@@ -861,7 +1017,7 @@ class ScaleControl(QWidget):
             bar.addWidget(label("大小", "caption"))
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setObjectName("scaleSlider")
-        self.slider.setAccessibleName("宠物大小滑块")
+        self.slider.setAccessibleName("灵伴大小滑块")
         self.slider.setRange(minimum, maximum)
         self.slider.setSingleStep(5)
         self.slider.setPageStep(25)
@@ -871,7 +1027,7 @@ class ScaleControl(QWidget):
 
         self.spinbox = QSpinBox()
         self.spinbox.setObjectName("scaleSpinBox")
-        self.spinbox.setAccessibleName("宠物大小百分比")
+        self.spinbox.setAccessibleName("灵伴大小百分比")
         self.spinbox.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self.spinbox.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.spinbox.setRange(minimum, maximum)
@@ -889,19 +1045,21 @@ class ScaleControl(QWidget):
             bar.addWidget(self.pixel_label)
         outer.addLayout(bar)
 
-        self.presets = SegmentedPill(
-            [(p, f"{p}%") for p in presets],
-            self._last_committed,
-            self._commit,
-            key="scale",
-            hints=lambda p: f"缩放至 {p}%",
-            detail=lambda p: f"当前形态 {scale_label(p)} 像素。",
-            tooltips=lambda p: f"快捷缩放至 {p}%（当前形态 {scale_label(p)} 像素）",
-        )
-        for btn in self.presets.buttons:
-            btn.hinted.connect(self.hinted.emit)
-        outer.addWidget(self.presets)
-        self.quality_hint = label("当前画质在 4K 屏放大后可能偏软，建议切换 60fps 母带画质", "caption", wrap=True)
+        self.presets = None
+        if show_presets:
+            self.presets = SegmentedPill(
+                [(p, f"{p}%") for p in presets],
+                self._last_committed,
+                self._commit,
+                key="scale",
+                hints=lambda p: f"缩放至 {p}%",
+                detail=lambda p: f"当前形态 {scale_label(p)} 像素。",
+                tooltips=lambda p: f"快捷缩放至 {p}%（当前形态 {scale_label(p)} 像素）",
+            )
+            for btn in self.presets.buttons:
+                btn.hinted.connect(self.hinted.emit)
+            outer.addWidget(self.presets)
+        self.quality_hint = label("当前画质在高分屏放大后可能偏软，建议切换至「母带」画质", "caption", wrap=True)
         self.quality_hint.setObjectName("scaleQualityHint")
         outer.addWidget(self.quality_hint)
 
@@ -918,7 +1076,7 @@ class ScaleControl(QWidget):
 
     def _tooltip_for(self, value: int) -> str:
         return (
-            f"拖动滑块或输入 {self._minimum}%–{self._maximum}% 调整宠物大小"
+            f"拖动滑块或输入 {self._minimum}%–{self._maximum}% 调整灵伴大小"
             f"（当前 {value}% · {self._scale_label(value)} 像素）"
         )
 
@@ -931,7 +1089,8 @@ class ScaleControl(QWidget):
         tip = self._tooltip_for(value)
         self.slider.setToolTip(tip)
         self.spinbox.setToolTip(tip)
-        self.presets.set_current(value)
+        if self.presets is not None:
+            self.presets.set_current(value)
         if self.pixel_label is not None:
             self.pixel_label.setText(f"{self._scale_label(value)} px")
         screen = self._instance.window.screen() if self._instance is not None else None
@@ -962,6 +1121,7 @@ class ScaleControl(QWidget):
             self._on_preview(value)
 
     def _on_slider_released(self) -> None:
+        self._commit_timer.stop()
         self._commit(self.slider.value())
 
     def _on_slider_value_changed(self, value: int) -> None:
@@ -970,17 +1130,39 @@ class ScaleControl(QWidget):
         with QSignalBlocker(self.spinbox):
             self.spinbox.setValue(value)
         self._update_readout(value)
-        self._commit(value)
+        if self._on_preview is not None and not self._retired:
+            self._preview_active = True
+            self._on_preview(value)
+        self._commit_timer.start()
+
+    def _flush_debounced_commit(self) -> None:
+        if not self._retired and not self.slider.isSliderDown():
+            self._commit(self.slider.value())
 
     def _on_spinbox_changed(self, value: int) -> None:
+        self._commit_timer.stop()
         with QSignalBlocker(self.slider):
             self.slider.setValue(value)
         self._update_readout(value)
         self._commit(value)
 
+    def sync_value(self, value: int) -> None:
+        """Update control to reflect an external scale change without interrupting drags."""
+        if self._retired or self.slider.isSliderDown() or self._commit_timer.isActive():
+            return
+        clamped = min(self._maximum, max(self._minimum, int(value)))
+        self._last_committed = clamped
+        with QSignalBlocker(self.slider), QSignalBlocker(self.spinbox):
+            if self.slider.value() != clamped:
+                self.slider.setValue(clamped)
+            if self.spinbox.value() != clamped:
+                self.spinbox.setValue(clamped)
+        self._update_readout(clamped)
+
     def _commit(self, value: int) -> None:
         if self._retired:
             return
+        self._commit_timer.stop()
         clamped = min(self._maximum, max(self._minimum, int(value)))
         was_previewing = self._preview_active
         self._preview_active = False
@@ -998,10 +1180,12 @@ class ScaleControl(QWidget):
 
     def retire(self) -> None:
         """Deactivate the control while it is still attached to its surface."""
+        self._commit_timer.stop()
         self._retired = True
         self._cancel_preview()
 
     def _cancel_preview(self) -> bool:
+        self._commit_timer.stop()
         was_previewing = self._preview_active
         was_dragging = self.slider.isSliderDown()
         if not (was_previewing or was_dragging):
