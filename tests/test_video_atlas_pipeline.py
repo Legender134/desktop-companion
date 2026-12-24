@@ -11,10 +11,11 @@ import subprocess
 import sys
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from jsonschema import Draft202012Validator
 import pytest
-from PySide6.QtCore import QPointF
+from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QLabel, QPushButton
 
@@ -25,9 +26,10 @@ from shiyi_desktop_pet._animation_atlas import AtlasFrameError
 from shiyi_desktop_pet._mf_video_decoder import CompactHitmask, HardwareVideoFallbackError, MFVideoAtlasReader
 from shiyi_desktop_pet.addon_pack import apply_addon_pack
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
+from shiyi_desktop_pet.geometry import Point, Rect
 from shiyi_desktop_pet.hardware_capabilities import DEFAULT_VIDEO_BREAKER, probe_hardware_capabilities
 from shiyi_desktop_pet.menu_controller import MenuCommand
-from shiyi_desktop_pet.models import VideoAtlasDefinition
+from shiyi_desktop_pet.models import PetSequenceDefinition, PetSequenceStep, VideoAtlasDefinition
 from shiyi_desktop_pet.pet_window import PetWindow
 from shiyi_desktop_pet.resource_monitor import ProcessResourceSampler
 from shiyi_desktop_pet.settings import AppSettings, SettingsStore
@@ -239,6 +241,11 @@ def test_video_decode_mode_settings_and_display_switch(qapp, tmp_path, qtbot):
 
 def _video_pet(root: Path, *, codec="av1", count=32, hitmask=True):
     manifest = dynamic_manifest()
+    actions = manifest["actions"]
+    actions["takeoffRight"] = dict(actions["hello"], repeatCount=1)
+    actions["landRight"] = dict(actions["manualShowcase"], repeatCount=1)
+    actions["moveRight"] = dict(actions["walkRight"], loop=False, repeatCount=1,
+                                takeoffAction="takeoffRight", landAction="landRight")
     video = {"path": "motion.mp4", "codec": codec, "frameCount": count}
     if hitmask:
         video["hitmask"] = "motion.bin"
@@ -248,7 +255,11 @@ def _video_pet(root: Path, *, codec="av1", count=32, hitmask=True):
     (directory / "motion.mp4").write_bytes(b"fixture")
     if hitmask:
         (directory / "motion.bin").write_bytes(CompactHitmask.encode_frames([b"\x80"] * count, 2, 1))
-    return _load_pet_manifest(directory)
+    sortie = PetSequenceDefinition("flightSortie", "Flight", True, (
+        PetSequenceStep("moveRight", 2, 0, None, True),
+        PetSequenceStep("landRight", 1, 0, None, True),
+    ))
+    return replace(_load_pet_manifest(directory), sequences=(sortie,))
 
 
 class _Presenter:
@@ -734,6 +745,291 @@ def test_native_h264_worker_and_mode_switch(native_window, qtbot):
     finally:
         window.release_video()
         DEFAULT_VIDEO_BREAKER.reset()
+
+
+@pytest.fixture
+def flight(playback, qtbot, monkeypatch, tmp_path):
+    pet, presenter, reader = playback
+    window, catalog = pet.window, pet.catalog
+    QGuiApplication.processEvents()  # Drain the initial show/resume notification.
+    window._dcomp = presenter
+    monkeypatch.setattr("shiyi_desktop_pet.hardware_capabilities.can_use_hardware_video", lambda *a, **kw: True)
+    monkeypatch.setattr(catalog, "streams_action", lambda action: True)
+    original_cell = catalog.video_cell
+    other_path = tmp_path / "takeoff-and-rest.mp4"
+    other_path.write_bytes(b"fixture")
+    other = replace(original_cell("rest", 0)[0], path=other_path)
+
+    def video_cell(action, index):
+        video, cell = original_cell(action, index)
+        return (other if action in {"takeoffRight", "rest"} else video), cell
+
+    monkeypatch.setattr(catalog, "video_cell", video_cell)
+    clock = SimpleNamespace(now=1000)
+    monkeypatch.setattr(pet, "_now_ms", lambda: clock.now)
+    monkeypatch.setattr(pet, "_current_screen_area", lambda: Rect(0, 0, 2000, 1000))
+    monkeypatch.setattr(pet, "_started", True)
+    pet._move_window(Point(100, 100))
+
+    def wait_open(action):
+        last = catalog.spec(action).frame_count - 1
+        qtbot.waitUntil(lambda: pet._pending_transaction is None and pet.timeline.action == action
+                        and window.video_hw_active and window._video.has_ready(video_cell(action, last)[1]))
+        assert window._video_opening_target is None and pet.animation_timer.isActive()
+        assert window.current_frame.identity[1:4:2] == (action, 0)
+        assert presenter.draws[-1][0] == video_cell(action, 0)[1]
+
+    def tick_at_boundary(offset=0):
+        # The last cell is in lookahead. Hold the next decode until after the outer commit.
+        reader.can_read.clear()
+        pet.animation_timer.stop()
+        spec = catalog.spec(pet.timeline.action)
+        clock.now = pet.timeline.started_ms + spec.cycle_ms + spec.hold_ms + offset
+        pet._animation_tick()
+
+    return pet, presenter, reader, wait_open, tick_at_boundary
+
+
+def _start_flight_wander(pet, phase):
+    pet.behavior.set_wander_enabled(True)
+    motion = pet._motion
+    motion.action, motion.direction, motion.area = "moveRight", 1, pet._current_screen_area()
+    motion.position = pet._pet_position()
+    motion.target = Point(motion.position.x + 1, motion.position.y)
+    pet._playback._start_wander_clip(pet, "takeoffRight" if phase == "takeoff" else "moveRight", phase)
+
+
+def _assert_opening(pet, action):
+    window = pet.window
+    target = pet.catalog.video_cell(action, 0)
+    assert pet._pending_transaction.video_opening and pet._pending_transaction.action == action
+    assert window._video_opening_target == target == (window._video.video, window._video.target)
+    assert window.is_video_opening_in_flight(action)
+    assert not window.is_video_opening_in_flight(action, 1)
+    assert not pet.animation_timer.isActive()
+
+
+def test_arrival_preserves_same_mp4_landing_until_ready_then_returns_to_idle(flight, qtbot):
+    pet, _, reader, wait_open, tick = flight
+    _start_flight_wander(pet, "travel")
+    wait_open("moveRight")
+    tick(-1)
+    assert pet.window.current_frame.identity[1:4:2] == ("moveRight", 4)
+    _assert_opening(pet, "landRight")
+    assert pet.window._video.video == pet.catalog.video_cell("moveRight", 0)[0]
+    reader.can_read.set()
+    wait_open("landRight")
+    assert pet._motion.phase == "land"
+    tick()
+    reader.can_read.set()
+    qtbot.waitUntil(lambda: pet.window.current_frame.identity[1] == "rest")
+    assert pet.wander_target is None and pet.timeline.action == "rest"
+    assert pet._pending_transaction is None and pet.animation_timer.isActive()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_matching_repaint_before_decoder_notification_still_completes_opening(flight, qtbot, fail):
+    pet, presenter, reader, wait_open, tick = flight
+    _start_flight_wander(pet, "travel")
+    wait_open("moveRight")
+    tick(-1)
+    _assert_opening(pet, "landRight")
+    window = pet.window
+    worker = window._video
+    wake = Mock()
+    window.video_frame_available.connect(wake)
+    window.set_frame(pet.catalog.rendered_frame("landRight", 0), pet.scale_percent)
+    _assert_opening(pet, "landRight")
+    webps = len(presenter.webps)
+    presenter.fail = fail
+    reader.can_read.set()
+    if fail:
+        qtbot.waitUntil(lambda: DEFAULT_VIDEO_BREAKER.is_tripped("av1"))
+        assert window._video is None and len(presenter.webps) > webps
+        qtbot.waitUntil(lambda: pet._pending_transaction is None and pet.timeline.action == "landRight")
+        assert window.frame_presented and not window._scaled_image.isNull()
+        assert window.current_frame.identity[1:4:2] == ("landRight", 0)
+        assert pet._motion.phase == "land" and pet.animation_timer.isActive()
+    else:
+        wait_open("landRight")
+    window._on_video_ready(worker)  # A duplicate notification cannot restart the clip.
+    QGuiApplication.processEvents()
+    wake.assert_called_once_with()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_ordinary_video_pose_claim_preserves_opening_wakeup(flight, qtbot, fail):
+    pet, presenter, reader, wait_open, tick = flight
+    window = pet.window
+    _start_flight_wander(pet, "travel")
+    wait_open("moveRight")
+    tick(-1)
+    _assert_opening(pet, "landRight")
+    worker = window._video
+    wake = Mock()
+    window.video_frame_available.connect(wake)
+    # Decode completes, but before the queued _on_video_ready runs, an unrelated
+    # caller (e.g., speech sharing the same cell) claims video_pose() directly.
+    window._video_ready.disconnect(window._on_video_ready)
+    try:
+        reader.can_read.set()
+        target = worker.target
+        qtbot.waitUntil(lambda: worker.has_ready(target))
+    finally:
+        window._video_ready.connect(window._on_video_ready, Qt.ConnectionType.QueuedConnection)
+    pose = window.video_pose("landRight", 0, "full")
+    assert pose is not None
+    # Ordinary pose claims must not consume the pending opening reservation.
+    _assert_opening(pet, "landRight")
+    presenter.fail = fail
+    window.set_frame(pose, pet.scale_percent)
+    window._on_video_ready(worker)
+    if fail:
+        assert DEFAULT_VIDEO_BREAKER.is_tripped("av1") and window._video is None
+        qtbot.waitUntil(lambda: pet._pending_transaction is None and pet.timeline.action == "landRight")
+        assert window.frame_presented and not window._scaled_image.isNull()
+        assert pet._motion.phase == "land" and pet.animation_timer.isActive()
+    else:
+        wait_open("landRight")
+    QGuiApplication.processEvents()
+    wake.assert_called_once_with()
+    assert window._video_opening_target is None
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_matching_repaint_releases_worker_before_notification(flight, qtbot, cancel):
+    pet, presenter, reader, wait_open, tick = flight
+    window = pet.window
+    _start_flight_wander(pet, "travel")
+    wait_open("moveRight")
+    tick(-1)
+    _assert_opening(pet, "landRight")
+    wake = Mock()
+    window.video_frame_available.connect(wake)
+    DEFAULT_VIDEO_BREAKER.record_failure("av1", "lost device")
+    window.set_frame(pet.catalog.rendered_frame("landRight", 0), pet.scale_percent)
+    assert window._video is None and window.frame_presented and presenter.webps
+    if cancel:
+        pet._cancel_playback_preload(resume_pacing=False, superseded=True)
+    else:
+        # A same-cell retry before the queued wakeup must keep the original reservation.
+        assert window.prepare_video_opening("landRight", 0, "full") == (True, None)
+    reader.can_read.set()
+    QGuiApplication.processEvents()
+    if cancel:
+        wake.assert_not_called()
+        assert pet.timeline.action == "moveRight"
+    else:
+        qtbot.waitUntil(lambda: pet._pending_transaction is None and pet.timeline.action == "landRight")
+        wake.assert_called_once_with()
+    assert window._video_opening_target is None
+
+
+def test_cancel_after_queued_retry_allows_displayed_cell_to_repaint(flight, qtbot, monkeypatch):
+    pet, presenter, reader, wait_open, tick = flight
+    window = pet.window
+    _start_flight_wander(pet, "travel")
+    wait_open("moveRight")
+    tick(-1)
+    _assert_opening(pet, "landRight")
+    worker = window._video
+    displayed = worker.index
+    assert pet.catalog.video_cell("moveRight", 4) == (worker.video, displayed)
+    retry = Mock(wraps=window.video_pose)
+    monkeypatch.setattr(window, "video_pose", retry)
+    window._video_ready.emit(worker)  # Earlier cell's queued notification, landing still blocked.
+    qtbot.waitUntil(lambda: retry.called)
+    assert retry.call_args.args[:2] == ("landRight", 0)
+    assert window._video_pose_target is None
+    window._video_pose_target = window._video_opening_target  # Also exercise defensive cancellation.
+    pet._cancel_playback_preload(resume_pacing=False, superseded=True)
+    assert window._video is worker and window._video_pose_target is None
+    wake = Mock()
+    window.video_frame_available.connect(wake)
+    target = worker.target
+    reader.can_read.set()
+    qtbot.waitUntil(lambda: worker.has_ready(target))
+    draws = len(presenter.draws)
+    window._present_current_frame()
+    assert len(presenter.draws) == draws + 1 and presenter.draws[-1][0] == displayed
+    assert worker.target == displayed and not window.video_pending
+    assert window.frame_presented and window.video_hw_active
+    QGuiApplication.processEvents()
+    wake.assert_not_called()
+
+
+def test_flight_sortie_reopens_same_mp4_at_zero_then_lands(flight, qtbot):
+    pet, _, reader, wait_open, tick = flight
+    assert pet.trigger_sequence("flightSortie")
+    wait_open("moveRight")
+    worker = pet.window._video
+    for action in ("moveRight", "landRight"):
+        tick()
+        assert pet.window.current_frame.identity[1:4:2] == ("moveRight", 4)
+        _assert_opening(pet, action)
+        reader.can_read.set()
+        wait_open(action)
+        assert pet.window._video is worker and reader.opened == 1
+    tick()
+    reader.can_read.set()
+    qtbot.waitUntil(lambda: pet.window.current_frame.identity[1] == "rest")
+    assert not pet.multiform.busy
+
+
+@pytest.mark.parametrize("surface", ["valid", "missing", "resized", "breaker"])
+def test_takeoff_handoff_holds_only_a_valid_gpu_surface(flight, monkeypatch, surface):
+    pet, presenter, reader, wait_open, tick = flight
+    window = pet.window
+    _start_flight_wander(pet, "takeoff")
+    wait_open("takeoffRight")
+    displayed_hit = window._video_hit
+    if surface == "missing":
+        presenter.video_active = False
+    elif surface == "resized":
+        window._dcomp_presented_key = (*window._dcomp_presented_key[:-1], window.height() + 1)
+    scale = Mock(wraps=window._scaled_surface)
+    monkeypatch.setattr(window, "_scaled_surface", scale)
+    monkeypatch.setattr(presenter, "sync_geometry", Mock())
+    invalidations = []
+    window.input_geometry_changed.connect(lambda _: invalidations.append((window.surface_serial, window._video_hit)))
+    serial = window.surface_serial
+    tick()
+    assert window.current_frame.identity[1:4:2] == ("takeoffRight", 3)
+    _assert_opening(pet, "moveRight")
+    if surface in {"valid", "breaker"}:
+        scale.assert_not_called()
+        presenter.sync_geometry.assert_called_with(visible=True)
+        assert window.video_hw_active and not window.frame_presented
+        assert window._video_hit == displayed_hit
+        assert window.surface_serial == serial + 2  # Outgoing pose, then restored GPU mask.
+        assert (window.surface_serial, displayed_hit) in invalidations
+        if surface == "valid":
+            reader.can_read.set()
+            wait_open("moveRight")
+            scale.assert_not_called()
+        DEFAULT_VIDEO_BREAKER.record_failure("av1", "lost device")
+        window._poll_dcomp_state()
+        assert not pet._pending_video_opening() and window._video_opening_target is None
+    scale.assert_called_once()
+    assert presenter.webps and window.frame_presented and not window._scaled_image.isNull()
+
+
+def test_manual_completion_does_not_switch_back_from_pending_idle(flight, qtbot, monkeypatch):
+    pet, _, reader, wait_open, tick = flight
+    pet.trigger_action("moveRight")
+    wait_open("moveRight")
+    worker = pet.window._video
+    switch = Mock(wraps=worker.switch)
+    monkeypatch.setattr(worker, "switch", switch)
+    tick()
+    assert pet.timeline.action == "rest" and pet._pending_transaction is None
+    assert pet.window.current_frame.identity[1:4:2] == ("moveRight", 4)
+    assert (worker.video, worker.target) == pet.catalog.video_cell("rest", 0)
+    assert pet.window.video_hw_active and pet.window._scaled_image.isNull()
+    reader.can_read.set()
+    qtbot.waitUntil(lambda: pet.window.current_frame.identity[1:4:2] == ("rest", 0))
+    switch.assert_called_once()
+    assert pet.window.video_hw_active and pet.animation_timer.isActive()
 
 
 def test_video_opening_preserves_warming_decoder_across_non_video_idle_ticks(playback, qtbot, monkeypatch):

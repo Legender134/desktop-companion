@@ -297,6 +297,18 @@ class PetInstance(QObject):
     def _now_ms(self) -> int:
         return self.host._now_ms()
 
+    def _motion_time_ms(self) -> float:
+        # The host imports PetInstance and may already be patched before construction.
+        # Check the defining code, not the value of a second clock sample.
+        host_now = getattr(type(self.host), "_now_ms", None)
+        code = getattr(host_now, "__code__", None)
+        if ("_now_ms" in vars(self) or "_now_ms" in vars(self.host)
+                or type(self)._now_ms is not _DEFAULT_PET_NOW_MS
+                or getattr(host_now, "__module__", None) != f"{__package__}.app"
+                or getattr(code, "co_qualname", None) != "DesktopPetApplication._now_ms"):
+            return float(self._now_ms())
+        return self.host._clock.nsecsElapsed() / 1_000_000
+
     def bind(
         self, definition: PetDefinition, prepared: _PreparedPet, window_factory: Callable[[AnimationCatalog], PetWindow], *,
         qa_window: bool = False, audio_player: ActionAudioPlayer | None = None,
@@ -2551,7 +2563,10 @@ class PetInstance(QObject):
         if (not self._in_playback_tick and not self._shut_down and not self._visual_suspended
                 and self._dpr_refresh is None and self._paused_idle_frame is None
                 and not self.host._pack_media_blocked(self.catalog.manifest_path)):
-            now = self._now_ms()
+            motion_ms = None
+            if self.wander_target is not None or self.behavior.current_action is not None:
+                motion_ms = self._motion_time_ms()
+            now = self._now_ms() if motion_ms is None else int(motion_ms)
             deadline = self._animation_deadline
             self._motion_only_tick = (not surface_arrived and self._motion_deadline is not None
                                       and deadline is not None and self._motion_deadline <= now < deadline)
@@ -2562,7 +2577,10 @@ class PetInstance(QObject):
             self._in_playback_tick = self._started
             try:
                 with self._recover_atlas_errors(), self.window.presentation_tick():
-                    self._playback.tick(runtime, now)
+                    if motion_ms is None:
+                        self._playback.tick(runtime, now)
+                    else:
+                        self._playback.tick(runtime, now, motion_ms=motion_ms)
             finally:
                 self._in_playback_tick = False
                 self._motion_only_tick = False
@@ -2782,7 +2800,7 @@ class PetInstance(QObject):
             self._opening_runway = transaction
         try:
             with self.window.presentation_tick():
-                self._playback.last_tick_ms = self._now_ms()
+                self._playback.last_tick_ms = self._motion_time_ms()
                 transaction.start()
         except BaseException:
             self._release_strip_plan()
@@ -3075,7 +3093,7 @@ class PetInstance(QObject):
                 self._restore_behavior_timers()
                 return
             quality = pending.target[3]
-            pose = self.window.video_pose(pending.action, 0, quality)
+            pose = self.window.video_pose(pending.action, 0, quality, consume_opening=True)
             if pose is not None:
                 self._pending_transaction = None
                 self._outgoing_idle = None
@@ -3248,7 +3266,7 @@ class PetInstance(QObject):
             self._on_device_pixel_ratio_changed()
         if self._failed_reload_context is not None:
             self._commit_displayed_form(self.window.current_frame)
-        self._playback.last_tick_ms = self._now_ms()
+        self._playback.last_tick_ms = self._motion_time_ms()
         self._animation_tick(surface_arrived=True)
         self._retry_form_track_restore(retry_exit=True)
         deadlines, self._hidden_deadlines = self._hidden_deadlines, set()
@@ -4402,6 +4420,7 @@ class PetInstance(QObject):
         target, self._drag_target = self._drag_target, None
         if not self._shut_down and self.behavior.mode is BehaviorMode.DRAGGING:
             self._place_drag_target(target if target is not None else self.window.pet_position().toPoint())
+            self.window.snap_motion_origin()
             self._save_window_position()
         self.behavior.end_drag()
         self.host._publish_input_snapshot()
@@ -4551,4 +4570,7 @@ class PetInstance(QObject):
         return self._settings.overrides_for(self.catalog.pet_id).action_weights.get(
             action, default_weight
         )
+
+
+_DEFAULT_PET_NOW_MS = PetInstance._now_ms
 

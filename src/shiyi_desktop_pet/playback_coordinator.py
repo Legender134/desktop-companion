@@ -89,7 +89,7 @@ class PlaybackCoordinator(QObject):
         self.behavior = behavior
         self.timeline = timeline
         self.gaze_smoother = GazeSmoother()
-        self.last_tick_ms = 0
+        self.last_tick_ms = 0.0
         self.fixed_look_degrees: float | None = None
         self.last_cursor_position = QPoint()
         self.last_cursor_move_ms = 0
@@ -105,6 +105,7 @@ class PlaybackCoordinator(QObject):
         self._prefetched_wander_phase_action: ActionKey | None = None
         self._prefetched_return_idle_token: tuple[ActionKey, int] | None = None
         self._runtime_sequence_actions: deque[ActionKey] = deque()
+        self._move_start_fraction_ms = 0.0
         self._move_elapsed_ms = 0.0
         self._move_remainder_x = 0.0
         self._preview_clip = False
@@ -314,7 +315,7 @@ class PlaybackCoordinator(QObject):
             app.window.flush_opening_pose()
             if app._shut_down or app._paused_idle_frame is not None:
                 return
-            now_ms = app._now_ms()
+            now_ms = self._start_move_clock(app) if definition.role is ActionRole.MOVE else app._now_ms()
             if command is not None:
                 app._record_runtime_started(command)
             if app._started:
@@ -336,9 +337,11 @@ class PlaybackCoordinator(QObject):
         app._motion.prepare_manual_burst(app, definition)
 
     def _reset_runtime_movement(self, app: PetRuntime, *, snap: bool = False) -> None:
+        self._move_start_fraction_ms = 0.0
         self._move_elapsed_ms = 0.0
         self._move_remainder_x = 0.0
         app._motion.finish_manual_burst(app, snap=snap)
+        app.window.snap_motion_origin()
 
     def clear_runtime_motion(self, app: PetRuntime) -> None:
         self.click_transition = None
@@ -420,7 +423,7 @@ class PlaybackCoordinator(QObject):
             app.window.flush_opening_pose()
             if app._shut_down or app._paused_idle_frame is not None:
                 return
-            now_ms = app._now_ms()
+            now_ms = self._start_move_clock(app) if definition.role is ActionRole.MOVE else app._now_ms()
             if app._started and not visual_only:
                 app.music.ensure_playing_for_action(
                     action, instance_id=app.instance_id, generation=app.generation,
@@ -524,10 +527,11 @@ class PlaybackCoordinator(QObject):
         app._sync_animation_timer_pacing()
         return True
 
-    def tick(self, app: PetRuntime, now_ms: int | None = None) -> None:
+    def tick(self, app: PetRuntime, now_ms: int | None = None, *, motion_ms: float | None = None) -> None:
         now_ms = app._now_ms() if now_ms is None else now_ms
-        delta_seconds = min(0.1, max(0.0, (now_ms - self.last_tick_ms) / 1000.0))
-        self.last_tick_ms = now_ms
+        motion_ms = now_ms if motion_ms is None else motion_ms
+        delta_seconds = min(0.1, max(0.0, (motion_ms - self.last_tick_ms) / 1000.0))
+        self.last_tick_ms = max(self.last_tick_ms, motion_ms)
         if app._pending_playback is not None:
             if app._pending_idle_active():
                 app._render_pending_idle(now_ms)
@@ -541,7 +545,7 @@ class PlaybackCoordinator(QObject):
         # Keep movement, scripted boundaries and action SFX on their original clock.
         # Only the visible frame belongs to the utterance.
         if owner in {PlaybackOwner.SCRIPTED, PlaybackOwner.MANUAL}:
-            self.advance_manual(app, now_ms)
+            self.advance_manual(app, now_ms, motion_ms=motion_ms)
         elif owner is PlaybackOwner.WANDER:
             self.advance_wander(app, now_ms, delta_seconds)
         elif self._visible_speech is None:
@@ -738,8 +742,8 @@ class PlaybackCoordinator(QObject):
             app.window.flush_opening_pose()
             if app._shut_down or app._paused_idle_frame is not None:
                 return
-            started_ms = app._now_ms()
-            self.last_tick_ms = started_ms
+            self.last_tick_ms = app._motion_time_ms()
+            started_ms = int(self.last_tick_ms)
             self.start(action, started_ms)
             if initial and app._motion.action is not None:
                 self.last_action_played_ms[app._motion.action] = started_ms
@@ -757,6 +761,7 @@ class PlaybackCoordinator(QObject):
         return True
 
     def _show_wander_idle(self, app: PetRuntime, now_ms: int) -> None:
+        app.window.snap_motion_origin()
         idle = app.catalog.idle_action_for(app._current_form())
         ready = self._show_wander_frame(app, idle, 0)
         if not ready:
@@ -909,9 +914,9 @@ class PlaybackCoordinator(QObject):
             self.schedule_autonomous(app)
         return was_active
 
-    def advance_manual(self, app: PetRuntime, now_ms: int) -> None:
+    def advance_manual(self, app: PetRuntime, now_ms: int, *, motion_ms: float | None = None) -> None:
         if self.behavior.mode is BehaviorMode.SCRIPTED_SEQUENCE:
-            self.advance_runtime(app, now_ms)
+            self.advance_runtime(app, now_ms, motion_ms=motion_ms)
             return
         action = self.behavior.current_action
         if action is None:
@@ -940,7 +945,8 @@ class PlaybackCoordinator(QObject):
             elapsed_ms = max(0, adjusted_now - self.timeline.started_ms)
             app._motion.advance_manual_burst(app, elapsed_ms, definition)
         elif definition.role is ActionRole.MOVE:
-            self._advance_move(app, definition.direction, playback_spec, now_ms, step.finished)
+            self._advance_move(app, definition.direction, playback_spec,
+                               now_ms if motion_ms is None else motion_ms, step.finished)
         if not step.finished and playback_spec.loops is not None:
             total_ms = playback_spec.cycle_ms * playback_spec.loops
             remaining_ms = total_ms - max(0, adjusted_now - self.timeline.started_ms)
@@ -972,7 +978,7 @@ class PlaybackCoordinator(QObject):
             restore()
         prefetch(idle, row_count=3, pin_resident=True)
 
-    def advance_runtime(self, app: PetRuntime, now_ms: int) -> None:
+    def advance_runtime(self, app: PetRuntime, now_ms: int, *, motion_ms: float | None = None) -> None:
         controller = app.multiform
         action = self.behavior.current_action
         if action is None:
@@ -1006,7 +1012,8 @@ class PlaybackCoordinator(QObject):
                 return
             app._motion.advance_manual_burst(app, elapsed_ms, definition)
         elif overlay is None and definition.role is ActionRole.MOVE and definition.direction:
-            self._advance_move(app, definition.direction, spec, now_ms, step.finished)
+            self._advance_move(app, definition.direction, spec,
+                               now_ms if motion_ms is None else motion_ms, step.finished)
         if not step.finished:
             if spec.loops is not None and app._runtime_repeat_remaining <= 1:
                 total_ms = spec.cycle_ms * spec.loops
@@ -1027,11 +1034,17 @@ class PlaybackCoordinator(QObject):
             return
         self.finish_runtime_clip(app, now_ms)
 
+    def _start_move_clock(self, app: PetRuntime) -> int:
+        # The timeline stores whole milliseconds. Keep the fraction for the first motion step.
+        started = app._motion_time_ms()
+        self._move_start_fraction_ms = started - int(started)
+        return int(started)
+
     def _advance_move(
-        self, app: PetRuntime, direction: int, spec: AnimationSpec, now_ms: int,
+        self, app: PetRuntime, direction: int, spec: AnimationSpec, now_ms: float,
         finished: bool,
     ) -> None:
-        elapsed = max(0, now_ms - self.timeline.started_ms)
+        elapsed = max(0, now_ms - self.timeline.started_ms - self._move_start_fraction_ms)
         if spec.loops is not None:
             end = spec.cycle_ms * spec.loops * self.speed_multiplier(app)
             elapsed = end if finished else min(end, elapsed)

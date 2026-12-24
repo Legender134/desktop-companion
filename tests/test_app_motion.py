@@ -1,4 +1,6 @@
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QPoint
@@ -12,6 +14,91 @@ from shiyi_desktop_pet.wander import WanderTarget
 
 from app_support import _controller, _dynamic_catalog
 from multiform_app_support import _multiform_controller
+
+
+@pytest.mark.parametrize("source", ["live", "host_instance", "host_class", "pet_instance", "pet_class"])
+def test_motion_clock_excludes_early_pose_nudge_and_preserves_sub_ms(qapp, monkeypatch, source):
+    app, *_ = _controller(qapp, settings=AppSettings(wander_enabled=True, gaze_enabled=False),
+                          catalog_factory=_dynamic_catalog)
+    pet = app.primary_instance
+    now_ns = 1_000_000_000
+    clock = SimpleNamespace(elapsed=lambda: now_ns // 1_000_000, nsecsElapsed=Mock(side_effect=lambda: now_ns))
+    monkeypatch.setattr(app, "_clock", clock)
+    owner = pet if source.startswith("pet_") else app
+    if source.endswith("instance"):
+        monkeypatch.setattr(owner, "_now_ms", lambda: now_ns // 1_000_000)
+    elif source.endswith("class"):
+        monkeypatch.setattr(type(owner), "_now_ms", lambda self: now_ns // 1_000_000)
+    samples = []
+    try:
+        pet._motion.target = Point(400, 100)
+        pet._playback.last_tick_ms = 1000
+        monkeypatch.setattr(pet._playback, "advance_wander",
+                            lambda runtime, pose, delta: samples.append((pose, delta)))
+        for i in range(1, 5):
+            now_ns += 6_250_000
+            if source != "live":
+                assert pet._motion_time_ms() == float(clock.elapsed())
+            pet._motion_deadline = None
+            pet._animation_deadline = clock.elapsed() + (i == 1)
+            pet._animation_tick()
+        assert [pose for pose, _ in samples] == [1007, 1012, 1018, 1025]
+        deltas = [dt for _, dt in samples]
+        assert deltas == pytest.approx([0.00625] * 4 if source == "live" else [0.006, 0.006, 0.006, 0.007])
+        assert pet._playback.last_tick_ms == 1025
+        if source != "live":
+            clock.nsecsElapsed.assert_not_called()
+    finally:
+        app.shutdown()
+
+
+def test_motion_rollover_samples_once_and_never_reintegrates_elapsed_time(qapp, monkeypatch):
+    app, *_ = _controller(qapp, settings=AppSettings(wander_enabled=True, gaze_enabled=False),
+                          catalog_factory=_dynamic_catalog)
+    pet = app.primary_instance
+    clock = SimpleNamespace(elapsed=Mock(return_value=99), nsecsElapsed=Mock(side_effect=[100_000_000, 100_250_000]))
+    deltas = []
+    try:
+        pet._motion.target = Point(400, 100)
+        pet._playback.last_tick_ms = 99.75
+        monkeypatch.setattr(pet._playback, "advance_wander", lambda runtime, pose, dt: deltas.append(dt))
+        with monkeypatch.context() as patch:
+            patch.setattr(app, "_clock", clock)
+            first = pet._motion_time_ms()
+            second = pet._motion_time_ms()
+        assert (first, second) == (100.0, 100.25)
+        clock.elapsed.assert_not_called()
+        assert clock.nsecsElapsed.call_count == 2
+        for sample in (first, 99.0, second):
+            pet._playback.tick(pet, int(sample), motion_ms=sample)
+            assert pet._playback.last_tick_ms == max(first, sample)
+        assert deltas == pytest.approx([0.00025, 0, 0.00025])
+    finally:
+        app.shutdown()
+
+
+def test_manual_move_keeps_fractional_start_and_unadjusted_time(qapp, monkeypatch):
+    app, *_ = _controller(qapp, settings=AppSettings(scale_percent=100, gaze_enabled=False),
+                          catalog_factory=_dynamic_catalog)
+    now_ns = 1_000_750_000
+    clock = SimpleNamespace(elapsed=lambda: now_ns // 1_000_000, nsecsElapsed=lambda: now_ns)
+    monkeypatch.setattr(app, "_clock", clock)
+    app._current_screen_area = lambda: Rect(0, 0, 1800, 900)
+    try:
+        app._move_window(Point(400, 100))
+        app.trigger_action("moveRight")
+        assert app.timeline.started_ms == 1000
+        for step in range(1, 5):
+            now_ns += 6_250_000
+            app._animation_deadline = clock.elapsed() + 1
+            app._animation_tick()
+            assert app._playback._move_elapsed_ms == pytest.approx(step * 6.25)
+            assert app.window._exact_origin.x() == pytest.approx(400 + step * 0.75)
+        app._begin_drag()
+        app._finish_drag(QPoint(404, 100))
+        assert app.window._exact_origin is None
+    finally:
+        app.shutdown()
 
 
 @pytest.mark.parametrize(("action", "direction", "speed", "px_per_second"), [

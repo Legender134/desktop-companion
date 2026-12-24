@@ -350,6 +350,7 @@ class DCompPresenter:
         self._last_matrix: tuple[float, float, float, float, float, float] | None = None
         self._commit_pending = False
         self._last_rect: tuple[int, int, int, int] | None = None
+        self._physical_offset = (0, 0)
         self._geometry_dirty = True
         self._visible = False
         self._click_through: bool | None = None
@@ -636,18 +637,28 @@ class DCompPresenter:
             self._api.user32.SetWindowRgn(self._pet_hwnd, None, False)
             self._api.set_window_long(self._pet_hwnd, _GWL_EXSTYLE, ex & ~_WS_EX_TRANSPARENT)
 
+    def set_physical_offset(self, dx: int, dy: int) -> bool:
+        """Translate the visual HWND only, retaining the physical client size."""
+        offset = int(dx), int(dy)
+        if offset == self._physical_offset:
+            return False
+        self._physical_offset = offset
+        self.invalidate_geometry()
+        return True
+
     def _pet_physical_rect(self) -> tuple[int, int, int, int] | None:
         rect = wintypes.RECT()
         if not self._api.user32.GetWindowRect(self._pet_hwnd, ctypes.byref(rect)):
             return None
-        return rect.left, rect.top, max(1, rect.right - rect.left), max(1, rect.bottom - rect.top)
+        dx, dy = self._physical_offset
+        return rect.left + dx, rect.top + dy, max(1, rect.right - rect.left), max(1, rect.bottom - rect.top)
 
     def invalidate_geometry(self) -> None:
         """Qt received a move, resize or DPI event. Resample at the next upload."""
         self._geometry_dirty = True
 
     def sync_geometry(self, *, visible: bool = True, force_zorder: bool = False) -> tuple[int, int]:
-        """Keep visual_hwnd locked pixel-for-pixel immediately below pet_hwnd."""
+        """Position visual_hwnd immediately below pet_hwnd with the current pixel correction."""
         if self._closed or not self._visual_hwnd:
             return 1, 1
         if not visible:
