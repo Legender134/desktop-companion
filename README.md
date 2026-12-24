@@ -1,8 +1,8 @@
-# 桌面灵伴（DesktopCompanion）v3.9.5
+# 桌面灵伴（DesktopCompanion）v3.9.6
 
 > 面向 **Windows 10 / 11 x64** 的轻量高帧透明桌面宠物。安装包仅 **`25.70 MiB`**（内置默认灵伴 **十一** 与完整运行库，开箱即用），其余角色均以模块化方式托管于杭州云端，提供 **轻享 / 原画 24 FPS / 母带 60 FPS（4K 超分）** 三档按需画质、官方动漫原声配音与头顶精准锚定字幕。
 >
-> 现已完整支持 **多宠同屏召唤**、**本地 AI 角色对话（系统代理直连 + DPAPI 加密密钥 + 角色人设）**、**Zero-Copy GPU 硬件视频图集引擎（旧机自动回退 WebP）**、**60 FPS 宽幅电影级大招无跳动渲染**、**4K 形态联动壁纸**、**实时资源悬浮窗（CPU / 内存 / 显存）**、**42 首官方原声音乐包**，以及 **`v3.9.5` 全新打磨的 160Hz / 175% DPI 零微抖飞行、GPU 视频图集零卡死交接与重构七页主控台**；更新链路全程采用 **Ed25519 离线验签 + 不可变 CAS 增量对象直拉** 与零垃圾自动清理。
+> 现已完整支持 **多宠同屏召唤**、**本地 AI 角色对话（系统代理直连 + DPAPI 加密密钥 + 角色人设）**、**Zero-Copy GPU 硬件视频图集引擎（旧机自动回退 WebP）**、**60 FPS 宽幅电影级大招无跳动渲染**、**4K 形态联动壁纸**、**实时资源悬浮窗（CPU / 内存 / 显存）**、**42 首官方原声音乐包**，以及 **`v3.9.6` 修复 DirectComposition 切换始终置顶后鼠标穿透问题、搭配 `v3.9.5` 160Hz / 175% DPI 零微抖飞行、GPU 视频图集零卡死交接与重构七页主控台**；更新链路全程采用 **Ed25519 离线验签 + 不可变 CAS 增量对象直拉** 与零垃圾自动清理。
 
 <p align="center">
   <img src="docs/images/hub-gallery-store.png" alt="桌面灵伴 v3.9.4 灵伴馆与云端灵伴商店" width="900" />
@@ -22,20 +22,20 @@
 
 ## 快速下载与开始使用
 
-**杭州高速直链、Gitee 与 GitHub 三个平台均仅保留最新正式版（`v3.9.5`）**，普通用户任选一个渠道下载 `DesktopCompanion-3.9.5-setup.exe`（`25.70 MiB`）即可：
+**杭州高速直链、Gitee 与 GitHub 三个平台均仅保留最新正式版（`v3.9.6`）**，普通用户任选一个渠道下载 `DesktopCompanion-3.9.6-setup.exe`（`25.70 MiB`）即可：
 
 | 渠道 | 下载入口 | 说明 |
 |---|---|---|
-| **杭州国内高速直链（推荐）** | [DesktopCompanion-3.9.5-setup.exe](http://47.98.123.93:47635/downloads/DesktopCompanion-3.9.5-setup.exe) | 国内直连满速、支持断点续传 |
-| **Gitee Release（国内镜像）** | [Gitee v3.9.5 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.9.5) | 含安装包与 `SHA256SUMS.txt` |
-| **GitHub Release** | [GitHub v3.9.5 发布页](https://github.com/Legender134/desktop-companion/releases/tag/v3.9.5) | 国际线路下载与 `SHA256SUMS.txt` |
+| **杭州国内高速直链（推荐）** | [DesktopCompanion-3.9.6-setup.exe](http://47.98.123.93:47635/downloads/DesktopCompanion-3.9.6-setup.exe) | 国内直连满速、支持断点续传 |
+| **Gitee Release（国内镜像）** | [Gitee v3.9.6 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.9.6) | 含安装包与 `SHA256SUMS.txt` |
+| **GitHub Release** | [GitHub v3.9.6 发布页](https://github.com/Legender134/desktop-companion/releases/tag/v3.9.6) | 国际线路下载与 `SHA256SUMS.txt` |
 
 > **提示**：请勿下载代码托管页自动生成的 `Source code`（源代码）压缩包，那不是安装程序。  
 > **老用户升级**：`v3.8.0+` 用户直接在软件内打开「**更新与反馈 → 立即检查更新**」即可通过 Ed25519 验签 + CAS 增量更新一键升级，原有设置及所有已下载角色/母带/曲库完好保留。
 
 ### 三步上手
 
-1. 下载并双击 `DesktopCompanion-3.9.5-setup.exe` 完成安装（无需管理员权限，无需安装 Python 或 Qt）。
+1. 下载并双击 `DesktopCompanion-3.9.6-setup.exe` 完成安装（无需管理员权限，无需安装 Python 或 Qt）。
 2. 双击桌面「**桌面灵伴**」快捷方式启动，默认由 **十一** 陪伴在屏幕右下方。
 3. 右键灵伴打开**玻璃拟态快捷浮窗**，或进入**灵伴主控台 → 灵伴馆**，点击云端角色卡片一键下载 **轻享 / 原画 / 母带** 任意档位（支持直接单独下载原画或母带，无需先下轻享）。
 
@@ -197,7 +197,7 @@ Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 
 - **灵伴跑出屏幕或外接显示器断开**：右键右下角托盘图标 → 点击「回到屏幕中央」即可拉回当前光标所在显示器中央。
 - **断网环境使用**：内置「十一」及所有已下载至本地 `%APPDATA%\DesktopCompanion\` 的灵伴、原画/母带包与音乐包均可 100% 离线正常运行；云端商店卡片在断网时优雅降级并提供「重试连接」按钮。
-- **校验安装包完整性**：在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 DesktopCompanion-3.9.5-setup.exe` 并与发布页 `SHA256SUMS.txt` 比对。
+- **校验安装包完整性**：在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 DesktopCompanion-3.9.6-setup.exe` 并与发布页 `SHA256SUMS.txt` 比对。
 - **同人内容声明**：南宫婉、宋玉与紫灵为基于《凡人修仙传》角色制作的非官方同人桌面宠物，仅用于学习与交流，相关角色与原作权利归其各自权利人所有，请勿用于商业用途。
 - **第三方开源许可**：见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 

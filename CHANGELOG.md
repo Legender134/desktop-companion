@@ -2,6 +2,15 @@
 
 这里记录桌面灵伴每个正式版本面向用户的主要变化。新用户通常只需要安装最新版本；覆盖升级会保留现有设置和放在用户宠物目录中的自制宠物包。
 
+## 3.9.6（2026-12-24）
+
+### DirectComposition 切换置顶后鼠标穿透彻底修复
+
+- **修复切换「始终置顶」后宠物永久穿透、右键打不开浮窗与主控台的缺陷**：
+  - 修复 Windows DirectComposition 模式下点击右键浮窗图钉（切换始终置顶）或在主控台/托盘切换置顶状态时，`Qt.WindowType.WindowStaysOnTopHint` 重写 `WS_EX_LAYERED` 导致 `SetLayeredWindowAttributes(LWA_ALPHA=1)` 被清空、宠物窗口从此永久点击穿透且即使重新开启置顶也无法恢复的问题；
+  - 在 `DCompPresenter` 新增 `ensure_hit_window()`，于窗口重新显示（`showEvent`）及点击穿透同步期间自动检测并无闪烁恢复 `LWA_ALPHA=1` 与 `WS_EX_TRANSPARENT` 状态一致；
+  - 补齐单元测试与 Windows 实机 `WindowFromPoint` 置顶往返切换回归测试。
+
 ## 3.9.5（2026-12-24）
 
 ### Zero-Copy GPU 飞行零卡死与 160Hz / 175% DPI 零微抖渲染 × 动作衔接无卡顿 × 南宫婉三形态起降与落云宗宽幅大招精修

@@ -211,6 +211,13 @@ if sys.platform == "win32":
                 wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD,
             ]
             self.user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+            self.user32.GetLayeredWindowAttributes.argtypes = [
+                wintypes.HWND,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(ctypes.c_ubyte),
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            self.user32.GetLayeredWindowAttributes.restype = wintypes.BOOL
 
             self.user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
             self.user32.GetWindowRect.restype = wintypes.BOOL
@@ -589,16 +596,48 @@ class DCompPresenter:
 
     def _configure_pet_hit_window(self) -> None:
         """Switch pet_hwnd from UpdateLayeredWindow mode to LWA_ALPHA=1 hit-test mode."""
+        # Clip to an empty region first so toggling WS_EX_LAYERED on an already-visible
+        # HWND (e.g. after Qt setWindowFlag) never flashes an opaque rectangle.
+        empty_rgn = self._api.gdi32.CreateRectRgn(0, 0, 0, 0)
+        if empty_rgn:
+            if not self._api.user32.SetWindowRgn(self._pet_hwnd, empty_rgn, False):
+                self._api.gdi32.DeleteObject(empty_rgn)
         ex = self._api.get_window_long(self._pet_hwnd, _GWL_EXSTYLE)
         # Toggle WS_EX_LAYERED off->on so Win32 resets any prior UpdateLayeredWindow state.
         if ex & _WS_EX_LAYERED:
             self._api.set_window_long(self._pet_hwnd, _GWL_EXSTYLE, ex & ~_WS_EX_LAYERED)
-        self._api.set_window_long(self._pet_hwnd, _GWL_EXSTYLE, ex | _WS_EX_LAYERED)
+        self._api.set_window_long(
+            self._pet_hwnd, _GWL_EXSTYLE, ex | _WS_EX_LAYERED | _WS_EX_TRANSPARENT,
+        )
         if not self._api.user32.SetLayeredWindowAttributes(self._pet_hwnd, 0, 1, _LWA_ALPHA):
             raise ctypes.WinError(ctypes.get_last_error())
         self._pet_layered_configured = True
         # Start click-through until cursor enters an opaque pet body pixel.
-        self.set_click_through(True)
+        self._click_through = True
+
+    def ensure_hit_window(self) -> bool:
+        """Restore LWA_ALPHA=1 hit-test state if Qt/Win32 reset WS_EX_LAYERED (e.g. setWindowFlag)."""
+        if self._closed or not self._pet_hwnd:
+            return False
+        ex = self._api.get_window_long(self._pet_hwnd, _GWL_EXSTYLE)
+        alpha = ctypes.c_ubyte(0)
+        flags = wintypes.DWORD(0)
+        has_lwa = bool(
+            (ex & _WS_EX_LAYERED)
+            and self._api.user32.GetLayeredWindowAttributes(
+                self._pet_hwnd, None, ctypes.byref(alpha), ctypes.byref(flags),
+            )
+            and (flags.value & _LWA_ALPHA)
+            and alpha.value == 1
+        )
+        if not has_lwa or not self._pet_layered_configured:
+            self._configure_pet_hit_window()
+            return True
+        if self._click_through is not None and bool(ex & _WS_EX_TRANSPARENT) != self._click_through:
+            desired, self._click_through = self._click_through, None
+            self.set_click_through(desired)
+            return True
+        return False
 
     def _restore_pet_hit_window(self) -> None:
         """Restore pet_hwnd back to standard Qt UpdateLayeredWindow mode on close/fallback."""
