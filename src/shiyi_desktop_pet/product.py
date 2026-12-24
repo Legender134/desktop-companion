@@ -1,9 +1,9 @@
-"""Stable product identity for Desktop Companion 3.9.5."""
+"""Stable product identity for Desktop Companion 3.9.6."""
 
 import os
 
 PRODUCT_NAME = "桌面灵伴"
-PRODUCT_VERSION = "3.9.5"
+PRODUCT_VERSION = "3.9.6"
 APP_IDENTIFIER = "DesktopCompanion"
 DEFAULT_RELEASE_KEY_ID = "release-2026-01"
 RELEASE_SIGNING_PUBLIC_KEYS: dict[str, str] = {

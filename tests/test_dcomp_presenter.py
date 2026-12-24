@@ -672,3 +672,119 @@ def test_dcomp_atomic_geometry_swap_never_moves_old_visual_and_drains_retired(qt
         window.close()
         QApplication.processEvents()
     assert all(not api.user32.IsWindow(h) for h in hwnds)
+
+
+def test_dcomp_ensure_hit_window_reconfigures_when_lwa_or_transparent_reset():
+    from shiyi_desktop_pet import _dcomp_presenter as mod
+
+    state = {"ex": mod._WS_EX_LAYERED, "lwa_ok": False, "alpha": 0, "flags": 0, "rgns": [], "set_lwa": 0}
+
+    def get_long(hwnd, idx):
+        return state["ex"]
+
+    def set_long(hwnd, idx, val):
+        prev = state["ex"]
+        state["ex"] = val
+        if not (val & mod._WS_EX_LAYERED):
+            state["lwa_ok"], state["alpha"], state["flags"] = False, 0, 0
+        return prev
+
+    def set_lwa(hwnd, key, alpha, flags):
+        state["lwa_ok"], state["alpha"], state["flags"] = True, alpha, flags
+        state["set_lwa"] += 1
+        return True
+
+    def get_lwa(hwnd, key_ptr, alpha_ptr, flags_ptr):
+        if not state["lwa_ok"]:
+            return False
+        ctypes.cast(alpha_ptr, ctypes.POINTER(ctypes.c_ubyte)).contents.value = state["alpha"]
+        ctypes.cast(flags_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = state["flags"]
+        return True
+
+    def set_rgn(hwnd, rgn, redraw):
+        state["rgns"].append(rgn)
+        return 1
+
+    presenter = object.__new__(DCompPresenter)
+    presenter._closed = False
+    presenter._pet_hwnd = 42
+    presenter._pet_layered_configured = True
+    presenter._click_through = False
+    presenter._api = SimpleNamespace(
+        get_window_long=get_long,
+        set_window_long=set_long,
+        user32=SimpleNamespace(
+            SetLayeredWindowAttributes=set_lwa,
+            GetLayeredWindowAttributes=get_lwa,
+            SetWindowRgn=set_rgn,
+        ),
+        gdi32=SimpleNamespace(CreateRectRgn=lambda *a: 777, DeleteObject=lambda h: True),
+    )
+
+    # Simulated Qt setWindowFlag wiping LWA_ALPHA while keeping WS_EX_LAYERED.
+    assert presenter.ensure_hit_window() is True
+    assert state["set_lwa"] == 1
+    assert state["lwa_ok"] and state["alpha"] == 1 and state["flags"] == mod._LWA_ALPHA
+    assert state["ex"] & mod._WS_EX_TRANSPARENT
+    assert presenter._click_through is True
+
+    # Steady state is a no-op.
+    assert presenter.ensure_hit_window() is False
+    assert state["set_lwa"] == 1
+
+    # Desynced WS_EX_TRANSPARENT bit is also resynced without touching LWA_ALPHA.
+    state["ex"] &= ~mod._WS_EX_TRANSPARENT
+    assert presenter.ensure_hit_window() is True
+    assert state["ex"] & mod._WS_EX_TRANSPARENT
+    assert state["set_lwa"] == 1
+
+
+def test_dcomp_pin_toggle_preserves_lwa_hit_testing(qtbot):
+    """Toggling WindowStaysOnTopHint (pin button) must not leave pet_hwnd permanently click-through."""
+    if not _is_windows_gui():
+        pytest.skip("Windows GUI DirectComposition test")
+    from shiyi_desktop_pet import _dcomp_presenter as mod
+
+    catalog = AnimationCatalog.load_default()
+    window = PetWindow(catalog, use_window_mask=False, enable_dcomp=True)
+    qtbot.addWidget(window)
+    window.move(220, 220)
+    window.set_frame(_asymmetric_frame(200, 200), 100, preserve_anchor=False)
+    window.show()
+    QApplication.processEvents()
+
+    api = mod._Win32Api.get()
+    user32 = api.user32
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+
+    try:
+        assert window.hardware_accelerated and window._dcomp is not None
+        for topmost in (False, True, False, True):
+            window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            window.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, topmost)
+            window.show()
+            QApplication.processEvents()
+
+            hwnd = int(window.winId())
+            assert window.hardware_accelerated and window._dcomp is not None
+            window._dcomp.set_click_through(False)
+
+            alpha = ctypes.c_ubyte(0)
+            flags = wintypes.DWORD(0)
+            assert user32.GetLayeredWindowAttributes(hwnd, None, ctypes.byref(alpha), ctypes.byref(flags))
+            assert (flags.value & mod._LWA_ALPHA) and alpha.value == 1
+
+            pet_ex = api.get_window_long(hwnd, mod._GWL_EXSTYLE)
+            vis_ex = api.get_window_long(window._dcomp.visual_hwnd, mod._GWL_EXSTYLE)
+            assert bool(pet_ex & mod._WS_EX_TOPMOST) is topmost
+            assert bool(vis_ex & mod._WS_EX_TOPMOST) is topmost
+            assert int(user32.GetWindow(hwnd, mod._GW_HWNDNEXT)) == window._dcomp.visual_hwnd
+
+            rect = wintypes.RECT()
+            assert user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            center = wintypes.POINT((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+            assert int(user32.WindowFromPoint(center)) == hwnd
+    finally:
+        window.close()
+        QApplication.processEvents()

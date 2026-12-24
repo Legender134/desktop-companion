@@ -823,6 +823,14 @@ class PetWindow(QWidget):
         if not hwnd:
             return False
         if self._dcomp is not None and self._dcomp.active and self._dcomp_hwnd == hwnd:
+            if hasattr(self._dcomp, "ensure_hit_window"):
+                try:
+                    self._dcomp.ensure_hit_window()
+                except Exception as error:
+                    _LOGGER.warning("DirectComposition hit-window recovery failed, using CPU QPainter: %s", error)
+                    self._teardown_dcomp(permanent=True)
+                    return False
+            self._sync_dcomp_click_through()
             if not self._dcomp_hit_timer.isActive():
                 self._dcomp_hit_timer.start()
             return True
@@ -863,6 +871,13 @@ class PetWindow(QWidget):
         presenter = self._dcomp
         if presenter is None or not presenter.active or not self.isVisible():
             return
+        if hasattr(presenter, "ensure_hit_window"):
+            try:
+                presenter.ensure_hit_window()
+            except Exception as error:
+                _LOGGER.warning("DirectComposition hit-window recovery failed, using CPU QPainter: %s", error)
+                self._teardown_dcomp(permanent=True)
+                return
         if self._drag_active or self._pending_press_offset is not None:
             presenter.set_click_through(False)
             return
