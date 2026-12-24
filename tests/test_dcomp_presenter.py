@@ -6,9 +6,10 @@ import ctypes
 from ctypes import wintypes
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPaintEvent, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -224,6 +225,96 @@ def test_dcomp_geometry_retries_failed_win32_call_without_polling_zorder(monkeyp
     presenter.repair_zorder()
     assert zorder_checks == [(1, mod._GW_HWNDNEXT)]
     assert len(moves) == 3 and not moves[-1][-1] & mod._SWP_NOZORDER
+
+
+@pytest.mark.parametrize("dpr", [1.0, 1.25, 1.5, 1.75, 2.0])
+def test_negative_screen_relative_offsets_follow_qt_rounding(qtbot, monkeypatch, dpr):
+    window = PetWindow(AnimationCatalog.load_default(), use_window_mask=False)
+    qtbot.addWidget(window)
+    base = QPoint(-1919, 137)
+    screen = SimpleNamespace(geometry=lambda: QRect(base.x(), base.y(), 1920, 1080))
+    monkeypatch.setattr(window, "screen", lambda: screen)
+    monkeypatch.setattr(window, "devicePixelRatioF", lambda: dpr)
+    presenter = Mock(active=True)
+    monkeypatch.setattr(window, "_dcomp", presenter)
+    geometry = QRect(0, 0, 200, 200)
+    monkeypatch.setattr(window, "_frame_geometry", lambda: geometry)
+
+    def visual(x):
+        exact = QPointF(x, x)
+        logical = QPoint(round(x), round(x))
+        geometry.moveTopLeft(base + logical)
+        window._exact_origin = QPointF(base) + exact
+        window._update_physical_offset()
+        offset = QPoint(*presenter.set_physical_offset.call_args.args)
+        if exact == QPointF(logical):
+            assert offset == QPoint()
+        native = logical * dpr
+        assert native + offset == (exact * dpr).toPoint()
+        return (native + offset).x()
+
+    positions = [visual(x) for x in range(-12, 1)]
+    assert all(a < b for a, b in zip(positions, positions[1:]))
+    pixels = [visual(i / dpr) for i in range(-12, 1)]
+    assert pixels == list(range(-12, 1))
+    crossing = [visual(-1.6), visual(-1.4)]
+    assert crossing[0] <= crossing[1]
+    if dpr == 1.5:
+        assert crossing == [-2, -2]
+
+
+@pytest.mark.parametrize("screen_x", [0, -1919])
+def test_fractional_flight_moves_visual_in_physical_pixels(qtbot, monkeypatch, screen_x):
+    window = PetWindow(AnimationCatalog.load_default(), use_window_mask=False)
+    qtbot.addWidget(window)
+    window.set_frame(_asymmetric_frame(), 100)
+    window.show()
+    monkeypatch.setattr(window, "devicePixelRatioF", lambda: 1.75)
+    screen = SimpleNamespace(geometry=lambda: QRect(screen_x, 0, 1920, 1080))
+    monkeypatch.setattr(window, "screen", lambda: screen)
+    moves = []
+
+    def get_rect(hwnd, ptr):
+        rect = ctypes.cast(ptr, ctypes.POINTER(wintypes.RECT)).contents
+        native = QPoint(window.x() - screen_x, window.y()) * 1.75
+        rect.left, rect.top = screen_x + native.x(), native.y()
+        rect.right, rect.bottom = rect.left + 350, rect.top + 350
+        return True
+
+    def set_pos(hwnd, after, x, y, width, height, flags):
+        moves.append((x - screen_x, y, width, height))
+        return True
+
+    presenter = object.__new__(DCompPresenter)
+    presenter._api = SimpleNamespace(user32=SimpleNamespace(GetWindowRect=get_rect, SetWindowPos=set_pos))
+    presenter._closed, presenter._visible = False, True
+    presenter._pet_hwnd, presenter._visual_hwnd = 1, 2
+    presenter._dcomp_dev = ctypes.c_void_p(3)
+    presenter._physical_offset, presenter._last_rect = (0, 0), None
+    presenter.hide = presenter.close = lambda: None
+    monkeypatch.setattr(window, "_dcomp", presenter)
+    monkeypatch.setattr(window, "_dcomp_hwnd", 1)
+
+    for x in (100.0, 100.75, 101.5, 102.25, 103.0):
+        with window.presentation_tick():
+            window.move_pet(QPointF(screen_x + x, 100))
+    assert moves == [(x, 175, 350, 350) for x in (175, 176, 178, 179, 180)]
+    assert not presenter.set_physical_offset(0, 0)
+    # These two samples have identical logical geometry even outside a tick.
+    window.move_pet(QPointF(screen_x + 101, 101))
+    window.move_pet(QPointF(screen_x + 100.75, 100.75))
+    assert moves[-2:] == [(177, 177, 350, 350), (176, 176, 350, 350)]
+    assert presenter._physical_offset == (-1, -1)
+    window.snap_motion_origin()
+    assert moves[-1] == (177, 177, 350, 350)
+    assert presenter._physical_offset == (0, 0)
+    for reset in (lambda: window.move_anchor(window.global_anchor()), lambda: window.move(50, 50),
+                  window._clear_drag_state, window.hide):
+        window.move_pet(QPointF(screen_x + 100.75, 100))
+        assert presenter._physical_offset == (-1, 0)
+        window._drag_active = reset == window._clear_drag_state
+        reset()
+        assert window._exact_origin is None and presenter._physical_offset == (0, 0)
 
 
 def test_dcomp_live_lifecycle_mirror_resize_and_clickthrough(qtbot):

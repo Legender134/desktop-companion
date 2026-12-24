@@ -1,8 +1,8 @@
-# 桌面灵伴（DesktopCompanion）v3.9.4
+# 桌面灵伴（DesktopCompanion）v3.9.5
 
-> 面向 **Windows 10 / 11 x64** 的轻量高帧透明桌面宠物。安装包仅 **`25.71 MiB`**（内置默认灵伴 **十一** 与完整运行库，开箱即用），其余角色均以模块化方式托管于杭州云端，提供 **轻享 / 原画 24 FPS / 母带 60 FPS（4K 超分）** 三档按需画质、官方动漫原声配音与头顶精准锚定字幕。
+> 面向 **Windows 10 / 11 x64** 的轻量高帧透明桌面宠物。安装包仅 **`25.70 MiB`**（内置默认灵伴 **十一** 与完整运行库，开箱即用），其余角色均以模块化方式托管于杭州云端，提供 **轻享 / 原画 24 FPS / 母带 60 FPS（4K 超分）** 三档按需画质、官方动漫原声配音与头顶精准锚定字幕。
 >
-> 现已完整支持 **多宠同屏召唤**、**本地 AI 角色对话（系统代理直连 + DPAPI 加密密钥 + 角色人设）**、**Zero-Copy GPU 硬件视频图集引擎（旧机自动回退 WebP）**、**60 FPS 宽幅电影级大招无跳动渲染**、**4K 形态联动壁纸**、**实时资源悬浮窗（CPU / 内存 / 显存）**、**42 首官方原声音乐包**，以及 **`v3.9.4` 全新重构的七页主控台与可拖拽快捷浮窗**；更新链路全程采用 **Ed25519 离线验签 + 不可变 CAS 增量对象直拉** 与零垃圾自动清理。
+> 现已完整支持 **多宠同屏召唤**、**本地 AI 角色对话（系统代理直连 + DPAPI 加密密钥 + 角色人设）**、**Zero-Copy GPU 硬件视频图集引擎（旧机自动回退 WebP）**、**60 FPS 宽幅电影级大招无跳动渲染**、**4K 形态联动壁纸**、**实时资源悬浮窗（CPU / 内存 / 显存）**、**42 首官方原声音乐包**，以及 **`v3.9.5` 全新打磨的 160Hz / 175% DPI 零微抖飞行、GPU 视频图集零卡死交接与重构七页主控台**；更新链路全程采用 **Ed25519 离线验签 + 不可变 CAS 增量对象直拉** 与零垃圾自动清理。
 
 <p align="center">
   <img src="docs/images/hub-gallery-store.png" alt="桌面灵伴 v3.9.4 灵伴馆与云端灵伴商店" width="900" />
@@ -12,7 +12,7 @@
 
 ## 核心亮点一览
 
-- **超轻安装包 · 模块化按需扩展**：安装包仅内置 **十一**（`25.71 MiB`）；南宫婉（正片 3D / Q 版）、宋玉、紫灵三档画质包、宽幅大招扩展包、11 张 4K 形态壁纸与 42 首正片 OST 均可在软件内高速按需下载、热切换或随时卸载。
+- **超轻安装包 · 模块化按需扩展**：安装包仅内置 **十一**（`25.70 MiB`）；南宫婉（正片 3D / Q 版）、宋玉、紫灵三档画质包、宽幅大招扩展包、11 张 4K 形态壁纸与 42 首正片 OST 均可在软件内高速按需下载、热切换或随时卸载。
 - **v3.9.4 全新 UI 与交互体系**：重构「松烟深 / 月白浅」双主题状态视觉与浅色琥珀对比度，升级七页主控台（含 740px 窄屏自动 64px 图标侧栏、`Ctrl+1`–`7` / `Ctrl+W` / `Esc` 快捷键、跨重建二次确认防误触），可拖拽玻璃拟态浮窗支持单行无级缩放（50%–300%），系统托盘支持 Windows 左键单击直接唤醒。
 - **Zero-Copy GPU 硬解引擎 × 满帧无跳动**：自研 `Media Foundation + D3D11 + DirectComposition` 零拷贝视频图集管线与 HLSL 堆叠 Alpha 合成（无硬解设备无缝回退 WebP），搭配高精度 `WaitableTimer` 共享帧调度器，多宠同屏与 `2560×1440` 60fps 宽幅大招丝滑无跳动；实时监控 CPU / 内存 / 独显显存与帧缓存。
 - **多宠同屏 × 本地 AI 角色对话**：桌面同时召唤多只灵伴独立互动，共享渲染预算与语音/动作音零重叠仲裁；内置 OpenAI 兼容 / Gemini / DeepSeek / 本地 Ollama 对话，自动支持 Windows 系统代理，API 密钥经 Windows DPAPI 按站点加密保存。
@@ -22,20 +22,20 @@
 
 ## 快速下载与开始使用
 
-**杭州高速直链、Gitee 与 GitHub 三个平台均仅保留最新正式版（`v3.9.4`）**，普通用户任选一个渠道下载 `DesktopCompanion-3.9.4-setup.exe`（`25.71 MiB`）即可：
+**杭州高速直链、Gitee 与 GitHub 三个平台均仅保留最新正式版（`v3.9.5`）**，普通用户任选一个渠道下载 `DesktopCompanion-3.9.5-setup.exe`（`25.70 MiB`）即可：
 
 | 渠道 | 下载入口 | 说明 |
 |---|---|---|
-| **杭州国内高速直链（推荐）** | [DesktopCompanion-3.9.4-setup.exe](http://47.98.123.93:47635/downloads/DesktopCompanion-3.9.4-setup.exe) | 国内直连满速、支持断点续传 |
-| **Gitee Release（国内镜像）** | [Gitee v3.9.4 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.9.4) | 含安装包与 `SHA256SUMS.txt` |
-| **GitHub Release** | [GitHub v3.9.4 发布页](https://github.com/Legender134/desktop-companion/releases/tag/v3.9.4) | 国际线路下载与 `SHA256SUMS.txt` |
+| **杭州国内高速直链（推荐）** | [DesktopCompanion-3.9.5-setup.exe](http://47.98.123.93:47635/downloads/DesktopCompanion-3.9.5-setup.exe) | 国内直连满速、支持断点续传 |
+| **Gitee Release（国内镜像）** | [Gitee v3.9.5 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.9.5) | 含安装包与 `SHA256SUMS.txt` |
+| **GitHub Release** | [GitHub v3.9.5 发布页](https://github.com/Legender134/desktop-companion/releases/tag/v3.9.5) | 国际线路下载与 `SHA256SUMS.txt` |
 
 > **提示**：请勿下载代码托管页自动生成的 `Source code`（源代码）压缩包，那不是安装程序。  
-> **老用户升级**：`v3.8.0+` 用户直接在软件内打开「**更新与反馈 → 立即检查更新**」即可通过 Ed25519 验签 + CAS 增量更新一键升级（如 `v3.9.3 → v3.9.4` 仅需拉取 **2 个**变化对象），原有设置及所有已下载角色/母带/曲库完好保留。
+> **老用户升级**：`v3.8.0+` 用户直接在软件内打开「**更新与反馈 → 立即检查更新**」即可通过 Ed25519 验签 + CAS 增量更新一键升级，原有设置及所有已下载角色/母带/曲库完好保留。
 
 ### 三步上手
 
-1. 下载并双击 `DesktopCompanion-3.9.4-setup.exe` 完成安装（无需管理员权限，无需安装 Python 或 Qt）。
+1. 下载并双击 `DesktopCompanion-3.9.5-setup.exe` 完成安装（无需管理员权限，无需安装 Python 或 Qt）。
 2. 双击桌面「**桌面灵伴**」快捷方式启动，默认由 **十一** 陪伴在屏幕右下方。
 3. 右键灵伴打开**玻璃拟态快捷浮窗**，或进入**灵伴主控台 → 灵伴馆**，点击云端角色卡片一键下载 **轻享 / 原画 / 母带** 任意档位（支持直接单独下载原画或母带，无需先下轻享）。
 
@@ -48,10 +48,10 @@
 | <img src="docs/images/pet-shiyi.png" alt="十一" height="168" /> | <img src="docs/images/pet-nangongwan3d.png" alt="南宫婉" height="168" /> | <img src="docs/images/pet-songyu.png" alt="宋玉" height="168" /> | <img src="docs/images/pet-ziling.png" alt="紫灵" height="168" /> | <img src="docs/images/pet-nangongwan.png" alt="南宫婉Q版" height="168" /> |
 | :---: | :---: | :---: | :---: | :---: |
 | **十一**（默认内置） | **南宫婉**（云端按需） | **宋玉**（云端按需） | **紫灵**（云端按需） | **南宫婉 Q 版**（云端按需） |
-| 银黑经典虎斑猫<br>16 向平滑注视<br>离线常驻保底 | 蓝银常服 / 朱雀环 / 落云宗<br>3 形态 48 动作 + 6 宽幅神通 · 51 条原片配音<br>轻享 `69.3` / 原画 `167.3`<br>60fps 母带 `926.3 MiB` | 白凤常服 / 宝莲铃 / 抚古筝<br>3 形态 43 动作 · 40 条原片配音<br>抚琴原声 / 曲库伴奏双模式<br>轻享 `47.2` / 原画 `159.3`<br>60fps 母带 `867.6 MiB` | 紫纱 / 白衣 / 辞别 / 天南 / 霓裳<br>5 形态 79 动作 · 60 条原片配音<br>紫金莲涡直切 · 纯光球疾行<br>轻享 `92.1` / 原画 `208.1`<br>60fps 母带 `1,156.6 MiB` | Q 版仙子 · 64 向细腻注视<br>屋顶赏月双形态 · 纯粉光疾行<br>轻享 `22.9 MiB` |
+| 银黑经典虎斑猫<br>16 向平滑注视<br>离线常驻保底 | 蓝银常服 / 朱雀环 / 落云宗<br>3 形态 48 动作 + 6 宽幅神通 · 51 条原片配音<br>轻享 `79.7` / 原画 `175.7`<br>60fps 母带 `1,338.6 MiB` | 白凤常服 / 宝莲铃 / 抚古筝<br>3 形态 43 动作 · 40 条原片配音<br>抚琴原声 / 曲库伴奏双模式<br>轻享 `47.2` / 原画 `159.3`<br>60fps 母带 `867.6 MiB` | 紫纱 / 白衣 / 辞别 / 天南 / 霓裳<br>5 形态 79 动作 · 60 条原片配音<br>紫金莲涡直切 · 纯光球疾行<br>轻享 `92.1` / 原画 `208.1`<br>60fps 母带 `1,156.6 MiB` | Q 版仙子 · 64 向细腻注视<br>屋顶赏月双形态 · 纯粉光疾行<br>轻享 `22.9 MiB` |
 
 > **附加模块化资源（均在软件内按需下载）**：
-> - **南宫婉 · 宽幅神通扩展包**（`nangongwan3d/wide-spells`，三形态 6 组 `2560×1440` 60 FPS 电影级神通与官方 CV 混音，`2.26 GiB`）；
+> - **南宫婉 · 宽幅神通扩展包**（`nangongwan3d/wide-spells`，三形态 6 组 `2560×1440` 60 FPS 电影级神通与官方 CV 混音，内置 10-bit AV1 硬件视频图集，`2.63 GiB`）；
 > - **全角色形态联动 4K 壁纸库**（覆盖南宫婉 3 形态 / 宋玉 3 形态 / 紫灵 5 形态，共 11 张 `3840×2160` 角色主题壁纸，支持随形态自动联动与退出恢复）；
 > - **《凡人修仙传》官方原声曲库**（`rmji-ost`，42 首 48 kHz 主题曲与配乐，仅 **`95.8 MiB`**），下载后可在主控台与快捷浮窗随时点播，也可导入本地音频曲目。
 
@@ -180,7 +180,7 @@ py -3.12 -m venv .venv
 $env:QT_QPA_PLATFORM = "offscreen"
 & .\.venv\Scripts\python.exe -m pytest -q --ignore=tests/integration/test_frozen_smoke.py
 
-# 构建仅内置「十一」的冻结程序、执行烟雾测试并生成 25.71 MiB 安装包
+# 构建仅内置「十一」的冻结程序、执行烟雾测试并生成 25.70 MiB 安装包
 Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 & .\scripts\build_installer.ps1
 & .\.venv\Scripts\python.exe -m pytest tests\integration\test_frozen_smoke.py -q
@@ -197,7 +197,7 @@ Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 
 - **灵伴跑出屏幕或外接显示器断开**：右键右下角托盘图标 → 点击「回到屏幕中央」即可拉回当前光标所在显示器中央。
 - **断网环境使用**：内置「十一」及所有已下载至本地 `%APPDATA%\DesktopCompanion\` 的灵伴、原画/母带包与音乐包均可 100% 离线正常运行；云端商店卡片在断网时优雅降级并提供「重试连接」按钮。
-- **校验安装包完整性**：在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 DesktopCompanion-3.9.4-setup.exe` 并与发布页 `SHA256SUMS.txt` 比对。
+- **校验安装包完整性**：在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 DesktopCompanion-3.9.5-setup.exe` 并与发布页 `SHA256SUMS.txt` 比对。
 - **同人内容声明**：南宫婉、宋玉与紫灵为基于《凡人修仙传》角色制作的非官方同人桌面宠物，仅用于学习与交流，相关角色与原作权利归其各自权利人所有，请勿用于商业用途。
 - **第三方开源许可**：见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
