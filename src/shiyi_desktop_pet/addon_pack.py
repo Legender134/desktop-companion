@@ -79,7 +79,9 @@ def read_addon_metadata(addon_dir: Path) -> dict[str, object]:
     return raw
 
 
-def discover_pet_addon_dirs(addon_root: Path | None, pet_id: str) -> tuple[Path, ...]:
+def discover_pet_addon_dirs(
+    addon_root: Path | None, pet_id: str, *, incomplete_pet_ids: set[str] | None = None,
+) -> tuple[Path, ...]:
     """List installed valid addon directories for ``pet_id`` in deterministic order."""
     if addon_root is None:
         return ()
@@ -89,6 +91,8 @@ def discover_pet_addon_dirs(addon_root: Path | None, pet_id: str) -> tuple[Path,
             return ()
         entries = sorted(pet_addons_dir.iterdir(), key=lambda p: p.name.lower())
     except OSError:
+        if incomplete_pet_ids is not None:
+            incomplete_pet_ids.add(pet_id)
         return ()
     valid: list[Path] = []
     for entry in entries:
@@ -98,6 +102,8 @@ def discover_pet_addon_dirs(addon_root: Path | None, pet_id: str) -> tuple[Path,
             if entry.is_dir() and not entry.is_symlink() and (entry / ADDON_MANIFEST_NAME).is_file():
                 valid.append(entry)
         except OSError:
+            if incomplete_pet_ids is not None:
+                incomplete_pet_ids.add(pet_id)
             continue
     return tuple(valid)
 

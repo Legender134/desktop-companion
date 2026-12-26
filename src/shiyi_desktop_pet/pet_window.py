@@ -4,17 +4,18 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 from ctypes import wintypes
 from dataclasses import replace
 import logging
 import math
 import sys
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import (
-    QByteArray, QEvent, QPoint, QPointF, QRect, QRectF, QSizeF, QThreadPool, QTimer, Qt, Signal,
+    QByteArray, QEvent, QMetaMethod, QPoint, QPointF, QRect, QRectF, QSizeF, QThreadPool, QTimer, Qt, Signal,
 )
 from PySide6.QtGui import (
     QBitmap,
@@ -27,10 +28,12 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from ._animation_atlas import AtlasFrameError
+from ._animation_atlas import AtlasCacheMiss, AtlasFrameError, cached_atlas_reads
 from ._dcomp_presenter import DCompPresenter
+from ._video_native import device_lost
 from .animation_catalog import AnimationCatalog
 from .async_preloader import PreloadCancelled, SurfaceCache, scale_surface, surface_sizes, window_mask_image
+from .hardware_capabilities import DEFAULT_VIDEO_BREAKER, prewarm_hardware_capabilities
 from .hit_zones import BodyHit
 from .render_resources import DecodeSession, ScopedSurfaceCache
 from .models import ActionId, ActionKey, RenderedFrame, VideoAtlasDefinition
@@ -313,7 +316,11 @@ class PetWindow(QWidget):
     visual_visibility_changed = Signal(bool)
     environment_changed = Signal()
     video_frame_available = Signal()
+    # A connected preloader owns cold recovery for the supplied RenderedFrame.
+    # Without a receiver, queue one local recovery at a time.
+    fallback_frame_needed = Signal(object)
     _standalone_surface_ready = Signal(int, object, object)
+    _fallback_surface_ready = Signal(int, object, object)
     _video_ready = Signal(object)
 
     def __init__(
@@ -327,6 +334,7 @@ class PetWindow(QWidget):
         decode_session: DecodeSession | None = None,
     ) -> None:
         super().__init__(parent)
+        prewarm_hardware_capabilities()
         self.instance_id = instance_id
         self._closing = False
         self._catalog = catalog
@@ -335,6 +343,9 @@ class PetWindow(QWidget):
         self._dcomp: DCompPresenter | None = None
         self._video_decode_mode = "auto"
         self._video: VideoPlayback | None = None
+        self._video_device_generation = 0
+        self._failed_video_assets: set[VideoAtlasDefinition] = set()
+        self._video_retry_after = 0.0
         self._retiring_video: VideoPlayback | None = None
         self._retiring_videos: list[VideoPlayback] = []
         self._waiting_video: VideoAtlasDefinition | None = None
@@ -344,10 +355,13 @@ class PetWindow(QWidget):
         self._presented_video_hit = None
         self._video_ready.connect(self._on_video_ready, Qt.ConnectionType.QueuedConnection)
         self._dcomp_hwnd: int = 0
+        self._dcomp_phys_offset = QPoint()
         self._dcomp_failed = False
         self._last_dcomp_hresult: int | None = None
         self._raster_transparent_hwnd = 0
         self._dcomp_presented_key: tuple[object, ...] | None = None
+        self._fallback_serial: int | None = None
+        self._fallback_running = False
         self._current_frame: RenderedFrame | None = None
         self._exact_origin: QPointF | None = None
         self._tick_geometry: QRect | None = None
@@ -374,6 +388,7 @@ class PetWindow(QWidget):
         self._scale_preview = False
         self._surface_serial = 0
         self._standalone_surface_ready.connect(self._accept_standalone_surface, Qt.ConnectionType.QueuedConnection)
+        self._fallback_surface_ready.connect(self._accept_fallback_surface, Qt.ConnectionType.QueuedConnection)
         self._surface_cache = decode_session.surface_cache if decode_session is not None else SurfaceCache()
         self._render_session = decode_session
         if decode_session is not None:
@@ -452,6 +467,8 @@ class PetWindow(QWidget):
         if mode == self._video_decode_mode:
             return
         self._video_decode_mode = mode
+        self._failed_video_assets.clear()
+        self._video_retry_after = 0.0
         redraw = (self._current_frame is not None and getattr(self._catalog, "has_video", False)
                   and self.isVisible() and not self._is_media_blocked())
         self.release_video(keep_hit=redraw)
@@ -469,7 +486,8 @@ class PetWindow(QWidget):
             QTimer.singleShot(0, self, lambda: self._wake_video_opening(opening))
         self._waiting_video = None
         self._video_pose_target = None
-        self._presented_video_hit = None
+        if not keep_hit:
+            self._presented_video_hit = None
         playback, self._video = self._video, None
         if playback is not None:
             try:
@@ -487,15 +505,15 @@ class PetWindow(QWidget):
 
     def wait_for_video_workers(self, deadline: float | None = None) -> bool:
         """Wait up to *deadline* (monotonic seconds) for retiring video workers to finish."""
-        from time import monotonic
-
+        if deadline is None:
+            deadline = monotonic() + 0.35
         self.release_video()
         workers = [p for p in self._retiring_videos if not p.finished]
         if self._retiring_video is not None and not self._retiring_video.finished and self._retiring_video not in workers:
             workers.append(self._retiring_video)
         all_done = True
         for playback in workers:
-            timeout = None if deadline is None else max(0.0, deadline - monotonic())
+            timeout = max(0.0, deadline - monotonic())
             if not playback.join(timeout=timeout):
                 all_done = False
         self._retiring_videos = [p for p in self._retiring_videos if not p.finished]
@@ -510,6 +528,25 @@ class PetWindow(QWidget):
         if self.isVisible() and not self._closing:
             self.input_geometry_changed.emit(self.instance_id)
 
+    def _retire_failed_video(self, playback: VideoPlayback) -> None:
+        if playback.failed_video is not None:
+            self._failed_video_assets.add(playback.failed_video)
+        lost = playback.lost_device
+        self.release_video(keep_hit=True)
+        if lost:
+            self._recover_video_device()
+
+    def _recover_video_device(self) -> None:
+        # A replacement can itself be removed. Don't recreate a device on
+        # every animation tick during a sustained driver reset.
+        self._video_retry_after = monotonic() + 0.5
+        self._dcomp_presented_key = None
+        if self._dcomp is not None and hasattr(self._dcomp, "recover_video_device"):
+            try:
+                self._dcomp.recover_video_device()
+            except Exception:
+                self._teardown_dcomp(permanent=True)
+
     def _request_video(self, action: ActionKey, index: int) -> bool:
         presenter = self._dcomp
         if (self._video_decode_mode == "webp_only" or self._closing or not self.hardware_accelerated
@@ -519,27 +556,37 @@ class PetWindow(QWidget):
         source = self._catalog.video_cell(action, index)
         if source is None:
             return False
-        from .hardware_capabilities import DEFAULT_VIDEO_BREAKER
-
         video, cell = source
-        if DEFAULT_VIDEO_BREAKER.is_tripped(video.codec):
+        if self._video is not None and self._video.finished:
+            self._retire_failed_video(self._video)
+            return False
+        if video in self._failed_video_assets or monotonic() < self._video_retry_after:
             return False
         try:
             device = presenter.d3d_device
+            generation = getattr(presenter, "device_generation", 0)
+            if DEFAULT_VIDEO_BREAKER.is_tripped(video.codec, device=device):
+                return False
+            if self._video is not None and (
+                self._video.device != device or self._video_device_generation != generation
+            ):
+                self.release_video(keep_hit=True)
+            if self._video is not None and self._video.video == video:
+                # The pose claim and its presentation share a live worker and
+                # device. Never reprobe or claim the same sample twice.
+                if self._video.index == cell == self._video.target and self._video.frame is not None:
+                    return True
+                return self._video.request(cell)
             from . import _video_playback as _vp_mod
 
             if not _vp_mod.can_use_hardware_video(
                 video.codec, video.bit_depth, decode_mode=self._video_decode_mode, d3d_device=device,
             ):
                 return False
-            if (self._video is not None and not self._video.finished
-                    and self._video.device == device):
-                if self._video.video != video:
-                    # Retarget the live worker in place so switching between video
-                    # atlases reuses Media Foundation without triggering a WebP storm.
-                    if not self._video.switch(video, cell, self._video_decode_mode, self._render_session):
-                        self.release_video(keep_hit=True)
-            if self._video is None or self._video.video != video or self._video.device != device or self._video.finished:
+            if self._video is not None:
+                if not self._video.switch(video, cell, self._video_decode_mode, self._render_session):
+                    self.release_video(keep_hit=True)
+            if self._video is None:
                 VideoPlayback = _vp_mod.VideoPlayback
 
                 # The previous pose can still be visible until the next tick commits.
@@ -553,11 +600,14 @@ class PetWindow(QWidget):
                 self._video = VideoPlayback(
                     video, device, cell, self._video_decode_mode, self._render_session, self._video_ready.emit,
                 )
+                self._video_device_generation = generation
                 self.destroyed.connect(self._video.close)
             return self._video.request(cell)
         except Exception as exc:
-            DEFAULT_VIDEO_BREAKER.record_failure(video.codec, str(exc))
-            self.release_video()
+            self._video_retry_after = monotonic() + 0.5
+            self.release_video(keep_hit=True)
+            if device_lost(exc):
+                self._recover_video_device()
             _LOGGER.warning("Video atlas initialization failed, using WebP: %s", exc)
             return False
 
@@ -573,7 +623,7 @@ class PetWindow(QWidget):
         if source is None:
             return False
         video, _ = source
-        if video.hitmask_path is None:
+        if video.hitmask_path is None or video in self._failed_video_assets or monotonic() < self._video_retry_after:
             return False
         from .hardware_capabilities import can_use_hardware_video
 
@@ -604,6 +654,9 @@ class PetWindow(QWidget):
         if source == self._video_opening_target:
             return True, None
         if source == self._video_pose_target:
+            if not self.video_pending:
+                self._video_pose_target = None
+                return False, None
             # Keep a distinct reservation even when reopening the same atlas cell.
             self._video_opening_target = source[0], source[1]
             self._video_pose_target = None
@@ -633,7 +686,10 @@ class PetWindow(QWidget):
             if consume_opening:
                 self._video_opening_target = None
             return self._catalog.make_strip_rendered_frame(action, index, quality, QImage())
-        if opening is None and self.is_video_pending_for(action, index):
+        if (opening is None and self._video is not None and not self._video.finished
+                and not self._video.mask_failed and self._video.video.hitmask_path is not None
+                and self._video.index != self._video.target
+                and self._catalog.video_cell(action, index) == (self._video.video, self._video.target)):
             # Until a new set_frame, the queued presentation still belongs to the old pose.
             self._video_pose_target = self._video.video, self._video.target
         return None
@@ -643,9 +699,8 @@ class PetWindow(QWidget):
         playback = self._video
         if playback is None or playback.finished or playback.mask_failed or playback.index == playback.target:
             return False
-        from .hardware_capabilities import DEFAULT_VIDEO_BREAKER
-
-        return (not DEFAULT_VIDEO_BREAKER.is_tripped(playback.video.codec)
+        return (not playback.overdue
+                and not DEFAULT_VIDEO_BREAKER.is_tripped(playback.video.codec, device=playback.device)
                 and (playback.mask is not None or playback.video.hitmask_path is not None))
 
     def is_video_pending_for(self, action: ActionKey, index: int) -> bool:
@@ -668,6 +723,7 @@ class PetWindow(QWidget):
                 self.video_frame_available.emit()
 
     def _on_video_ready(self, playback: VideoPlayback) -> None:
+        self._retiring_videos = [p for p in self._retiring_videos if not p.finished]
         if playback is self._retiring_video and playback.finished:
             self._retiring_video = None
             waiting, self._waiting_video = self._waiting_video, None
@@ -683,15 +739,19 @@ class PetWindow(QWidget):
         if self.presentation_active:
             QTimer.singleShot(0, self, lambda p=playback: self._on_video_ready(p))
             return
-        from .hardware_capabilities import DEFAULT_VIDEO_BREAKER
-
         opening = self._video_opening_target
         pose = self._video_pose_target
-        if DEFAULT_VIDEO_BREAKER.is_tripped(playback.video.codec):
+        if playback.finished:
+            # Device recreation discards the WebP swapchain too.
+            redraw = playback.lost_device or self.video_hw_active or self._scaled_image.isNull()
+            self._retire_failed_video(playback)
+            if self._current_frame is not None and redraw:
+                self._present_current_frame()
+        elif DEFAULT_VIDEO_BREAKER.is_tripped(playback.video.codec, device=playback.device):
             self.release_video(keep_hit=True)
             if self._current_frame is not None:
                 self._present_current_frame()
-        elif playback.finished or (playback.mask_failed and (opening or pose)):
+        elif playback.mask_failed and (opening or pose):
             # Failed or completed without delivering a mask/frame; notify pending video openings to fall back.
             self._video_pose_target = None
         elif (self._current_frame is not None
@@ -700,11 +760,11 @@ class PetWindow(QWidget):
             if not self.video_hw_active or playback.index != playback.target:
                 self._present_current_frame()
             if (playback is self._video and playback.index != playback.target
-                    and not DEFAULT_VIDEO_BREAKER.is_tripped(playback.video.codec)):
+                    and not DEFAULT_VIDEO_BREAKER.is_tripped(playback.video.codec, device=playback.device)):
                 return
         elif opening != (playback.video, playback.target) or not playback.has_ready(playback.target):
             # A queued notification may refer to an earlier cell. Keep the reservation on retry.
-            if (opening or pose) and self.video_pending:
+            if (opening or pose) and (self.video_pending or playback.has_ready(playback.target)):
                 self.video_frame_available.emit()
             return
 
@@ -735,10 +795,8 @@ class PetWindow(QWidget):
         video, cell = source
         if not self._request_video(frame.identity[1], frame.identity[3]):
             if self._video is not None:
-                from .hardware_capabilities import DEFAULT_VIDEO_BREAKER
-
-                if DEFAULT_VIDEO_BREAKER.is_tripped(self._video.video.codec):
-                    self.release_video()
+                if DEFAULT_VIDEO_BREAKER.is_tripped(self._video.video.codec, device=self._video.device):
+                    self.release_video(keep_hit=True)
             return False
         playback = self._video
         gpu = playback.frame
@@ -757,10 +815,16 @@ class PetWindow(QWidget):
                 self._video_hit = playback.mask, cell
             return True
         except Exception as exc:
-            from .hardware_capabilities import DEFAULT_VIDEO_BREAKER
-
-            DEFAULT_VIDEO_BREAKER.record_failure(video.codec, str(exc))
-            self.release_video()
+            lost = device_lost(exc) or getattr(self._dcomp, "video_device_lost", False)
+            if lost:
+                DEFAULT_VIDEO_BREAKER.record_device_failure(video.codec, playback.device, str(exc))
+            elif isinstance(exc, ValueError):
+                self._failed_video_assets.add(video)
+            else:
+                self._video_retry_after = monotonic() + 0.5
+            self.release_video(keep_hit=True)
+            if lost:
+                self._recover_video_device()
             _LOGGER.warning("Video presentation failed, using WebP: %s", exc)
             return False
 
@@ -823,14 +887,9 @@ class PetWindow(QWidget):
         if not hwnd:
             return False
         if self._dcomp is not None and self._dcomp.active and self._dcomp_hwnd == hwnd:
-            if hasattr(self._dcomp, "ensure_hit_window"):
-                try:
-                    self._dcomp.ensure_hit_window()
-                except Exception as error:
-                    _LOGGER.warning("DirectComposition hit-window recovery failed, using CPU QPainter: %s", error)
-                    self._teardown_dcomp(permanent=True)
-                    return False
             self._sync_dcomp_click_through()
+            if not self.hardware_accelerated:
+                return False
             if not self._dcomp_hit_timer.isActive():
                 self._dcomp_hit_timer.start()
             return True
@@ -850,6 +909,8 @@ class PetWindow(QWidget):
         self._update_physical_offset()
         self._dcomp.sync_geometry(visible=True, force_zorder=True)
         self._sync_dcomp_click_through()
+        if not self.hardware_accelerated:
+            return False
         self._dcomp_hit_timer.start()
         return True
 
@@ -858,6 +919,7 @@ class PetWindow(QWidget):
         self._dcomp_hit_timer.stop()
         presenter, self._dcomp = self._dcomp, None
         self._dcomp_hwnd = 0
+        self._dcomp_phys_offset = QPoint()
         self._dcomp_presented_key = None
         if permanent:
             self._dcomp_failed = True
@@ -867,30 +929,31 @@ class PetWindow(QWidget):
         if self.testAttribute(Qt.WidgetAttribute.WA_PaintOnScreen):
             self.setAttribute(Qt.WidgetAttribute.WA_PaintOnScreen, False)
 
-    def _sync_dcomp_click_through(self) -> None:
+    def _sync_dcomp_click_through(self, *, verify: bool = True) -> None:
         presenter = self._dcomp
         if presenter is None or not presenter.active or not self.isVisible():
             return
-        if hasattr(presenter, "ensure_hit_window"):
-            try:
+        try:
+            if verify and hasattr(presenter, "ensure_hit_window"):
                 presenter.ensure_hit_window()
-            except Exception as error:
-                _LOGGER.warning("DirectComposition hit-window recovery failed, using CPU QPainter: %s", error)
-                self._teardown_dcomp(permanent=True)
-                return
-        if self._drag_active or self._pending_press_offset is not None:
-            presenter.set_click_through(False)
-            return
-        local_pos = QPointF(self.mapFromGlobal(QCursor.pos()))
-        presenter.set_click_through(not self.body_hit_test(local_pos))
+            captured = self._drag_active or self._pending_press_offset is not None
+            presenter.set_click_through(
+                not captured and not self.body_hit_test(QPointF(self.mapFromGlobal(QCursor.pos())))
+            )
+        except Exception as error:
+            _LOGGER.warning("DirectComposition hit-window recovery failed, using CPU QPainter: %s", error)
+            self._teardown_dcomp(permanent=True)
+            self._sync_raster_input()
+            if self._current_frame is not None and self._scaled_image.isNull():
+                self._request_fallback_surface(self._current_frame)
+            else:
+                self.update()
 
     def _poll_dcomp_state(self) -> None:
         # Another pet can trip this codec while this window holds a stationary pose.
         if (self._video is not None and self.isVisible() and not self.presentation_active
                 and not self._is_media_blocked()):
-            from .hardware_capabilities import DEFAULT_VIDEO_BREAKER
-
-            if DEFAULT_VIDEO_BREAKER.is_tripped(self._video.video.codec):
+            if DEFAULT_VIDEO_BREAKER.is_tripped(self._video.video.codec, device=self._video.device):
                 self._on_video_ready(self._video)
         if self._dcomp is not None and self._dcomp.active and self.isVisible():
             self._dcomp.repair_zorder()
@@ -935,21 +998,34 @@ class PetWindow(QWidget):
             self.height(),
         )
 
-    def _present_current_frame(self) -> None:
+    def _present_current_frame(self, *, dcomp_checked: bool = False) -> None:
         force_repaint = self._force_next_repaint
         self._force_next_repaint = False
-        if self.isVisible() and self._dcomp_eligible():
+        if not dcomp_checked and self.isVisible() and self._dcomp_eligible():
             self._ensure_dcomp()
         presenter = self._dcomp
         frame = self._current_frame
+        key = self._dcomp_presented_key
+        if (self._scale_preview and frame is not None and key is not None
+                and key[0] == frame.identity and key[3] == frame.mirrored
+                and key[2] == round(self.devicePixelRatioF() * 1000)
+                and (self.video_hw_active if getattr(presenter, "video_active", False)
+                     else not self._scaled_image.isNull())
+                and self.isVisible() and self.hardware_accelerated
+                and hasattr(presenter, "preview_scale") and presenter.preview_scale()):
+            self._dcomp_presented_key = self._dcomp_frame_key()
+            self._finish_frame_presentation()
+            return
         previous_hit = self._video_hit
         self._video_hit = None
         if frame is not None and getattr(self._catalog, "has_video", False) and self.isVisible():
             presented = self._present_video(frame)
             if presented:
+                self._fallback_serial = None
                 self._presented_video_hit = self._video_hit
                 if previous_hit != self._video_hit:
                     self._invalidate_video_input()
+                    self._sync_dcomp_click_through(verify=False)
                 self._dcomp_presented_key = self._dcomp_frame_key()
                 self._finish_frame_presentation()
                 return
@@ -967,12 +1043,24 @@ class PetWindow(QWidget):
                         self._invalidate_video_input()
                     presenter.sync_geometry(visible=True)
                     return
-                # A GPU-only pose lost its decoder or device. Recover this cell, retaining
-                # the geometry already chosen by the action clock and the presentation tick.
+                # Only use already-resident pixels here. A cache eviction must
+                # never turn a GUI repaint into a disk, producer or budget wait.
                 try:
-                    restored, surface = self._scaled_surface(
-                        frame, self._scale_percent, self.devicePixelRatioF(),
-                    )
+                    with cached_atlas_reads():
+                        restored, surface = self._scaled_surface(
+                            frame, self._scale_percent, self.devicePixelRatioF(), cache_only=True,
+                        )
+                except AtlasCacheMiss:
+                    if (key is not None and self.hardware_accelerated
+                            and key[2] == round(self.devicePixelRatioF() * 1000)
+                            and key[-2:] == (self.width(), self.height())):
+                        self._video_hit = self._presented_video_hit
+                        presenter.sync_geometry(visible=True)
+                    if previous_hit != self._video_hit:
+                        self._invalidate_video_input()
+                        self._sync_dcomp_click_through(verify=False)
+                    self._request_fallback_surface(frame)
+                    return
                 except PreloadCancelled:
                     # A retiring pack must not overwrite its successor's surface.
                     return
@@ -980,8 +1068,10 @@ class PetWindow(QWidget):
                     # The atlas error handler already displayed a safe idle pose.
                     return
                 self._current_frame, self._scaled_image = restored, surface
+                self._fallback_serial = None
             if previous_hit is not None:
                 self._invalidate_video_input()
+                self._sync_dcomp_click_through(verify=False)
         if (
             presenter is not None
             and presenter.active
@@ -1119,6 +1209,10 @@ class PetWindow(QWidget):
         previous = self._render_session
         if previous is not session:
             self.release_video()
+            if self._fallback_running:
+                self._surface_serial += 1
+            self._fallback_serial = None
+            self._failed_video_assets.clear()
         if previous is not None and previous is not session:
             previous.set_visible(False)
         if previous is None or self._surface_cache is not previous.surface_cache:
@@ -1179,6 +1273,7 @@ class PetWindow(QWidget):
         screen_dpr: float,
         *,
         preview: bool = False,
+        cache_only: bool = False,
     ) -> tuple[RenderedFrame, QImage]:
         gpu_only = frame.image.isNull() and frame.native_size is not None
         if preview and not gpu_only:
@@ -1189,6 +1284,19 @@ class PetWindow(QWidget):
         catalog = self._catalog
         action = identity[1] if len(identity) > 1 else None
         canonical = self._canonical_surface_key(frame)
+        if (frame.native_size is None and frame.canonical_x_flipped and not frame.mirrored
+                and len(identity) == 5 and identity[0] == catalog.pet_id and action in catalog.action_ids
+                and isinstance(identity[3], int)):
+            # Startup can supply a CPU-mirrored native pose alongside a warmed
+            # unmirrored strip. Flip the physical pixels once, retaining native
+            # geometry and the canonical cache entry for the opposite direction.
+            cell = catalog.strip_surface_key(action, identity[3], identity[2])
+            if cell is not None:
+                warmed = self._surface_cache.get(cell, scale_percent, screen_dpr, cap_to_native=cap_to_native)
+                if warmed is not None:
+                    display = warmed.flipped(Qt.Orientation.Horizontal)
+                    return replace(frame, image=display, body_image=display,
+                                   native_size=(frame.image.width(), frame.image.height())), display
         cached = self._surface_cache.get(
             canonical or identity, scale_percent, screen_dpr, cap_to_native=cap_to_native
         )
@@ -1197,6 +1305,23 @@ class PetWindow(QWidget):
             if canonical is not None:
                 frame = replace(frame, image=cached, body_image=cached)
             return frame, cached
+        if gpu_only and cache_only:
+            if cached is not None:
+                ready = self._surface_cache.cached_frame(
+                    (identity, scale_percent, round(screen_dpr * 1000), cap_to_native)
+                )
+                if ready is not None:
+                    return ready[0], ready[1]
+                # A non-canonical single-layer WebP already includes mirroring.
+                return replace(frame, image=cached, body_image=cached, mirrored=False), cached
+            if len(identity) != 5:
+                raise AtlasCacheMiss
+            native = catalog.cached_rendered_frame(action, identity[3], identity[2])
+            if native is not None:
+                return native, scale_surface(native, scale_percent, screen_dpr, cap_to_native=cap_to_native)
+            if (self.isSignalConnected(QMetaMethod.fromSignal(self.fallback_frame_needed))
+                    or not catalog.video_source_resident(action, identity[3])):
+                raise AtlasCacheMiss
         source = frame
         degraded = False
         if (
@@ -1294,21 +1419,38 @@ class PetWindow(QWidget):
             return
         if self._is_media_blocked() or self._closing or not self.isVisible():
             return
+        self._queue_surface(frame, serial, scale, dpr, cap, canonical, self._standalone_surface_ready)
+
+    def _request_fallback_surface(self, frame: RenderedFrame) -> None:
+        if self._closing or self._is_media_blocked() or self._fallback_serial == self._surface_serial:
+            return
+        self._fallback_serial = self._surface_serial
+        if self.isSignalConnected(QMetaMethod.fromSignal(self.fallback_frame_needed)):
+            self.fallback_frame_needed.emit(frame)
+            return
+        if not self._fallback_running:
+            self._fallback_running = True
+            scale, dpr = self._scale_percent, self.devicePixelRatioF()
+            self._queue_surface(frame, self._surface_serial, scale, dpr, self._cap_to_native(frame, scale, dpr),
+                                self._canonical_surface_key(frame), self._fallback_surface_ready)
+
+    def _queue_surface(self, frame, serial, scale, dpr, cap, canonical, signal) -> None:
         catalog = self._catalog
-        signal = self._standalone_surface_ready
+        session = self._render_session
         mask_needed = self.uses_window_mask
 
         def render() -> None:
             result = error = None
             try:
-                source = catalog.rehydrate_strip_frame(frame) if canonical is not None else None
-                key = canonical if source is not None else frame.identity
-                if source is None:
-                    source = catalog.rehydrate_frame(frame)
-                surface = scale_surface(source, scale, dpr, cap_to_native=cap)
-                display = replace(source, image=surface, body_image=surface) if key == canonical else source
-                mask = window_mask_image(display, surface, scale, dpr) if mask_needed else None
-                result = key, display, surface, mask, scale, dpr, cap
+                with session.processing() if session is not None else nullcontext():
+                    source = catalog.rehydrate_strip_frame(frame) if canonical is not None else None
+                    key = canonical if source is not None else frame.identity
+                    if source is None:
+                        source = catalog.rehydrate_frame(frame)
+                    surface = scale_surface(source, scale, dpr, cap_to_native=cap)
+                    display = replace(source, image=surface, body_image=surface) if key == canonical else source
+                    mask = window_mask_image(display, surface, scale, dpr) if mask_needed else None
+                    result = key, display, surface, mask, scale, dpr, cap
             except Exception as exc:
                 error = exc
             try:
@@ -1317,6 +1459,31 @@ class PetWindow(QWidget):
                 pass  # The standalone widget was destroyed during the read.
 
         QThreadPool.globalInstance().start(render)
+
+    def _accept_fallback_surface(self, serial: int, result, error) -> None:
+        self._fallback_running = False
+        if (self._fallback_serial != self._surface_serial or self._closing or not self.isVisible()
+                or self._is_media_blocked() or self._current_frame is None):
+            return
+        self._fallback_serial = None
+        if serial != self._surface_serial:
+            # Only one worker per window. Coalesce superseded poses to the latest.
+            self._request_fallback_surface(self._current_frame)
+            return
+        if error is not None:
+            if isinstance(error, AtlasFrameError) and self.atlas_error_handler is not None:
+                self.atlas_error_handler(error)
+            elif not isinstance(error, PreloadCancelled):
+                _LOGGER.warning("Could not recover video pose: %s", error)
+            return
+        key, frame, surface, mask, scale, dpr, cap = result
+        if (dpr != self.devicePixelRatioF() or cap != self._cap_to_native(frame, scale, dpr)
+                or surface.isNull()):
+            return
+        self._surface_cache.put(key, scale, dpr, surface, cap_to_native=cap)
+        # This is still the same pending presentation. Preserve its callback.
+        self._current_frame, self._scaled_image, self._scaled_mask = frame, surface, mask
+        self._present_current_frame()
 
     def _accept_standalone_surface(self, serial: int, result, error) -> None:
         if serial != self._surface_serial or self._closing or not self.isVisible():
@@ -1349,7 +1516,12 @@ class PetWindow(QWidget):
         self._discard_frame_presentation()
         self._surface_serial += 1
         previous = self._current_frame
-        self._video_pose_target = None
+        # A cached fallback may trail the clock by one or two cells. It must
+        # not retarget a late decoder away from the exact requested cell.
+        if (self._video is None or not self._video.overdue or self._video_pose_target is None
+                or (source := self._video_source(frame)) is None
+                or source[0] != self._video.video or source[1] == self._video.target):
+            self._video_pose_target = None
         self._video_hit = None
         if self._video is not None and self._video.mask is not None:
             if self._video_source(frame) == (self._video.video, self._video.index):
@@ -1400,7 +1572,11 @@ class PetWindow(QWidget):
 
         self._scale_percent = scale_percent
         self._scale_preview = preview
-        if frame.image.isNull() and self._video_hit is not None:
+        if preview and previous is not None and previous.identity != frame.identity:
+            self._preview_base_image = frame.image
+        if frame.image.isNull() and (self._video_hit is not None or (
+                prescaled is None and getattr(self._catalog, "has_video", False)
+                and self._video_source(frame) is not None)):
             self._preview_base_image = None
             self._scaled_image = QImage()
         elif prescaled is not None:
@@ -1496,14 +1672,17 @@ class PetWindow(QWidget):
 
     def _update_physical_offset(self) -> bool:
         if not self.hardware_accelerated or not hasattr(self._dcomp, "set_physical_offset"):
+            self._dcomp_phys_offset = QPoint()
             return False
         exact = self._exact_origin
         if exact is None:
+            self._dcomp_phys_offset = QPoint()
             return self._dcomp.set_physical_offset(0, 0)
         geom = self._frame_geometry()
         if abs(exact.x() - geom.x()) > 0.5 or abs(exact.y() - geom.y()) > 0.5:
             # The OS constrained the requested geometry or moved us to another display.
             self._exact_origin = None
+            self._dcomp_phys_offset = QPoint()
             return self._dcomp.set_physical_offset(0, 0)
         screen = self.screen()
         base = screen.geometry().topLeft() if screen is not None else QPoint()
@@ -1513,7 +1692,12 @@ class PetWindow(QWidget):
         visual = ((exact - QPointF(base)) * dpr).toPoint()
         native = (geom.topLeft() - base) * dpr
         offset = visual - native
+        self._dcomp_phys_offset = offset
         return self._dcomp.set_physical_offset(offset.x(), offset.y())
+
+    def visual_offset(self) -> QPointF:
+        """Displacement of the visual relative to the integral Qt input window."""
+        return QPointF(self._dcomp_phys_offset) / self.devicePixelRatioF()
 
     def _apply_geometry(self, rect: QRect) -> None:
         if self._tick_geometry is not None:
@@ -1587,7 +1771,7 @@ class PetWindow(QWidget):
             self._anchor_dirty = False
             if not geometry_changed:
                 self.body_anchor_changed.emit()
-        if geometry_changed:
+        if geometry_changed or offset_changed:
             self.input_geometry_changed.emit(self.instance_id)
 
     def flush_opening_pose(self) -> None:
@@ -1619,8 +1803,8 @@ class PetWindow(QWidget):
 
     def body_global_rect(self) -> QRectF:
         """Return the scaled body bounds in global coordinates."""
-        origin = self._frame_geometry().topLeft()
-        return self._scaled_body_rect.translated(float(origin.x()), float(origin.y()))
+        origin = QPointF(self._frame_geometry().topLeft()) + self.visual_offset()
+        return self._scaled_body_rect.translated(origin)
 
     def visible_body_global_rect(self) -> QRectF:
         """Return a stable, form-canonical opaque body box anchored to the character's head crown.
@@ -1715,6 +1899,8 @@ class PetWindow(QWidget):
         frame = self._current_frame
         if self._closing or frame is None:
             return None
+        if not self._dcomp_phys_offset.isNull():
+            local_position = QPointF(local_position) - self.visual_offset()
         actor = self._scaled_body_rect
         if not (actor.left() <= local_position.x() < actor.right()
                 and actor.top() <= local_position.y() < actor.bottom()):
@@ -1749,6 +1935,7 @@ class PetWindow(QWidget):
         generation, form_id = (
             self.body_hit_context() if self.body_hit_context is not None else (0, self._catalog.default_form)
         )
+        position = QPointF(position) - self.visual_offset()
         if self._actor_footprint:
             actor = self._scaled_body_rect
             nx = (position.x() - actor.left()) / actor.width()
@@ -1770,6 +1957,7 @@ class PetWindow(QWidget):
     def set_catalog(self, catalog: AnimationCatalog) -> None:
         """Replace the active catalog without recreating the window."""
         self.release_video()
+        self._failed_video_assets.clear()
         self.cancel_pending_click()
         self._discard_frame_presentation()
         self._surface_serial += 1
@@ -1814,7 +2002,7 @@ class PetWindow(QWidget):
             if self._current_frame is not None and (
                 not self._scaled_image.isNull() or getattr(self._catalog, "has_video", False)
             ):
-                self._present_current_frame()
+                self._present_current_frame(dcomp_checked=True)
         elif (self._current_frame is not None and self._scaled_image.isNull()
               and getattr(self._catalog, "has_video", False)):
             self._present_current_frame()
@@ -1826,7 +2014,9 @@ class PetWindow(QWidget):
     def hideEvent(self, event: QEvent) -> None:
         self._exact_origin = None
         self._update_physical_offset()
-        self.release_video()
+        # hideEvent can run after isVisible() turns false. The hidden DComp
+        # swapchain still owns the last committed pixels until teardown.
+        self.release_video(keep_hit=self.hardware_accelerated and self._dcomp_presented_key is not None)
         self._transition_buffer.release()
         self._discard_frame_presentation()
         self._surface_serial += 1
@@ -1924,6 +2114,8 @@ class PetWindow(QWidget):
         result = super().event(event)
         if event.type() == QEvent.Type.WindowActivate:
             self.stacking_changed.emit(self.instance_id)
+        elif event.type() == QEvent.Type.StyleChange and getattr(self, "_dcomp", None) is not None:
+            self._sync_dcomp_click_through()
         elif event.type() in (QEvent.Type.UngrabMouse, QEvent.Type.WindowDeactivate):
             self._cancel_pointer_capture()
         elif event.type() == QEvent.Type.WindowStateChange:

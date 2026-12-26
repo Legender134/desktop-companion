@@ -290,7 +290,8 @@ try {
         catch { [Console]::Error.WriteLine($_) }
     }
 } finally {
-    if ($lease) { $lease.Dispose() }
+    try { if ($lease) { $lease.Dispose() } }
+    catch { [Console]::Error.WriteLine("Could not close update lease: $_") }
     try {
         if ($ownsStage) {
             if ($recovery) {
@@ -299,9 +300,9 @@ try {
                 Remove-StageTree $stage
             }
         }
-    } finally {
-        Remove-Item -LiteralPath $PSCommandPath -Force
-    }
+    } catch { [Console]::Error.WriteLine("Could not finalize update staging: $_") }
+    try { Remove-Item -LiteralPath $PSCommandPath -Force }
+    catch { [Console]::Error.WriteLine("Could not remove update helper: $_") }
 }
 if ($mayRestart -and $RelaunchExe -and -not $recovery) {
     $exe = Get-SafeAbsolutePath $RelaunchExe

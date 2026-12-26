@@ -1,8 +1,9 @@
 """Validate and resolve hit zones on the canonical body canvas."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
+from math import lcm
 import re
 import time
 
@@ -13,6 +14,8 @@ _ZONE_ID = r"[a-z][A-Za-z0-9_-]{0,63}"
 _ZONE_ID_RE = re.compile(_ZONE_ID)
 _VOICE_TRIGGER_RE = re.compile(rf"(?:hit:)?{_ZONE_ID}")
 _Point = tuple[Fraction, Fraction]
+_Bounds = tuple[float, float, float, float]
+_Edge = tuple[float, float, float, float, int, int, int]
 
 
 @dataclass(frozen=True)
@@ -30,29 +33,61 @@ class HitZoneDefinition:
     actions: tuple[HitZoneActionChoice, ...]
     cooldown_ms: int
     voice_trigger: str
+    _bounds: _Bounds = field(init=False, repr=False, compare=False)
+    _edges: tuple[_Edge, ...] = field(init=False, repr=False, compare=False, default=())
+    _rect_end: _Point | None = field(init=False, repr=False, compare=False, default=None)
+
+    def __post_init__(self) -> None:
+        if self.rect is not None:
+            x, y, width, height = self.rect
+            left, top = _exact_point(x, y)
+            w, h = _exact_point(width, height)
+            end = left + w, top + h
+            object.__setattr__(self, "_rect_end", end)
+            bounds = x, y, float(end[0]), float(end[1])
+        elif self.polygon:
+            xs, ys = zip(*self.polygon)
+            bounds = min(xs), min(ys), max(xs), max(ys)
+            vertices = tuple(_exact_point(x, y) for x, y in self.polygon)
+            edges = []
+            for (x, y), (u, v) in zip(vertices, (*vertices[1:], vertices[0])):
+                # Exact orientation is sign(A*nx + B*ny + C). Clear the
+                # positive denominators once so the ray test uses integers.
+                a, b, c = y - v, u - x, x * v - u * y
+                scale = lcm(a.denominator, b.denominator, c.denominator)
+                edges.append((float(x), float(y), float(u), float(v),
+                              int(a * scale), int(b * scale), int(c * scale)))
+            object.__setattr__(self, "_edges", tuple(edges))
+        else:
+            bounds = 1, 1, 0, 0
+        object.__setattr__(self, "_bounds", bounds)
 
     def contains(self, nx: float, ny: float) -> bool:
         if not (_is_number_between(nx, 0.0, 1.0) and _is_number_between(ny, 0.0, 1.0)):
             return False
-        # Exact decimal arithmetic preserves declared boundaries after normalization.
-        point = _exact_point(nx, ny)
-        if self.rect is not None:
-            x, y, width, height = self.rect
-            left, top = _exact_point(x, y)
-            exact_width, exact_height = _exact_point(width, height)
-            return left <= point[0] <= left + exact_width and top <= point[1] <= top + exact_height
-        if self.polygon is None:
-            return False
+        return self._in_bounds(nx, ny) and self._contains(nx, ny, _exact_point(nx, ny))
 
-        vertices = tuple(_exact_point(x, y) for x, y in self.polygon)
+    def _in_bounds(self, nx: float, ny: float) -> bool:
+        left, top, right, bottom = self._bounds
+        return left <= nx <= right and top <= ny <= bottom
+
+    def _contains(self, nx: float, ny: float, point: _Point) -> bool:
+        if self._rect_end is not None:
+            return point[0] <= self._rect_end[0] and point[1] <= self._rect_end[1]
+        if not self._edges:
+            return False
+        px, py = point
+        ix, iy = px.numerator * py.denominator, py.numerator * px.denominator
+        denominator = px.denominator * py.denominator
         inside = False
-        for start, end in zip(vertices, (*vertices[1:], vertices[0])):
-            side = _orientation(start, end, point)
-            if side == 0 and _within_segment(start, end, point):
+        for x, y, u, v, a, b, c in self._edges:
+            if not (y <= ny <= v or v <= ny <= y):
+                continue
+            side = a * ix + b * iy + c * denominator
+            if side == 0 and (x <= nx <= u or u <= nx <= x):
                 return True
-            if (start[1] > point[1]) != (end[1] > point[1]):
-                if (side > 0) == (end[1] > start[1]):
-                    inside = not inside
+            if (y > ny) != (v > ny) and (side > 0) == (v > y):
+                inside = not inside
         return inside
 
 
@@ -76,16 +111,36 @@ class HitZoneResult:
 class HitZoneResolver:
     """Resolve the topmost zone before checking its cooldown."""
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic, *,
+                 groups: tuple[tuple[HitZoneDefinition, ...], ...] = ()) -> None:
         self._clock = clock
         self._cooldowns: dict[tuple[str, str, str], int] = {}
+        self._groups = {id(group): (group, self._sorted(group)) for group in groups}
+        self._last_group = None
+
+    @staticmethod
+    def _sorted(zones: tuple[HitZoneDefinition, ...]) -> tuple[HitZoneDefinition, ...]:
+        return tuple(sorted(zones, key=lambda item: item.priority, reverse=True))
 
     def resolve(
         self, hit: BodyHit, zones: tuple[HitZoneDefinition, ...]
     ) -> HitZoneResult:
-        # Stable sorting preserves declaration order for equal priorities.
-        for zone in sorted(zones, key=lambda item: item.priority, reverse=True):
-            if not zone.contains(hit.nx, hit.ny):
+        nx, ny = hit.nx, hit.ny
+        if not (_is_number_between(nx, 0.0, 1.0) and _is_number_between(ny, 0.0, 1.0)):
+            return HitZoneResult(None)
+        group = self._groups.get(id(zones))
+        if group is None:
+            # Callers without a catalog may supply a fresh tuple per hit.
+            group = self._last_group
+            if group is None or group[0] is not zones:
+                self._last_group = group = (zones, self._sorted(zones))
+        point = None
+        for zone in group[1]:
+            if not zone._in_bounds(nx, ny):
+                continue
+            if point is None:
+                point = _exact_point(nx, ny)
+            if not zone._contains(nx, ny, point):
                 continue
             if zone.cooldown_ms:
                 key = (hit.instance_id, hit.form_id, zone.id)

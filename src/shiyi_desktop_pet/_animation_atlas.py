@@ -50,6 +50,23 @@ class _AtlasInspection(NamedTuple):
 _reserved_source: ContextVar[tuple[Path, int, Callable[[int], bool]] | None] = ContextVar(
     "reserved_atlas_source", default=None,
 )
+
+
+class AtlasCacheMiss(Exception):
+    """The GUI can use resident pixels, but must defer this read to a worker."""
+
+
+_cache_only = ContextVar("atlas_cache_only", default=False)
+
+
+@contextmanager
+def cached_atlas_reads() -> Iterator[None]:
+    """Guard even a concurrent eviction between a residency check and composition."""
+    token = _cache_only.set(True)
+    try:
+        yield
+    finally:
+        _cache_only.reset(token)
 _scaling_strip: ContextVar[bool] = ContextVar("scaling_atlas_strip", default=False)
 
 
@@ -736,6 +753,11 @@ class _AtlasCache:
         cache_key = key if row is None else (key, row)
         if (shared := self._shared_scope()) is not None:
             resources, revision = shared
+            if _cache_only.get():
+                image = resources.raw_image(revision, cache_key)
+                if image is None:
+                    raise AtlasCacheMiss
+                return image
             atlas = self.definitions[key]
             path = atlas.path if row is None else atlas.row_strips[row]
             encoded = self._encoded_size(path)
@@ -767,6 +789,8 @@ class _AtlasCache:
             if image is not None:
                 self._local_images.move_to_end(cache_key)
                 return image
+            if _cache_only.get():
+                raise AtlasCacheMiss
             future = self._inflight.get(cache_key)
             owner = future is None
             if owner:

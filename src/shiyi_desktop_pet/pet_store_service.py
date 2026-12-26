@@ -31,7 +31,7 @@ from ._pack_archive_io import (
 from ._pet_pack_files import _MANIFEST_NAME, is_valid_pet_id
 from .hd_pack_service import (
     HdPackController, HdPackEntry, PackFileAccess, PackInstallTransaction, _claim_pack_download, _download_and_install_pet_pack,
-    _is_valid_sha256, _release_pack_download, _remove_pet_pack,
+    _PackController, _is_valid_sha256, _release_pack_download, _remove_pet_pack,
     installed_pack_size, pack_has_update, read_installed_pack_sha256,
 )
 from .large_install_gate import ConfirmLargeInstall, InstallRequest, confirm_install_request
@@ -300,10 +300,11 @@ def _fetch_preview(entry: CloudPetEntry, cache_path: Path | None, fingerprint: s
     return preview
 
 
-class PetStoreController(QObject):
+class PetStoreController(_PackController):
     """Queue store work off the Qt thread and publish its state on the Qt thread."""
 
     stateChanged = Signal()
+    previewChanged = Signal(str)
     packInstalled = Signal(str, str)
     packRemoved = Signal(str, str)
 
@@ -357,6 +358,8 @@ class PetStoreController(QObject):
 
     def bind_hd_controller(self, hd: HdPackController) -> None:
         self._hd_packs = hd
+        self._installed = hd._installed
+        self.invalidate_installed_state()
         hd.entry_resolver = self.resolve_hd_entry
 
     @property
@@ -371,7 +374,7 @@ class PetStoreController(QObject):
         self._catalog_received_ns = time.monotonic_ns()
 
     def _raw_entry_for(self, pet_id: str) -> CloudPetEntry | None:
-        return next((entry for entry in self._catalog if entry.pet_id == pet_id), None)
+        return self._entries_by_id.get(pet_id)
 
     def entry_for(self, pet_id: str) -> CloudPetEntry | None:
         entry = self._raw_entry_for(pet_id)
@@ -438,8 +441,12 @@ class PetStoreController(QObject):
         if not silent:
             self.catalog_error = ""
         self.stateChanged.emit()
-        threading.Thread(target=self._run_catalog_fetch,
-                         name="DesktopCompanionPetStoreCatalog", daemon=True).start()
+        try:
+            threading.Thread(target=self._run_catalog_fetch,
+                             name="DesktopCompanionPetStoreCatalog", daemon=True).start()
+        except RuntimeError as error:
+            self._on_catalog_finished(None, str(error))
+            return False
         return True
 
     def _run_catalog_fetch(self) -> None:
@@ -464,11 +471,7 @@ class PetStoreController(QObject):
                 if entry.pet_id in self._previews
                 and self._previews[entry.pet_id][0] == _preview_fingerprint(entry)
             }
-            self._preview_queue = deque(
-                entry for entry in entries if entry.preview_url and entry.pet_id not in self._previews
-                and (entry.pet_id, _preview_fingerprint(entry)) != self._preview_active
-            )
-            self._start_next_preview()
+            self._queue_previews()
         else:
             self._logger.warning("Pet store catalog fetch failed: %s", error)
             self.catalog_error = error or "无法获取宠物商店目录。"
@@ -478,14 +481,36 @@ class PetStoreController(QObject):
         cached = self._previews.get(pet_id)
         return cached[1] if cached is not None else None
 
-    def _start_next_preview(self) -> None:
-        if self._stopped or self._preview_active is not None or not self._preview_queue:
+    def _needs_preview(self, entry: CloudPetEntry) -> bool:
+        return bool(entry.preview_url and entry.pet_id not in self._previews and not any(
+            self.is_installed(entry.pet_id, tier) for tier in _TIER_LABELS
+        ))
+
+    def _queue_previews(self) -> None:
+        if self._stopped:
             return
-        entry = self._preview_queue.popleft()
-        fingerprint = _preview_fingerprint(entry)
-        self._preview_active = (entry.pet_id, fingerprint)
-        threading.Thread(target=self._run_preview_fetch, args=(entry, fingerprint),
-                         name="DesktopCompanionPetStorePreview", daemon=True).start()
+        self._preview_queue = deque(
+            entry for entry in self._catalog if self._needs_preview(entry)
+            and (entry.pet_id, _preview_fingerprint(entry)) != self._preview_active
+        )
+        self._start_next_preview()
+
+    def _start_next_preview(self) -> None:
+        while not self._stopped and self._preview_active is None and self._preview_queue:
+            entry = self._preview_queue.popleft()
+            if not self._needs_preview(entry):
+                continue
+            fingerprint = _preview_fingerprint(entry)
+            self._preview_active = (entry.pet_id, fingerprint)
+            try:
+                threading.Thread(target=self._run_preview_fetch, args=(entry, fingerprint),
+                                 name="DesktopCompanionPetStorePreview", daemon=True).start()
+            except RuntimeError as error:
+                self._preview_active = None
+                self.catalog_error = str(error) or "无法加载宠物预览，请刷新重试。"
+                self._logger.warning("Could not start store preview: %s", error)
+                self.stateChanged.emit()
+            return
 
     def _run_preview_fetch(self, entry: CloudPetEntry, fingerprint: str) -> None:
         path = None
@@ -503,11 +528,13 @@ class PetStoreController(QObject):
     def _on_preview_finished(self, pet_id: str, fingerprint: str, preview: PetPreview | None) -> None:
         if self._stopped:
             return
+        if self._preview_active is not None and self._preview_active != (pet_id, fingerprint):
+            return
         self._preview_active = None
         entry = self.entry_for(pet_id)
         if preview is not None and entry is not None and fingerprint == _preview_fingerprint(entry):
             self._previews[pet_id] = (fingerprint, preview)
-            self.stateChanged.emit()
+            self.previewChanged.emit(pet_id)
         self._start_next_preview()
 
     def _root_for(self, tier: str) -> Path | None:
@@ -532,18 +559,16 @@ class PetStoreController(QObject):
         self.user_pets_root = Path(user_pets_root)
         self.hd_root = Path(hd_root) if hd_root is not None else None
         self.uhd_root = Path(uhd_root) if uhd_root is not None else None
+        self.invalidate_installed_state()
+        self._queue_previews()
         self.stateChanged.emit()
 
     def _installed_path(self, pet_id: str, tier: str) -> Path | None:
         root = self._root_for(tier)
         if root is not None and is_valid_pet_id(pet_id):
             target = root / pet_id
-            manifest = target / _MANIFEST_NAME
-            try:
-                if not (target.is_symlink() or target.is_junction() or manifest.is_symlink()) and manifest.is_file():
-                    return target
-            except OSError:
-                return None
+            if self._installed.available(target, _MANIFEST_NAME):
+                return target
         return None
 
     def is_installed(self, pet_id: str, tier: str = "standard") -> bool:
@@ -559,12 +584,12 @@ class PetStoreController(QObject):
         return self.is_installed(pet_id, "uhd")
 
     def installed_sha256(self, pet_id: str, tier: str = "standard") -> str:
-        return read_installed_pack_sha256(self._installed_path(pet_id, tier))
+        return self._installed.sha256(self._installed_path(pet_id, tier))
 
     def has_update(self, pet_id: str, tier: str = "standard") -> bool:
         entry = self.entry_for(pet_id)
         variant = entry.variants.get(tier) if entry is not None else None
-        return variant is not None and pack_has_update(self._installed_path(pet_id, tier), variant.sha256)
+        return variant is not None and self._installed.has_update(self._installed_path(pet_id, tier), variant.sha256)
 
     def has_any_update(self, pet_id: str) -> bool:
         return (
@@ -577,7 +602,7 @@ class PetStoreController(QObject):
         return tuple(entry.pet_id for entry in self.catalog if self.has_any_update(entry.pet_id))
 
     def installed_size_bytes(self, pet_id: str, tier: str = "standard") -> int:
-        return installed_pack_size(self._installed_path(pet_id, tier))
+        return self._installed.size(self._installed_path(pet_id, tier))
 
     def download_variant(self, pet_id: str, tier: str) -> bool:
         def resolve() -> InstallRequest[tuple[str, CloudPackVariant]] | None:
@@ -587,9 +612,8 @@ class PetStoreController(QObject):
             entry = self.entry_for(pet_id)
             if root is None or entry is None or (variant := entry.variants.get(tier)) is None:
                 return None
-            return InstallRequest(
-                root, (entry.display_name, variant), variant.size_bytes, self.is_installed(pet_id, tier),
-            )
+            installed = self._installed.available(root / pet_id, _MANIFEST_NAME, fresh=True)
+            return InstallRequest(root, (entry.display_name, variant), variant.size_bytes, installed)
 
         request = confirm_install_request(
             resolve, self.confirm_large_install, lambda: self.download_variant(pet_id, tier),
@@ -684,6 +708,7 @@ class PetStoreController(QObject):
             self.stateChanged.emit()
 
     def _on_task_finished(self, pet_id: str, tier: str, ok: bool, error: str, cancelled: bool, verified: bool) -> None:
+        self.invalidate_installed_state()
         cancel = self._cancels.pop(pet_id, None)
         if self._stopped:
             return
@@ -725,8 +750,8 @@ class PetStoreController(QObject):
         if active:
             self.cancel_download(pet_id)
         try:
-            removed = _remove_pet_pack(root / pet_id, require_manifest=True, file_access=self.file_access)
-        except OSError as error:
+            removed = _remove_pet_pack(root / pet_id, file_access=self.file_access)
+        except (OSError, ValueError) as error:
             self._logger.warning("Could not remove store pack for %s (%s): %s", pet_id, tier, error)
             if pet_id not in self._cancels or active:
                 self.tasks[pet_id] = PetStoreTaskState(phase="error", tier=tier, message=f"删除资源包失败：{error}")
@@ -737,6 +762,12 @@ class PetStoreController(QObject):
         return removed or active
 
     def record_variant_removed(self, pet_id: str, tier: str) -> None:
+        self.invalidate_installed_state()
+        entry = self._raw_entry_for(pet_id)
+        if (entry is not None and self._needs_preview(entry)
+                and (pet_id, _preview_fingerprint(entry)) != self._preview_active and entry not in self._preview_queue):
+            self._preview_queue.append(entry)
+            self._start_next_preview()
         if pet_id not in self._cancels and self.task_for(pet_id).tier == tier:
             self.tasks.pop(pet_id, None)
         self.stateChanged.emit()
@@ -746,6 +777,7 @@ class PetStoreController(QObject):
         if self.storage_switch_in_progress():
             return False
         active_tier = self.task_for(pet_id).tier if pet_id in self._cancels else ""
+        self.invalidate_installed_state()
         installed = [tier for tier in ("uhd", "hd", "standard")
                      if tier == active_tier or self.is_installed(pet_id, tier)]
         removed = [self.remove_variant(pet_id, tier) for tier in installed]

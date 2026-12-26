@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import array
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
 from functools import lru_cache
 import math
 from pathlib import Path
 import sys
-from threading import Condition, Event, Thread
+from threading import Condition, Event, Thread, local
 import wave
 
 
@@ -20,6 +20,8 @@ _CLOSE_PEAK_RATIO = 0.025
 _MIN_OPEN_RMS = 0.008
 _MIN_CLOSE_RMS = 0.004
 _MAX_PENDING_REQUESTS = 32
+_CHUNK_BYTES = 128 * 1024
+_analysis = local()
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,12 +43,14 @@ class SpeechEnvelope:
         if self.continuous or not self.active:
             return True, max(0, clamped - speech_start_ms)
         idx = clamped // self.bucket_ms
+        active = idx < len(self.active) and self.active[idx]
+        return active, max(0, self._clock(clamped) - self._clock(max(0, speech_start_ms)))
+
+    def _clock(self, elapsed: int) -> int:
+        idx, within = divmod(elapsed, self.bucket_ms)
         if idx >= len(self.active):
-            return False, self.cumulative_active_ms[-1]
-        is_active = self.active[idx]
-        within = clamped - idx * self.bucket_ms if is_active else 0
-        base = self.cumulative_active_ms[idx]
-        return is_active, base + within
+            return self.cumulative_active_ms[-1] + (self.bucket_ms if self.active[-1] else 0)
+        return self.cumulative_active_ms[idx] + (within if self.active[idx] else 0)
 
 
 def load_speech_envelope(path: Path) -> SpeechEnvelope:
@@ -103,7 +107,7 @@ class _EnvelopeWorker:
             with self._condition:
                 self._condition.wait_for(lambda: bool(self._pending))
                 path = next(iter(self._pending))
-                jobs = [job for job in self._pending.pop(path) if job.set_running_or_notify_cancel()]
+                jobs = [job for job in self._pending.pop(path) if not job.cancelled()]
                 if not jobs:
                     continue
                 drained = Event()
@@ -111,15 +115,21 @@ class _EnvelopeWorker:
                 # retirement can then cancel it or return its lease, with no gap.
                 self._active = path, drained
             error = None
+            # Keep individual futures cancellable until delivery. Cancellation
+            # must escape the LRU function so a partial analysis is never cached.
+            _analysis.jobs = jobs
             try:
                 result = load_speech_envelope(path)
             except BaseException as failure:
                 error = failure
             finally:
+                del _analysis.jobs
                 with self._condition:
                     self._active = None
                     drained.set()
             for job in jobs:
+                if not job.set_running_or_notify_cancel():
+                    continue
                 if error is None:
                     job.set_result(result)
                 else:
@@ -147,32 +157,40 @@ def _cached_speech_envelope(path_str: str, _mtime_ns: int, _ctime_ns: int, _size
         nframes = stream.getnframes()
         if channels <= 0 or framerate <= 0 or nframes <= 0 or sampwidth not in {1, 2}:
             return SpeechEnvelope.make_continuous()
-        raw = stream.readframes(nframes)
-
-    bucket_frames = max(1, (framerate * _BUCKET_MS) // 1000)
-    rms_values: list[float] = []
-    if sampwidth == 2:
-        samples = array.array("h")
-        samples.frombytes(raw)
-        if sys.byteorder != "little":
-            samples.byteswap()
-        scale = 32768.0
-    else:
-        raw_bytes = memoryview(raw)
-        samples = array.array("h", ((b - 128) << 8 for b in raw_bytes))
-        scale = 32768.0
-
-    step = bucket_frames * channels
-    total_samples = len(samples)
-    for start in range(0, total_samples, step):
-        chunk = samples[start : start + step]
-        if not chunk:
-            break
-        energy = 0.0
-        for value in chunk:
-            norm = value / scale
-            energy += norm * norm
-        rms_values.append(math.sqrt(energy / len(chunk)))
+        frame_bytes = channels * sampwidth
+        chunk_frames = max(1, _CHUNK_BYTES // frame_bytes)
+        scale = 32768 if sampwidth == 2 else 128
+        rms_values: list[float] = []
+        position = bucket = energy = count = 0
+        jobs = getattr(_analysis, "jobs", ())
+        while position < nframes:
+            if jobs and all(job.cancelled() for job in jobs):
+                raise CancelledError()
+            raw = stream.readframes(min(chunk_frames, nframes - position))
+            if not raw or len(raw) % frame_bytes:
+                return SpeechEnvelope.make_continuous()
+            if sampwidth == 2 and sys.byteorder != "little":
+                swapped = array.array("h", raw)
+                swapped.byteswap()
+                samples = memoryview(swapped)
+            else:
+                samples = memoryview(raw).cast("h" if sampwidth == 2 else "B")
+            offset = 0
+            while offset < len(samples):
+                # The previous end is the next start, even at fractional rates.
+                end = min(nframes, (bucket + 1) * framerate * _BUCKET_MS // 1000)
+                take = min(len(samples) - offset, (end - position) * channels)
+                part = samples[offset:offset + take]
+                energy += math.sumprod(part, part)
+                if sampwidth == 1:  # Unsigned PCM is centered on 128.
+                    energy += 16384 * take - 256 * sum(part)
+                offset += take
+                count += take
+                position += take // channels
+                if position == end:
+                    rms_values.append(math.sqrt(energy / count) / scale if count else 0.0)
+                    bucket += 1
+                    energy = count = 0
 
     if not rms_values:
         return SpeechEnvelope.make_continuous()

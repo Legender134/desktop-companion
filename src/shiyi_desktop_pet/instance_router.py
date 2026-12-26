@@ -41,6 +41,10 @@ class InputSnapshot:
     def __post_init__(self) -> None:
         object.__setattr__(self, "visible_hits", tuple(self.visible_hits))
 
+    @property
+    def hovered(self) -> bool:
+        return any(hit.body_hit for hit in self.visible_hits)
+
     def digit_intent(self, digit: int) -> DigitIntent | None:
         if self.panel_blocks_digits:
             return None

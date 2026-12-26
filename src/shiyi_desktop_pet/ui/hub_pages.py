@@ -16,7 +16,6 @@ from ..pet_store_service import CloudPetEntry
 from ..product import PRODUCT_NAME, PRODUCT_VERSION
 from ..resource_locator import resource_path
 from ..resource_monitor import (
-    ProcessResourceSampler,
     format_backend_label,
     format_memory_bytes,
 )
@@ -223,6 +222,10 @@ class GalleryPage(HubPage):
         super().__init__(hub, "灵伴馆")
         s = self.state
         self.store = hub.pet_store
+        self._cards = {}
+        self._cloud_entries = {}
+        self._exhibit_plate = None
+        self._exhibit_id = None
         self.store_heading = None
         self.head.addWidget(self.button("刷新" if self.store is not None else "重新扫描", self._refresh,
                                         name="rescan", symbol="restore", role="quiet"))
@@ -240,11 +243,14 @@ class GalleryPage(HubPage):
             task = self.store.task_for(hub.browsing)
             if task.phase in {"downloading", "extracting"}:
                 entry = CloudPetEntry(hub.browsing, task.display_name or hub.browsing)
+        if entry is None and pet is None and s.snapshot.pets:
+            pet = s.snapshot.by_id(s.pet_id) or s.snapshot.pets[0]
+            hub.browsing_pet_id = pet.pet_id
+        self._install_sig = self._compute_install_sig()
+        self._updates, self._tiers, self._extensions = self._install_sig
         if entry is not None:
             self._add_cloud_exhibit(entry)
-        elif pet or s.snapshot.pets:
-            pet = pet or s.snapshot.by_id(s.pet_id) or s.snapshot.pets[0]
-            hub.browsing_pet_id = pet.pet_id
+        elif pet is not None:
             self._add_local_exhibit(pet)
 
         local_ids = {item.pet_id for item in s.snapshot.pets}
@@ -262,31 +268,100 @@ class GalleryPage(HubPage):
                     self.body.addWidget(label(f"{issue.pet_directory.name} · {issue.message}", "warning", wrap=True))
         if self.store is not None:
             self._add_store_section(tuple(item for item in self.store.catalog if item.pet_id not in local_ids))
-        if len(local_ids) <= 1 and (
-            self.store is None
-            or (not self.store.catalog and not self.store.catalog_loading and not self.store.catalog_error)
-        ):
-            self.body.addWidget(
-                label("更多灵伴可放入灵伴目录，或点击右上角“刷新”查看云端灵伴。", "caption", wrap=True)
-            )
+        self._more_pets = None
+        if len(local_ids) <= 1:
+            self._more_pets = label("更多灵伴可放入灵伴目录，或点击右上角“刷新”查看云端灵伴。", "caption", wrap=True)
+            self.body.addWidget(self._more_pets)
+        self._store_status = None
+        self._sync_store_status()
         self.body.addStretch()
+        self._tasks = self._task_states()
         self._struct_sig = self._compute_struct_sig()
+
+    @staticmethod
+    def _task_sig(task):
+        return (task.phase, getattr(task, "tier", None), task.message if task.phase == "error" else "")
+
+    def _task_states(self):
+        store, hd, addons = self.store, self.hub.hd_packs, self.hub.addon_packs
+        target = self.hub.browsing
+        return (
+            tuple((key, self._task_sig(task)) for key, task in store.tasks.items()) if store else (),
+            self._task_sig(hd.task_for(target)) if hd else None,
+            tuple((entry.key, self._task_sig(addons.task_for_key(entry.key)))
+                  for entry, _, _ in self._extensions) if addons else (),
+        )
+
+    def tasks_changed(self):
+        return self._tasks != self._task_states()
 
     def _compute_struct_sig(self):
         s = self.state
+        store, hd, addons = self.store, self.hub.hd_packs, self.hub.addon_packs
+        target = self.hub.browsing
         return (
             self.hub.theme,
             s.instance_id,
             s.pet_id,
-            self.hub.browsing_pet_id,
-            id(s.snapshot),
+            target,
+            store.catalog if store else None,
+            hd.catalog if hd else None,
+            tuple(entry for entry in addons.catalog if entry.pet_id == target) if addons else (),
+            s.snapshot.pets,
+            s.snapshot.issues,
             tuple((p.instance_id, p.pet_id) for p in s.app.instances.values()),
             self.hub.show_issues,
             getattr(s.app, "_migrated_missing_pet_id", None),
         )
 
+    def _compute_install_sig(self):
+        # Receipts can change even when the catalog and snapshot are identical.
+        store, hd, addons = self.store, self.hub.hd_packs, self.hub.addon_packs
+        target = self.hub.browsing
+        updates = {pet.pet_id: self._pack_updates(pet) for pet in self.state.snapshot.pets}
+        if self.state.snapshot.by_id(target) is None:
+            return updates, (), ()
+        tiers = (store is not None and store.is_standard_installed(target),
+                 store is not None and store.is_hd_installed(target),
+                 store is not None and store.is_uhd_installed(target),
+                 hd is not None and hd.is_installed(target))
+        extensions = tuple((entry, addons.is_installed(target, entry.addon_id), addons.has_update(entry))
+                           for entry in addons.entries_for_pet(target)) if addons else ()
+        return updates, tiers, extensions
+
+    def refresh_previews(self, pet_ids=None):
+        changed = False
+        for pet_id in self._cards if pet_ids is None else pet_ids:
+            card = self._cards.get(pet_id)
+            if card is None:
+                continue
+            entry = self._cloud_entries.get(pet_id)
+            preview = self.store.preview_for(pet_id) if entry else self.state.preview(pet_id)
+            if card.preview is preview:
+                continue
+            card.set_preview(preview)
+            if pet_id == self._exhibit_id:
+                self._exhibit_plate.theme = (self.state.cloud_theme(entry.accent_color, preview)
+                                             if entry else self.state.theme(pet_id))
+                self._exhibit_plate.set_preview(preview)
+            changed = True
+        return changed
+
     def sync(self):
-        return self._compute_struct_sig() == self._struct_sig
+        if self.tasks_changed() or self._compute_struct_sig() != self._struct_sig:
+            return False
+        self._sync_store_status()
+        self.refresh_previews()
+        return True
+
+    def sync_packs(self, *, store_only):
+        """Return whether the page is current and whether only portraits changed."""
+        if self.tasks_changed() or self._compute_struct_sig() != self._struct_sig:
+            return False, False
+        status_changed = self._sync_store_status()
+        if self.refresh_previews() and store_only and not status_changed:
+            return True, True
+        return self._compute_install_sig() == self._install_sig, False
 
     def _refresh(self):
         self.hub.run(MenuCommand("refresh_pets"))
@@ -321,7 +396,9 @@ class GalleryPage(HubPage):
         exhibit.setMinimumHeight(244)
         plate = row(exhibit, 15)
         plate.setContentsMargins(11, 11, 15, 11)
-        plate.addWidget(FigurePlate(preview, pet.display_name, theme), 2)
+        self._exhibit_id = pet.pet_id
+        self._exhibit_plate = FigurePlate(preview, pet.display_name, theme)
+        plate.addWidget(self._exhibit_plate, 2)
         bio = column(gap=7)
         content = column(gap=7)
         bio.addStretch()
@@ -366,18 +443,11 @@ class GalleryPage(HubPage):
         hd_packs = self.hub.hd_packs
         entry = store.entry_for(pet_id) if store is not None else None
         variants = entry.variants if entry is not None else {}
-        standard = (
-            pet.is_bundled or pet.pack_tier == "standard"
-            or (store is not None and store.is_standard_installed(pet_id))
-        )
-        store_hd = store is not None and store.is_hd_installed(pet_id)
-        installed_hd = (
-            pet.pack_tier == "hd" or store_hd
-            or (hd_packs is not None and hd_packs.is_installed(pet_id))
-        )
-        store_uhd = store is not None and store.is_uhd_installed(pet_id)
+        store_standard, store_hd, store_uhd, legacy_hd = self._tiers
+        standard = pet.is_bundled or pet.pack_tier == "standard" or store_standard
+        installed_hd = pet.pack_tier == "hd" or store_hd or legacy_hd
         installed_uhd = pet.pack_tier == "uhd" or store_uhd
-        uhd_update, hd_update, std_update = self._pack_updates(pet)
+        uhd_update, hd_update, std_update = self._updates[pet_id]
         tags = capabilities(pet)
         if installed_uhd and not standard and not installed_hd and "母带" not in tags:
             tags += ("母带",)
@@ -541,7 +611,7 @@ class GalleryPage(HubPage):
         addon_ctrl = getattr(self.hub, "addon_packs", None)
         if addon_ctrl is None:
             return
-        for entry in addon_ctrl.entries_for_pet(pet_id):
+        for entry, installed, has_update in self._extensions:
             task = addon_ctrl.task_for(pet_id, entry.addon_id)
             if task.phase in {"downloading", "extracting"}:
                 dl_row = row(gap=6)
@@ -556,7 +626,6 @@ class GalleryPage(HubPage):
                     ))
                 bio.addLayout(dl_row)
                 continue
-            installed = addon_ctrl.is_installed(pet_id, entry.addon_id)
             size_text = format_size(entry.size_bytes) if entry.size_bytes else ""
             addon_tip_parts = [entry.display_name]
             if entry.action_count:
@@ -569,7 +638,7 @@ class GalleryPage(HubPage):
             if entry.description:
                 addon_tip += f"\n{entry.description}"
             if installed:
-                if addon_ctrl.has_update(entry) and entry.download_url:
+                if has_update and entry.download_url:
                     btn = self.button(
                         "更新扩展",
                         lambda p=pet_id, a=entry.addon_id: addon_ctrl.start_download(p, a),
@@ -700,23 +769,38 @@ class GalleryPage(HubPage):
 
     def _add_store_section(self, entries):
         store = self.store
-        if not entries and not store.catalog_loading and not store.catalog_error:
-            return
         heading = row()
-        self.store_heading = label("云端灵伴商店", "heading")
-        heading.addWidget(self.store_heading, 1)
-        if store.catalog_error and not store.catalog_loading:
-            heading.addWidget(self.button("重试连接", store.refresh_catalog, name="galleryStoreRetry",
-                                          symbol="restore", role="quiet"))
+        self._store_title = label("云端灵伴商店", "heading")
+        heading.addWidget(self._store_title, 1)
+        self._retry_store = self.button("重试连接", store.refresh_catalog, name="galleryStoreRetry",
+                                        symbol="restore", role="quiet")
+        heading.addWidget(self._retry_store)
         self.body.addLayout(heading)
-        if store.catalog_loading:
-            self.body.addWidget(label("加载中…", "caption"))
-        elif store.catalog_error:
-            self.body.addWidget(label(store.catalog_error, "warning", wrap=True))
-        else:
-            self.body.addWidget(label(f"{len(entries)} 只 · 可按需下载，不占安装包体积", "caption"))
+        self._store_caption = label("", "caption", wrap=True)
+        self.body.addWidget(self._store_caption)
         if entries:
             self._add_pet_grid(entries, cloud=True)
+
+    def _sync_store_status(self):
+        store = self.store
+        if store is None:
+            return False
+        status = store.catalog_loading, store.catalog_error, store.catalog_loaded
+        if status == self._store_status:
+            return False
+        self._store_status = status
+        loading, error, _ = status
+        count = len(self._cloud_entries)
+        visible = bool(count or loading or error)
+        self.store_heading = self._store_title if visible else None
+        self._store_title.setVisible(visible)
+        self._retry_store.setVisible(bool(error and not loading))
+        self._store_caption.setVisible(visible)
+        set_label_role(self._store_caption, "warning" if error and not loading else "caption")
+        self._store_caption.setText("加载中…" if loading else error or f"{count} 只 · 可按需下载，不占安装包体积")
+        if self._more_pets is not None:
+            self._more_pets.setVisible(not (visible or store.catalog))
+        return True
 
     def _add_pet_grid(self, entries, *, cloud=False):
         grid = QGridLayout()
@@ -736,11 +820,13 @@ class GalleryPage(HubPage):
             else:
                 preview = self.state.preview(pet_id)
                 status = "桌面使用中" if self.state.instance_for_pet(pet_id) else ("浏览中" if selected else "")
-                if any(self._pack_updates(item)):
+                if any(self._updates[pet_id]):
                     status = f"{status} · 有新版" if status else "有新版"
             card = PetChoiceButton(item, preview, self.theme, selected,
                                    lambda key=pet_id: self.hub.browse(key, keep_scroll=not cloud), status=status)
+            self._cards[pet_id] = card
             if cloud:
+                self._cloud_entries[pet_id] = item
                 card.setObjectName(f"cloudPet_{pet_id}")
             grid.addWidget(card, i // 4, i % 4)
         for column_index in range(4):
@@ -785,7 +871,7 @@ class ActionsPage(HubPage):
 
         main = row(gap=10)
         self.body.addLayout(main)
-        self._details_button = self.button("参数详解", s.toggle_command("menu_details_enabled"),
+        self._details_button = self.button("参数详解", lambda: hub.run(self.state.toggle_command("menu_details_enabled")),
                                            name="actionDetails", role="quiet", checked=s.settings.menu_details_enabled)
         actions, group = self.group("动作目录", accessory=self._details_button)
         main.addWidget(actions, 3)
@@ -887,16 +973,12 @@ class ActionsPage(HubPage):
         s = self.state
         if s.instance is None:
             return None
-        track = s.current_music_track
         return (
             s.has_music,
             s.music_config,
             s.can_import_music,
             s.form_music_mode,
-            track.id if track is not None else None,
-            s.music_paused,
-            s.music_playing,
-            tuple(t.id for t in s.form_music_tracks),
+            tuple(s.form_music_tracks),
             getattr(self.hub, "music_category", "all"),
         )
 
@@ -909,6 +991,8 @@ class ActionsPage(HubPage):
         self._select(self.action_list.currentRow())
         if self._compute_music_sig() != self._music_sig:
             self.sync_music_catalog()
+        else:
+            self._sync_playback()
         self.sync_direction()
         return True
 
@@ -932,7 +1016,10 @@ class ActionsPage(HubPage):
         # Replace only the music section so the active pointer gesture keeps its target.
         if self.state.instance is None:
             return
-        self._music_sig = self._compute_music_sig()
+        self._music_label = None
+        self._music_list = None
+        self._track_widgets = {}
+        self._playback_sig = None
         previous = self._music_panel
         self._music_panel = self._form_music_controls() if self.state.has_music else self._music_pack_download_prompt()
         if previous is not None:
@@ -946,6 +1033,53 @@ class ActionsPage(HubPage):
             previous.deleteLater()
         if self._music_panel is not None:
             self.body.insertWidget(self._music_index, self._music_panel)
+        self._music_sig = self._compute_music_sig()
+        self._sync_playback()
+
+    def _sync_playback(self):
+        if self._music_label is None:
+            return
+        s = self.state
+        track = s.current_music_track
+        current = track.id if track else None
+        playing, paused = s.music_playing, s.music_paused
+        signature = current, playing, paused
+        if signature == self._playback_sig:
+            return
+        previous = self._playback_sig[0] if self._playback_sig else None
+        self._playback_sig = signature
+        if playing and track is not None:
+            artist = f" — {track.artist}" if track.artist else ""
+            now_playing = f"正在播放：《{track.title}》{artist}"
+        elif paused and track is not None:
+            now_playing = f"已暂停：《{track.title}》"
+        else:
+            now_playing = f"共 {len(s.form_music_tracks)} 首 · 点击点播或随机播放"
+        self._music_label.setText(now_playing)
+        toggle = "暂停播放" if playing else ("继续播放" if paused and track else "开始播放")
+        self._music_toggle.setText(toggle)
+        self._music_toggle.setAccessibleName(toggle)
+        self._music_toggle.setChecked(playing)
+        set_label_role(self._music_toggle, "" if playing else "primary")
+        set_label_role(self._music_next, "primary" if playing else "")
+        if previous == current:
+            return
+        old = self._track_widgets.get(previous)
+        new = self._track_widgets.get(current)
+        if self._music_list is not None:
+            scroll = self._music_list.verticalScrollBar()
+            position = scroll.value()
+            if old is not None:
+                old.setIcon(QIcon())
+            if new is not None:
+                new.setIcon(icon("sound", self.theme.accent))
+            self._music_list.setCurrentItem(new)
+            scroll.setValue(position)
+        else:
+            if old is not None:
+                old.setChecked(False)
+            if new is not None:
+                new.setChecked(True)
 
     def _form_music_controls(self):
         s = self.state
@@ -953,18 +1087,10 @@ class ActionsPage(HubPage):
         if cfg is None:
             return
         tracks = s.form_music_tracks
-        track = s.current_music_track
-        if s.music_playing and track is not None:
-            artist = f" — {track.artist}" if track.artist else ""
-            now_playing = f"正在播放：《{track.title}》{artist}"
-        elif s.music_paused and track is not None:
-            now_playing = f"已暂停：《{track.title}》"
-        else:
-            now_playing = f"共 {len(tracks)} 首 · 点击点播或随机播放"
         panel, group = self.group(s.form_music_label)
-        track_label = ElidedLabel(now_playing, "caption")
-        track_label.setObjectName("hubMusicNowPlaying")
-        group.addWidget(track_label)
+        self._music_label = ElidedLabel("", "caption")
+        self._music_label.setObjectName("hubMusicNowPlaying")
+        group.addWidget(self._music_label)
         if s.has_form_music:
             mode_row = FlowLayout(spacing=6)
             mode_row.addWidget(self.button(
@@ -983,20 +1109,17 @@ class ActionsPage(HubPage):
             ))
             group.addLayout(mode_row)
         controls = FlowLayout(spacing=6)
-        toggle_text = "暂停播放" if s.music_playing else ("继续播放" if (s.music_paused and track is not None) else "开始播放")
-        controls.addWidget(self.button(
-            toggle_text, MenuCommand("music_toggle"), name="hubMusicToggle",
-            checked=s.music_playing, role="primary" if not s.music_playing else "",
-        ))
-        controls.addWidget(self.button(
-            "换一首", MenuCommand("music_next"), name="hubMusicNext", symbol="random",
-            role="primary" if s.music_playing else "",
-        ))
+        self._music_toggle = self.button("开始播放", MenuCommand("music_toggle"), name="hubMusicToggle",
+                                         checked=False, role="primary")
+        self._music_next = self.button("换一首", MenuCommand("music_next"), name="hubMusicNext", symbol="random")
+        controls.addWidget(self._music_toggle)
+        controls.addWidget(self._music_next)
         if s.can_import_music:
             controls.addWidget(self.button("导入本地曲目", MenuCommand("music_import"), name="hubMusicImport", symbol="folder"))
         music_ctrl = getattr(self.hub, "music_packs", None)
         if music_ctrl is not None:
-            for entry in music_ctrl.all_known_entries():
+            entries = music_ctrl.all_known_entries()
+            for entry in entries:
                 task = music_ctrl.task_for(entry.pack_id)
                 if task.phase in {"downloading", "extracting"}:
                     continue
@@ -1024,7 +1147,7 @@ class ActionsPage(HubPage):
                     controls.addWidget(btn)
         group.addLayout(controls)
         if music_ctrl is not None:
-            for entry in music_ctrl.all_known_entries():
+            for entry in entries:
                 task = music_ctrl.task_for(entry.pack_id)
                 if task.phase in {"downloading", "extracting"}:
                     dl_row = row(gap=6)
@@ -1076,9 +1199,8 @@ class ActionsPage(HubPage):
             track_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             item_height = max(27, self.fontMetrics().height() + 7)
             track_list.setFixedHeight(item_height * max(1, min(6, len(shown))) + 2)
-            active_row = -1
-            for idx, item in enumerate(shown):
-                is_current = track is not None and track.id == item.id
+            self._music_list = track_list
+            for item in shown:
                 artist_part = f" · {item.artist}" if item.artist else ""
                 if item.duration_ms > 0:
                     mins, secs = divmod(item.duration_ms // 1000, 60)
@@ -1087,15 +1209,11 @@ class ActionsPage(HubPage):
                     dur_part = ""
                 badge = " [自导]" if item.is_custom else (" [主题曲]" if item.category == "vocal" else "")
                 row_item = QListWidgetItem(f"{item.title}{artist_part}{badge}{dur_part}")
-                if is_current:
-                    row_item.setIcon(icon("sound", self.theme.accent))
+                self._track_widgets[item.id] = row_item
                 row_item.setSizeHint(QSize(0, item_height))
                 row_item.setData(Qt.ItemDataRole.UserRole, item.id)
                 track_list.addItem(row_item)
-                if is_current:
-                    active_row = idx
-            if active_row >= 0:
-                track_list.setCurrentRow(active_row)
+
             def _select_track(li, *, from_activate=False):
                 track_id = li.data(Qt.ItemDataRole.UserRole)
                 now = monotonic()
@@ -1124,12 +1242,13 @@ class ActionsPage(HubPage):
         else:
             tracks_flow = FlowLayout(spacing=6)
             for item in shown:
-                active = track is not None and track.id == item.id
                 tag = " [自导]" if item.is_custom else ""
-                tracks_flow.addWidget(self.button(
+                button = self.button(
                     f"{item.title}{tag}", MenuCommand("music_select", item.id),
-                    name=f"musicTrack_{item.id}", checked=active, elide=True,
-                ))
+                    name=f"musicTrack_{item.id}", checked=False, elide=True,
+                )
+                self._track_widgets[item.id] = button
+                tracks_flow.addWidget(button)
                 if item.is_custom:
                     rm = self.button(
                         "删", MenuCommand("music_remove", item.id),
@@ -1201,7 +1320,9 @@ class ActionsPage(HubPage):
             parts = []
             if definition.audio_path:
                 parts.append("含专属音效")
-            parts.append("循环播放" if spec.loops else "单次播放")
+            parts.append("循环播放" if spec.loops is None else (
+                "单次播放" if spec.loops == 1 else f"播放 {spec.loops} 次"
+            ))
             parts.append("双击条目或点击下方按钮可在桌面播放")
             text = " · ".join(parts)
         self.detail.setText(text)
@@ -1484,6 +1605,7 @@ class BehaviorPage(HubPage):
             self._last_committed_volume = val
             self.hub.run(MenuCommand("voice_volume", val / 100))
 
+        self._commit_volume = commit_volume
         self._voice_debounce.timeout.connect(lambda: commit_volume(slider.value()))
         slider.sliderReleased.connect(lambda: commit_volume(slider.sliderPosition()))
 
@@ -1495,6 +1617,10 @@ class BehaviorPage(HubPage):
         slider.valueChanged.connect(on_volume_changed)
         layout.addLayout(controls)
         self.body.addWidget(panel)
+
+    def flush_pending(self):
+        if self._voice_slider is not None and self._voice_debounce.isActive():
+            self._commit_volume(self._voice_slider.value())
 
     def sync_hook(self):
         status = self.hub.manager.hook_status()
@@ -1765,10 +1891,7 @@ class DisplayPage(HubPage):
         layout.addWidget(self._resource_details_box)
         self.body.addWidget(card)
 
-        self._resource_timer = QTimer(self)
-        self._resource_timer.setInterval(1000)
-        self._resource_timer.timeout.connect(self._refresh_resource_monitor)
-        self._refresh_resource_monitor()
+        self._resource_timer = self.hub.manager._resource_timer
 
     def _toggle_resource_details(self):
         self._resource_details_expanded = not self._resource_details_expanded
@@ -1782,11 +1905,9 @@ class DisplayPage(HubPage):
         if btn is not None:
             btn.setChecked(self.hub.manager.resource_hud_visible)
 
-    def _refresh_resource_monitor(self):
-        sampler = getattr(self, "_resource_sampler", None)
-        if sampler is None:
-            return
-        snap = sampler.sample(self.state.app)
+    def _refresh_resource_monitor(self, snap=None):
+        if snap is None:
+            snap = self.hub.manager.resource_snapshot()
         self._res_cpu.setText(f"{snap.cpu_percent:.1f}%")
         self._res_vram.setText(format_memory_bytes(snap.vram_dedicated_bytes))
         self._res_ram.setText(format_memory_bytes(snap.ram_working_set_bytes))
@@ -1804,43 +1925,19 @@ class DisplayPage(HubPage):
         self._res_video.setText(f"{snap.hw_summary} · {status}")
         self._sync_resource_hud_toggle()
 
-    def _cleanup_resource_monitor(self, *_):
-        timer = getattr(self, "_resource_timer", None)
-        if timer is not None:
-            try:
-                timer.stop()
-            except RuntimeError:
-                pass
-        self._resource_sampler = None
-
     def showEvent(self, event):
         super().showEvent(event)
-        timer = getattr(self, "_resource_timer", None)
-        if timer is not None:
-            self._refresh_resource_monitor()
-            if not timer.isActive():
-                timer.start()
+        self.hub.manager.watch_resources(self._refresh_resource_monitor)
 
     def hideEvent(self, event):
-        timer = getattr(self, "_resource_timer", None)
-        if timer is not None:
-            try:
-                timer.stop()
-            except RuntimeError:
-                pass
+        self.hub.manager.unwatch_resources(self._refresh_resource_monitor)
         super().hideEvent(event)
 
     def _add_storage_card(self):
         app = self.state.app
         migration = getattr(app, "storage_migration", None)
         mig_state = migration.state if migration is not None else None
-        busy = bool(
-            (migration is not None and migration.is_busy)
-            or (getattr(app, "pet_store", None) is not None and app.pet_store.is_busy)
-            or (getattr(app, "hd_packs", None) is not None and app.hd_packs.is_busy)
-            or (getattr(app, "addon_packs", None) is not None and app.addon_packs.is_busy)
-            or (getattr(app, "music_packs", None) is not None and app.music_packs.is_busy)
-        )
+        busy = self._storage_busy()
         fallback_reason = getattr(app, "storage_fallback_reason", "")
         is_custom = bool(getattr(app, "is_custom_storage", False))
         badge_text = "盘符离线 · 已回退" if fallback_reason else ("自定义路径" if is_custom else "默认路径")
@@ -1951,10 +2048,14 @@ class DisplayPage(HubPage):
         else:
             self.storage_progress_bar.setRange(0, 0)
 
+    def _storage_busy(self):
+        app = self.state.app
+        return any(getattr(getattr(app, name, None), "is_busy", False)
+                   for name in ("storage_migration", "pet_store", "hd_packs", "addon_packs", "music_packs"))
+
     def sync_storage(self):
         migration = getattr(self.state.app, "storage_migration", None)
-        if migration is not None:
-            self._sync_storage_progress(migration.state)
-            busy = migration.is_busy
-            self.storage_change_btn.setEnabled(not busy)
-            self.storage_reset_btn.setEnabled(bool(getattr(self.state.app, "is_custom_storage", False)) and not busy)
+        self._sync_storage_progress(migration.state if migration else None)
+        busy = self._storage_busy()
+        self.storage_change_btn.setEnabled(not busy)
+        self.storage_reset_btn.setEnabled(bool(getattr(self.state.app, "is_custom_storage", False)) and not busy)

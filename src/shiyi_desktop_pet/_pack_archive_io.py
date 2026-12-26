@@ -35,6 +35,7 @@ _RECOVERY_DIRECTORY = re.compile(r"\.(?:previous|rejected|retiring)-([A-Za-z0-9]
 PACK_RECEIPT_NAME = ".pack-receipt.json"
 MAX_PACK_RECORD_BYTES = 16 * 1024
 _MAX_PACK_CONTENT_BYTES = 8192 * 1024 * 1024
+_SPACE_CHECK_INTERVAL = 8 * 1024 * 1024
 _MOVEFILE_REPLACE_EXISTING = 0x1
 _MOVEFILE_WRITE_THROUGH = 0x8
 
@@ -184,6 +185,7 @@ def stream_download(
     total = expected_size if expected_size is not None else header_size
     if disk_path is not None:
         free = shutil.disk_usage(disk_path).free
+        since_check = 0
         if total is not None and total > free:
             raise error_type(f"磁盘空间不足，无法保存{label}。")
 
@@ -203,8 +205,15 @@ def stream_download(
             raise error_type(f"{label}超过下载大小上限。")
         if total is not None and downloaded > total:
             raise error_type(f"{label}大小校验失败。")
-        if disk_path is not None and len(chunk) > shutil.disk_usage(disk_path).free:
-            raise error_type(f"磁盘空间不足，无法保存{label}。")
+        if disk_path is not None:
+            # Debit buffered writes too. Recheck before each write near exhaustion.
+            if since_check >= _SPACE_CHECK_INTERVAL or free <= max(_SPACE_CHECK_INTERVAL, len(chunk)):
+                free = shutil.disk_usage(disk_path).free
+                since_check = 0
+            if len(chunk) > free:
+                raise error_type(f"磁盘空间不足，无法保存{label}。")
+            free -= len(chunk)
+            since_check += len(chunk)
         output.write(chunk)
         hasher.update(chunk)
         if progress_cb is not None:
@@ -585,6 +594,8 @@ class PackRemovalJournal:
             removed = _directory_identity(self.removed)
             if original is None and removed == self.identity:
                 durable_pack_replace(self.removed, self.directory)
+                if _directory_identity(self.directory) != self.identity or _directory_identity(self.removed) is not None:
+                    raise ValueError(f"Cannot confirm restored pack: {self.directory}")
             elif original != self.identity or removed is not None:
                 raise ValueError(f"Cannot restore uncommitted pack removal: {self.directory}")
         self.path.unlink(missing_ok=True)
@@ -745,6 +756,7 @@ class PackSwapJournal:
     def begin(
         cls, directory: Path, staged: Path, receipt: dict[str, str | int], content_sha256: str,
         *, vault: Path | None = None, check_cancelled: Callable[[], None] | None = None,
+        release_readers: Callable[[], None] | None = None,
     ) -> PackSwapJournal:
         from ._predecessor import prepare_predecessor
 
@@ -759,7 +771,7 @@ class PackSwapJournal:
         proof = prepare_predecessor(
             directory, staged, transaction_id,
             vault=vault if vault is not None else cls.preservation_root(directory),
-            check_cancelled=check_cancelled,
+            check_cancelled=check_cancelled, release_readers=release_readers,
         )
         if (None if proof is None else tuple(proof["identity"])) != predecessor:
             raise OSError("Pack predecessor changed while preparing its preservation copy")
@@ -939,7 +951,7 @@ class PackSwapJournal:
             )
         self.remove_record()
 
-    def rollback(self) -> PackSwapJournal | None:
+    def rollback(self, *, keep_pending: bool = False) -> PackSwapJournal | None:
         if self.phase != "pending" or self.standalone_commit or _directory_identity(self.retirement) is not None:
             raise ValueError("Cannot roll back a pack install during retirement")
         target, backup = _directory_identity(self.directory), _directory_identity(self.backup)
@@ -952,11 +964,12 @@ class PackSwapJournal:
             target = None
         if target is None and backup is not None and backup == self.predecessor:
             durable_pack_replace(self.backup, self.directory)
-            target, backup = backup, None
+        target, backup = _directory_identity(self.directory), _directory_identity(self.backup)
         if target != self.predecessor or backup is not None:
             raise ValueError("Cannot identify the original pack for rollback")
         if rejected is None:
-            self.remove_record()
+            if not keep_pending:
+                self.remove_record()
             return None
         rolled_back = replace(self, phase="rolled_back")
         rolled_back.write()
@@ -1062,6 +1075,7 @@ def inspect_pack_recovery_artifacts(
 
 def _recover_pack_removals(
     root: Path, settings: InstallSettingsState | None, busy: Callable[[Path], bool],
+    only: frozenset[Path] | None,
 ) -> set[Path]:
     blocked = set()
     for record in root.iterdir():
@@ -1069,6 +1083,8 @@ def _recover_pack_removals(
         if match is None:
             continue
         target = root / match[1]
+        if only is not None and target not in only:
+            continue
         committed = False
         try:
             journal = PackRemovalJournal.load(target, match[2], record)
@@ -1094,12 +1110,16 @@ def recover_pack_install_journals(
     validate_successor: Callable[[Path], bool],
     busy: Callable[[Path], bool],
     vault: Path | None = None,
+    only: frozenset[Path] | None = None,
+    rolled_back_absent: set[Path] | None = None,
 ) -> frozenset[Path]:
     """Reconcile removals and installs before the registry can read their targets."""
     try:
         root = checked_directory(root)
-        blocked = _recover_pack_removals(root, settings, busy)
+        blocked = _recover_pack_removals(root, settings, busy, only)
         journals = _pack_install_journals(root)
+        if only is not None:
+            journals = [entry for entry in journals if entry[0] in only]
     except FileNotFoundError:
         return frozenset()
     except (OSError, ValueError) as error:
@@ -1125,12 +1145,16 @@ def recover_pack_install_journals(
             elif ((journal.phase == "retiring" and journal.predecessor_proof is not None) or journal.standalone_commit
                   or (settings is not None and settings.proves_commit(transaction_id))):
                 journal.finish(validate_successor)
+                continue
             elif journal.can_rollback(settings):
                 rolled_back = journal.rollback()
                 if rolled_back is not None:
                     rolled_back.finish_rollback()
             else:
                 raise ValueError("Pack journal and settings commit disagree")
+            # Only a completed first-install rollback explains a missing target.
+            if journal.predecessor is None and rolled_back_absent is not None and _directory_identity(target) is None:
+                rolled_back_absent.add(target)
         except (OSError, ValueError, RecursionError) as error:
             _LOGGER.warning("Preserving unresolved pack install %s: %s", path, error)
             blocked.add(target)

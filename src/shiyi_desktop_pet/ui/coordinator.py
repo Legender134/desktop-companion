@@ -1,11 +1,12 @@
-"""Own transient UI, with no polling timer and no atlas loader."""
+"""Own transient UI and sample telemetry only while monitoring surfaces are visible."""
 
 from pathlib import Path
 from dataclasses import replace
 import sys
 import threading
+from time import monotonic
 
-from PySide6.QtCore import QMetaObject, QObject, Qt, QUrl, Slot
+from PySide6.QtCore import QMetaObject, QObject, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 
 from ..resource_monitor import ProcessResourceSampler
@@ -13,7 +14,12 @@ from .state import UIState
 from .theme import platform_hints, prepare_surface_fonts
 
 
+_SELECTION_COMMANDS = {"pet", "pack_tier_mode", "hd_pack_mode"}
+
+
 class CompanionUIManager(QObject):
+    _hardware_ready = Signal(str)
+
     def __init__(self, app):
         super().__init__(app._host_root)
         self.app = app
@@ -25,11 +31,22 @@ class CompanionUIManager(QObject):
         self.active_tray = None
         self._refocus_after_pin = None
         self.in_command = False
+        self._switching = False
+        self._pending_selection = None
         self.focus_blocks_digits = False
         self._revisions = {}
         self._saved_quick_drafts = {}
         self._shared_sampler = None
         self._hw_probe_started = False
+        self._hw_summary = "正在检测硬件能力…"
+        self._hardware_ready.connect(self._set_hardware_summary, Qt.ConnectionType.QueuedConnection)
+        self._resource_listeners = set()
+        self._resource_snapshot = None
+        self._sampled_at = 0.0
+        self._resource_timer = QTimer()
+        self._resource_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._resource_timer.setInterval(1000)
+        self._resource_timer.timeout.connect(self._publish_resources)
         self._pending = False
         self._stopped = False
         hints = platform_hints()
@@ -87,15 +104,69 @@ class CompanionUIManager(QObject):
         if self._hw_probe_started or self._stopped:
             return
         self._hw_probe_started = True
-        from ..hardware_capabilities import probe_hardware_capabilities
+        from ..hardware_capabilities import cached_hardware_capabilities, probe_hardware_capabilities
+
+        self._hw_summary = cached_hardware_capabilities().summary_label
 
         def _worker():
             try:
-                probe_hardware_capabilities()
+                summary = probe_hardware_capabilities().summary_label
             except Exception:
-                pass
+                summary = "硬件能力未知"
+            if not self._stopped:
+                try:
+                    self._hardware_ready.emit(summary)
+                except RuntimeError:
+                    pass  # The Qt host was destroyed during the probe.
 
         threading.Thread(target=_worker, name="hw-cap-probe", daemon=True).start()
+
+    @Slot(str)
+    def _set_hardware_summary(self, summary):
+        if self._stopped:
+            return
+        self._hw_summary = summary
+        if self._resource_snapshot is not None:
+            self._resource_snapshot = replace(self._resource_snapshot, hw_summary=summary)
+            self._distribute_resources()
+
+    def _sample_resources(self):
+        snap = self.shared_resource_sampler().sample(self.app, include_capabilities=False)
+        self._resource_snapshot = replace(snap, hw_summary=self._hw_summary)
+        self._sampled_at = monotonic()
+
+    def resource_snapshot(self):
+        # The timer owns sampling while active. Joining surfaces and theme
+        # refreshes reuse its current sample even if a tick is due.
+        if self._resource_snapshot is None or (
+            not self._resource_timer.isActive() and monotonic() - self._sampled_at >= 1
+        ):
+            self._sample_resources()
+        return self._resource_snapshot
+
+    def watch_resources(self, listener):
+        if self._stopped:
+            return
+        snapshot = self.resource_snapshot()
+        self._resource_listeners.add(listener)
+        if not self._resource_timer.isActive():
+            self._resource_timer.start()
+        listener(snapshot)
+
+    def unwatch_resources(self, listener):
+        self._resource_listeners.discard(listener)
+        if not self._resource_listeners:
+            self._resource_timer.stop()
+
+    def _publish_resources(self):
+        if self._resource_listeners:
+            self._sample_resources()
+            self._distribute_resources()
+
+    def _distribute_resources(self):
+        for listener in tuple(self._resource_listeners):
+            if listener in self._resource_listeners:
+                listener(self._resource_snapshot)
 
     def state_for(self, instance_id):
         return UIState(self.app, instance_id)
@@ -142,12 +213,15 @@ class CompanionUIManager(QObject):
                 self._saved_quick_drafts.pop(scope, None)
         if self.hub is not None and self.hub.state.instance_id != instance_id:
             self.hub.select_instance(instance_id)
+        key = "updates_feedback" if page == "about" else page
         if self.hub is None:
             prepare_surface_fonts()
-            self.hub = CompanionHubWindow(self, self.state_for(instance_id), tuning=self.app.tuning)
+            self.hub = CompanionHubWindow(self, self.state_for(instance_id), tuning=self.app.tuning,
+                                          initial_page=key if isinstance(key, str) else "gallery")
             self.hub.dismissed.connect(self._hub_closed)
+        elif isinstance(key, str):
+            self.hub.show_page(key)
         if isinstance(page, str):
-            self.hub.show_page("updates_feedback" if page == "about" else page)
             if page == "chat" and instance is not None:
                 self.hub.page.select_pet(instance.pet_id)
             for draft in drafts:
@@ -413,9 +487,21 @@ class CompanionUIManager(QObject):
         self.refresh()
 
     def _appearance_changed(self, *_):
-        if self.resource_hud is not None:
-            self.resource_hud.apply_theme()
         self.refresh(force=True)
+
+    def notify_preview_ready(self, pet_id: str | None = None):
+        """Publish a completed preview on the GUI thread without replacing editors."""
+        self.refresh_previews(None if pet_id is None else (pet_id,))
+
+    def refresh_previews(self, pet_ids=None):
+        if self._stopped:
+            return
+        ids = None if pet_ids is None else frozenset(pet_ids)
+        for surface in (self.hub, self.popover):
+            if surface is not None:
+                surface.refresh_previews(ids)
+        if self.resource_hud_visible and (ids is None or self.state.pet_id in ids):
+            self.resource_hud.apply_theme()
 
     def reanchor_popover(self, instance_id=None):
         if self.popover is not None and (instance_id is None or self.popover.state.instance_id == instance_id):
@@ -426,8 +512,8 @@ class CompanionUIManager(QObject):
     def refresh(self, *, force=False):
         if self._stopped:
             return
-        if force and self.resource_hud_visible:
-            self.resource_hud.sample_now()
+        if self.resource_hud_visible:
+            self.resource_hud.apply_theme()
         for surface in self._surfaces():
             if surface not in self._surfaces():
                 continue
@@ -456,8 +542,27 @@ class CompanionUIManager(QObject):
             self.popover.set_status(message, tone=tone)
 
     def run(self, command, *, instance_id=None):
-        if self._stopped or self.in_command:
+        if self._stopped:
             return
+        if self.in_command:
+            if self._switching and command.kind in _SELECTION_COMMANDS:
+                self._pending_selection = (command, instance_id)
+            return
+        while not self._stopped:
+            self._pending_selection = None
+            self._run_one(command, instance_id)
+            if self._pending_selection is None:
+                break
+            pending, target = self._pending_selection
+            self._pending_selection = None
+            # A failed loader can echo its own selection. Do not retry it forever.
+            resolve = self.app.instance_router.resolve_target
+            if ((pending.kind, pending.value, pending.target) == (command.kind, command.value, command.target)
+                    and resolve(pending.instance_id or target) is resolve(command.instance_id or instance_id)):
+                break
+            command, instance_id = pending, target
+
+    def _run_one(self, command, instance_id):
         router = self.app.instance_router
         target_id = command.instance_id if command.instance_id is not None else instance_id
         instance = router.resolve_target(target_id)
@@ -467,11 +572,16 @@ class CompanionUIManager(QObject):
         if (command.instance_id is None and target_id is not None and command.kind != "quit"
                 and (target_id != "main" or len(router.instances) > 1)):
             command = replace(command, instance_id=target_id)
+        # A theme change or quit may retire the page during dispatch, when
+        # the reentrancy guard would reject its pending volume command.
+        if command.kind != "voice_volume" and self.hub is not None and self.hub.page_key == "behavior":
+            self.hub.flush_pending()
         self._refocus_after_pin = None
         self.in_command = True
+        self._switching = command.kind in _SELECTION_COMMANDS
         try:
             self._status("")
-            if command.kind in {"pet", "pack_tier_mode", "hd_pack_mode"}:
+            if self._switching:
                 if command.kind == "pet" and instance is not None and command.value == instance.catalog.pet_id:
                     return
                 self._status("正在切换灵伴…" if command.kind == "pet" else "正在切换资源画质…", tone="info")
@@ -486,6 +596,7 @@ class CompanionUIManager(QObject):
             self.refresh(force=True)
             self._status(f"操作未完成 · {error}", tone="error")
         finally:
+            self._switching = False
             self.in_command = False
 
     def open_notices(self):
@@ -495,7 +606,11 @@ class CompanionUIManager(QObject):
             self._status("未能打开第三方开源声明。", tone="error")
 
     def shutdown(self):
+        if self.hub:
+            self.hub.flush_pending()
         self._stopped = True
+        self._resource_timer.stop()
+        self._resource_listeners.clear()
         self.active_tray = None
         self.close_popover()
         self.close_chat_input()

@@ -36,7 +36,9 @@ def _check_atlas_file_size(size: int, label: str) -> None:
         raise ValueError(f"encoded atlas {label} may be at most {_MAX_SINGLE_ATLAS_FILE_BYTES // (1024 * 1024)} MiB")
 
 
-def _stat_regular_atlas_file(path: Path, missing_msg: str, link_msg: str) -> int:
+def _stat_regular_atlas_file(
+    path: Path, missing_msg: str, link_msg: str, *, stamps: dict[Path, tuple[int, int]] | None = None,
+) -> int:
     """Validate a regular non-symlink atlas file and return its byte size in one syscall."""
     try:
         info = path.stat(follow_symlinks=False)
@@ -47,6 +49,8 @@ def _stat_regular_atlas_file(path: Path, missing_msg: str, link_msg: str) -> int
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(missing_msg)
     _check_atlas_file_size(info.st_size, path.name)
+    if stamps is not None:
+        stamps[path] = info.st_size, info.st_mtime_ns
     return info.st_size
 
 
@@ -74,19 +78,27 @@ def _declared_pack_files(definition: PetDefinition) -> tuple[Path, ...]:
     return tuple(sorted(files))
 
 
-def _read_manifest(directory: Path) -> tuple[Path, dict[str, object]]:
+def _read_manifest(
+    directory: Path, *, stamps: dict[Path, tuple[int, int]] | None = None,
+) -> tuple[Path, dict[str, object]]:
     if directory.is_symlink() or (
         hasattr(directory, "is_junction") and directory.is_junction()
     ):
         raise ValueError("pet directory cannot be a link or junction")
 
     manifest_path = directory / _MANIFEST_NAME
-    if not manifest_path.is_file():
-        raise ValueError("pet.json is missing")
-    if manifest_path.is_symlink():
+    try:
+        info = manifest_path.stat(follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        raise ValueError("pet.json is missing") from None
+    if stat.S_ISLNK(info.st_mode):
         raise ValueError("pet.json cannot be a link")
-    if manifest_path.stat().st_size > _MAX_MANIFEST_BYTES:
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("pet.json is missing")
+    if info.st_size > _MAX_MANIFEST_BYTES:
         raise ValueError(f"pet.json is too large (maximum {_MAX_MANIFEST_BYTES // 1024} KiB)")
+    if stamps is not None:
+        stamps[manifest_path] = info.st_size, info.st_mtime_ns
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
@@ -125,6 +137,7 @@ def _parse_action_audio(
     action_key: str,
     raw_entry: dict[str, object],
     directory: Path | None,
+    *, validated: set[str] | None = None,
 ) -> tuple[Path | None, float, bool]:
     audio_value = raw_entry.get("audio")
     if audio_value is None:
@@ -144,15 +157,19 @@ def _parse_action_audio(
     if directory is None:
         raise ValueError(f"actions.{action_key}.audio requires a pet directory")
     audio_path = directory / audio_value
-    if not audio_path.is_file():
-        raise ValueError(f"actions.{action_key}.audio file is missing")
-    if audio_path.is_symlink():
-        raise ValueError(f"actions.{action_key}.audio file cannot be a link")
-    size = audio_path.stat().st_size
-    if size <= 0 or size > _MAX_AUDIO_BYTES:
-        raise ValueError(
-            f"actions.{action_key}.audio file must be 1 byte through 8 MiB"
-        )
+    if validated is None or audio_value not in validated:
+        try:
+            info = audio_path.stat(follow_symlinks=False)
+        except (FileNotFoundError, NotADirectoryError):
+            raise ValueError(f"actions.{action_key}.audio file is missing") from None
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError(f"actions.{action_key}.audio file cannot be a link")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"actions.{action_key}.audio file is missing")
+        if not 0 < info.st_size <= _MAX_AUDIO_BYTES:
+            raise ValueError(f"actions.{action_key}.audio file must be 1 byte through 8 MiB")
+        if validated is not None:
+            validated.add(audio_value)
     volume = raw_entry.get("audioVolume", 0.75)
     if not _is_number_between(volume, 0.0, 1.0):
         raise ValueError(

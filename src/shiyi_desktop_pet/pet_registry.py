@@ -18,7 +18,7 @@ from ._pet_pack_files import _MANIFEST_NAME, _read_manifest, is_valid_pet_id
 from .async_preloader import DecodeBudgetBusy
 from .models import PetDefinition
 from .render_resources import is_render_budget_error
-from .ui.previews import PetPreviewStore, _PreviewSource, _file_stamp
+from .ui.previews import PetPreviewStore, _PreviewSource
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QImage
@@ -46,6 +46,7 @@ class PetRegistrySnapshot:
     unavailable_pet_ids: frozenset[str] = frozenset()
     previews: PetPreviewStore = field(default_factory=PetPreviewStore, repr=False, compare=False)
     _inspections: Mapping[Path, _AtlasInspection] = field(default_factory=dict, repr=False, compare=False)
+    incomplete_addon_pet_ids: frozenset[str] = frozenset()
 
     @property
     def choices(self) -> tuple[tuple[str, str], ...]:
@@ -66,6 +67,12 @@ class PetRegistrySnapshot:
     def inspected_revisions(self) -> tuple[PackRevision, ...]:
         return tuple(self._inspections[pet.manifest_path].revision for pet in self.pets
                      if pet.manifest_path in self._inspections)
+
+    def matches_revision(self, pet: PetDefinition, revision: PackRevision | None) -> bool:
+        """Compare inspected content, independent of the runtime's reload epoch."""
+        inspection = self._inspections.get(pet.manifest_path)
+        return (revision is not None and inspection is not None and self.by_id(pet.pet_id) == pet
+                and inspection.revision == replace(revision, reload_epoch=0))
 
     def opening_memory_bytes(self, pet: PetDefinition, form_id: str, scale: int, dpr: float) -> tuple[int, int]:
         """Estimate the displayed opening and the source images needed to decode it."""
@@ -208,6 +215,7 @@ class PetRegistry:
         release_previous_frames: Callable[[], None] | None = None
         scan_complete = True
         unavailable_pet_ids: set[str] = set()
+        incomplete_addon_pet_ids: set[str] = set()
 
         def excluded(directory: Path) -> bool:
             if not excluded_directories:
@@ -310,15 +318,17 @@ class PetRegistry:
                         already_loaded = True
                         break
                     try:
-                        manifest_stamp = _file_stamp(manifest_file) if cache_dir is not None else None
-                        definition = self._load_definition(effective_dir, is_bundled=is_bundled)
+                        # Only reuse observations made while parsing this candidate.
+                        # Deferred preview and catalog loads recheck their sources.
+                        stamps = {} if cache_dir is not None else None
+                        definition = self._load_definition(effective_dir, is_bundled=is_bundled, stamps=stamps)
                         if effective_tier != "standard":
                             definition = replace(definition, is_hd_pack=True, pack_tier=effective_tier)
                         if not defer_previews and definition.pet_id in seen:
                             raise ValueError(f"duplicate pet id: {definition.pet_id}")
                         icon_atlas = definition.icon_atlas or definition.atlases[0].key
                         source = None
-                        if cache_dir is not None:
+                        if stamps is not None:
                             atlas = next(atlas for atlas in definition.atlases if atlas.key == icon_atlas)
                             icon_row, _ = definition.icon_frame
                             if atlas.row_strips:
@@ -329,7 +339,7 @@ class PetRegistry:
                                 icon_path = atlas.path
                             source = _PreviewSource(
                                 definition.pet_id, definition.manifest_path, icon_path, definition.icon_frame,
-                                manifest_stamp, _file_stamp(icon_path),
+                                stamps[manifest_file], stamps[icon_path],
                             )
                         if defer_previews and definition.pet_id in seen:
                             # Defer full atlas header inspection for a distinct duplicate
@@ -354,7 +364,7 @@ class PetRegistry:
                             self.addon_root is not None and excluded(self.addon_root / definition.pet_id)
                         )
                         addon_dirs = () if addon_namespace_blocked else discover_pet_addon_dirs(
-                            self.addon_root, definition.pet_id,
+                            self.addon_root, definition.pet_id, incomplete_pet_ids=incomplete_addon_pet_ids,
                         )
                         for addon_dir in addon_dirs:
                             if excluded(addon_dir):
@@ -368,6 +378,8 @@ class PetRegistry:
                                 )
                                 candidate_result = self._validate_definition(candidate, candidate_inspection)
                             except _ADDON_ERRORS as error:
+                                if isinstance(error, OSError):
+                                    incomplete_addon_pet_ids.add(definition.pet_id)
                                 issues.append(PetLoadIssue(addon_dir, str(error)))
                                 self._logger.warning(
                                     "Skipping invalid addon pack %s for pet %s: %s", addon_dir, definition.pet_id, error
@@ -432,6 +444,7 @@ class PetRegistry:
                 tuple(issues),
                 scan_complete=scan_complete,
                 unavailable_pet_ids=frozenset(unavailable_pet_ids),
+                incomplete_addon_pet_ids=frozenset(incomplete_addon_pet_ids),
                 previews=previews,
                 _inspections=MappingProxyType(inspections),
             ),
@@ -573,7 +586,9 @@ class PetRegistry:
         return len(preferred_ids), False
 
     @staticmethod
-    def _load_definition(directory: Path, *, is_bundled: bool) -> PetDefinition:
+    def _load_definition(
+        directory: Path, *, is_bundled: bool, stamps: dict[Path, tuple[int, int]] | None = None,
+    ) -> PetDefinition:
         """Validate a pack's manifest, sidecar, and declared asset references."""
-        manifest_path, manifest = _read_manifest(directory)
-        return _load_manifest(manifest, manifest_path, is_bundled=is_bundled)
+        manifest_path, manifest = _read_manifest(directory, stamps=stamps)
+        return _load_manifest(manifest, manifest_path, is_bundled=is_bundled, stamps=stamps)

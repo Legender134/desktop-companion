@@ -838,14 +838,18 @@ class SharedRenderResources:
             self._seed_raw_locked(revision, key, image)
 
     def _seed_raw_locked(self, revision: PackRevision, key: object, image: QImage) -> bool:
-        if not self._is_valid_locked(revision) or image.sizeInBytes() > self.stream_quota_for(1):
+        # Atlas keys are strings, sharded rows use (atlas, row). Only a full
+        # atlas can borrow unused resident capacity. SurfaceCache checks the
+        # actual byte cost and all outstanding plans atomically with insertion.
+        borrow = image.sizeInBytes() > self.stream_quota_for(1)
+        if not self._is_valid_locked(revision) or (borrow and not isinstance(key, str)):
             return False
         identity = revision, ("raw", key)
         if self.surface_cache.get(identity, 0, 0) is not None:
             return True
         owner = self._raw_owners.get(revision) or object()
         if not self.surface_cache.put(identity, 0, 0, image, owner=owner,
-                                      stream_quota=self.stream_quota_for(self.visible_count)):
+                                      stream_quota=self.stream_quota_for(self.visible_count), borrow_raw=borrow):
             return False
         self._raw_owners[revision] = owner
         self._raw_insertions += 1

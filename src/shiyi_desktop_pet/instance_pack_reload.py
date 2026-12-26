@@ -34,6 +34,26 @@ class ReloadPreparationStale(ReloadUnavailable):
     """Preparation must be repeated against the current desktop state."""
 
 
+def reload_inputs(settings: AppSettings, ids: Iterable[str]) -> tuple:
+    """Only these preferences affect pack selection or prepared runtimes."""
+    return (
+        settings.pack_storage_dir, settings.hd_pack_pets, settings.uhd_pack_pets,
+        settings.effects_quality, settings.auto_form_switch_enabled, settings.form_switch_mode,
+        settings.active_instances, settings.primary_instance_id,
+        tuple((record, settings.pet_overrides.get(record.pet_id) if record else None)
+              for key in ids for record in (settings.instances.get(key),)),
+    )
+
+
+def merge_reload_settings(
+    current: AppSettings, candidate: AppSettings, ids: Iterable[str],
+) -> AppSettings:
+    """Carry only the reload's storage, tier and selected records into live settings."""
+    records = {key: candidate.instances[key] for key in ids if key in candidate.instances}
+    return replace(current, instances=current.instances | records, pack_storage_dir=candidate.pack_storage_dir,
+                   hd_pack_pets=candidate.hd_pack_pets, uhd_pack_pets=candidate.uhd_pack_pets)
+
+
 @dataclass(frozen=True)
 class ReloadTarget:
     pet: PetInstance
@@ -66,6 +86,7 @@ def _select_targets(
     *,
     replacement_id: str | None = None,
     require_selected: bool = False,
+    skip_unchanged: bool = False,
     allowed_changes: frozenset[PackFileChange],
     revalidate: Callable[[], None],
 ) -> tuple[AppSettings, tuple[ReloadTarget, ...]]:
@@ -82,6 +103,10 @@ def _select_targets(
         selected = snapshot.by_id(requested)
         if host._scan_missed_pet(snapshot, requested):
             raise ReloadUnavailable(f"无法读取 {requested} 的灵伴资源。")
+        if (skip_unchanged and requested == pet.pet_id and pet._pack_paused_timers is None
+                and snapshot.matches_revision(pet.definition, pet.pack_revision)
+                and host.render_resources.is_valid(pet.pack_revision)):
+            continue
         candidates = (selected,) if require_selected else (selected, snapshot.by_id(DEFAULT_PET_ID), *snapshot.pets)
         attempted = set()
         failure = None
@@ -139,6 +164,7 @@ def prepare_reload(
     snapshot: PetRegistrySnapshot, affected_ids: Iterable[str], *, host: DesktopPetApplication,
     settings: AppSettings | None = None, scanned_catalog: AnimationCatalog | None = None,
     replacement_id: str | None = None, require_selected: bool = False,
+    skip_unchanged: bool = False,
     publish_resources: Callable[[], None] | None = None,
     validate: Callable[[ReloadPlan], None] | None = None,
     pending_directories: frozenset[Path] = frozenset(),
@@ -148,14 +174,17 @@ def prepare_reload(
     host._require_gui_thread()
     affected_ids = tuple(dict.fromkeys(affected_ids))
     previous_snapshot, previous_settings = host._pet_snapshot, host._settings
+    inputs = reload_inputs(previous_settings, affected_ids)
     previous_changes = frozenset(host._pack_changes)
+    previous_recovery = host._pack_recovery_pending
     previous_instances = host._pack_selection_instances()
 
     def revalidate() -> None:
         if host._shut_down:
             raise ReloadUnavailable("应用正在退出，已中止载入灵伴资源。")
-        if (host._pet_snapshot is not previous_snapshot or host._settings != previous_settings
+        if (host._pet_snapshot is not previous_snapshot or reload_inputs(host._settings, affected_ids) != inputs
                 or host._pack_changes != previous_changes
+                or host._pack_recovery_pending != previous_recovery
                 or PackFileAccess.pending_install_directories() != pending_directories
                 or host._pack_selection_instances() != previous_instances):
             raise ReloadPreparationStale("灵伴状态在准备期间发生变化。")
@@ -169,7 +198,7 @@ def prepare_reload(
         try:
             candidate, targets = _select_targets(
                 host, snapshot, affected_ids, host._settings if settings is None else settings, scanned_catalog,
-                replacement_id=replacement_id, require_selected=require_selected,
+                replacement_id=replacement_id, require_selected=require_selected, skip_unchanged=skip_unchanged,
                 allowed_changes=allowed_changes, revalidate=revalidate,
             )
         except (OSError, ValueError) as error:
@@ -186,6 +215,13 @@ def prepare_reload(
         revalidate()
         if any(not host.render_resources.is_valid(target.prepared.revision) for target in targets):
             raise ReloadUnavailable("已准备的灵伴资源已失效。")
+        if host._settings is not previous_settings:
+            for target in targets:
+                key = target.definition.pet_id
+                if host._settings.pet_overrides.get(key) != previous_settings.pet_overrides.get(key):
+                    raise ReloadPreparationStale("灵伴状态在准备期间发生变化。")
+            merged = merge_reload_settings(host._settings, candidate, affected_ids)
+            plan.settings = replace(merged, pet_overrides=merged.validated_overrides(snapshot))
         for target in targets:
             plan.sessions.append(staged.enter_context(target.pet._stage_reload(target)))
         return plan

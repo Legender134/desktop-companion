@@ -9,8 +9,9 @@ import logging
 import os
 from pathlib import Path
 from random import Random
+from threading import Thread
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
 
 try:
     from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
@@ -100,6 +101,9 @@ class MusicController(QObject):
     stateChanged = Signal()
     formTrackFinished = Signal(object, int)
     formTrackFailed = Signal(object, int)
+    formOwnershipLost = Signal(object, int)
+    importFinished = Signal(object, object)  # imported tracks, error or None
+    _importReady = Signal(object, object)
 
     def __init__(
         self,
@@ -107,12 +111,19 @@ class MusicController(QObject):
         parent: QObject | None = None,
         *,
         builtin_tracks: Iterable[MusicTrackDefinition] = (),
+        import_context_is_current: Callable[[str, int, str], bool] | None = None,
         backend_factory: BackendFactory | None = None,
         rng: Random | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         super().__init__(parent)
         self._library = library
+        self._import_context_is_current = import_context_is_current
+        self._pending_import: tuple[_MusicContext | None, int] | None = None
+        self._import_worker: Thread | None = None
+        self._closed = False
+        self._importReady.connect(self._finish_import, Qt.ConnectionType.QueuedConnection)
+        self._form_was_playing = False
         self._custom_track_cache: dict[tuple[str, str], tuple[MusicTrackDefinition, ...]] = {}
         self._builtin_tracks = _dedupe_tracks(builtin_tracks)
         self._backend_factory = backend_factory
@@ -350,7 +361,8 @@ class MusicController(QObject):
         self._builtin_tracks = new_tracks
         self._set_context(self._context)
         if self._current is not None and self._current not in self._playback_tracks():
-            self.release_media()
+            self._retire_lost_owner()
+            return
         self.stateChanged.emit()
 
     def _global_tracks(self) -> tuple[MusicTrackDefinition, ...]:
@@ -596,6 +608,8 @@ class MusicController(QObject):
         )
 
     def can_import_for(self, instance_id: str | None = None, generation: int | None = None) -> bool:
+        if self._closed:
+            return False
         context = self._context if instance_id is None else self._contexts.get(instance_id)
         if instance_id is not None and (
             context is None or generation is not None and generation != context.generation
@@ -691,6 +705,63 @@ class MusicController(QObject):
             self._start_track(imported[0], self._manual_owner(imported[0]))
             self.stateChanged.emit()
         return imported
+
+    def import_tracks_async(
+        self, source_paths: Iterable[Path], *, instance_id: str | None = None, generation: int | None = None,
+    ) -> bool:
+        """Accept one batch at a time. importFinished runs on the controller thread."""
+        if self._pending_import is not None or not self.can_import_for(instance_id, generation):
+            return False
+        paths = tuple(source_paths)
+        self._use_command_context(instance_id)
+        context = self._context
+        slot = self._storage_slot(context)
+        self._pending_import = (context, self._backend_epoch)
+        library = self._library
+
+        def run() -> None:
+            try:
+                result = library.import_files(*slot, paths), None
+            except Exception as error:
+                result = [], error
+            try:
+                self._importReady.emit(*result)
+            except RuntimeError:
+                pass  # Qt owner already destroyed.
+
+        try:
+            self._import_worker = Thread(target=run, daemon=True, name="DesktopCompanionMusicImport")
+            self._import_worker.start()
+        except RuntimeError:
+            self._import_worker = None
+            self._pending_import = None
+            return False
+        return True
+
+    @Slot(object, object)
+    def _finish_import(self, imported: list[MusicTrackDefinition], error: Exception | None) -> None:
+        if self._pending_import is None:
+            return
+        context, epoch = self._pending_import
+        self._pending_import = None
+        self._import_worker = None
+        if imported:
+            slot = self._storage_slot(context)
+            self._custom_track_cache.pop(slot, None)
+            current = self._context is None if context is None else (
+                self._contexts.get(context.instance_id) is context and self._context is context
+            )
+            if current and context is not None and self._import_context_is_current is not None:
+                current = self._import_context_is_current(context.instance_id, context.generation, context.form_id)
+            self._set_context(self._context)
+            if current and epoch == self._backend_epoch and self.can_import_for():
+                # A duplicate may have been removed after publication but
+                # before this queued completion reached the controller.
+                track = next((t for t in self._custom_tracks(*slot) if t.id == imported[0].id), None)
+                if track is not None:
+                    self._start_track(track, self._manual_owner(track))
+            self.stateChanged.emit()
+        self.importFinished.emit(imported, error)
 
     def remove_custom_track(
         self, track_id: str, *, instance_id: str | None = None, generation: int | None = None,
@@ -794,11 +865,26 @@ class MusicController(QObject):
         if available:
             self._open_track(track, owner, resume_position=suspended[1])
         else:
-            self.release_media()
+            self._retire_lost_owner()
+            return
         self.stateChanged.emit()
+
+    def close(self, *, timeout: float = 1.0) -> bool:
+        """Let the single import finish its file/index transaction without pumping Qt."""
+        if not self._closed:
+            self._pending_import = None
+            self.release_media()
+            self._closed = True
+        if self._import_worker is not None:
+            self._import_worker.join(timeout=timeout)
+            if self._import_worker.is_alive():
+                return False
+            self._import_worker = None
+        return True
 
     def release_media(self) -> None:
         self._suspended_music = None
+        self._form_was_playing = False
         self._owner = None
         self._failed_owner = None
         self._current = None
@@ -819,6 +905,8 @@ class MusicController(QObject):
             self._backend[1].setVolume(self._effective_volume())
 
     def _renew_owner(self, owner: MusicOwner) -> MusicOwner:
+        if owner != self._owner:
+            self._form_was_playing = False
         self._track_token += 1
         self._owner = replace(owner, track_token=self._track_token)
         if owner.instance_id is not None:
@@ -950,6 +1038,7 @@ class MusicController(QObject):
     def _mark_backend_playing(self) -> None:
         if not self._backend_playing:
             self._backend_playing = True
+            self._form_was_playing = self._owner is not None and self._owner.kind == "form"
             self._start_timer.stop()
             self.stateChanged.emit()
 
@@ -1014,13 +1103,20 @@ class MusicController(QObject):
     def _playback_failed(self, owner: MusicOwner) -> None:
         if self._owner != owner or self._paused or not self._sound_enabled:
             return
-        notify_form = owner.kind == "form" and self.playing
+        self._retire_lost_owner()
+
+    def _retire_lost_owner(self) -> None:
+        # Suspension and opening the next track both clear backend_playing.
+        owner = self._owner
+        notify_form = owner is not None and owner.kind == "form" and self._form_was_playing
         self.release_media()
         if notify_form:
             self._failed_owner = owner
         self.stateChanged.emit()
         if notify_form and self.is_failed_track(owner, owner.track_token):
-            self.formTrackFailed.emit(owner, owner.track_token)
+            self.formOwnershipLost.emit(owner, owner.track_token)
+            if self.is_failed_track(owner, owner.track_token):
+                self.formTrackFailed.emit(owner, owner.track_token)
 
     def _on_media_status_changed(self, status: object, owner: MusicOwner | None = None) -> None:
         if QMediaPlayer is None:
@@ -1070,5 +1166,4 @@ class MusicController(QObject):
             if started is None and self._same_playback(owner, epoch):
                 self._playback_failed(owner)
         else:
-            self.release_media()
-            self.stateChanged.emit()
+            self._retire_lost_owner()

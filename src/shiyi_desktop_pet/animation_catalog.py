@@ -923,6 +923,15 @@ class AnimationCatalog(_LayeredAnimationFrames):
         cell = row * (self._atlas_dimensions[layer.atlas_id][0] // atlas.cell_width) + column
         return (atlas.video, cell) if cell < atlas.video.frame_count else None
 
+    def video_source_resident(self, action: ActionKey, index: int) -> bool:
+        """Whether this single-layer video pose has a decoded WebP source."""
+        source = self.video_cell(action, index)
+        if source is None:
+            return False
+        atlas_id = self._action_map[action].layers[0].atlas_id
+        cols = self._atlas_dimensions[atlas_id][0] // self._atlas_definitions[atlas_id].cell_width
+        return self._atlas_cache.is_cell_resident(atlas_id, source[1] // cols)
+
     def _simple_strip_layer(
         self, action: ActionKey, effects_quality: str
     ) -> tuple[PetActionDefinition, PetActionLayerDefinition] | None:
@@ -1239,9 +1248,9 @@ class AnimationCatalog(_LayeredAnimationFrames):
     def _order_row_entries(
         entries: tuple[tuple[int, int, int], ...], start_col: int
     ) -> tuple[tuple[int, int, int], ...]:
-        if start_col <= 0 or len(entries) <= 1:
+        if len(entries) <= 1:
             return entries
-        pivot = next((i for i, (_, _, col) in enumerate(entries) if col >= start_col), 0)
+        pivot = next((i for i, (_, _, col) in enumerate(entries) if col == start_col), 0)
         if pivot == 0:
             return entries
         return entries[pivot:] + entries[:pivot]

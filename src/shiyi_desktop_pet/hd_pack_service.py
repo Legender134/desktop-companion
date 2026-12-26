@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, wait
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 import hmac
 import json
@@ -51,6 +51,7 @@ _MAX_ZIP_ENTRIES = 8192
 _MAX_RECEIPT_BYTES = 16 * 1024
 _PACK_INSTALL_LOCK = threading.RLock()
 _ACTIVE_PACK_DOWNLOADS: dict[Path, threading.Event] = {}
+_RESERVED_PACK_INSTALLS: set[Path] = set()
 _PENDING_PACK_INSTALLS: set[Path] = set()
 _RETIRING_PACK_INSTALLS: set[Path] = set()
 
@@ -92,17 +93,119 @@ def _read_receipt(pack_dir: Path | None) -> dict:
 
 
 def installed_pack_size(pack_dir: Path | None) -> int:
-    size = _read_receipt(pack_dir).get("installed_size_bytes")
+    return _receipt_size(_read_receipt(pack_dir))
+
+
+def _receipt_size(payload: dict) -> int:
+    size = payload.get("installed_size_bytes")
     return size if type(size) is int and size >= 0 else 0
 
 
 def read_installed_pack_sha256(pack_dir: Path | None) -> str:
-    payload = _read_receipt(pack_dir)
+    return _receipt_sha256(_read_receipt(pack_dir))
+
+
+def _receipt_sha256(payload: dict) -> str:
     sha256 = payload.get("sha256") if isinstance(payload, dict) else None
     return sha256.lower() if _is_valid_sha256(sha256) else ""
 
 
-def cleanup_previous_packs(root: Path, *, settings: InstallSettingsState | None = None) -> frozenset[Path]:
+class _InstalledPacks:
+    """GUI observations, invalidated even by an independent installer at the same root."""
+
+    _revisions: dict[Path, int] = {}
+
+    @classmethod
+    def changed(cls, directory: Path) -> None:
+        # Called under the install lock, after a directory mutation.
+        root = directory.parent
+        cls._revisions[root] = cls._revisions.get(root, 0) + 1
+
+    def __init__(self) -> None:
+        self._available: dict[Path, tuple[int, bool]] = {}
+        self._receipts: dict[Path, tuple[tuple[int, ...], dict]] = {}
+
+    def invalidate(self) -> None:
+        self._available.clear()
+        self._receipts.clear()
+
+    def available(self, directory: Path, manifest: str, *, fresh: bool = False) -> bool:
+        revision = self._revisions.get(directory.parent, 0)
+        cached = self._available.get(directory)
+        if not fresh and cached is not None and cached[0] == revision:
+            return cached[1]
+        try:
+            info = path_info(directory)
+            file = path_info(directory / manifest) if info and stat.S_ISDIR(info.st_mode) else None
+        except (OSError, ValueError):
+            self._available.pop(directory, None)
+            return False
+        installed = file is not None and stat.S_ISREG(file.st_mode)
+        self._available[directory] = revision, installed
+        return installed
+
+    def _receipt(self, directory: Path | None) -> dict:
+        if directory is None:
+            return {}
+        # Legacy callers also edit/remove receipts outside the controllers.
+        # Revalidate the cheap stamp without opening and parsing the file again.
+        try:
+            info = path_info(directory / _RECEIPT_NAME)
+        except (OSError, ValueError):
+            return {}
+        if info is None or not stat.S_ISREG(info.st_mode):
+            self._receipts.pop(directory, None)
+            return {}
+        stamp = self._revisions.get(directory.parent, 0), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+        cached = self._receipts.get(directory)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        payload = _read_receipt(directory)
+        if payload:
+            self._receipts[directory] = stamp, payload
+        return payload
+
+    def sha256(self, directory: Path | None) -> str:
+        return _receipt_sha256(self._receipt(directory))
+
+    def size(self, directory: Path | None) -> int:
+        return _receipt_size(self._receipt(directory))
+
+    def has_update(self, directory: Path | None, remote: str) -> bool:
+        return directory is not None and _is_valid_sha256(remote) and self.sha256(directory) != remote.lower()
+
+
+class _PackController(QObject):
+    """Shared catalog indexing and installed-state invalidation for the Hub."""
+
+    _catalog_id = "pet_id"
+
+    def __init__(self, parent: QObject | None) -> None:
+        super().__init__(parent)
+        self._installed = _InstalledPacks()
+        self._entries_by_id: dict[str, Any] = {}
+
+    @property
+    def _catalog(self) -> tuple:
+        return self._entries
+
+    @_catalog.setter
+    def _catalog(self, entries: tuple) -> None:
+        self._entries = entries
+        self._entries_by_id = {}
+        for entry in entries:
+            self._entries_by_id.setdefault(getattr(entry, self._catalog_id), entry)
+        self.invalidate_installed_state()
+
+    def invalidate_installed_state(self) -> None:
+        """Drop this storage revision before publishing a local pack change."""
+        self._installed.invalidate()
+
+
+def cleanup_previous_packs(
+    root: Path, *, settings: InstallSettingsState | None = None, only: frozenset[Path] | None = None,
+    rolled_back_absent: set[Path] | None = None,
+) -> frozenset[Path]:
     """Recover journaled installs. Older backups have no settings commit evidence."""
     def validate_successor(target: Path) -> bool:
         try:
@@ -119,13 +222,14 @@ def cleanup_previous_packs(root: Path, *, settings: InstallSettingsState | None 
             return False
 
     return recover_pack_install_journals(
-        root, settings=settings, validate_successor=validate_successor, busy=_pack_swap_busy,
+        root, settings=settings, validate_successor=validate_successor, busy=_pack_swap_busy, only=only,
+        rolled_back_absent=rolled_back_absent,
     )
 
 
 def _pack_swap_busy(target: Path) -> bool:
     with _PACK_INSTALL_LOCK:
-        return (target in _ACTIVE_PACK_DOWNLOADS or target in _PENDING_PACK_INSTALLS
+        return (target in _ACTIVE_PACK_DOWNLOADS or target in _RESERVED_PACK_INSTALLS or target in _PENDING_PACK_INSTALLS
                 or target in _RETIRING_PACK_INSTALLS)
 
 
@@ -174,35 +278,94 @@ class PackInstallTransaction:
         cls, target: Path, staged: Path, receipt: dict[str, str | int],
         file_access: PackFileAccess | None, change: PackFileChange | None, *, content_sha256: str,
         vault: Path | None = None, check_cancelled: Callable[[], None] | None = None,
+        handoff: Callable[[], AbstractContextManager[PackFileChange]] | None = None, commit: bool = False,
     ) -> PackInstallTransaction:
-        """Reserve the target while the worker verifies and moves the predecessor."""
+        """Reserve and preserve before suspending readers for publication."""
         with _PACK_INSTALL_LOCK:
-            if target in _PENDING_PACK_INSTALLS or target in _RETIRING_PACK_INSTALLS:
+            if target in _RESERVED_PACK_INSTALLS or target in _PENDING_PACK_INSTALLS or target in _RETIRING_PACK_INSTALLS:
                 raise OSError("资源包正在验证，请稍后重试。")
-            _PENDING_PACK_INSTALLS.add(target)
+            _RESERVED_PACK_INSTALLS.add(target)
         try:
+            if check_cancelled is not None:
+                check_cancelled()
             checked_directory(staged)
-            journal = PackSwapJournal.begin(
-                target, staged, receipt, content_sha256, vault=vault, check_cancelled=check_cancelled,
-            )
-            transaction = cls(target, journal, file_access, change)
-            try:
-                transaction._publish(staged, check_cancelled)
-            except BaseException:
-                with _PACK_INSTALL_LOCK:
-                    rolled_back = journal.rollback()
-                    if rolled_back is not None:
-                        _RETIRING_PACK_INSTALLS.add(target)
-                        transaction._finish_cleanup(rolled_back.finish_rollback)
-                raise
+            with ExitStack() as stack:
+                def release_readers() -> None:
+                    nonlocal change
+                    if change is None and handoff is not None:
+                        change = stack.enter_context(handoff())
+
+                journal = PackSwapJournal.begin(
+                    target, staged, receipt, content_sha256, vault=vault, check_cancelled=check_cancelled,
+                    release_readers=release_readers if handoff is not None else None,
+                )
+                try:
+                    release_readers()
+                    # The handoff owns the per-pet turn now. Until then the
+                    # active installer must still see this target's predecessor.
+                    with _PACK_INSTALL_LOCK:
+                        _RESERVED_PACK_INSTALLS.remove(target)
+                        _PENDING_PACK_INSTALLS.add(target)
+                except BaseException:
+                    # The GUI denied or cancelled the handoff. No rename ran.
+                    journal.remove_record()
+                    raise
+                transaction = cls(target, journal, file_access, change)
+                transaction._publish_with_retry(staged, check_cancelled)
+                if commit:
+                    try:
+                        transaction.commit()
+                    except BaseException:
+                        transaction.rollback()
+                        raise
+                elif change is not None:
+                    transaction._install_release, change._install_release = change._install_release, None
+                return transaction
         except BaseException:
             with _PACK_INSTALL_LOCK:
+                _RESERVED_PACK_INSTALLS.discard(target)
                 _PENDING_PACK_INSTALLS.discard(target)
             raise
-        with _PACK_INSTALL_LOCK:
-            if change is not None:
-                transaction._install_release, change._install_release = change._install_release, None
-        return transaction
+
+    def _publish_with_retry(self, staged: Path, check_cancelled: Callable[[], None] | None) -> None:
+        for attempt in range(5):
+            try:
+                if attempt:
+                    time.sleep(0.05)
+                if check_cancelled is not None:
+                    check_cancelled()
+                self._publish(staged, check_cancelled)
+                return
+            except BaseException as error:
+                retry = isinstance(error, OSError) and getattr(error, "winerror", None) in {32, 33} and attempt < 4
+                with _PACK_INSTALL_LOCK:
+                    rolled_back = self._restore_original(retry=retry)
+                    if rolled_back is not None:
+                        _RETIRING_PACK_INSTALLS.add(self.directory)
+                if rolled_back is not None:
+                    # A visible candidate is now quarantined, never re-publish it.
+                    self._finish_cleanup(rolled_back.finish_rollback)
+                if not retry or rolled_back is not None:
+                    raise
+                # Keep the original journal and proof. _publish re-verifies
+                # both the restored tree and its preservation copy on retry.
+
+    def _restore_original(self, *, retry: bool = False) -> PackSwapJournal | None:
+        try:
+            result = self._journal.rollback(keep_pending=True) if retry else self._journal.rollback()
+        except BaseException:
+            self._state = "recovery_required"
+            if self._change is not None:
+                self._change.outcome = "recovery_required"
+                self._change.rolled_back = False
+            if self._file_access is not None:
+                self._file_access.recoveryRequired.emit(self.directory)
+            raise
+        finally:
+            _InstalledPacks.changed(self.directory)
+        if self._change is not None:
+            self._change.outcome = "restored"
+        return result
 
     def _publish(self, staged: Path, check_cancelled: Callable[[], None] | None) -> None:
         journal = self._journal
@@ -215,12 +378,15 @@ class PackInstallTransaction:
             if _pack_archive_io._directory_identity(staged) != journal.candidate:
                 raise OSError("候选资源包已发生变化。")
             verify_predecessor_identity(self.directory, proof)
+            if self._change is not None:
+                self._change.outcome = "pending"
             if proof is not None:
                 if path_info(journal.backup) is not None:
                     raise OSError("资源包备份路径已被占用。")
                 _pack_archive_io.durable_pack_replace(self.directory, journal.backup)
             verify_predecessor_identity(self.directory, None)
             _pack_archive_io.durable_pack_replace(staged, self.directory)
+            _InstalledPacks.changed(self.directory)
         if proof is not None:
             # Catch a same-directory write between verification and the rename.
             # Rollback returns the modified original, including the late file.
@@ -249,6 +415,7 @@ class PackInstallTransaction:
                 if previous_settings_digest is not None:
                     self._journal = self._journal.with_settings(previous_settings_digest)
                 write_pack_record(target / _RECEIPT_NAME, self._journal.receipt)
+                _InstalledPacks.changed(self.directory)
                 self._receipt_written = True
             return self._retired
 
@@ -265,6 +432,7 @@ class PackInstallTransaction:
             self._state = "committed"
             if self._change is not None:
                 self._change.committed = True
+                self._change.outcome = "committed"
             _PENDING_PACK_INSTALLS.remove(self.directory)
             _RETIRING_PACK_INSTALLS.add(self.directory)
 
@@ -330,13 +498,29 @@ class PackInstallTransaction:
         with _PACK_INSTALL_LOCK:
             self._rollback_barriers += barriers
 
+    def require_recovery(self) -> None:
+        """Leave an unresolved journal in charge after the verifier gives up."""
+        with _PACK_INSTALL_LOCK:
+            if self._state != "pending":
+                return
+            self._state = "recovery_required"
+            if self._change is not None:
+                self._change.outcome = "recovery_required"
+            _PENDING_PACK_INSTALLS.discard(self.directory)
+            self._release_finished_install()
+
     def rollback(self, *, settings: InstallSettingsState | None = None) -> bool:
         with _PACK_INSTALL_LOCK:
             if self._state != "pending":
                 return self._state == "rolled_back"
             if not self._journal.can_rollback(settings) or any(not barrier.is_set() for barrier in self._rollback_barriers):
                 return False
-            rolled_back = self._journal.rollback()
+            try:
+                rolled_back = self._restore_original()
+            except BaseException:
+                _PENDING_PACK_INSTALLS.discard(self.directory)
+                self._release_finished_install()
+                raise
             self._state = "rolled_back"
             _PENDING_PACK_INSTALLS.remove(self.directory)
             if rolled_back is not None:
@@ -361,6 +545,7 @@ class PackFileChange:
     rolled_back: bool = False
     release_barriers: tuple[threading.Event, ...] = ()
     committed: bool = False
+    outcome: str = field(default="aborted_before_mutation", init=False)
     _install_release: Callable[[], None] | None = field(default=None, init=False, repr=False)
 
     @property
@@ -526,6 +711,7 @@ class PackFileAccess(QObject):
         self, target: Path, cancel: threading.Event | None, *, installing_pet: str | None = None,
     ) -> Iterator[PackFileChange]:
         change = PackFileChange(target.parent.resolve() / target.name)
+        original = _pack_archive_io._directory_identity(change.directory)
         ready: Future[None] = Future()
         if installing_pet is not None:
             # A tier and its add-ons share one registry selection. Reserve it
@@ -541,8 +727,19 @@ class PackFileAccess(QObject):
             ready.result()
             change.wait_for_release(cancel)
             yield change
+        except _RemovalRecoveryRequired:
+            change.outcome = "recovery_required"
+            self.recoveryRequired.emit(change.directory)
+            raise
         except BaseException:
-            change.rolled_back = True
+            if not change.committed and change.outcome in {"aborted_before_mutation", "restored"}:
+                try:
+                    change.rolled_back = _pack_archive_io._directory_identity(change.directory) == original
+                except (OSError, ValueError):
+                    change.rolled_back = False
+                if not change.rolled_back:
+                    change.outcome = "recovery_required"
+                    self.recoveryRequired.emit(change.directory)
             raise
         finally:
             change.finished.set()
@@ -578,9 +775,35 @@ def _has_pack_manifest(target: Path) -> bool:
         return False
 
 
+class _RemovalRecoveryRequired(OSError):
+    """An uncommitted removal could not restore all of its directories."""
+
+    def __init__(self, directories: list[Path]):
+        super().__init__(f"无法恢复资源包：{directories}")
+        self.directories = frozenset(directories)
+
+
+@dataclass(frozen=True)
+class PackRemovalCheck:
+    """Bind a fresh on-disk manifest check to the directory selected for removal."""
+
+    manifest: str
+    identity: tuple[int, int, int]
+
+    @classmethod
+    def capture(cls, directory: Path, manifest: str) -> PackRemovalCheck:
+        target = checked_directory(directory)
+        identity = _pack_archive_io._directory_identity(target)
+        info = path_info(target / manifest)
+        if identity is None or info is None or not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"无法确认资源包清单：{target}")
+        return cls(manifest, identity)
+
+
 @contextmanager
 def quarantine_pack_directories(
     directories: tuple[Path, ...], *, settings_store: SettingsStore | None = None,
+    checks: dict[Path, PackRemovalCheck] | None = None,
 ) -> Iterator[None]:
     """Remove pack paths reversibly until their replacement selection is saved."""
     removals: list[PackRemovalJournal] = []
@@ -596,53 +819,66 @@ def quarantine_pack_directories(
             for directory in directories:
                 target = contained_path(directory.parent, directory.name)
                 key = target.parent.resolve() / target.name
-                if key in _PENDING_PACK_INSTALLS or key in _RETIRING_PACK_INSTALLS:
+                if key in _RESERVED_PACK_INSTALLS or key in _PENDING_PACK_INSTALLS or key in _RETIRING_PACK_INSTALLS:
                     raise OSError("资源包正在验证，请稍后重试。")
                 active = _ACTIVE_PACK_DOWNLOADS.get(key)
                 if active is not None:
                     active.set()
-                # A standalone removal uses the identity-preserving move as
-                # its commit. Selection changes commit all paths via one INI.
-                journal = PackRemovalJournal.begin(target, token=token, standalone=settings_store is None)
+                check = checks[directory] if checks is not None else None
+                if check is not None and PackRemovalCheck.capture(target, check.manifest) != check:
+                    raise OSError(f"资源包目录已变化，已取消删除：{target}")
+                # Keep restart recovery reversible until the body succeeds.
+                journal = PackRemovalJournal.begin(target, token=token)
                 removals.append(journal)
+                if (check is not None and journal.identity != check.identity
+                        or _pack_archive_io._directory_identity(target) != journal.identity):
+                    raise OSError(f"资源包目录已变化，已取消删除：{target}")
                 _pack_archive_io.durable_pack_replace(target, journal.removed)
+                _InstalledPacks.changed(target)
             with settings_store.committing_install(token, bind_settings) if settings_store is not None else nullcontext():
                 yield
+            if settings_store is None:
+                for journal in removals:
+                    replace(journal, standalone=True).write()
         except BaseException:
+            unresolved = []
             for journal in reversed(removals):
                 try:
                     journal.finish(committed=False)
                 except (OSError, ValueError):
+                    unresolved.append(journal.directory)
                     _LOGGER.exception("Could not restore uncommitted pack %s from %s", journal.directory, journal.removed)
+                finally:
+                    _InstalledPacks.changed(journal.directory)
+            if unresolved:
+                raise _RemovalRecoveryRequired(unresolved)
             raise
     _retire_pack_directories(removals, retired)
 
 
 def _remove_pet_pack(
-    target: Path, *, require_manifest: bool = False, file_access: PackFileAccess | None = None,
+    target: Path, *, file_access: PackFileAccess | None = None,
 ) -> bool:
     try:
         target = contained_path(target.parent, target.name)
+        check = PackRemovalCheck.capture(target, _MANIFEST_NAME) if target.exists() else None
     except (OSError, ValueError):
         return False
     key = target.parent.resolve() / target.name
     access = file_access.changing(target, None) if file_access is not None else nullcontext()
-    with access, _PACK_INSTALL_LOCK:
-        if key in _PENDING_PACK_INSTALLS or key in _RETIRING_PACK_INSTALLS:
+    with access as change, _PACK_INSTALL_LOCK:
+        if key in _RESERVED_PACK_INSTALLS or key in _PENDING_PACK_INSTALLS or key in _RETIRING_PACK_INSTALLS:
             raise OSError("资源包正在验证，请稍后重试。")
         active = _ACTIVE_PACK_DOWNLOADS.get(key)
         if active is not None:
             active.set()
-        try:
-            target = contained_path(target.parent, target.name)
-            info = path_info(target)
-        except (OSError, ValueError):
-            return False
-        if info is None or not stat.S_ISDIR(info.st_mode):
-            return False
-        if require_manifest and not _has_pack_manifest(target):
-            return False
-        shutil.rmtree(target)
+        if check is None:
+            return active is not None
+        with quarantine_pack_directories((target,), checks={target: check}):
+            pass
+        if change is not None:
+            change.outcome = "committed"
+            change.committed = True
         return True
 
 
@@ -805,6 +1041,24 @@ def download_and_install_hd_pack(
     )
 
 
+def _discard_pack_staging(staging: Path, identity: tuple[int, int, int] | None) -> None:
+    """Detach only the directory created by this worker, then delete off-lock."""
+    try:
+        with _PACK_INSTALL_LOCK:
+            parent = checked_directory(staging.parent)
+            if identity is None or _pack_archive_io._directory_identity(staging) != identity:
+                return
+            retired = parent / f".cleanup-{uuid4().hex}"
+            staging.rename(retired)
+        if _pack_archive_io._directory_identity(retired) != identity:
+            return
+        shutil.rmtree(retired)
+        with _PACK_INSTALL_LOCK:
+            checked_directory(parent).rmdir()
+    except (OSError, ValueError):
+        pass  # Interrupted staging or a shared, nonempty .tmp directory.
+
+
 def _download_and_install_pet_pack(
     pet_id: str,
     download_url: str,
@@ -852,6 +1106,7 @@ def _download_and_install_pet_pack(
         token = uuid4().hex[:10]
         staging_dir = contained_path(tmp_dir, f"{pet_id}-{token}")
         staging_dir.mkdir()
+        staging_identity = _pack_archive_io._directory_identity(staging_dir)
     part_path = staging_dir / "pack.zip.part"
 
     try:
@@ -881,45 +1136,19 @@ def _download_and_install_pet_pack(
             "sha256": actual_zip_sha256, "size_bytes": downloaded, "installed_size_bytes": installed_size,
         }
 
-        access = (
-            file_access.changing(target_dir, cancel_event, installing_pet=pet_id if defer_commit else None)
-            if file_access is not None else nullcontext()
+        transaction = PackInstallTransaction.swap(
+            contained_path(target_root, pet_id), pet_stage, receipt, file_access, None,
+            content_sha256=content_sha256, check_cancelled=check_cancelled, commit=not defer_commit,
+            handoff=(lambda: file_access.changing(
+                target_dir, cancel_event, installing_pet=pet_id if defer_commit else None,
+            )) if file_access is not None else None,
         )
-        with access as change:
-            for attempt in range(5):
-                try:
-                    check_cancelled()
-                    target_dir = contained_path(target_root, pet_id)
-                    transaction = PackInstallTransaction.swap(
-                        target_dir, pet_stage, receipt, file_access, change, content_sha256=content_sha256,
-                        check_cancelled=check_cancelled,
-                    )
-                except OSError as error:
-                    # An old preloader may briefly hold a Windows file handle while it reads.
-                    if getattr(error, "winerror", None) not in {32, 33} or attempt == 4:
-                        raise
-                    time.sleep(0.05)
-                else:
-                    break
-            if defer_commit:
-                return transaction
-            try:
-                transaction.commit()
-            except BaseException:
-                transaction.rollback()
-                raise
-        return target_dir
+        return transaction if defer_commit else target_dir
     finally:
-        with _PACK_INSTALL_LOCK:
-            try:
-                checked_directory(staging_dir)
-                shutil.rmtree(staging_dir)
-                checked_directory(tmp_dir).rmdir()
-            except (OSError, ValueError):
-                pass
+        _discard_pack_staging(staging_dir, staging_identity)
 
 
-class HdPackController(QObject):
+class HdPackController(_PackController):
     """Non-blocking Qt controller for optional HD pet resource packs."""
 
     stateChanged = Signal()
@@ -992,10 +1221,11 @@ class HdPackController(QObject):
 
     def set_hd_root(self, hd_root: Path) -> None:
         self.hd_root = Path(hd_root)
+        self.invalidate_installed_state()
         self.stateChanged.emit()
 
     def raw_entry_for(self, pet_id: str) -> HdPackEntry | None:
-        return next((item for item in self._catalog if item.pet_id == pet_id), None)
+        return self._entries_by_id.get(pet_id)
 
     def entry_for(self, pet_id: str) -> HdPackEntry | None:
         entry = self.raw_entry_for(pet_id)
@@ -1010,31 +1240,24 @@ class HdPackController(QObject):
         return tuple(pid for pid, task in self._tasks.items() if task.phase in {"downloading", "extracting"})
 
     def is_installed(self, pet_id: str) -> bool:
-        if not is_valid_pet_id(pet_id):
-            return False
-        target = self.hd_root / pet_id
-        manifest = target / _MANIFEST_NAME
-        try:
-            return not (target.is_symlink() or target.is_junction() or manifest.is_symlink()) and manifest.is_file()
-        except OSError:
-            return False
+        return is_valid_pet_id(pet_id) and self._installed.available(self.hd_root / pet_id, _MANIFEST_NAME)
 
     def installed_sha256(self, pet_id: str) -> str:
-        return read_installed_pack_sha256(self.hd_root / pet_id) if self.is_installed(pet_id) else ""
+        return self._installed.sha256(self.hd_root / pet_id) if self.is_installed(pet_id) else ""
 
     def has_update(self, pet_id: str) -> bool:
         entry = self.entry_for(pet_id)
         return (
             entry is not None
             and self.is_installed(pet_id)
-            and pack_has_update(self.hd_root / pet_id, entry.sha256)
+            and self._installed.has_update(self.hd_root / pet_id, entry.sha256)
         )
 
     def updatable_pet_ids(self) -> tuple[str, ...]:
         return tuple(entry.pet_id for entry in self._catalog if self.has_update(entry.pet_id))
 
     def installed_size_bytes(self, pet_id: str) -> int:
-        return installed_pack_size(self.hd_root / pet_id)
+        return self._installed.size(self.hd_root / pet_id) if is_valid_pet_id(pet_id) else 0
 
     def refresh_catalog(self, *, silent: bool = False) -> bool:
         if self._stopped or self._catalog_loading:
@@ -1049,7 +1272,11 @@ class HdPackController(QObject):
             name="DesktopCompanionHdCatalog",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except RuntimeError as error:
+            self._on_catalog_finished(False, (), str(error), silent)
+            return False
         return True
 
     def _run_catalog_fetch(self, silent: bool) -> None:
@@ -1084,7 +1311,8 @@ class HdPackController(QObject):
             entry = self.entry_for(pet_id)
             if entry is None:
                 return None
-            return InstallRequest(self.hd_root, entry, entry.size_bytes, self.is_installed(pet_id))
+            installed = self._installed.available(self.hd_root / pet_id, _MANIFEST_NAME, fresh=True)
+            return InstallRequest(self.hd_root, entry, entry.size_bytes, installed)
 
         request = confirm_install_request(resolve, self.confirm_large_install, lambda: self.download_pack(pet_id))
         if request is None:
@@ -1195,6 +1423,7 @@ class HdPackController(QObject):
             self.stateChanged.emit()
 
     def _on_task_finished(self, pet_id: str, ok: bool, error: str, cancelled: bool, verified: bool) -> None:
+        self.invalidate_installed_state()
         cancel = self._cancels.pop(pet_id, None)
         if self._stopped:
             return
@@ -1228,14 +1457,16 @@ class HdPackController(QObject):
             return False
         self.cancel_download(pet_id)
         try:
-            _remove_pet_pack(self.hd_root / pet_id, file_access=self.file_access)
-        except OSError as error:
+            if not _remove_pet_pack(self.hd_root / pet_id, file_access=self.file_access):
+                return False
+        except (OSError, ValueError) as error:
             self._logger.warning("Could not remove HD pack for %s: %s", pet_id, error)
             return False
         self.record_pack_removed(pet_id)
         return True
 
     def record_pack_removed(self, pet_id: str) -> None:
+        self.invalidate_installed_state()
         self._tasks.pop(pet_id, None)
         self.stateChanged.emit()
         self.packRemoved.emit(pet_id)

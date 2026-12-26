@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import Context, copy_context
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 import logging
@@ -15,8 +15,8 @@ from random import Random
 import shutil
 import subprocess
 import sys
-from threading import Event
-from time import monotonic
+from threading import Event, Thread
+from time import monotonic, time_ns
 from types import FunctionType
 from uuid import uuid4
 
@@ -25,8 +25,8 @@ from PySide6.QtGui import QCursor, QDesktopServices, QGuiApplication, QImage
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from ._animation_atlas import AtlasFrameError
-from ._pack_archive_io import inspect_pack_recovery_artifacts
-from .addon_pack import discover_pet_addon_dirs, is_valid_addon_id
+from ._pack_archive_io import checked_directory, inspect_pack_recovery_artifacts
+from .addon_pack import ADDON_MANIFEST_NAME, discover_pet_addon_dirs, is_valid_addon_id
 from ._pet_pack_files import _MANIFEST_NAME, is_valid_pet_id
 from .ai_conversation import AIConversationService
 from .animation_catalog import AnimationCatalog
@@ -48,11 +48,12 @@ from .frame_scheduler import FrameScheduler
 from .gaze import cursor_angle
 from .hd_pack_service import (
     HdPackController, PackFileAccess, PackFileChange, PackInstallTransaction, cleanup_previous_packs,
-    quarantine_pack_directories,
+    PackRemovalCheck, _RemovalRecoveryRequired, quarantine_pack_directories,
 )
 from .hit_zones import BodyHit
 from .instance_pack_reload import (
     ReloadPlan, ReloadPreparationStale, ReloadUnavailable, commit_reload, prepare_reload, rollback_reload,
+    merge_reload_settings, reload_inputs,
 )
 from .instance_router import DigitIntent, InputSnapshot, InstanceRouter
 from .keyboard_hook import LowLevelKeyboardHook
@@ -61,7 +62,7 @@ from .llm_provider import LLMProvider, OpenAICompatibleProvider
 from .menu_controller import MenuCommand
 from .modular_pack_service import AddonPackController, MusicPackController, cleanup_modular_pack_staging
 from .music_controller import MusicController
-from .music_pack import UserMusicLibrary, load_available_music_library
+from .music_pack import UserMusicLibrary, load_available_music_library_async
 from .pet_instance import _PreparedPet, PetInstance, PlaybackTransaction
 from .persona import PetPersonaDefinition, parse_persona, resolve_persona
 from .pet_presentation import HoverSnapshot, ScreenPlacement, restore_window_position
@@ -73,7 +74,6 @@ from .storage_service import (
     StorageUsage,
     StorageUsageCache,
     format_storage_size,
-    measure_storage_usage,
     resolve_pack_storage,
     validate_target_storage_dir,
 )
@@ -90,7 +90,7 @@ from .async_preloader import DecodeBudgetBusy
 from .render_resources import DirectoryReadUnavailable, RenderCapacity, SharedRenderResources, is_render_budget_error
 from .resource_locator import resource_root
 from .secret_store import SecretStore, create_default_secret_store
-from .settings import (AppSettings, InstanceSettings, PetOverrides, SettingsStore, VALID_UI_THEMES, clamp_scale_percent,
+from .settings import (AppSettings, InstanceSettings, PetOverrides, SettingsConflictError, SettingsStore, VALID_UI_THEMES, clamp_scale_percent,
                        VALID_VIDEO_DECODE_MODES, is_valid_instance_id, validate_ai_settings)
 from .settings_writer import SettingsWriter
 from .single_instance import SingleInstanceGuard
@@ -99,7 +99,7 @@ from .startup import StartupManager
 from .tray_controller import TrayController
 from .tuning_controller import AppSettingsController
 from .ui.coordinator import CompanionUIManager
-from .ui.previews import PetPreviewStore, _PendingPreview
+from .ui.previews import PetPreviewStore, PreparedPreview, _PendingPreview, prepare_pending_preview
 from .ui.slim_tray_menu import SlimTrayMenu
 from .update_service import ReleaseManifest, UpdateController, cleanup_update_artifacts
 from .voice_player import VoicePlayer
@@ -206,11 +206,18 @@ class DesktopPetApplication:
         self._host_root = QObject()
         self._snapshot_cursor: QPoint | None = None
         self._last_input_snapshot: InputSnapshot | None = None
+        self._poll_cursor: QPoint | None = None
+        self._poll_time_ms = 0
         self._snapshot_timer = QTimer(self._host_root)
         self._snapshot_timer.setSingleShot(True)
         self._snapshot_timer.timeout.connect(self._flush_input_snapshot)
         self.instance_router = InstanceRouter()
         self._starting_instances: set[str] = set()
+        self._reload_idles: frozenset[PetInstance] = frozenset()
+        self._retiring_instances: set[PetInstance] = set()
+        self._retirement_timer = QTimer(self._host_root)
+        self._retirement_timer.setInterval(100)
+        self._retirement_timer.timeout.connect(self._poll_retirements)
         self._startup_loops: set[QEventLoop] = set()
         self._subtitle_font_warmed = False
         self._shut_down = False
@@ -232,6 +239,9 @@ class DesktopPetApplication:
         self.startup_manager = startup_manager
         self._settings = (settings_store.load(defer_pet_validation=True)
                           if isinstance(settings_store, SettingsStore) else settings_store.load())
+        self._settings_generation = 0
+        self._queued_generation = self._saved_generation = 0
+        self._settings_conflict = False
         self._catalog_loader = catalog_loader or AnimationCatalog.load_definition
         roaming_data_dir = _default_data_root("APPDATA") / SETTINGS_DIRECTORY
         local_data_dir = _default_data_root("LOCALAPPDATA") / SETTINGS_DIRECTORY
@@ -282,6 +292,11 @@ class DesktopPetApplication:
             return blocked
 
         self._pack_recovery_pending = self._startup_media(recover_installs)
+        self._music_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="MusicCatalog")
+        self._music_scan: Future | None = None
+        startup_music = load_available_music_library_async(
+            self._music_executor, music_packs_root, excluded_directories=self._pack_recovery_pending,
+        )
         if pet_registry is None:
             if (preview_cache_dir is None and isinstance(settings_store, SettingsStore)
                     and settings_store.path == roaming_data_dir / "settings.ini"):
@@ -340,6 +355,7 @@ class DesktopPetApplication:
             lambda path: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
         )
         self._session_hover_digits_enabled = self._settings.hover_digits_enabled
+        self._hook_started = False
         self._hook_available = True
         self._hook_notification_shown = False
         self._about_dialog = about_dialog
@@ -359,9 +375,8 @@ class DesktopPetApplication:
         self.music = MusicController(
             UserMusicLibrary(music_root),
             self._host_root,
-            builtin_tracks=load_available_music_library(
-                music_packs_root, excluded_directories=self._pack_recovery_pending,
-            ),
+            builtin_tracks=startup_music.result() if startup_music.done() else self._startup_media(startup_music.result),
+            import_context_is_current=self._music_import_current,
             rng=rng,
             logger=self.logger,
         )
@@ -377,7 +392,8 @@ class DesktopPetApplication:
             owner_aware=True,
         )
         self.music.formTrackFinished.connect(self._form_track_finished)
-        self.music.formTrackFailed.connect(self._form_track_failed)
+        self.music.formOwnershipLost.connect(self._form_track_failed)
+        self.music.importFinished.connect(self._music_import_finished)
         self.music.stateChanged.connect(self._music_state_changed)
         self.voice_arbitrator = VoiceArbitrator(
             self._host_root, player=voice_player, now_ms=lambda: self._now_ms(),
@@ -395,6 +411,8 @@ class DesktopPetApplication:
         self.sfx_arbitrator.activityChanged.connect(self._sync_music_ducking)
         self._voice_files = PackFileAccess(self._host_root, release=self._release_pack_media)
         self._pack_changes: set[PackFileChange] = set()
+        self._quarantined_changes: set[PackFileChange] = set()
+        self._retrying_pack_recovery = False
         self._voice_files.changeFinished.connect(self._pack_change_finished)
         self._voice_files.recoveryRequired.connect(self._block_unresolved_install, Qt.ConnectionType.QueuedConnection)
         self._screens = ScreenPlacement(qapp, lambda point: QGuiApplication.screenAt(point))
@@ -405,10 +423,15 @@ class DesktopPetApplication:
             def cleanup_root(root: Path) -> Path | None:
                 return None if any(directory.is_relative_to(root) for directory in self._pack_recovery_pending) else root
 
-            cleanup_update_artifacts(
+            cleanup = partial(
+                cleanup_update_artifacts,
                 local_data_dir / "updates", hd_packs_dir=cleanup_root(hd_root), uhd_packs_dir=cleanup_root(uhd_root),
-                user_pets_dir=cleanup_root(user_pets_root),
+                user_pets_dir=cleanup_root(user_pets_root), before_ns=time_ns(),
             )
+            try:
+                Thread(target=cleanup, name="DesktopCompanionUpdateCleanup", daemon=True).start()
+            except RuntimeError:
+                self.logger.exception("Could not schedule update cleanup")
         self.updater = update_controller or UpdateController(
             server_url=server_url,
             current_version=PRODUCT_VERSION,
@@ -452,6 +475,8 @@ class DesktopPetApplication:
             parent=self._host_root,
         )
         self.storage_usage_cache = StorageUsageCache(self.active_storage_root(), self._host_root)
+        self._storage_measured_at = monotonic()
+        self.storage_usage_cache.changed.connect(self._storage_measurement_changed)
         self.wallpaper_catalog = WallpaperCatalog(self.active_storage_root(), server_url=server_url)
         self.wallpapers = WallpaperDownloadController(
             catalog=self.wallpaper_catalog,
@@ -526,7 +551,7 @@ class DesktopPetApplication:
         self._preview_warmup = QTimer(self._host_root)
         self._preview_warmup.setInterval(250)
         self._preview_warmup.timeout.connect(self._warm_next_preview)
-        self._preview_job: tuple[PetPreviewStore, _PendingPreview, Future[QImage | None]] | None = None
+        self._preview_job: tuple[PetPreviewStore, _PendingPreview, Future[PreparedPreview]] | None = None
         self._update_check_timer = QTimer(self._host_root)
         self._update_check_timer.setSingleShot(True)
         self._update_check_timer.setInterval(4000)
@@ -590,7 +615,13 @@ class DesktopPetApplication:
 
     @_settings.setter
     def _settings(self, settings: AppSettings) -> None:
+        previous = getattr(self, "_saved_settings", None)
         self._saved_settings = settings
+        if previous is not None and previous.animation_speed != settings.animation_speed:
+            now = self._now_ms()
+            for pet in self.instances.values():
+                pet.playback.speed_changed(pet, previous.animation_speed, now)
+                pet._sync_animation_timer_pacing()
         pet = self.primary_instance
         if pet is not None and pet.instance_id == settings.primary_instance_id:
             pet.scale_percent = settings.scale_percent
@@ -966,9 +997,9 @@ class DesktopPetApplication:
             self._sync_primary_pin()
         self._configure_wallpaper_sync()
         self._publish_input_snapshot()
-        instance.finish_close()
-        instance.window.deleteLater()
-        instance.deleteLater()
+        self._retiring_instances.add(instance)
+        self._retirement_timer.start()
+        self._finish_retirement(instance, monotonic() + 0.35)
         if was_primary and self.primary_instance is not None:
             primary = self.primary_instance
             primary._sync_form_music()
@@ -977,6 +1008,20 @@ class DesktopPetApplication:
             self.tray.set_companion_icon(QImage(), "")
         self.ui.refresh()
         return True
+
+    def _finish_retirement(self, instance: PetInstance, deadline: float) -> bool:
+        if instance.finish_close(deadline=deadline) is False:
+            return False
+        self._retiring_instances.remove(instance)
+        instance.window.deleteLater()
+        instance.deleteLater()
+        if not self._retiring_instances:
+            self._retirement_timer.stop()
+        return True
+
+    def _poll_retirements(self) -> None:
+        for instance in tuple(self._retiring_instances):
+            self._finish_retirement(instance, monotonic())
 
     def dispatch_menu(self, command: MenuCommand) -> None:
         if self._shut_down:
@@ -989,6 +1034,7 @@ class DesktopPetApplication:
             return
         if command.kind == "restore_wallpaper":
             self.wallpaper_sync.restore()
+            self.wallpapers.cancel_official()
             return
         target = self.instance_router.resolve_target(command.instance_id)
         if command.instance_id is not None and target is None:
@@ -997,8 +1043,7 @@ class DesktopPetApplication:
             if command.value not in VALID_VIDEO_DECODE_MODES:
                 raise ValueError(f"unsupported video decode mode: {command.value}")
             updated = replace(self._settings, video_decode_mode=command.value)
-            self._save_settings(updated)
-            self._settings = updated
+            self._apply_preference(updated)
             for pet in self.instances.values():
                 pet.window.set_video_decode_mode(updated.video_decode_mode)
             self.ui.refresh(force=True)
@@ -1007,8 +1052,7 @@ class DesktopPetApplication:
             if command.value not in VALID_UI_THEMES:
                 raise ValueError(f"unsupported UI theme: {command.value}")
             updated = replace(self._settings, ui_theme=command.value)
-            self._save_settings(updated)
-            self._settings = updated
+            self._apply_preference(updated)
             for pet in self.instances.values():
                 pet.voice.configure(updated)
             self.tuning.settingsChanged.emit()
@@ -1055,8 +1099,7 @@ class DesktopPetApplication:
                 "voice_subtitles_enabled",
             }:
                 updated = replace(self._settings, **{command.target: bool(command.value)})
-                self._save_settings(updated)
-                self._settings = updated
+                self._apply_preference(updated)
                 if command.target == "sound_enabled":
                     self.music.configure(sound_enabled=updated.sound_enabled)
                 self.ui.refresh(force=True)
@@ -1100,6 +1143,16 @@ class DesktopPetApplication:
             self.music_packs.remove_pack(str(command.target or command.value or ""))
             return True
         return False
+
+    def _music_import_current(self, instance_id: str, generation: int, form_id: str) -> bool:
+        pet = self.instance_router.get(instance_id)
+        return (not self._shut_down and pet is not None and not pet.is_stale(generation)
+                and pet.stable_form_id == form_id)
+
+    def _music_import_finished(self, tracks, error: Exception | None) -> None:
+        if error is not None and not self._shut_down:
+            self.logger.warning("Could not import music: %s", error)
+            self.ui._status(f"导入音乐失败：{error}", tone="error")
 
     def _form_track_finished(self, owner: MusicOwner, token: int) -> None:
         pet = self.instance_router.get(owner.instance_id)
@@ -1166,6 +1219,12 @@ class DesktopPetApplication:
     def _schedule_input_snapshot(self, cursor: QPoint | None = None) -> None:
         if self._shut_down or "hook" not in vars(self):
             return
+        # Never leave a positive sample installed across a queued geometry
+        # update. The hook still owns the releases of already consumed keys.
+        previous = self._last_input_snapshot
+        if previous is not None and previous.hovered:
+            self._last_input_snapshot = InputSnapshot()
+            self.hook.set_input_snapshot(self._last_input_snapshot)
         self._snapshot_cursor = cursor
         if not self._snapshot_timer.isActive():
             self._snapshot_timer.start(0)
@@ -1173,11 +1232,14 @@ class DesktopPetApplication:
     def _flush_input_snapshot(self) -> None:
         self._publish_input_snapshot(self._snapshot_cursor)
 
-    def _input_needs_refresh(self) -> bool:
-        previous = self._last_input_snapshot
-        return (previous is None or self._snapshot_timer.isActive()
-                or previous.panel_blocks_digits != self.ui.focus_blocks_digits
-                or any(hit.body_hit for hit in previous.visible_hits))
+    def _poll_input_cursor(self) -> QPoint:
+        """Share a single cursor sample and routing pass across the gaze timers."""
+        now = self._now_ms()
+        if self._poll_cursor is None or not 0 <= now - self._poll_time_ms < 50:
+            self._poll_cursor = self._cursor_position()
+            self._poll_time_ms = now
+            self._publish_input_snapshot(self._poll_cursor)
+        return self._poll_cursor
 
     def _publish_input_snapshot(self, cursor: QPoint | None = None) -> None:
         self._snapshot_timer.stop()
@@ -1247,8 +1309,17 @@ class DesktopPetApplication:
             unavailable = {path.name for path in self._pack_recovery_pending if path.parent in tier_roots}
             unresolved = tuple(path for path in self._pack_recovery_pending
                                if path in tier_roots or path.parent in tier_roots)
+            addon_root = self.pet_registry.addon_root
+            incomplete_addons = set(snapshot.incomplete_addon_pet_ids)
+            if addon_root is not None:
+                for pet in snapshot.pets:
+                    namespace = addon_root.absolute() / pet.pet_id
+                    if any(path.is_relative_to(namespace) or namespace.is_relative_to(path)
+                           for path in self._pack_recovery_pending):
+                        incomplete_addons.add(pet.pet_id)
             snapshot = replace(
                 snapshot,
+                incomplete_addon_pet_ids=frozenset(incomplete_addons),
                 scan_complete=snapshot.scan_complete and tier_roots.isdisjoint(self._pack_recovery_pending),
                 unavailable_pet_ids=snapshot.unavailable_pet_ids | unavailable,
                 issues=(*snapshot.issues, *(PetLoadIssue(path, "资源包安装需要恢复。") for path in unresolved)),
@@ -1404,46 +1475,84 @@ class DesktopPetApplication:
         store = self.settings_store
         if self._settings_writer is not None:
             self._settings_writer.drain()
+        if self._settings_conflict:
+            raise SettingsConflictError("设置文件已变化，请重新载入设置后再保存。")
         scope = (store.using_pet_snapshot(snapshot)
                  if snapshot is not None and isinstance(store, SettingsStore) else nullcontext())
         previous_save = store.save_generation if isinstance(store, SettingsStore) else None
         with scope:
             try:
                 store.save(settings)
+            except SettingsConflictError as error:
+                self._settings_written(error)
+                raise
             except Exception:
                 if previous_save is None or store.save_generation == previous_save:
                     raise
                 self.logger.exception("Settings were saved before a post-commit operation failed")
+        self._settings_conflict = False
+        self._saved_generation = self._settings_generation
         try:
             self._settings_save_timer.stop()
             self.tuning.settings_saved()
         except Exception:
             self.logger.exception("Could not refresh the saved settings status")
 
-    def _schedule_save_settings(self) -> None:
-        if not self._shut_down:
+    def _apply_preference(self, settings: AppSettings) -> None:
+        # Injected stores without a writer have a synchronous save contract.
+        if self._settings_writer is None:
+            self._save_settings(settings)
+        self._settings = settings
+        if self._settings_writer is not None:
+            self._schedule_save_settings(submit=True)
+
+    def _schedule_save_settings(self, *, submit: bool = False) -> None:
+        # Final placement capture can dirty the snapshot after timers stop.
+        self._settings_generation += 1
+        if self._shut_down or self._settings_conflict:
+            return
+        if submit:
+            # Discrete commands can be read back immediately via store.drain().
+            # High frequency sliders and geometry still debounce on the GUI.
+            self._settings_save_timer.stop()
+            self._queue_settings()
+        else:
             self._settings_save_timer.start()
 
     def _queue_settings(self) -> None:
+        if self._settings_conflict:
+            return
         if self._settings_writer is None or self._shut_down:
             self._flush_settings()
             return
         try:
+            self._queued_generation = self._settings_generation
             self.settings_store.save(self._settings_for_save(None, True), deferred=True)
         except Exception as error:
             self._settings_written(error)
 
     def _settings_written(self, error: Exception | None) -> None:
         if error is not None:
+            if isinstance(error, SettingsConflictError):
+                self._settings_conflict = True
+                self._settings_save_timer.stop()
             self.logger.warning("Could not save application settings: %s", error)
             if not self._shut_down and not self._settings_save_timer.isActive():
                 self.ui._status(f"设置尚未保存 · {error}")
-        elif not self._shut_down and not self._settings_save_timer.isActive():
-            self.tuning.settings_saved()
+        else:
+            self._saved_generation = self._queued_generation
+            if not self._shut_down and not self._settings_save_timer.isActive():
+                self.tuning.settings_saved()
 
     def _flush_settings(self) -> None:
         self._settings_save_timer.stop()
         try:
+            if self._settings_writer is not None:
+                self._settings_writer.drain()
+            if self._settings_conflict or (
+                self._settings_writer is not None and self._saved_generation == self._settings_generation
+            ):
+                return
             self._save_settings()
         except Exception as error:
             self.logger.warning("Could not save application settings: %s", error)
@@ -1468,6 +1577,15 @@ class DesktopPetApplication:
         change.release_barriers += self.render_resources.close_directory(change, change.directory)
         change.release_barriers += release_speech_envelopes(change.directory)
         affected = self._pets_using_pack(change.directory)
+        scan = self._music_scan
+        if scan is not None and not scan.done():
+            root = self.music_packs.music_packs_root.absolute()
+            if change.directory.is_relative_to(root) or root.is_relative_to(change.directory):
+                # Windows cannot rename an open catalog. Signal directly from
+                # the worker, even if a newer scan supersedes its GUI callback.
+                catalog_drained = Event()
+                scan.add_done_callback(lambda _: catalog_drained.set())
+                change.release_barriers += (catalog_drained,)
         if self._preview_job is not None:
             _, pending, future = self._preview_job
             if self._preview_in_directory(pending, change.directory) and not future.cancel() and not future.done():
@@ -1494,9 +1612,11 @@ class DesktopPetApplication:
     def _pack_change_finished(self, change: PackFileChange) -> None:
         if change not in self._pack_changes:
             return
-        if change.rolled_back:
+        if change.outcome == "recovery_required":
+            self._block_unresolved_install(change.directory)
+        elif change.rolled_back and change.outcome in {"restored", "aborted_before_mutation"}:
             self._restore_pack_changes({change})
-        elif change.committed:
+        elif change.committed or change.outcome == "committed":
             # A standalone install already committed its new files. Old
             # grants cannot reopen those paths while the refresh is pending.
             self.sfx_arbitrator.retire_pack_media(change.directory)
@@ -1506,8 +1626,23 @@ class DesktopPetApplication:
     def _block_unresolved_install(self, directory: Path) -> None:
         if self._shut_down:
             return
+        directory = directory.absolute()
+        guards = {change for change in self._pack_changes if change.directory == directory}
+        already_blocked = any(change.directory == directory for change in self._quarantined_changes)
         self._pack_recovery_pending |= {directory}
-        self._release_pack_media(PackFileChange(directory))
+        if not guards and not already_blocked:
+            guard = PackFileChange(directory)
+            guards.add(guard)
+            try:
+                self._release_pack_media(guard)
+            except Exception:
+                self.logger.exception("Could not suspend unresolved pack %s", directory)
+        # Keep admission closed for these paths without pretending an installer
+        # is still running. Recovery and changeFinished may report the same swap.
+        self._quarantined_changes.update(guards)
+        self._pack_changes.difference_update(guards)
+        if already_blocked:
+            return
         message = "已保留资源包备份。当前资源包无法验证，已暂停使用。"
         self.tray.show_message(PRODUCT_NAME, message)
         self.ui._status(message)
@@ -1517,6 +1652,12 @@ class DesktopPetApplication:
         self._pack_changes.difference_update(changes)
 
     def _restore_pack_changes(self, changes: set[PackFileChange]) -> None:
+        for change in changes:
+            if change.outcome == "recovery_required":
+                self._block_unresolved_install(change.directory)
+        changes = changes - self._quarantined_changes
+        if not changes:
+            return
         self._unblock_pack_changes(changes)
         affected = {pet for change in changes for pet in self._pets_using_pack(change.directory)}
         try:
@@ -1534,7 +1675,8 @@ class DesktopPetApplication:
             self._publish_input_snapshot()
 
     def _pack_audio_blocked(self, path: Path) -> bool:
-        return any(path_in_pack(path, change.directory) for change in self._pack_changes)
+        return (any(path_in_pack(path, change.directory) for change in self._pack_changes)
+                or any(path_in_pack(path, directory) for directory in self._pack_recovery_pending))
 
     def _pack_change_affects_pet(self, directory: Path, pet_id: str) -> bool:
         registry = self.pet_registry
@@ -1558,10 +1700,10 @@ class DesktopPetApplication:
         )
 
     def _pack_media_blocked(self, path: Path) -> bool:
-        if not self._pack_changes:
+        if not self._pack_changes and not self._quarantined_changes:
             return False
         directory = path.parent.resolve()
-        for change in self._pack_changes:
+        for change in self._pack_changes | self._quarantined_changes:
             if directory.is_relative_to(change.directory):
                 return True
             if any(directory.is_relative_to(pet.catalog.manifest_path.parent.resolve())
@@ -1570,11 +1712,11 @@ class DesktopPetApplication:
         return False
 
     def _definition_blocked(self, definition: PetDefinition) -> bool:
-        if not self._pack_changes:
+        if not self._pack_changes and not self._quarantined_changes:
             return False
         addon_root = (self.addon_packs.addon_root / definition.pet_id).resolve()
         return self._pack_media_blocked(definition.manifest_path) or any(
-            change.directory.parent == addon_root for change in self._pack_changes
+            change.directory.parent == addon_root for change in self._pack_changes | self._quarantined_changes
         )
 
     def _bound_wallpaper(self, pet_id: str, form_id: str | None) -> Path | None:
@@ -1595,9 +1737,14 @@ class DesktopPetApplication:
 
     def _update_wallpaper_settings(self, **changes) -> None:
         settings = replace(self._settings, **changes)
-        self._save_settings(settings)
-        self._settings = settings
+        if "wallpaper_bindings" in changes:
+            self._save_settings(settings)
+            self._settings = settings
+        else:
+            self._apply_preference(settings)
         self._configure_wallpaper_sync()
+        if changes.get("wallpaper_sync_enabled") is False:
+            self.wallpapers.cancel_official()
         if "wallpaper_bindings" in changes:
             self.wallpaper_sync.refresh()
         self.ui.refresh(force=True)
@@ -1639,7 +1786,19 @@ class DesktopPetApplication:
         if asset is None or self.wallpapers.download_busy or self.storage_migration.is_busy:
             return
         if command.kind == "set_wallpaper_asset":
-            self.wallpapers.start_asset_download(asset, done=self._apply_manual_wallpaper)
+            intent_id = self.wallpaper_sync.begin_manual_intent()
+            if not self.wallpaper_sync.is_manual_intent_current(intent_id):
+                return
+            self.wallpapers.cancel_official()
+            try:
+                request = self.wallpapers.start_asset_download(
+                    asset, done=partial(self._apply_manual_wallpaper, intent_id=intent_id),
+                )
+            except Exception:
+                self.wallpaper_sync.cancel_manual_intent(intent_id)
+                raise
+            if not request:
+                self.wallpaper_sync.cancel_manual_intent(intent_id)
             return
         if command.target:
             destination = Path(command.target)
@@ -1666,9 +1825,17 @@ class DesktopPetApplication:
         else:
             self.wallpapers.start_asset_download(asset, destination)
 
-    def _apply_manual_wallpaper(self, wallpaper: VerifiedWallpaper | None) -> None:
-        if wallpaper is not None and not self._shut_down:
-            self.wallpaper_sync.set_manual_wallpaper(wallpaper.path, wallpaper.sha256)
+    def _apply_manual_wallpaper(self, wallpaper: VerifiedWallpaper | None, *, intent_id: int | None = None) -> None:
+        if self._shut_down:
+            return
+        sync = self.wallpaper_sync
+        if intent_id is not None and not sync.is_manual_intent_current(intent_id):
+            return
+        if wallpaper is None:
+            if intent_id is not None:
+                sync.cancel_manual_intent(intent_id)
+            return
+        sync.set_manual_wallpaper(wallpaper.path, wallpaper.sha256, intent_id=intent_id)
 
     def _on_wallpaper_exported(self, asset_id: str, request_id: str, saved_path: str) -> None:
         if self._shut_down or os.environ.get("QT_QPA_PLATFORM", "").lower() in {"offscreen", "minimal"}:
@@ -1720,8 +1887,16 @@ class DesktopPetApplication:
             self._preview_warmup.start()
         if self._auto_check_updates and self._settings.auto_update_check_enabled:
             self._update_check_timer.start()
+        self._ensure_keyboard_hook()
+
+    def _ensure_keyboard_hook(self) -> None:
+        if (not self._host_started or self._shut_down or self._hook_started
+                or not self._session_hover_digits_enabled or not self._hook_available):
+            return
         try:
+            self._publish_input_snapshot()
             self.hook.start()
+            self._hook_started = True
         except Exception as error:
             self.logger.exception("Keyboard hook startup failed")
             self._disable_hook_for_session(error)
@@ -1742,8 +1917,10 @@ class DesktopPetApplication:
         return True
 
     def _hide_for_shutdown(self, *, hook_deadline: float | None = None) -> None:
-        self._shut_down = True
         step = self._shutdown_step
+        if self.ui.hub is not None:
+            step("pending UI edits", self.ui.hub.flush_pending)
+        self._shut_down = True
         step("disable input", lambda: self.hook.set_enabled(False))
         step("input snapshot", self._publish_input_snapshot)
         if hook_deadline is not None:
@@ -1751,13 +1928,15 @@ class DesktopPetApplication:
         for loop in tuple(self._startup_loops):
             step(f"startup loop {id(loop)}", loop.quit)
         step("save timer", self._settings_save_timer.stop)
+        step("retirement timer", self._retirement_timer.stop)
         step("preview timer", self._preview_warmup.stop)
         step("update timer", self._update_check_timer.stop)
         step("frame scheduler", self._frame_scheduler.close)
         for pet in tuple(self.instance_router.instances.values()):
             if not step(f"begin {pet.instance_id}", pet.begin_close):
                 step(f"hide {pet.instance_id}", pet.window.hide)
-        step("music", self.music.release_media)
+        timeout = max(0.0, hook_deadline - monotonic()) if hook_deadline is not None else 0.0
+        step("music", partial(self.music.close, timeout=timeout), check_result=True)
         if self.ui.hub is not None:
             step("hub", self.ui.hub.hide)
         step("tray", self.tray.hide)
@@ -1793,10 +1972,10 @@ class DesktopPetApplication:
         deadline = monotonic() + 1.0
         step = self._shutdown_step
         try:
-            self._shut_down = True
             self._hide_for_shutdown(hook_deadline=deadline)
             step("screens", self._disconnect_screens)
             step("ui", self.ui.shutdown)
+            step("music catalog", partial(self._music_executor.shutdown, wait=False, cancel_futures=True))
             if self._settings_writer is not None:
                 step("settings writer", self._settings_writer.close)
             step("settings", self._flush_settings)
@@ -1819,7 +1998,10 @@ class DesktopPetApplication:
             if isinstance(self.tray, TrayController):
                 step("tray menu", self.tray.menu.deleteLater)
             for pet in tuple(self.instance_router.instances.values()):
-                step(f"finish {pet.instance_id}", partial(pet.finish_close, deadline=deadline))
+                step(f"finish {pet.instance_id}", partial(pet.finish_close, deadline=deadline), check_result=True)
+            for pet in tuple(self._retiring_instances):
+                step(f"retire {pet.instance_id} {pet.generation}",
+                     partial(self._finish_retirement, pet, deadline), check_result=True)
             step("render resources", self.render_resources.shutdown)
             step("wallpapers", partial(self.wallpapers.shutdown, deadline=deadline), check_result=True)
             step("render workers", partial(self.render_resources.wait_for_workers, deadline), check_result=True)
@@ -1857,7 +2039,6 @@ class DesktopPetApplication:
     def request_quit(self) -> None:
         if self._shut_down:
             return
-        self._shut_down = True
         try:
             self._hide_for_shutdown()
             self.ui.close_popover()
@@ -1865,6 +2046,17 @@ class DesktopPetApplication:
             self.logger.exception("Could not finish hiding the application")
         finally:
             self.qapp.quit()
+
+    @contextmanager
+    def _hold_reload_idles(self, instance_ids: tuple[str, ...]) -> Iterator[None]:
+        # Keep the affected idle surfaces available for exact rollback while
+        # nested Qt loops dispatch other instances and interactive commands.
+        previous = self._reload_idles
+        self._reload_idles = previous.union(self.instances[key] for key in instance_ids)
+        try:
+            yield
+        finally:
+            self._reload_idles = previous
 
     def _refresh_pets(
         self, *, notify: bool, tier_change: tuple[str, bool | str] | None = None, validate_all: bool = True,
@@ -1874,7 +2066,7 @@ class DesktopPetApplication:
         pack_changes: frozenset[PackFileChange] | None = None,
         installed_addon: str | None = None,
     ) -> bool:
-        if self._shut_down:
+        if self._shut_down or self._retrying_pack_recovery:
             return False
         if notify:
             self._retry_pack_recovery_inventory()
@@ -1882,6 +2074,9 @@ class DesktopPetApplication:
             if restored is not None:
                 return restored
         affected = changed_pet or (tier_change[0] if tier_change else None)
+        quarantine = frozenset(change.directory for change in self._quarantined_changes)
+        if installed_pack in quarantine:
+            raise ReloadUnavailable("资源包安装需要恢复。")
         changes = {
             change for change in (self._pack_changes if pack_changes is None else pack_changes)
             if affected is None or change.directory == installed_pack
@@ -1903,6 +2098,8 @@ class DesktopPetApplication:
         )
         requested = affected or (self.primary_instance.requested_pet_id if self.primary_instance else settings.pet_id)
         previous_snapshot, previous_settings = self._pet_snapshot, self._settings
+        inputs = reload_inputs(previous_settings, instance_ids)
+        receipt_generation = getattr(self.settings_store, "save_generation", None)
         previous_changes = frozenset(self._pack_changes)
         previous_instances = self._pack_selection_instances()
 
@@ -1911,7 +2108,7 @@ class DesktopPetApplication:
             if notify:
                 self.tray.show_message(PRODUCT_NAME, "灵伴资源正在更新，请稍后刷新。")
             return False
-        pending = pending_directories - {installed_pack}
+        pending = (pending_directories - {installed_pack}) | quarantine
         if installed_pack is not None:
             # Other handoffs stay excluded while they await their own activation
             # or while a downloader has closed admission ahead of a swap.
@@ -1922,12 +2119,14 @@ class DesktopPetApplication:
                        excluded_directories=pending)
 
         def selection_changed() -> bool:
-            return (previous_snapshot is not self._pet_snapshot or previous_settings != self._settings
+            return (self._shut_down or previous_snapshot is not self._pet_snapshot
+                    or reload_inputs(self._settings, instance_ids) != inputs
+                    or quarantine != {change.directory for change in self._quarantined_changes}
                     or previous_changes != self._pack_changes
                     or previous_instances != self._pack_selection_instances()
                     or pending_directories != PackFileAccess.pending_install_directories())
 
-        with self.render_resources.reloading(affected) as publish_revisions:
+        with self._hold_reload_idles(instance_ids), self.render_resources.reloading(affected) as publish_revisions:
             try:
                 scanned = self._prepare_pack_media(
                     self._pet_scan_roots(), scan, excluded_directories=pending | self._pack_recovery_pending,
@@ -1947,8 +2146,10 @@ class DesktopPetApplication:
                 if notify:
                     self.tray.show_message(PRODUCT_NAME, "灵伴资源正在更新，请稍后刷新。")
                 return False
+            if self._settings is not previous_settings:
+                settings = merge_reload_settings(self._settings, settings, instance_ids)
             snapshot, selected, scanned_catalog = scanned
-            if pending:
+            if pending and pack_changes is None:
                 # Another verifier owns those paths. Keep their committed gallery
                 # entries while no reader is allowed to use the pending bytes.
                 held = tuple(pet for pet in self._pet_snapshot.pets if (
@@ -1958,6 +2159,8 @@ class DesktopPetApplication:
                     )
                 ))
                 held_ids = {pet.pet_id for pet in held}
+                if affected in held_ids:
+                    raise ReloadUnavailable("灵伴资源正在更新或需要恢复。")
                 snapshot = replace(snapshot, pets=(*held, *(pet for pet in snapshot.pets if pet.pet_id not in held_ids)))
                 for pet_id in held_ids:
                     preview = self._pet_snapshot.previews.get(pet_id)
@@ -1984,9 +2187,10 @@ class DesktopPetApplication:
                 plan = prepare_reload(
                     snapshot, instance_ids, host=self, settings=settings, scanned_catalog=scanned_catalog,
                     require_selected=affected is not None, publish_resources=lambda: publish_revisions(snapshot),
+                    skip_unchanged=changed_pet is not None and tier_change is None and installed_addon is None,
                     pending_directories=pending_directories, allowed_changes=allowed_changes,
                     validate=(lambda plan: self._prepare_pack_media(frozenset({installed_pack}), partial(
-                        self._validate_installed_pack, plan, installed_pack, changed_pet, installed_addon,
+                        self._validate_installed_pack, plan, installed_pack, changed_pet, installed_addon, scanned_catalog,
                     ), allowed_changes=allowed_changes)) if installed_pack is not None else None,
                 )
             except ReloadUnavailable:
@@ -1996,6 +2200,11 @@ class DesktopPetApplication:
                     self.tray.show_message(PRODUCT_NAME, "当前宠物资源暂时无法读取，继续使用当前宠物。")
                 return False
             try:
+                # A durable commit during preparation changes the settings
+                # evidence used by an install receipt. Revalidate that base.
+                if (installed_pack is not None
+                        and receipt_generation != getattr(self.settings_store, "save_generation", None)):
+                    raise ReloadPreparationStale("安装期间设置文件已变化。")
                 commit_reload(
                     plan,
                     save=bool(plan.targets) or plan.settings != self._settings or installed_pack is not None or force_settings_save,
@@ -2012,7 +2221,7 @@ class DesktopPetApplication:
                      for pet in self.instance_router.instances.values() if not pet.is_closing)
 
     def _retry_pack_recovery_inventory(self) -> None:
-        if not self._pack_recovery_pending:
+        if not self._pack_recovery_pending or self._retrying_pack_recovery or self.storage_migration.is_busy:
             return
         addon_root = self.addon_packs.addon_root.absolute()
         music_root = self.music_packs.music_packs_root.absolute()
@@ -2021,34 +2230,80 @@ class DesktopPetApplication:
             self.pet_store.hd_root, self.pet_store.uhd_root, music_root, addon_root,
         ) if root is not None}
         coarse = {path for path in self._pack_recovery_pending if path in pack_roots or path.parent == addon_root}
-        if not coarse:
+        # A newly reopened namespace gets a metadata-only inventory first.
+        # Retry existing leaf guards separately, never a sibling's journal.
+        leaves = frozenset(path for path in self._pack_recovery_pending - coarse
+                           if path.parent in pack_roots or path.parent.parent == addon_root)
+        busy = PackFileAccess.pending_install_directories() | PackFileAccess.retiring_install_directories()
+        leaves -= busy | {change.directory for change in self._pack_changes}
+        leaves -= {change.directory for change in self._quarantined_changes
+                   if any(not barrier.is_set() for barrier in change.release_barriers)}
+        if not coarse and not leaves:
             return
-        remaining = self._pack_recovery_pending - coarse
-        with PackFileAccess.reading():
+        store = self.settings_store
+        settings = store.read_install_state() if leaves and isinstance(store, SettingsStore) else None
+
+        def recover() -> set[Path]:
+            blocked = set()
+            rolled_back_absent: set[Path] = set()
             for root in coarse:
                 nested = is_valid_pet_id if root == addon_root else None
-                remaining |= inspect_pack_recovery_artifacts(root, child_namespace=nested)
-            self._pack_recovery_pending = remaining
-        if music_root in coarse and music_root not in remaining:
-            self.music.set_builtin_tracks(load_available_music_library(
-                music_root, excluded_directories=remaining,
-            ))
+                blocked.update(inspect_pack_recovery_artifacts(root, child_namespace=nested))
+            modular = frozenset(path for path in leaves if path.parent == music_root or path.parent.parent == addon_root)
+            if modular:
+                blocked.update(cleanup_modular_pack_staging(
+                    addon_root, music_root, settings=settings, remove_temp=False, only=modular,
+                    rolled_back_absent=rolled_back_absent,
+                ))
+            for root in {path.parent for path in leaves - modular}:
+                blocked.update(cleanup_previous_packs(
+                    root, settings=settings, only=leaves, rolled_back_absent=rolled_back_absent,
+                ))
+            for path in leaves:
+                try:
+                    if path.parent in blocked or (path not in rolled_back_absent and not checked_directory(path).is_dir()):
+                        blocked.add(path)
+                except (OSError, ValueError):
+                    blocked.add(path)
+            return blocked
+
+        self._retrying_pack_recovery = True
+        try:
+            blocked = self._startup_media(recover)
+        finally:
+            self._retrying_pack_recovery = False
+        recovered = (coarse | leaves) - blocked
+        self._pack_recovery_pending = (self._pack_recovery_pending - recovered) | blocked
+        released = {change for change in self._quarantined_changes if change.directory in recovered}
+        self.render_resources.reopen_directories(released)
+        self._quarantined_changes.difference_update(released)
+        if any(path == music_root or path.parent == music_root for path in recovered):
+            self._reload_music_library()
 
     def _validate_installed_pack(
         self, plan: ReloadPlan, directory: Path, pet_id: str | None, addon_id: str | None = None,
+        scanned_catalog: AnimationCatalog | None = None,
     ) -> None:
+        definition = plan.snapshot.by_id(pet_id) if pet_id is not None else None
         if addon_id is not None:
-            definition = plan.snapshot.by_id(pet_id) if pet_id is not None else None
             if definition is None or addon_id not in definition.installed_addons:
                 raise ValueError("无法载入新安装的灵伴扩展资源。")
             return
         if any(target.definition.manifest_path.parent.resolve() == directory for target in plan.targets):
             return
-        # Validate the installed bytes even when another tier is currently selected.
-        definition = PetRegistry._load_definition(directory, is_bundled=False)
-        if definition.pet_id != pet_id:
-            raise ValueError("新安装的资源包与所选灵伴不匹配。")
-        catalog = self._catalog_loader(definition)
+        # The inspected revision includes the parsed definition and asset stamps.
+        if (definition is not None and scanned_catalog is not None and scanned_catalog.pet_id == pet_id
+                and scanned_catalog.manifest_path == definition.manifest_path
+                and definition.manifest_path.parent.resolve() == directory
+                and plan.snapshot.matches_revision(definition, scanned_catalog.source_revision())
+                and scanned_catalog.source_revision().sources_match()):
+            catalog = scanned_catalog
+        else:
+            # An inactive tier still needs its own opening-frame validation.
+            definition = PetRegistry._load_definition(directory, is_bundled=False)
+            if definition.pet_id != pet_id:
+                raise ValueError("新安装的资源包与所选灵伴不匹配。")
+            catalog = self._catalog_loader(definition)
         idle = catalog.idle_action_for(catalog.default_form)
         frame = catalog.rendered_frame(idle, 0, plan.settings.effects_quality)
         if frame.image.isNull() or catalog.icon_image().isNull():
@@ -2101,8 +2356,38 @@ class DesktopPetApplication:
     def is_custom_storage(self) -> bool:
         return bool(self._settings.pack_storage_dir.strip()) or self._storage_resolution.is_custom
 
+    def _storage_measurement_changed(self) -> None:
+        self._storage_measured_at = monotonic()
+
     def storage_usage(self) -> StorageUsage:
-        return measure_storage_usage(self.active_storage_root())
+        """Share one recent background inventory between prompt and preflight."""
+        cache = self.storage_usage_cache
+        root = self.active_storage_root()
+        if cache.root != root or (cache.measurement is not None and monotonic() - self._storage_measured_at > 30):
+            cache.invalidate(root)
+        if cache.measurement is None and not self._shut_down:
+            loop = QEventLoop(self._host_root)
+            # A disconnected drive must not leave the prompt waiting forever.
+            timeout = QTimer(loop)
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(loop.quit)
+            timeout.start(10_000)
+            connection = cache.changed.connect(loop.quit)
+            self._startup_loops.add(loop)
+            try:
+                cache.request()
+                while (cache.measurement is None and not self._shut_down
+                       and cache.root == root and timeout.isActive()):
+                    loop.exec()
+            finally:
+                self._startup_loops.discard(loop)
+                QObject.disconnect(connection)
+                loop.deleteLater()
+        if self._shut_down or self.active_storage_root() != root or cache.root != root:
+            raise ValueError("资源目录已变化，请重试。")
+        if cache.measurement is None or cache.measurement.usage is None:
+            raise ValueError("无法统计当前目录的资源占用。")
+        return cache.measurement.usage
 
     def _invalidate_storage_usage(self, *_args) -> None:
         if self.storage_migration.state.phase != "switching":
@@ -2294,7 +2579,7 @@ class DesktopPetApplication:
             raise ValueError("正在迁移灵宠资源包，请稍候完成。")
         if self._storage_downloads_active():
             raise ValueError("当前有资源正在下载中，请等待下载完成或取消后再更改存储路径。")
-        if any(not change.finished.is_set() for change in self._pack_changes):
+        if self._retrying_pack_recovery or any(not change.finished.is_set() for change in self._pack_changes):
             raise ValueError("正在更新灵宠资源包，请稍候完成。")
 
     def _try_restore_configured_storage(self) -> bool | None:
@@ -2323,6 +2608,9 @@ class DesktopPetApplication:
         current_root = self.active_storage_root().resolve()
         dest = self._default_storage_root.resolve() if target_root is None else Path(target_root)
         protected_roots = (current_root, dest.resolve()) if migrate_existing else (dest.resolve(),)
+        if any(path.is_relative_to(root) for path in self._pack_recovery_pending for root in protected_roots):
+            self._retry_pack_recovery_inventory()
+            self._check_storage_switch_available()
         if any(path.is_relative_to(root) or root.is_relative_to(path)
                for path in self._pack_recovery_pending for root in protected_roots):
             raise ValueError("资源目录中有尚待恢复的安装，已保留原目录和备份。")
@@ -2347,6 +2635,7 @@ class DesktopPetApplication:
             return True
 
         required = self.storage_usage().total_bytes if migrate_existing else 0
+        self._check_storage_switch_available()
         validated = validate_target_storage_dir(
             dest,
             current_root,
@@ -2419,6 +2708,7 @@ class DesktopPetApplication:
         self._preview_warmup.stop()
         for change in changes:
             self._release_pack_media(change)
+        self._music_scan = None
         # Prevent the picker from reopening a track from either changing root.
         self.music.set_builtin_tracks(
             track for track in previous_tracks
@@ -2445,7 +2735,6 @@ class DesktopPetApplication:
         default_root = self._default_storage_root.resolve()
         is_custom = target != default_root
         resolution = StorageResolution(str(target) if is_custom else "", target, default_root, is_custom)
-        settings = replace(self._settings, pack_storage_dir=resolution.configured_dir)
         self._storage_resolution = resolution
         self.pet_registry.set_storage_roots(
             resolution.user_pets_root, resolution.hd_root, resolution.uhd_root, resolution.addon_root,
@@ -2455,13 +2744,15 @@ class DesktopPetApplication:
         self.addon_packs.set_addon_root(resolution.addon_root)
         self.music_packs.set_music_packs_root(resolution.music_packs_root)
         self.wallpapers.set_storage_root(resolution.active_root)
-        self.music.set_builtin_tracks(load_available_music_library(
-            resolution.music_packs_root, excluded_directories=self._pack_recovery_pending,
-        ))
+        catalog = load_available_music_library_async(
+            self._music_executor, resolution.music_packs_root, excluded_directories=self._pack_recovery_pending,
+        )
+        self.music.set_builtin_tracks(self._startup_media(catalog.result))
 
         changes = self._storage_switch_changes
         for change in changes:
             change.finished.set()
+        settings = replace(self._settings, pack_storage_dir=resolution.configured_dir)
         if not self._refresh_pets(
             notify=False, validate_all=True, force_settings_save=True, settings=settings, pack_changes=changes,
         ):
@@ -2555,7 +2846,7 @@ class DesktopPetApplication:
                     self.logger.exception("Could not warm preview for %s", pending.source.pet_id)
                     image = None
                 store.finish_pending(pending, image)
-                self.ui.refresh(force=True)
+                self.ui.notify_preview_ready(pending.source.pet_id)
         pending = previews.next_pending()
         if pending is None:
             self._preview_warmup.stop()
@@ -2566,7 +2857,7 @@ class DesktopPetApplication:
             def load_preview() -> None:
                 if result.set_running_or_notify_cancel():
                     try:
-                        result.set_result(pending.load_icon())
+                        result.set_result(prepare_pending_preview(pending, pending.load_icon()))
                     except Exception as error:
                         result.set_exception(error)
 
@@ -2582,7 +2873,8 @@ class DesktopPetApplication:
         return any(path_in_pack(path, directory) for path in (pending.source.manifest, pending.source.atlas))
 
     def _preview_blocked(self, pending: _PendingPreview) -> bool:
-        return any(self._preview_in_directory(pending, change.directory) for change in self._pack_changes)
+        return any(self._preview_in_directory(pending, change.directory)
+                   for change in self._pack_changes | self._quarantined_changes)
 
     @staticmethod
     def _normalize_pack_tier(value: object) -> str:
@@ -2610,7 +2902,7 @@ class DesktopPetApplication:
             raise ValueError("尚未下载该灵伴的高清资源包。")
         if target_tier == "standard" and not self._has_standard_pack(pet_id):
             return
-        self._refresh_pets(notify=False, tier_change=(pet_id, target_tier))
+        self._refresh_pets(notify=False, tier_change=(pet_id, target_tier), validate_all=False)
 
     def _settings_for_pack_tier(self, settings: AppSettings, pet_id: str, tier: bool | str) -> AppSettings:
         target = self._normalize_pack_tier(tier)
@@ -2669,7 +2961,21 @@ class DesktopPetApplication:
     ) -> None:
         if not directories:
             return
+        try:
+            checks = {
+                directory: PackRemovalCheck.capture(
+                    directory, ADDON_MANIFEST_NAME if directory.parent == self.addon_packs.addon_root / pet_id
+                    else _MANIFEST_NAME,
+                )
+                for directory in directories
+            }
+        except (OSError, ValueError) as error:
+            self.logger.warning("Could not confirm pack removal for %s: %s", pet_id, error)
+            self.ui._status(f"删除资源包失败：{error}")
+            return
         excluded = frozenset(directory.resolve() for directory in directories)
+        if excluded & self._pack_recovery_pending:
+            return
         if any(not change.finished.is_set() and (
             change.directory in excluded or self._pack_change_affects_pet(change.directory, pet_id)
         ) for change in self._pack_changes):
@@ -2684,8 +2990,12 @@ class DesktopPetApplication:
                 QTimer.singleShot(10, complete_when_drained)
                 return
             try:
-                committed = self._commit_pack_removal(pet_id, directories, tier, excluded, changes, addon_only=addon_only)
+                committed = self._commit_pack_removal(pet_id, checks, tier, excluded, changes, addon_only=addon_only)
             except (OSError, RuntimeError, ValueError) as error:
+                if isinstance(error, _RemovalRecoveryRequired):
+                    for change in changes:
+                        if change.directory in error.directories:
+                            change.outcome = "recovery_required"
                 self._restore_pack_changes(changes)
                 self.logger.warning("Could not remove pack for %s: %s", pet_id, error)
                 self.ui._status(f"删除资源包失败：{error}")
@@ -2705,7 +3015,7 @@ class DesktopPetApplication:
         complete_when_drained()
 
     def _commit_pack_removal(
-        self, pet_id: str, directories: tuple[Path, ...], tier: str | None,
+        self, pet_id: str, checks: dict[Path, PackRemovalCheck], tier: str | None,
         excluded: frozenset[Path], changes: set[PackFileChange], *, addon_only: bool,
     ) -> bool:
         affected = {pet.instance_id for directory in excluded for pet in self._pets_using_pack(directory)}
@@ -2727,7 +3037,9 @@ class DesktopPetApplication:
 
         def remove(_: ReloadPlan) -> AbstractContextManager[None]:
             store = self.settings_store
-            return quarantine_pack_directories(directories, settings_store=store if isinstance(store, SettingsStore) else None)
+            return quarantine_pack_directories(
+                tuple(checks), checks=checks, settings_store=store if isinstance(store, SettingsStore) else None,
+            )
 
         with self.render_resources.reloading(None if tier is None else pet_id) as publish_revisions:
             for replacement, fallback in choices:
@@ -2909,7 +3221,7 @@ class DesktopPetApplication:
                 yield
 
         try:
-            while True:
+            for attempt in range(3):
                 try:
                     refreshed = self._refresh_pets(
                         notify=False, tier_change=tier_change, validate_all=False, changed_pet=pet_id,
@@ -2918,6 +3230,8 @@ class DesktopPetApplication:
                 except ReloadPreparationStale:
                     # Retry with current settings and instances using the same
                     # pending directory and install receipt.
+                    if attempt == 2 or self._shut_down:
+                        raise
                     continue
                 if not refreshed:
                     raise RuntimeError("无法启用正在更新的灵伴资源。")
@@ -2954,11 +3268,14 @@ class DesktopPetApplication:
                     settings = store.read_install_state() if isinstance(store, SettingsStore) else None
                     if not transaction.rollback(settings=settings):
                         self.logger.warning("Preserving unresolved install for %s", directory)
+                        transaction.require_recovery()
+                        self._block_unresolved_install(directory)
                         return
                 else:
                     transaction.rollback()
             except (OSError, ValueError):
                 self.logger.exception("Could not restore the previous pack at %s", directory)
+                self._block_unresolved_install(directory)
                 return
             guard.finished.set()
             self._restore_pack_changes({change for change in self._pack_changes
@@ -2995,12 +3312,41 @@ class DesktopPetApplication:
             and change.directory == directory
         }
         self._unblock_pack_changes(finished)
-        self.music.set_builtin_tracks(load_available_music_library(
-            self.music_packs.music_packs_root,
-            excluded_directories=self._pack_recovery_pending | {change.directory for change in self._pack_changes},
-        ))
-        self.music.resume_pack_media()
-        self.ui.refresh(force=True)
+        self._reload_music_library()
+
+    def _reload_music_library(self) -> None:
+        root = self.music_packs.music_packs_root.absolute()
+
+        def exclusions() -> frozenset[Path]:
+            blocked = self._pack_recovery_pending | {change.directory for change in self._pack_changes}
+            return frozenset(path for path in blocked if path.is_relative_to(root) or root.is_relative_to(path))
+
+        excluded = exclusions()
+        self._music_scan = load_available_music_library_async(
+            self._music_executor, root, excluded_directories=excluded,
+        )
+
+        def publish(future: Future) -> None:
+            if self._shut_down or future is not self._music_scan or root != self.music_packs.music_packs_root.absolute():
+                return
+            self._music_scan = None
+            if excluded != exclusions():
+                self._reload_music_library()
+                return
+            try:
+                tracks = future.result()
+            except Exception:
+                self.logger.exception("Could not refresh music catalog")
+                return
+            self.music.set_builtin_tracks(tracks)
+            self.music.resume_pack_media()
+            self.ui.refresh(force=True)
+
+        def ready(future: Future) -> None:
+            if not self._shut_down and not future.cancelled():
+                QTimer.singleShot(0, self._host_root, partial(publish, future))
+
+        self._music_scan.add_done_callback(ready)
 
     def _reload_installed_pack(self, pet_id: str, tier: str, *, is_update: bool) -> None:
         if self._shut_down:

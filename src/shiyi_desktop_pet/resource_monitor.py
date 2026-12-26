@@ -306,9 +306,9 @@ class ProcessResourceSampler:
 
         summary = ""
         if include_capabilities:
-            from .hardware_capabilities import probe_hardware_capabilities
+            from .hardware_capabilities import cached_hardware_capabilities
 
-            summary = probe_hardware_capabilities().summary_label
+            summary = cached_hardware_capabilities().summary_label
         return ResourceSnapshot(
             cpu_percent=cpu,
             ram_working_set_bytes=ws,

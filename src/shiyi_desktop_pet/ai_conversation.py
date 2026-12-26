@@ -138,22 +138,30 @@ class _StreamUpdate:
 
 
 class _StreamMailbox:
-    """Keep only the latest update while a GUI wakeup is pending."""
+    """Accumulate deltas until the GUI publishes a snapshot or retires the request."""
 
     def __init__(self) -> None:
         self._lock = Lock()
         self._value: _StreamUpdate | None = None
+        self._fragments: list[str] = []
 
     def put(self, update: _StreamUpdate) -> bool:
         with self._lock:
             needs_wakeup = self._value is None
+            if update.text:
+                self._fragments.append(update.text)
             self._value = update
             return needs_wakeup
 
     def take(self) -> _StreamUpdate | None:
         with self._lock:
             update, self._value = self._value, None
-            return update
+            if update is None:
+                return None
+            text = "".join(self._fragments)
+            if update.state == "finished":
+                text = text.strip()
+            return _StreamUpdate(text, update.state, update.action_id, update.error_code)
 
 
 @dataclass(slots=True, repr=False)
@@ -218,7 +226,7 @@ def _run_stream(
     tag_filter: StreamingTagFilter,
     publish: Callable[[_StreamUpdate], None],
 ) -> None:
-    text = ""
+    length = 0
     try:
         for event in provider.stream(completion, cancel):
             if cancel.is_set():
@@ -227,22 +235,23 @@ def _run_stream(
                 visible = tag_filter.feed(event.text)
                 if not visible:
                     continue
-                text += visible
-                if len(text) > _MAX_REPLY_CHARS:
-                    text = text[:_MAX_REPLY_CHARS]
-                    raise LLMProviderError("response_too_large")
-                publish(_StreamUpdate(text, "partial"))
+                remaining = _MAX_REPLY_CHARS - length
+                if len(visible) > remaining:
+                    publish(_StreamUpdate(visible[:remaining], "error", error_code="response_too_large"))
+                    return
+                length += len(visible)
+                publish(_StreamUpdate(visible, "partial"))
             elif isinstance(event, CompletionFinish):
                 if event.reason != "stop":
                     raise LLMProviderError("incomplete_response")
-                publish(_StreamUpdate(text.strip(), "finished", action_id=tag_filter.finish()))
+                publish(_StreamUpdate("", "finished", action_id=tag_filter.finish()))
                 return
         if not cancel.is_set():
             raise LLMProviderError("incomplete_response")
     except LLMProviderError as error:
-        publish(_StreamUpdate(text, "error", error_code=error.code))
+        publish(_StreamUpdate("", "error", error_code=error.code))
     except Exception:
-        publish(_StreamUpdate(text, "error", error_code="invalid_response"))
+        publish(_StreamUpdate("", "error", error_code="invalid_response"))
 
 
 class AIConversationService(QObject):
@@ -493,8 +502,10 @@ class AIConversationService(QObject):
             try:
                 _run_stream(provider, completion, cancel, tag_filter, publish)
             finally:
-                cancel.wait_for_transport_exit()
-                slots.release()
+                try:
+                    cancel.wait_for_transport_exit()
+                finally:
+                    slots.release()
 
         Thread(target=work, name="ai-chat", daemon=True).start()
 

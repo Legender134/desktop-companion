@@ -50,7 +50,7 @@ def sanitize_log_text(text: str) -> str:
 
 
 def collect_sanitized_log_tail(
-    log_path: Path | None, *, max_lines: int = 40, max_chars: int = 6000
+    log_path: Path | None, *, max_lines: int = 40, max_chars: int = 6000, extra_secrets: tuple[str, ...] = ()
 ) -> str:
     if log_path is None or max_lines <= 0 or max_chars <= 0 or not log_redaction_ready():
         return ""
@@ -63,7 +63,7 @@ def collect_sanitized_log_tail(
             raw = stream.read(min(size, read_budget)).decode("utf-8", errors="replace")
     except OSError:
         return ""
-    secrets = registered_secrets_snapshot()
+    secrets = extra_secrets + registered_secrets_snapshot()
     lines = redact_sensitive_text(raw, extra_secrets=secrets).splitlines()
     if start:
         # The first line can begin inside an arbitrarily long credential. A
@@ -213,44 +213,57 @@ class FeedbackController(QObject):
 
         # Capture a sanitized copy while the draft's credentials are still
         # registered. They may rotate before the worker serializes the request.
-        payload = sanitize_feedback_payload({
+        secrets = registered_secrets_snapshot()
+        draft = {
             "category": normalized_category,
             "content": content,
             "contact": contact or "",
             "app_version": self.app_version,
             "pet_id": (pet_id or "") if include_diagnostics else "",
-            "os_info": collect_os_info() if include_diagnostics else "",
-            "extra_info": (
-                collect_sanitized_log_tail(self.log_path) if include_diagnostics else ""
-            ),
-        })
+        }
+        payload = {key: redact_sensitive_text(value, extra_secrets=secrets) for key, value in draft.items()}
         payload["content"] = payload["content"].strip()
         if len(payload["content"]) > MAX_FEEDBACK_CHARS:
             self._set_snapshot(
                 FeedbackSnapshot(last_error=f"脱敏后的反馈内容不能超过 {MAX_FEEDBACK_CHARS} 字。")
             )
             return False
-        payload["contact"] = payload["contact"].strip()[:200]
-        payload["pet_id"] = payload["pet_id"].strip()[:64]
 
         self._set_snapshot(
             FeedbackSnapshot(submitting=True, last_message="正在提交反馈到杭州服务器…")
         )
         worker = threading.Thread(
             target=self._run_submit,
-            args=(payload,),
+            args=(payload, include_diagnostics, self.log_path, secrets),
             name="DesktopCompanionFeedbackSubmit",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except RuntimeError:
+            self._set_snapshot(FeedbackSnapshot(last_error="无法启动反馈提交，请稍后重试。"))
+            return False
         return True
 
-    def _run_submit(self, payload: dict[str, Any]) -> None:
+    def _run_submit(
+        self, payload: dict[str, Any], diagnostics: bool, log_path: Path | None, secrets: tuple[str, ...],
+    ) -> None:
         try:
+            secrets += registered_secrets_snapshot()
+            payload["os_info"] = collect_os_info() if diagnostics else ""
+            payload["extra_info"] = collect_sanitized_log_tail(log_path, extra_secrets=secrets) if diagnostics else ""
+            payload = {key: redact_sensitive_text(value, extra_secrets=secrets) for key, value in payload.items()}
+            # A new credential can overlap a truncation boundary in the original draft.
+            payload["contact"] = payload["contact"].strip()[:200]
+            payload["pet_id"] = payload["pet_id"].strip()[:64]
+            if len(payload["content"]) > MAX_FEEDBACK_CHARS:
+                raise ValueError(f"脱敏后的反馈内容不能超过 {MAX_FEEDBACK_CHARS} 字。")
+            if self._stopped:
+                return
             result = self._submitter(self.server_url, payload)
         except Exception as error:
             if not self._stopped:
-                self._submitFinished.emit(False, None, sanitize_log_text(str(error)))
+                self._submitFinished.emit(False, None, redact_sensitive_text(str(error), extra_secrets=secrets))
             return
         if not self._stopped:
             self._submitFinished.emit(True, result, "")

@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtWidgets import QApplication, QGridLayout, QWidget
 
 from ..resource_monitor import (
-    ProcessResourceSampler,
     ResourceSnapshot,
     format_backend_label,
     format_memory_bytes,
@@ -75,12 +74,8 @@ class ResourceHudWindow(GlassPanel):
         self.footer_label.setObjectName("resourceHudFooter")
         outer.addWidget(self.footer_label)
 
-        self._timer = QTimer(self)
-        self._timer.setInterval(1000)
-        self._timer.timeout.connect(self.sample_now)
-
+        self._timer = manager._resource_timer
         self.apply_theme()
-        self.sample_now()
 
     @staticmethod
     def _metric_cell(grid: QGridLayout, row_idx: int, col_idx: int, caption: str, name: str):
@@ -106,7 +101,9 @@ class ResourceHudWindow(GlassPanel):
             )
 
     def sample_now(self) -> ResourceSnapshot:
-        snap = self._sampler.sample(self.state.app)
+        return self._render_resources(self.manager.resource_snapshot())
+
+    def _render_resources(self, snap: ResourceSnapshot) -> ResourceSnapshot:
         self.cpu_value.setText(f"{snap.cpu_percent:.1f}%")
         self.vram_value.setText(format_memory_bytes(snap.vram_dedicated_bytes))
         self.ram_value.setText(format_memory_bytes(snap.ram_working_set_bytes))
@@ -157,17 +154,15 @@ class ResourceHudWindow(GlassPanel):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self.apply_theme()
-        self.sample_now()
-        if not self._timer.isActive():
-            self._timer.start()
+        self.manager.watch_resources(self._render_resources)
 
     def hideEvent(self, event) -> None:
-        self._timer.stop()
+        self.manager.unwatch_resources(self._render_resources)
         self._clear_drag()
         super().hideEvent(event)
 
     def closeEvent(self, event) -> None:
-        self._timer.stop()
+        self.manager.unwatch_resources(self._render_resources)
         self._clear_drag()
         self.dismissed.emit()
         super().closeEvent(event)
