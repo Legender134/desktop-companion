@@ -63,7 +63,20 @@ def com_call(ptr, index, restype, argtypes, *args):
 
 def check_hr(result: int, operation: str) -> None:
     if result < 0:
-        raise OSError(f"{operation} failed (HRESULT 0x{result & 0xFFFFFFFF:08X})")
+        error = OSError(f"{operation} failed (HRESULT 0x{result & 0xFFFFFFFF:08X})")
+        error.hresult = result & 0xFFFFFFFF
+        raise error
+
+
+def device_lost(error: BaseException) -> bool:
+    """Follow MF wrappers back to the original DXGI removal/reset HRESULT."""
+    while error is not None:
+        if getattr(error, "hresult", None) in (0x887A0005, 0x887A0006, 0x887A0007, 0x887A0020):
+            return True
+        if str(error).lower() in ("device lost", "device removed", "device reset"):
+            return True
+        error = error.__cause__
+    return False
 
 
 def query_interface(ptr, iid: GUID, operation: str) -> PTR:

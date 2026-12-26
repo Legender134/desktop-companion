@@ -214,7 +214,7 @@ def run_application(
                 return 2
             return 0 if guard.wait_for_release(timeout_sec=8.0) else 3
         if not acquired:
-            return 0
+            return 2 if getattr(guard, "last_delivery_succeeded", None) is False else 0
 
         secret_store = create_default_secret_store()
         logger = configure_logging(_default_data_root("LOCALAPPDATA") / SETTINGS_DIRECTORY / "logs")

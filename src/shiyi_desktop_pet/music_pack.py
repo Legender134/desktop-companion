@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from typing import TYPE_CHECKING
 
 from ._pack_archive_io import contained_path, path_info
 from .resource_locator import resource_root
 
 if TYPE_CHECKING:
+    from concurrent.futures import Executor, Future
+
     from .models import PetDefinition
 
 
@@ -76,7 +79,9 @@ class MusicPackDefinition:
         return tuple(seen)
 
 
-def _check_safe_audio_file(pack_dir: Path, raw_name: object, label: str) -> Path:
+def _check_safe_audio_file(
+    pack_dir: Path, raw_name: object, label: str, *, resolved_dir: Path | None = None,
+) -> Path:
     if not isinstance(raw_name, str) or not raw_name or "/" in raw_name or "\\" in raw_name:
         raise ValueError(f"{label} must be a single filename inside the pack directory")
     if not _SAFE_SEGMENT_RE.match(raw_name) or raw_name in {".", ".."}:
@@ -86,7 +91,8 @@ def _check_safe_audio_file(pack_dir: Path, raw_name: object, label: str) -> Path
         raise ValueError(f"{label} has an unsupported audio extension: {path.suffix!r}")
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"{label} must reference an existing regular file: {raw_name!r}")
-    resolved_dir = pack_dir.resolve()
+    if resolved_dir is None:
+        resolved_dir = pack_dir.resolve()
     resolved_file = path.resolve()
     if resolved_dir not in resolved_file.parents:
         raise ValueError(f"{label} escapes pack directory: {raw_name!r}")
@@ -103,7 +109,7 @@ def _number_between(value: object, low: float, high: float, label: str) -> float
 
 
 def _parse_track_entry(
-    base_dir: Path, item: object, label: str, seen_ids: set[str]
+    base_dir: Path, item: object, label: str, seen_ids: set[str], *, resolved_dir: Path | None = None,
 ) -> MusicTrackDefinition:
     if not isinstance(item, dict):
         raise ValueError(f"{label} must be an object")
@@ -128,7 +134,7 @@ def _parse_track_entry(
     duration_raw = item.get("durationMs", 0)
     if isinstance(duration_raw, bool) or not isinstance(duration_raw, int) or duration_raw < 0:
         raise ValueError(f"{label}.durationMs must be a non-negative integer")
-    audio_path = _check_safe_audio_file(base_dir, item.get("file"), f"{label}.file")
+    audio_path = _check_safe_audio_file(base_dir, item.get("file"), f"{label}.file", resolved_dir=resolved_dir)
     return MusicTrackDefinition(
         tid,
         title.strip(),
@@ -147,10 +153,16 @@ def load_builtin_music_library(music_dir: Path | None = None) -> tuple[MusicTrac
             music_dir = resource_root() / "music"
         except FileNotFoundError:
             return ()
+    return _load_catalog(music_dir)
+
+
+def _load_catalog(music_dir: Path, resolved_dir: Path | None = None) -> tuple[MusicTrackDefinition, ...]:
     catalog_path = music_dir / BUILTIN_MUSIC_CATALOG_NAME
     if not catalog_path.is_file() or catalog_path.is_symlink():
         return ()
     try:
+        if resolved_dir is None:
+            resolved_dir = music_dir.resolve()
         raw = json.loads(catalog_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return ()
@@ -163,7 +175,9 @@ def load_builtin_music_library(music_dir: Path | None = None) -> tuple[MusicTrac
     seen_ids: set[str] = set()
     for idx, item in enumerate(raw_tracks):
         try:
-            tracks.append(_parse_track_entry(music_dir, item, f"music_catalog.tracks[{idx}]", seen_ids))
+            tracks.append(_parse_track_entry(
+                music_dir, item, f"music_catalog.tracks[{idx}]", seen_ids, resolved_dir=resolved_dir,
+            ))
         except ValueError:
             continue
     return tuple(tracks)
@@ -191,6 +205,7 @@ def load_installed_music_packs(
         try:
             if not pack_dir.is_dir() or pack_dir.is_symlink():
                 continue
+            resolved = None
             if excluded_directories:
                 absolute = pack_dir.absolute()
                 if any(absolute.is_relative_to(root) for root in excluded_directories):
@@ -200,7 +215,7 @@ def load_installed_music_packs(
                     continue
         except OSError:
             continue
-        for item in load_builtin_music_library(pack_dir):
+        for item in _load_catalog(pack_dir, resolved):
             key = item.id.casefold()
             if key not in seen_ids:
                 seen_ids.add(key)
@@ -215,7 +230,8 @@ def load_available_music_library(
     include_bundled_fallback: bool = True,
     excluded_directories: frozenset[Path] = frozenset(),
 ) -> tuple[MusicTrackDefinition, ...]:
-    """Load installed cloud music packs first, then optional bundled music catalog."""
+    """Worker-safe catalog snapshot. Pass the result to set_builtin_tracks on the GUI thread."""
+    excluded_directories = frozenset(excluded_directories)
     tracks: list[MusicTrackDefinition] = list(load_installed_music_packs(
         music_packs_root, excluded_directories=excluded_directories,
     ))
@@ -227,6 +243,21 @@ def load_available_music_library(
                 seen_ids.add(key)
                 tracks.append(item)
     return tuple(tracks)
+
+
+def load_available_music_library_async(
+    executor: Executor,
+    music_packs_root: Path | None = None,
+    builtin_dir: Path | None = None,
+    *,
+    include_bundled_fallback: bool = True,
+    excluded_directories: Iterable[Path] = (),
+) -> Future[tuple[MusicTrackDefinition, ...]]:
+    """Freeze GUI-owned exclusions before submitting to the caller's worker."""
+    return executor.submit(
+        load_available_music_library, music_packs_root, builtin_dir,
+        include_bundled_fallback=include_bundled_fallback, excluded_directories=frozenset(excluded_directories),
+    )
 
 
 def load_music_pack(pack_dir: Path, pet_definition: PetDefinition) -> MusicPackDefinition | None:
@@ -254,6 +285,7 @@ def load_music_pack(pack_dir: Path, pet_definition: PetDefinition) -> MusicPackD
     if not isinstance(raw_forms, dict) or not raw_forms:
         raise ValueError("music.json.forms must be a non-empty object")
 
+    resolved_dir = pack_dir.resolve()
     parsed_forms: dict[str, FormMusicDefinition] = {}
     for form_key, entry in raw_forms.items():
         if form_key not in valid_forms:
@@ -304,7 +336,10 @@ def load_music_pack(pack_dir: Path, pet_definition: PetDefinition) -> MusicPackD
         seen_ids: set[str] = set()
         for idx, item in enumerate(raw_tracks):
             tracks.append(
-                _parse_track_entry(pack_dir, item, f"music.json.forms.{form_key}.tracks[{idx}]", seen_ids)
+                _parse_track_entry(
+                    pack_dir, item, f"music.json.forms.{form_key}.tracks[{idx}]", seen_ids,
+                    resolved_dir=resolved_dir,
+                )
             )
 
         parsed_forms[form_key] = FormMusicDefinition(
@@ -327,6 +362,7 @@ class UserMusicLibrary:
 
     def __init__(self, base_dir: Path) -> None:
         self.base_dir = base_dir
+        self._index_lock = Lock()
 
     def _slot_dir(self, pet_id: str, form_id: str) -> Path:
         if not _SAFE_KEY_RE.match(pet_id) or not _SAFE_KEY_RE.match(form_id):
@@ -336,15 +372,21 @@ class UserMusicLibrary:
     def _index_path(self, pet_id: str, form_id: str) -> Path:
         return self._slot_dir(pet_id, form_id) / "library.json"
 
-    def _read_index(self, pet_id: str, form_id: str) -> list[dict[str, str]]:
+    def _read_index(self, pet_id: str, form_id: str, *, strict: bool = False) -> list[dict[str, str]]:
         path = self._index_path(pet_id, form_id)
-        if not path.is_file() or path.is_symlink():
-            return []
         try:
+            if path.is_symlink():
+                raise ValueError("无效的音乐库索引")
+            if not strict and not path.is_file():
+                return []
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if not isinstance(data, dict) or not isinstance(data.get("tracks"), list):
+                raise ValueError("无效的音乐库索引")
+        except FileNotFoundError:
             return []
-        if not isinstance(data, dict) or not isinstance(data.get("tracks"), list):
+        except (OSError, ValueError):
+            if strict:
+                raise
             return []
         entries: list[dict[str, str]] = []
         for item in data["tracks"]:
@@ -355,6 +397,8 @@ class UserMusicLibrary:
                     "file": item["file"],
                     "artist": str(item.get("artist", "用户导入")),
                 })
+            elif strict:
+                raise ValueError("无效的音乐库索引")
         return entries
 
     def _write_index(self, pet_id: str, form_id: str, entries: list[dict[str, str]]) -> None:
@@ -362,10 +406,10 @@ class UserMusicLibrary:
         slot.mkdir(parents=True, exist_ok=True)
         index_path = slot / "library.json"
         payload = json.dumps({"schemaVersion": 1, "tracks": entries}, ensure_ascii=False, indent=2) + "\n"
-        with NamedTemporaryFile("w", encoding="utf-8", dir=slot, delete=False, suffix=".tmp") as tmp:
+        with NamedTemporaryFile("w", encoding="utf-8", dir=slot, delete_on_close=False, suffix=".tmp") as tmp:
             tmp.write(payload)
-            tmp_path = Path(tmp.name)
-        tmp_path.replace(index_path)
+            tmp.close()
+            Path(tmp.name).replace(index_path)
 
     def list_tracks(self, pet_id: str, form_id: str) -> tuple[MusicTrackDefinition, ...]:
         slot = self._slot_dir(pet_id, form_id)
@@ -392,48 +436,94 @@ class UserMusicLibrary:
         self, pet_id: str, form_id: str, source_paths: Iterable[Path]
     ) -> list[MusicTrackDefinition]:
         slot = self._slot_dir(pet_id, form_id)
-        slot.mkdir(parents=True, exist_ok=True)
-        entries = self._read_index(pet_id, form_id)
-        existing_ids = {item["id"] for item in entries}
-        imported: list[MusicTrackDefinition] = []
-
+        sources = []
         for raw_src in source_paths:
             src = Path(raw_src)
             if not src.is_file():
-                continue
-            ext = src.suffix.lower()
-            if ext not in SUPPORTED_MUSIC_EXTENSIONS:
+                raise ValueError(f"音频文件不可用：{src.name}")
+            if src.suffix.lower() not in SUPPORTED_MUSIC_EXTENSIONS:
                 raise ValueError(f"不支持的音频格式：{src.suffix}（仅支持 mp3/wav/ogg/flac/m4a）")
             size = src.stat().st_size
-            if size <= 0 or size > MAX_CUSTOM_TRACK_BYTES:
+            if not 0 < size <= MAX_CUSTOM_TRACK_BYTES:
                 raise ValueError(f"音频文件大小超限（需 1B–50MiB）：{src.name}")
-            if len(entries) >= MAX_TRACKS_PER_FORM:
-                raise ValueError(f"单个形态最多导入 {MAX_TRACKS_PER_FORM} 首自定义曲目")
+            if len(sources) >= MAX_TRACKS_PER_FORM:
+                raise ValueError(f"单次最多导入 {MAX_TRACKS_PER_FORM} 首自定义曲目")
+            sources.append((src, size))
+        if not sources:
+            return []
 
-            digest = sha256(src.read_bytes()).hexdigest()[:12]
-            track_id = f"custom_{digest}"
-            title = src.stem.strip() or f"自定义曲目 {digest[:6]}"
-            filename = f"custom_{digest}{ext}"
-            dst = slot / filename
+        contained_path(self.base_dir, pet_id, form_id, "library.json")
+        slot.mkdir(parents=True, exist_ok=True)
+        staged = []
+        with ExitStack() as temps:
+            for src, size in sources:
+                tmp = temps.enter_context(NamedTemporaryFile(dir=slot, suffix=".tmp", delete_on_close=False))
+                digest = sha256()
+                copied = 0
+                with src.open("rb") as stream:
+                    while chunk := stream.read(256 * 1024):
+                        copied += len(chunk)
+                        if copied > size:
+                            raise ValueError(f"音频文件大小已改变：{src.name}")
+                        tmp.write(chunk)
+                        digest.update(chunk)
+                if copied != size:
+                    raise ValueError(f"音频文件大小已改变：{src.name}")
+                tmp.close()
+                staged.append((src, Path(tmp.name), digest.hexdigest()[:12]))
 
-            if track_id in existing_ids and dst.is_file():
-                imported.append(
-                    MusicTrackDefinition(track_id, title, dst, "用户导入", is_custom=True, category="custom")
-                )
-                continue
+            # Only the short read-modify-publish step contends with a removal.
+            with self._index_lock, ExitStack() as rollback:
+                entries = self._read_index(pet_id, form_id, strict=True)
+                by_id = {entry["id"]: entry for entry in entries}
+                imported = []
+                for src, temporary, digest in staged:
+                    track_id = f"custom_{digest}"
+                    title = src.stem.strip() or f"自定义曲目 {digest[:6]}"
+                    entry = by_id.get(track_id)
+                    indexed = entry is not None
+                    if entry is None:
+                        if len(entries) >= MAX_TRACKS_PER_FORM:
+                            raise ValueError(f"单个形态最多导入 {MAX_TRACKS_PER_FORM} 首自定义曲目")
+                        filename = track_id + src.suffix.lower()
+                        entry = {"id": track_id, "title": title, "file": filename, "artist": "用户导入"}
+                        entries.append(entry)
+                        by_id[track_id] = entry
+                    filename = entry["file"]
+                    if (Path(filename).suffix not in SUPPORTED_MUSIC_EXTENSIONS
+                            or filename != track_id + Path(filename).suffix):
+                        raise ValueError("无效的音频文件名")
+                    dst = slot / filename
+                    existing = path_info(dst)
+                    if existing is None:
+                        # Atomic no-clobber publication, including across competing creators.
+                        original = temporary.stat()
+                        if os.name == "nt":
+                            temporary.rename(dst)
+                        else:
+                            os.link(temporary, dst)
+                        rollback.callback(self._rollback_track, dst, original)
+                    elif not indexed or not stat.S_ISREG(existing.st_mode):
+                        raise ValueError("无效的音频文件")
+                    imported.append(MusicTrackDefinition(
+                        track_id, entry["title"], dst, entry["artist"], is_custom=True, category="custom",
+                    ))
+                temps.close()
+                self._write_index(pet_id, form_id, entries)
+                rollback.pop_all()
+                return imported
 
-            shutil.copy2(src, dst)
-            entries.append({"id": track_id, "title": title, "file": filename, "artist": "用户导入"})
-            existing_ids.add(track_id)
-            imported.append(
-                MusicTrackDefinition(track_id, title, dst, "用户导入", is_custom=True, category="custom")
-            )
-
-        if imported:
-            self._write_index(pet_id, form_id, entries)
-        return imported
+    @staticmethod
+    def _rollback_track(path: Path, original: os.stat_result) -> None:
+        current = path_info(path)
+        if current is not None and os.path.samestat(original, current):
+            path.unlink()
 
     def remove_track(self, pet_id: str, form_id: str, track_id: str) -> bool:
+        with self._index_lock:
+            return self._remove_track(pet_id, form_id, track_id)
+
+    def _remove_track(self, pet_id: str, form_id: str, track_id: str) -> bool:
         try:
             contained_path(self.base_dir, pet_id, form_id, "library.json")
             entries = self._read_index(pet_id, form_id)

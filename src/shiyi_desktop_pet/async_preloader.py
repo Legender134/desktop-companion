@@ -291,6 +291,7 @@ class SurfaceCache:
         self._lock = threading.Lock()
         self._resident: OrderedDict[_SurfaceKey, _CacheEntry] = OrderedDict()
         self._stream: OrderedDict[_SurfaceKey, _CacheEntry] = OrderedDict()
+        self._borrowed_raw: _SurfaceKey | None = None
         self._resident_bytes = 0
         self._stream_bytes = 0
         self._bytes_used = 0
@@ -540,6 +541,8 @@ class SurfaceCache:
             self._adjust(self._owner_bytes, owner, entry.size)
 
     def _remove_locked(self, key: _SurfaceKey, *, resident: bool) -> _CacheEntry:
+        if key == self._borrowed_raw:
+            self._borrowed_raw = None
         self._orphaned_planned_keys.discard(key)
         if resident:
             entry = self._resident.pop(key)
@@ -764,6 +767,7 @@ class SurfaceCache:
         owner: object = None,
         owner_quota: int | None = None,
         stream_quota: int | None = None,
+        borrow_raw: bool = False,
     ) -> bool:
         key = _surface_key(identity, scale_percent, screen_dpr, cap_to_native)
         size = _surface_entry_bytes(surface, frame, mask)
@@ -823,6 +827,12 @@ class SurfaceCache:
 
             if existing is not None:
                 _discard_pixels(self._remove_locked(key, resident=old_resident))
+            # Admission above accounts for both missing and already-published
+            # reservations. Keep only one oversized source, never a second pool.
+            if borrow_raw and self._borrowed_raw is not None:
+                previous_raw = self._remove_locked(self._borrowed_raw, resident=False)
+                needed -= previous_raw.size
+                _discard_pixels(previous_raw)
             for victim in demotions or ():
                 self._demote_locked(victim, clear_claims=True)
             while needed > 0 and self._stream_bytes > self._planned_stream_bytes:
@@ -841,11 +851,13 @@ class SurfaceCache:
                 )
             self._add_locked(key, _CacheEntry(surface, frame, mask, size, priority, tag, claims),
                              resident=keep_resident)
+            if borrow_raw:
+                self._borrowed_raw = key
             return True
 
     def _evict_stream_locked(self, stream_quota: int | None) -> int:
-        victim_key = None
-        if stream_quota is not None:
+        victim_key = self._borrowed_raw
+        if victim_key is None and stream_quota is not None:
             victim_key = next((key for key, entry in self._stream.items() if (
                 key not in self._planned_keys and entry.claims
                 and all(self._stream_usage.get(owner, 0) > stream_quota for owner in entry.claims)
@@ -894,6 +906,7 @@ class SurfaceCache:
             _discard_pixels(self._stream)
             self._resident = OrderedDict()
             self._stream = OrderedDict()
+            self._borrowed_raw = None
             self._resident_bytes = 0
             self._stream_bytes = 0
             self._bytes_used = 0
@@ -1986,6 +1999,8 @@ class AsyncAtlasPreloader(QObject):
         if self._active is not None and self._active[0] == self._generation:
             active_job = self._active[1]
             if active_job.key == key and active_job.frame == job.frame:
+                if urgent:
+                    active_job.urgent = True
                 return
         if key in self._urgent:
             if urgent:
@@ -2393,7 +2408,7 @@ class AsyncAtlasPreloader(QObject):
                 epoch=request.epoch,
                 cap_to_native=request.cap_to_native,
             )
-            if job.urgent or job.publish:
+            if job.urgent or job.publish or self._watched_frame == (key, request.epoch):
                 self._replace_transient((key, request.epoch, ready))
             elif self._permanently_oversized(surface, frame, mask):
                 self._unstoreable.add(key)

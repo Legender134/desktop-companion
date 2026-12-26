@@ -32,6 +32,18 @@ def _pack_details(text, role="caption"):
     return details
 
 
+def updater_signature(updater):
+    if updater is None:
+        return None
+    snap = updater.snapshot
+    if snap.phase != "downloading":
+        return snap
+    # The message also contains the formatted byte counts and percentage.
+    return (snap.phase, snap.release, snap.current_version, snap.downloaded_path,
+            snap.checked_at, snap.silent_error, snap.update_mode, snap.delta_download_bytes,
+            snap.delta_changed_count, snap.delta_deleted_count)
+
+
 class UpdatesFeedbackPage(HubPage):
     """Manage automatic/manual updates, optional HD packs, and user feedback."""
 
@@ -45,6 +57,7 @@ class UpdatesFeedbackPage(HubPage):
         self._addon_packs = getattr(self.state.app, "addon_packs", None)
         self._music_packs = getattr(self.state.app, "music_packs", None)
         self._pack_cards = {}
+        self._update_signature = None
 
         self._build_update_section()
         self._build_hd_packs_section()
@@ -500,6 +513,14 @@ class UpdatesFeedbackPage(HubPage):
         if self._updater is None:
             return
         snap = self._updater.snapshot
+        signature = updater_signature(self._updater)
+        if snap.phase == "downloading" and signature == self._update_signature:
+            self.update_message.setVisible(bool(snap.message and not snap.bytes_downloaded))
+            if not snap.bytes_downloaded:
+                self.update_message.setText(snap.message)
+            self.update_progress_row.sync(snap, "增量补丁" if snap.update_mode == "delta" else "安装包")
+            return
+        self._update_signature = signature
         tag_map = {
             "idle": "待检查",
             "checking": "检查中…",

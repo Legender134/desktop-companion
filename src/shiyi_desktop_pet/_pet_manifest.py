@@ -51,7 +51,8 @@ _VIDEO_HITMASK_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(?:bin|hitmask)")
 
 
 def _load_manifest(
-    manifest: dict[str, object], manifest_path: Path, *, is_bundled: bool
+    manifest: dict[str, object], manifest_path: Path, *, is_bundled: bool,
+    stamps: dict[Path, tuple[int, int]] | None = None,
 ) -> PetDefinition:
     if not _is_int_between(manifest.get("spriteVersionNumber"), 4, 4):
         raise ValueError("unsupported sprite version; expected 4")
@@ -102,7 +103,7 @@ def _load_manifest(
     ):
         raise ValueError("gazeAnchorRatio values must be numbers from 0 to 1")
 
-    atlases = _parse_atlases(raw_atlases, directory)
+    atlases = _parse_atlases(raw_atlases, directory, stamps=stamps, icon=(icon_atlas, row))
     actions = _parse_actions(manifest.get("actions"), directory)
     effect = (
         _parse_transition_effect(manifest["formTransitionEffect"], actions)
@@ -252,7 +253,8 @@ def _parse_video_atlas(value: object, directory: Path, label: str) -> VideoAtlas
 
 
 def _parse_atlases(
-    value: object, directory: Path
+    value: object, directory: Path, *, stamps: dict[Path, tuple[int, int]] | None = None,
+    icon: tuple[str, int] | None = None,
 ) -> tuple[PetAtlasDefinition, ...]:
     if not isinstance(value, dict) or not 1 <= len(value) <= _MAX_ATLASES:
         raise ValueError(f"v4 atlases must contain 1 through {_MAX_ATLASES} named atlases")
@@ -295,6 +297,7 @@ def _parse_atlases(
             path,
             f"atlases.{key} atlas file is missing",
             f"atlases.{key} atlas file cannot be a link",
+            stamps=stamps if icon and key == icon[0] else None,
         )
         if size <= 0:
             raise ValueError(f"atlases.{key} atlas file is empty")
@@ -333,6 +336,7 @@ def _parse_atlases(
                         strip_path,
                         f"atlases.{key} row strip file is missing: {strip_name}",
                         f"atlases.{key} row strip file cannot be a link",
+                        stamps=stamps if icon == (key, idx) else None,
                     )
                     if strip_size <= 0:
                         raise ValueError(f"atlases.{key} row strip file is empty: {strip_name}")
@@ -378,6 +382,7 @@ def _parse_actions(
         raise ValueError("v4 actions must contain 1 through 128 named actions")
     _validate_keys(value, "action", pattern=_ACTION_KEY)
     definitions: list[PetActionDefinition] = []
+    validated_audio: set[str] = set()
     allowed = {
         "label",
         "role",
@@ -589,7 +594,7 @@ def _parse_actions(
         ):
             raise ValueError(f"actions.{key}.mirrorOf must be a safe action id")
         audio_path, audio_volume, audio_loop = _parse_action_audio(
-            key, raw_entry, directory
+            key, raw_entry, directory, validated=validated_audio
         )
         definitions.append(
             PetActionDefinition(

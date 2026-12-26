@@ -54,7 +54,13 @@ class _WeightInput(QWidget):
         self.spin.setAccessibleName(accessible_name)
         controls.addWidget(self.slider, 1)
         controls.addWidget(self.spin)
-        self.slider.valueChanged.connect(lambda value: on_change(value, self.slider.isSliderDown()))
+
+        def slider_changed(value):
+            with QSignalBlocker(self.spin):
+                self.spin.setValue(value)
+            on_change(value, self.slider.isSliderDown())
+
+        self.slider.valueChanged.connect(slider_changed)
         self.slider.sliderReleased.connect(on_release)
         self.spin.valueChanged.connect(lambda value: on_change(value, False))
 
@@ -142,7 +148,7 @@ class _FormRow(QFrame):
         title.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         contents.addWidget(title)
         self.weight = _WeightInput(f"tuningForm_{key}", f"{name}轮换权重",
-                                   page.bind_target(page.change_form, key), page.bind_target(page.tuning.flush))
+                                   page.bind_target(page.change_form, key), page.bind_target(page.submit_pending))
         contents.addWidget(self.weight, 1)
         self.percent = label("", "caption")
         self.percent.setObjectName(f"tuningForm_{key}_percent")
@@ -300,7 +306,7 @@ class _ActionRow(_MatrixLine):
         if entry.bucket is not None and not entry.fixed_label:
             self.weight = _WeightInput(f"tuningAction_{key}", f"{entry.label}触发权重",
                                        page.bind_target(page.change_weight, entry),
-                                       page.bind_target(page.tuning.flush))
+                                       page.bind_target(page.submit_pending))
             weight = self.weight
         else:
             self.weight = None
@@ -362,4 +368,7 @@ class _ActionRow(_MatrixLine):
         self.preview.setToolTip(preview_hint if active else "使用此灵伴后可在桌面试播")
         self.reset.setVisible(self.modified)
         if self.audio is not None:
-            self.audio.sync(entry, overrides.muted_actions, global_sound, theme)
+            audio_state = (all(key in overrides.muted_actions for key in entry.audio_ids), global_sound, theme)
+            if audio_state != getattr(self, "_audio_state", None):
+                self._audio_state = audio_state
+                self.audio.sync(entry, overrides.muted_actions, global_sound, theme)

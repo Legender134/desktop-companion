@@ -150,9 +150,10 @@ class PetQuickPopover(GlassPanel):
         self._music_mode_btns = {}
         self._struct_sig = None
         self._resource_sampler = manager.shared_resource_sampler()
-        self._resource_timer = QTimer(self)
-        self._resource_timer.setInterval(1000)
-        self._resource_timer.timeout.connect(self._update_resource_summary)
+        self._resource_timer = manager._resource_timer
+        self._resource_text = "CPU — · 内存 — · 显存 —"
+        self._pet_cards = {}
+        self._portrait = None
         self._sound_flash = QTimer(self)
         self._sound_flash.setSingleShot(True)
         self._sound_flash.setInterval(180)
@@ -209,9 +210,6 @@ class PetQuickPopover(GlassPanel):
         self.raise_()
         self.activateWindow()
         self.setFocus(Qt.FocusReason.PopupFocusReason)
-        self._update_resource_summary()
-        if not self._resource_timer.isActive():
-            self._resource_timer.start()
 
     def reanchor(self, body):
         if self._rebuilding:
@@ -291,12 +289,20 @@ class PetQuickPopover(GlassPanel):
         self._toggle_buttons[key] = btn
         return btn
 
-    def _compute_struct_sig(self):
+    def refresh_previews(self, pet_ids=None):
+        for pet_id in self._pet_cards if pet_ids is None else pet_ids:
+            card = self._pet_cards.get(pet_id)
+            if card is not None:
+                card.set_preview(self.state.preview(pet_id))
+        if self._portrait is not None and (pet_ids is None or self._pet in pet_ids):
+            self._portrait.set_preview(self.state.preview(self._pet))
+
+    def _compute_struct_sig(self, theme):
         s = self.state
         cfg = s.settings
         owner = cfg.wallpaper_owner_instance_id or s.app.instance_router.primary_instance_id
         return (
-            s.theme(),
+            theme,
             s.instance_id,
             s.pet_id,
             s.form,
@@ -365,14 +371,27 @@ class PetQuickPopover(GlassPanel):
         if self._rebuilding:
             self._refresh_pending = True
             return
-        if not force and self.scroll.widget() is not None and self.whisper is not None:
-            if self._compute_struct_sig() == self._struct_sig:
+        theme = self.state.theme()
+        if self.scroll.widget() is not None and self.whisper is not None:
+            signature = self._compute_struct_sig(theme)
+            dragging = self._scale_control is not None and self._scale_control.preview_active
+            same_target = self._scale_target == (self.state.instance_id, self.state.pet_id, self.state.form)
+            # Keep the pointer grab, including when the preview changes the
+            # sampled accent. An explicit theme switch can restyle a released
+            # slider even if its down flag outlived the mouse grab.
+            restyle = (self._theme_mode != self.state.settings.ui_theme
+                       and self._scale_control.slider.isSliderDown()
+                       and not QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+            defer = dragging and same_target and not restyle
+            if defer or (not force and signature == self._struct_sig):
+                self._refresh_pending = defer and signature != self._struct_sig
+                self.refresh_previews()
                 self._sync_in_place()
                 return
         self._refresh_pending = False
         self._rebuilding = True
         try:
-            self._rebuild_contents()
+            self._rebuild_contents(theme)
         finally:
             self._rebuilding = False
             if self._refresh_pending:
@@ -385,24 +404,24 @@ class PetQuickPopover(GlassPanel):
         if self._refresh_pending and self.isVisible():
             self.refresh()
 
-    def _rebuild_contents(self):
+    def _rebuild_contents(self, theme):
         state = self.state
         focus = self.focusWidget()
         focus_name = focus.objectName() if focus else ""
         previous_scroll = self.scroll.verticalScrollBar().value()
-        previous = self.scroll.widget()
-        if previous is not None:
-            scale = previous.findChild(ScaleControl)
-            if scale is not None:
-                # Cancelling a preview can synchronously reanchor the popover.
-                scale.retire()
+        scale = self._scale_control
+        target = (state.instance_id, state.pet_id, state.form)
+        if scale is not None and self._scale_target != target:
+            # Cancelling a preview can synchronously reanchor the popover.
+            scale.retire()
+            self._scale_control = None
         self._descriptions = state.command_help()
         if self._pet != state.pet_id:
             self._pet, self._expanded_actions = state.pet_id, False
             self._all_forms = False
             self._last_hint = ("灵犀低语", "指向控件可查看作用与参数。")
-        theme = state.theme()
-        built_sig = self._compute_struct_sig()
+        self._theme_mode = state.settings.ui_theme
+        built_sig = self._compute_struct_sig(theme)
         if theme != getattr(self, "theme", None):
             self.set_theme(theme)
             self.setStyleSheet(stylesheet(theme) + f"""
@@ -418,12 +437,12 @@ class PetQuickPopover(GlassPanel):
             """)
         content = QWidget()
         layout = column(content, 0, 5)
+        self._pet_cards.clear()
         self._audio_pills.clear()
         self._burst_audio = None
         self._burst_ids = ()
         self._sound_button = None
         self._resource_button = None
-        self._scale_control = None
         self._toggle_buttons.clear()
         self._speak_button = None
         self._chat_button = None
@@ -489,8 +508,9 @@ class PetQuickPopover(GlassPanel):
         self._last_hint = summary, detail
         if self.whisper is None:
             return
+        height = self.whisper.details_area.height()
         self.whisper.set_hint(summary, detail)
-        if self.whisper.expanded and not self._rebuilding:
+        if self.whisper.expanded and not self._rebuilding and self.whisper.details_area.height() != height:
             self._resize_to_contents()
 
     def set_status(self, message, *, tone="info"):
@@ -590,6 +610,7 @@ class PetQuickPopover(GlassPanel):
         top = row(gap=4)
         layout.addLayout(top)
         portrait = Portrait(s.preview(s.pet_id), s.catalog.display_name, t, 40)
+        self._portrait = portrait
         portrait.setCursor(Qt.CursorShape.OpenHandCursor)
         top.addWidget(portrait)
         identity = column(gap=2)
@@ -938,6 +959,10 @@ class PetQuickPopover(GlassPanel):
         layout.addLayout(dock)
         if reason:
             layout.addWidget(label(f"闲逛 · {reason}", "caption"))
+        if self._scale_control is not None:
+            layout.addWidget(self._scale_control)
+            self._scale_control.sync_value(s.settings.scale_percent)
+            return
         scale_control = ScaleControl(
             s.settings.scale_percent,
             s.scale_label,
@@ -955,6 +980,8 @@ class PetQuickPopover(GlassPanel):
         scale_control.slider.setAccessibleDescription(scale_scope)
         scale_control.spinbox.setAccessibleDescription(scale_scope)
         scale_control.hinted.connect(lambda hint, detail: self._hint(hint, f"{detail}\n{scale_scope}"))
+        scale_control.previewFinished.connect(self._finish_refresh, Qt.ConnectionType.QueuedConnection)
+        self._scale_target = (s.instance_id, s.pet_id, s.form)
         self._scale_control = scale_control
         layout.addWidget(scale_control)
 
@@ -970,6 +997,7 @@ class PetQuickPopover(GlassPanel):
             b = PetChoiceButton(pet, s.preview(pet.pet_id), self.theme, pet.pet_id == s.pet_id,
                                 lambda key=pet.pet_id: self.run(MenuCommand("pet", key)), compact=True)
             # The portrait is 25 px and the caption already elides.
+            self._pet_cards[pet.pet_id] = b
             b.setMinimumWidth(34)
             strip.addWidget(b, 1)
         layout.addLayout(strip)
@@ -978,7 +1006,7 @@ class PetQuickPopover(GlassPanel):
         desktop.addWidget(self._button("收回桌面", MenuCommand("close_instance"), name="dismissPet"), 1)
         layout.addLayout(desktop)
         self._resource_button = self._button(
-            format_compact_summary(self._resource_sampler.sample(s.app, include_capabilities=False)),
+            self._resource_text,
             callback=self.manager.toggle_resource_hud,
             name="resourceMonitor",
             role="resourcePill",
@@ -993,11 +1021,13 @@ class PetQuickPopover(GlassPanel):
         if self._resource_button is not None:
             self._resource_button.setChecked(self.manager.resource_hud_visible)
 
-    def _update_resource_summary(self):
-        if self._resource_button is None or self._rebuilding or not self.isVisible():
+    def _update_resource_summary(self, snap=None):
+        if self._resource_button is None or self._rebuilding:
             return
-        snap = self._resource_sampler.sample(self.state.app, include_capabilities=False)
-        self._resource_button.setText(format_compact_summary(snap))
+        if snap is None:
+            snap = self.manager.resource_snapshot()
+        self._resource_text = format_compact_summary(snap)
+        self._resource_button.setText(self._resource_text)
         self._resource_button.setChecked(self.manager.resource_hud_visible)
 
     def _visible_tuning_hub(self):
@@ -1094,8 +1124,12 @@ class PetQuickPopover(GlassPanel):
                     QTimer.singleShot(0, self, self._finish_deactivation)
         return False
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.manager.watch_resources(self._update_resource_summary)
+
     def closeEvent(self, event):
-        self._resource_timer.stop()
+        self.manager.unwatch_resources(self._update_resource_summary)
         self._clear_drag()
         self._disarm_quit()
         for connection in self._tuning_connections:
@@ -1106,7 +1140,7 @@ class PetQuickPopover(GlassPanel):
         super().closeEvent(event)
 
     def hideEvent(self, event):
-        self._resource_timer.stop()
+        self.manager.unwatch_resources(self._update_resource_summary)
         self._clear_drag()
         self._disarm_quit()
         super().hideEvent(event)

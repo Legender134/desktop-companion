@@ -647,6 +647,10 @@ class WanderMotion:
         elapsed_ms: int,
         delta_seconds: float,
     ) -> Point:
+        # The moving pose may be larger than the idle used to plan the trip.
+        # Arrival and final placement must use the same reachable endpoint.
+        size = app._pet_size()
+        self.target = target = clamp_position(target, size, area)
         if definition.role is ActionRole.BURST_MOVE:
             start = self.start or current
             progress = self.burst_progress(app, elapsed_ms, definition)
@@ -655,8 +659,7 @@ class WanderMotion:
             next_position = self.planner.step_toward(
                 current, target, movement_speed(app) * delta_seconds
             )
-        return clamp_position(next_position, app._pet_size(), area)
-
+        return clamp_position(next_position, size, area)
 
     def burst_progress(
         self, app: PetRuntime, elapsed_ms: int, definition: PetActionDefinition

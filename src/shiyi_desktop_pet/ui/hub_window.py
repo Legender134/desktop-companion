@@ -1,6 +1,6 @@
 """Single non-modal, resizable companion control room."""
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import QComboBox, QLineEdit, QPlainTextEdit, QScrollArea, QWidget
 
@@ -11,7 +11,7 @@ from .chat_page import AIChatPage
 from .full_settings_page import FullSettingsPage
 from .hub_pages import ActionsPage, BehaviorPage, DisplayPage, GalleryPage
 from .theme import STATUS_TONES, apply_native_frame, stylesheet
-from .updates_feedback_page import UpdatesFeedbackPage
+from .updates_feedback_page import UpdatesFeedbackPage, updater_signature
 from .widgets import ConfirmArmStore, ElidedLabel, Portrait, SpiritPillButton, column, label, row, rule, set_label_role
 
 
@@ -29,7 +29,7 @@ PAGES = (
 class CompanionHubWindow(QWidget):
     dismissed = Signal()
 
-    def __init__(self, manager, state, *, tuning=None):
+    def __init__(self, manager, state, *, tuning=None, initial_page: str = "gallery"):
         super().__init__(None, Qt.WindowType.Window)
         self.manager = manager
         self.state = state
@@ -51,7 +51,14 @@ class CompanionHubWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.setMinimumSize(700, 480)
         self.resize(860, 580)
-        self.page_key = "gallery"
+        self.page_key = initial_page
+        self._flushing_page = False
+        self._pack_changes = set()
+        self._starting_catalogs = False
+        self._pack_timer = QTimer(self)
+        self._pack_timer.setSingleShot(True)
+        self._pack_timer.timeout.connect(self._flush_pack_changes)
+        self._update_signature = updater_signature(self.updater)
         self.browsing_pet_id = self.state.pet_id
         self._action_pet = self.state.pet_id
         self.all_forms = False
@@ -97,44 +104,42 @@ class CompanionHubWindow(QWidget):
             self.updater.stateChanged.connect(self._services_changed)
         if self.feedback_client is not None:
             self.feedback_client.stateChanged.connect(self._services_changed)
-        if self.hd_packs is not None:
-            self.hd_packs.stateChanged.connect(self._packs_changed)
-            if (
-                not self.hd_packs.catalog_loaded
-                and not self.hd_packs.catalog_loading
-                and getattr(self.state.app, "_auto_check_updates", False)
-            ):
-                self.hd_packs.refresh_catalog(silent=True)
+        self._pack_controllers = (self.hd_packs, self.pet_store, self.addon_packs, self.music_packs)
+        for controller in self._pack_controllers:
+            if controller is not None:
+                controller.stateChanged.connect(self._packs_changed)
         if self.pet_store is not None:
-            self.pet_store.stateChanged.connect(self._packs_changed)
-            if (
-                not self.pet_store.catalog_loaded
-                and not self.pet_store.catalog_loading
-                and getattr(self.state.app, "_auto_check_updates", False)
-            ):
-                self.pet_store.refresh_catalog(silent=True)
-        if self.addon_packs is not None:
-            self.addon_packs.stateChanged.connect(self._packs_changed)
-            if (
-                not self.addon_packs.catalog_loaded
-                and not self.addon_packs.catalog_loading
-                and getattr(self.state.app, "_auto_check_updates", False)
-            ):
-                self.addon_packs.refresh_catalog(silent=True)
-        if self.music_packs is not None:
-            self.music_packs.stateChanged.connect(self._packs_changed)
-            if (
-                not self.music_packs.catalog_loaded
-                and not self.music_packs.catalog_loading
-                and getattr(self.state.app, "_auto_check_updates", False)
-            ):
-                self.music_packs.refresh_catalog(silent=True)
+            self.pet_store.previewChanged.connect(self._preview_changed)
+        if getattr(self.state.app, "_auto_check_updates", False):
+            QTimer.singleShot(0, self, self._refresh_initial_catalogs)
         if self.wallpapers is not None:
             self.wallpapers.stateChanged.connect(self._wallpapers_changed)
         if self.storage_migration is not None:
             self.storage_migration.stateChanged.connect(self._storage_changed)
 
+    def _refresh_initial_catalogs(self):
+        if not self.isVisible() or not getattr(self.state.app, "_auto_check_updates", False):
+            return
+        self._starting_catalogs = True
+        try:
+            for controller in self._pack_controllers:
+                if controller is not None and not controller.catalog_loaded and not controller.catalog_loading:
+                    controller.refresh_catalog(silent=True)
+        finally:
+            self._starting_catalogs = False
+
+    def _preview_changed(self, pet_id):
+        self.refresh_previews({pet_id})
+
+    def refresh_previews(self, pet_ids=None):
+        if self._rail_portrait is not None and (pet_ids is None or self.state.pet_id in pet_ids):
+            self._rail_portrait.set_preview(self.state.preview(self.state.pet_id))
+        if isinstance(self.page, GalleryPage):
+            self.page.refresh_previews(pet_ids)
+
     def refresh(self):
+        if self._flushing_page:
+            return
         if self.state.instance_id is None and self.state.instance is not None:
             self.state = self.manager.state_for(self.state.instance.instance_id)
         if self.page is not None:
@@ -169,6 +174,8 @@ class CompanionHubWindow(QWidget):
         else:
             self.update_tuning_badge()
             self.update_update_badge()
+            if self._rail_portrait is not None:
+                self._rail_portrait.set_preview(self.state.preview(self.state.pet_id))
         self.show_page(self.page_key, keep_scroll=True)
 
     def _install_shortcuts(self):
@@ -268,6 +275,7 @@ class CompanionHubWindow(QWidget):
         self.update_update_badge()
         rail.addStretch()
         rail.addWidget(rule())
+        self._rail_portrait = None
         if len(instance_choices) > 1 and not compact:
             picker = QComboBox()
             picker.setObjectName("hubInstancePicker")
@@ -285,6 +293,7 @@ class CompanionHubWindow(QWidget):
             current = row(gap=0 if compact else 6)
             portrait = Portrait(self.state.preview(self.state.pet_id), self.state.catalog.display_name,
                                 self.theme, 34)
+            self._rail_portrait = portrait
             portrait.setToolTip(f"桌面使用中：{self.state.catalog.display_name} · {self.state.form_label}")
             if compact:
                 current.addStretch()
@@ -338,6 +347,7 @@ class CompanionHubWindow(QWidget):
         if not force_rebuild and isinstance(self.page, page_type) and hasattr(self.page, "sync"):
             if self.page.sync() is not False:
                 return
+        self.flush_pending()
         position = self.scroll.verticalScrollBar().value() if keep_scroll else 0
         focus = self.focusWidget()
         focus_name = focus.objectName() if focus else ""
@@ -361,6 +371,20 @@ class CompanionHubWindow(QWidget):
             target = self.page.findChild(QWidget, focus_name)
             if target:
                 target.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def flush_pending(self):
+        flush = getattr(self.page, "flush_pending", None)
+        if flush is not None and not self._flushing_page:
+            # Dispatch may synchronously refresh the hub during navigation.
+            self._flushing_page = True
+            try:
+                flush()
+            finally:
+                self._flushing_page = False
+
+    def hideEvent(self, event):
+        self.flush_pending()
+        super().hideEvent(event)
 
     def update_tuning_badge(self):
         count = self.tuning.overrides(self.tuning_target).count if self.tuning is not None else 0
@@ -390,6 +414,13 @@ class CompanionHubWindow(QWidget):
         )
 
     def _services_changed(self):
+        signature = updater_signature(self.updater)
+        if (self.updater is not None and self.sender() is self.updater
+                and self.updater.snapshot.phase == "downloading" and signature == self._update_signature):
+            if isinstance(self.page, UpdatesFeedbackPage):
+                self.page._sync_update_section()
+            return
+        self._update_signature = signature
         if self.feedback_pending is not None:
             result = self.feedback_client.snapshot
             if not result.submitting:
@@ -414,13 +445,38 @@ class CompanionHubWindow(QWidget):
             if isinstance(self.page, (GalleryPage, UpdatesFeedbackPage, ActionsPage)):
                 self.page.update_progress(controller, progress_key)
             return
-        self.update_update_badge()
-        if isinstance(self.page, UpdatesFeedbackPage):
+        if isinstance(self.page, DisplayPage):
+            self.page.sync_storage()
+        self._pack_changes.add(controller)
+        # Task transitions must disable conflicting commands immediately.
+        # Catalog requests started together share a single queued refresh.
+        if not self._starting_catalogs and (
+            isinstance(self.page, UpdatesFeedbackPage)
+            or (isinstance(self.page, ActionsPage) and controller is self.music_packs)
+            or (isinstance(self.page, GalleryPage) and (
+                self.page.tasks_changed()
+                or (controller is not None and controller is self.pet_store
+                    and controller.catalog_loaded and not controller.catalog_loading)
+            ))
+        ):
+            self._flush_pack_changes()
+        elif not self._pack_timer.isActive():
+            self._pack_timer.start(0)
+
+    def _flush_pack_changes(self):
+        self._pack_timer.stop()
+        changes, self._pack_changes = self._pack_changes, set()
+        if isinstance(self.page, GalleryPage) and changes != {self.music_packs}:
+            current, preview_only = self.page.sync_packs(store_only=changes == {self.pet_store})
+            if preview_only:
+                return
+            if not current:
+                self.show_page("gallery", keep_scroll=True, force_rebuild=True)
+        elif isinstance(self.page, UpdatesFeedbackPage):
             self.page.sync()
-        elif isinstance(self.page, GalleryPage) and controller is not self.music_packs:
-            self.show_page("gallery", keep_scroll=True, force_rebuild=True)
-        elif isinstance(self.page, ActionsPage) and controller is self.music_packs:
+        elif isinstance(self.page, ActionsPage) and self.music_packs in changes:
             self.page.sync_music_catalog()
+        self.update_update_badge()
 
     def _wallpapers_changed(self):
         wallpapers = self.wallpapers
@@ -444,13 +500,14 @@ class CompanionHubWindow(QWidget):
             if state.phase in {"copying", "switching", "cleaning"}:
                 self.page.sync_storage()
             else:
-                self.show_page("display", keep_scroll=True, force_rebuild=True)
+                self.show_page("display", keep_scroll=True)
 
     def _overrides_changed(self, pet_id):
         if pet_id == self.tuning_target:
-            self.update_tuning_badge()
             if isinstance(self.page, FullSettingsPage):
-                self.page.sync()
+                self.page.overrides_changed()
+            else:
+                self.update_tuning_badge()
 
     @property
     def browsing(self):
@@ -527,10 +584,14 @@ class CompanionHubWindow(QWidget):
             self.page.sync_hook()
 
     def closeEvent(self, event):
+        self.flush_pending()
+        self._pack_timer.stop()
         self.arm_store.disarm_all()
         if isinstance(self.page, AIChatPage):
             self.page.discard_typed_key()
         self.disconnect(self._chat_scope_connection)
+        if self.pet_store is not None:
+            self.pet_store.previewChanged.disconnect(self._preview_changed)
         if self.tuning is not None:
             try:
                 self.tuning.petOverridesChanged.disconnect(self._overrides_changed)
@@ -547,26 +608,12 @@ class CompanionHubWindow(QWidget):
                 self.feedback_client.stateChanged.disconnect(self._services_changed)
             except (RuntimeError, TypeError):
                 pass
-        if self.hd_packs is not None:
-            try:
-                self.hd_packs.stateChanged.disconnect(self._packs_changed)
-            except (RuntimeError, TypeError):
-                pass
-        if self.pet_store is not None:
-            try:
-                self.pet_store.stateChanged.disconnect(self._packs_changed)
-            except (RuntimeError, TypeError):
-                pass
-        if self.addon_packs is not None:
-            try:
-                self.addon_packs.stateChanged.disconnect(self._packs_changed)
-            except (RuntimeError, TypeError):
-                pass
-        if self.music_packs is not None:
-            try:
-                self.music_packs.stateChanged.disconnect(self._packs_changed)
-            except (RuntimeError, TypeError):
-                pass
+        for controller in self._pack_controllers:
+            if controller is not None:
+                try:
+                    controller.stateChanged.disconnect(self._packs_changed)
+                except (RuntimeError, TypeError):
+                    pass
         if self.wallpapers is not None:
             try:
                 self.wallpapers.stateChanged.disconnect(self._wallpapers_changed)

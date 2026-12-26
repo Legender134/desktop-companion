@@ -22,6 +22,9 @@ WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 PM_NOREMOVE = 0x0000
+PM_REMOVE = 0x0001
+QS_ALLINPUT = 0x04FF
+MWMO_INPUTAVAILABLE = 0x0004
 
 _KEYDOWN_MESSAGES = frozenset((WM_KEYDOWN, WM_SYSKEYDOWN))
 _KEYUP_MESSAGES = frozenset((WM_KEYUP, WM_SYSKEYUP))
@@ -243,14 +246,20 @@ class _WindowsKeyboardBackend:
         )
         self._call_next_hook.restype = LRESULT
 
-        self._get_message = self._user32.GetMessageW
-        self._get_message.argtypes = (
-            ctypes.POINTER(wintypes.MSG),
-            ctypes.c_void_p,
-            ctypes.c_uint,
-            ctypes.c_uint,
-        )
-        self._get_message.restype = ctypes.c_int
+        self._wait = self._user32.MsgWaitForMultipleObjectsEx
+        self._wait.argtypes = (wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+                               wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
+        self._wait.restype = wintypes.DWORD
+        self._create_event = self._kernel32.CreateEventW
+        self._create_event.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+        self._create_event.restype = wintypes.HANDLE
+        self._set_event = self._kernel32.SetEvent
+        self._set_event.argtypes = (wintypes.HANDLE,)
+        self._set_event.restype = wintypes.BOOL
+        self._close_handle = self._kernel32.CloseHandle
+        self._close_handle.argtypes = (wintypes.HANDLE,)
+        self._close_handle.restype = wintypes.BOOL
+        self._events = (wintypes.HANDLE * 1)()
 
         self._peek_message = self._user32.PeekMessageW
         self._peek_message.argtypes = (
@@ -283,6 +292,9 @@ class _WindowsKeyboardBackend:
 
     def prepare(self) -> int:
         thread_id = int(self._get_current_thread_id())
+        self._events[0] = self._create_event(None, True, False, None)
+        if not self._events[0]:
+            raise self.error("CreateEventW")
         self._peek_message(
             ctypes.byref(self._message),
             None,
@@ -304,7 +316,22 @@ class _WindowsKeyboardBackend:
         )
 
     def get_message(self) -> int:
-        return int(self._get_message(ctypes.byref(self._message), None, 0, 0))
+        result = self._wait(1, self._events, 0xFFFFFFFF, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        if result != 1:
+            return 0 if result == 0 else -1
+        # Peek dispatches sent hook callbacks even when there is no posted
+        # message. Never enter a second blocking wait without the stop event.
+        if self._peek_message(ctypes.byref(self._message), None, 0, 0, PM_REMOVE):
+            return int(self._message.message != WM_QUIT)
+        return 1
+
+    def signal_stop(self) -> bool:
+        return bool(self._set_event(self._events[0]))
+
+    def close_stop_event(self) -> None:
+        if self._events[0]:
+            self._close_handle(self._events[0])
+            self._events[0] = None
 
     def post_quit(self, thread_id: int) -> bool:
         return bool(self._post_thread_message(thread_id, WM_QUIT, 0, 0))
@@ -568,6 +595,9 @@ class LowLevelKeyboardHook(QObject):
                 thread_id = self._thread_id
                 thread = self._thread
                 stop_generation = self._generation
+                # Serialize signaling with worker-side handle retirement.
+                signal_stop = getattr(backend, "signal_stop", None)
+                signaled = signal_stop is not None and signal_stop()
 
         if retry is not None:
             backend, handle = retry
@@ -575,7 +605,8 @@ class LowLevelKeyboardHook(QObject):
             return
 
         if (
-            backend is not None
+            not signaled
+            and backend is not None
             and thread_id is not None
             and thread is not None
             and thread.is_alive()
@@ -740,7 +771,7 @@ class LowLevelKeyboardHook(QObject):
                 if result == -1:
                     raise _WorkerFailure(
                         "keyboard hook message loop failed",
-                        backend.error("GetMessageW"),
+                        backend.error("message wait"),
                     )
         except _WorkerFailure as error:
             public_error = KeyboardHookError(error.public_message)
@@ -759,6 +790,9 @@ class LowLevelKeyboardHook(QObject):
                     public_error = KeyboardHookError("keyboard hook unhook failed")
 
             with self._condition:
+                close_event = getattr(backend, "close_stop_event", None)
+                if close_event is not None:
+                    close_event()
                 if (
                     generation == self._generation
                     and public_error is None

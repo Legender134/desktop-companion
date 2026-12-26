@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from PySide6.QtCore import QSignalBlocker, QSize, Qt
+from PySide6.QtCore import QSignalBlocker, QSize, Qt, QTimer
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import QComboBox, QFrame, QLineEdit, QWidget
 
@@ -56,6 +56,11 @@ class FullSettingsPage(HubPage):
         super().__init__(hub, "高级调校")
         self.setAccessibleName("高级调校")
         self.tuning = hub.tuning
+        self._dragging = False
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setSingleShot(True)
+        self._sync_timer.setInterval(16)
+        self._sync_timer.timeout.connect(self._sync_overrides)
         self.target_id = None
         self.catalog = None
         self._mount = None
@@ -291,6 +296,14 @@ class FullSettingsPage(HubPage):
         return invoke
 
     def _retire_target(self):
+        self._sync_timer.stop()
+        self._dragging = False
+        self._form_state = self._filter_state = None
+        self._pool_states = {}
+        self._pools = defaultdict(list)
+        self._shares = {}
+        self._masses = {}
+        self._row_states = {}
         self._mount = None
         self._clear_forms()
         self._clear_action_rows()
@@ -334,7 +347,6 @@ class FullSettingsPage(HubPage):
         self._mount = object()
         self.catalog = catalog
         self.target_id = pet_id = catalog.pet.pet_id
-        self.target_theme = self.state.theme(pet_id)
         forms = tuple(sorted(catalog.pet.forms, key=lambda form: form.key != catalog.pet.default_form))
         self.form_names = {form.key: form.label for form in forms}
         self.form_colors = self._form_colors()
@@ -345,6 +357,8 @@ class FullSettingsPage(HubPage):
         self.avatar.update()
         self.pet_name.setText(f"高级调校 · {catalog.pet.display_name}")
         self._sync_target_picker()
+        self._picker_snapshot = self.state.snapshot
+        self._audio_count = sum(action.audio_path is not None for action in catalog.pet.actions)
 
         multi = len(forms) > 1
         self.forms_frame.setVisible(multi)
@@ -362,6 +376,10 @@ class FullSettingsPage(HubPage):
             self.form_filter.setCurrentIndex(max(0, self.form_filter.findData(selected_form)))
             self.form_filter.setVisible(multi)
         self._rebuild_rows()
+        for item in self.action_rows:
+            entry = item.entry
+            if entry.bucket is not None:
+                self._pools[entry.form, entry.bucket].append(item)
 
     def _clear_forms(self):
         self.form_guard = self.distribution = self.locked_notice = None
@@ -477,7 +495,11 @@ class FullSettingsPage(HubPage):
             weight = 1
         self.form_guard.setVisible(clamped)
         edits[key] = weight
+        first_move = defer and not self._dragging
+        self._dragging = defer
         self.tuning.edit(self.target_id, form_weights=edits, defer=defer)
+        if first_move:
+            self._sync_forms(self.tuning.overrides(self.target_id))
         # A clamped value can equal the existing value and emit no change.
         if clamped:
             self.form_rows[key].weight.set_value(1)
@@ -492,6 +514,7 @@ class FullSettingsPage(HubPage):
     def change_weight(self, entry, value, defer):
         if not self._has_current_target():
             return
+        self._dragging = defer
         self.tuning.edit(self.target_id, action_weights=dict.fromkeys(entry.ids, value), defer=defer)
 
     def reset_action(self, entry):
@@ -527,9 +550,14 @@ class FullSettingsPage(HubPage):
             button.setChecked(value == key)
         self._update_filters()
 
+    def _filter_signature(self):
+        return (self.form_filter.currentData(), self.state.form if self.form_filter.currentData() == "*" else "",
+                self.search.text().strip().casefold(), self._quick_filter, self._hide_fixed)
+
     def _update_filters(self):
         if not self._has_current_target():
             return
+        self._filter_state = self._filter_signature()
         scope = self.form_filter.currentData()
         if scope == "*":
             scope = self.state.form if self.state.pet_id == self.target_id else self.catalog.pet.default_form
@@ -556,6 +584,9 @@ class FullSettingsPage(HubPage):
                 visible_rows.append(item)
         self.empty.setVisible(not visible_rows)
         self._visible_rows = visible_rows
+        batch_scope = self.target_id, self._filter_state, tuple(item.entry.ids for item in visible_rows)
+        for key in self.batch_buttons:
+            self.hub.arm_store.set_scope(f"tuningBatch_{key}", batch_scope)
         self.filter_scope.setText(f"当前显示 {len(visible_rows)} / {len(self.action_rows)} 项，批量操作仅影响当前显示项")
         audio = any(item.entry.audio_ids for item in visible_rows)
         weights = any(item.weight is not None for item in visible_rows)
@@ -628,11 +659,42 @@ class FullSettingsPage(HubPage):
             QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus {{ border-color: {theme.text}; }}
         """)
 
+    def overrides_changed(self):
+        if self._dragging:
+            if not self._sync_timer.isActive():
+                self._sync_timer.start()
+        else:
+            self._sync_overrides()
+
+    def _finish_drag(self):
+        self._dragging = False
+        if self._sync_timer.isActive():
+            self._sync_overrides()
+
+    def submit_pending(self):
+        self._finish_drag()
+        if self.tuning is not None:
+            submit = getattr(self.tuning, "submit_deferred", None) or self.tuning.flush
+            submit()
+
+    def flush_pending(self):
+        self._finish_drag()
+        if self.tuning is not None:
+            self.tuning.flush()
+
     def sync(self):
         active = self.state.pet_id
         catalog = None if self.tuning is None else (
             self.tuning.catalog(self.hub.tuning_target) or self.tuning.catalog(active)
         )
+        settings = self.state.settings
+        context = (active, self.state.form, self.hub.theme, id(self.state.snapshot),
+                   settings.sound_enabled, settings.auto_form_switch_enabled, settings.form_switch_mode)
+        if self._dragging and catalog is self.catalog and context == self._context:
+            self.overrides_changed()
+            return
+        self._context = context
+        self.hub.arm_store.set_scope("tuningResetPet", catalog.pet.pet_id if catalog else None)
         self.target_theme = self.state.theme(catalog.pet.pet_id if catalog is not None else None)
         theme_changed = getattr(self, "_styled_theme", None) != self.target_theme
         if theme_changed:
@@ -647,20 +709,13 @@ class FullSettingsPage(HubPage):
         if catalog is not self.catalog:
             self._rebuild_target(catalog)
         else:
-            self._sync_target_picker()
+            if self._picker_snapshot is not self.state.snapshot:
+                self._picker_snapshot = self.state.snapshot
+                self._sync_target_picker()
+            self.avatar.set_preview(self.state.preview(self.target_id))
             if theme_changed:
                 self._update_target_colors()
 
-        overrides = self.tuning.overrides(self.target_id)
-        audio_count = sum(action.audio_path is not None for action in self.catalog.pet.actions)
-        text = (f"{len(self.form_names)} 种形态 · {len(self.catalog.pet.actions)} 个动作 · "
-                f"{audio_count} 个有声 · {overrides.count} 项自定义")
-        if self.target_id != active:
-            text += " · 实时控制召唤到桌面后可用"
-        self.stats.setText(text)
-        self.reset_pet_button.setEnabled(overrides.count > 0)
-
-        settings = self.state.settings
         self.global_mute.setVisible(not settings.sound_enabled)
         is_active = self.target_id == active
         self.voice_link.setVisible(self.catalog.pet.has_voice and self.state.instance is not None)
@@ -674,6 +729,13 @@ class FullSettingsPage(HubPage):
             button.setToolTip("" if is_active else "使用此灵伴后可调整当前切换方式")
         self.locked_notice.setVisible(is_active and not settings.auto_form_switch_enabled)
 
+        self._sync_overrides()
+
+    def _sync_forms(self, overrides):
+        signature = overrides.form_weights, self.target_theme
+        if signature == self._form_state:
+            return
+        self._form_state = signature
         form_weights = self.catalog.form_defaults | overrides.form_weights
         if not any(form_weights.values()):
             form_weights = self.catalog.form_defaults
@@ -685,22 +747,63 @@ class FullSettingsPage(HubPage):
         for key, item in self.form_rows.items():
             item.sync(form_weights[key], form_shares[key], key in overrides.form_weights)
 
-        weights = {
-            form: self.catalog.defaults_for(form) | overrides.action_weights for form in self.form_names
-        }
-        pools = defaultdict(dict)
-        masses = {}
+    def _sync_overrides(self):
+        self._sync_timer.stop()
+        if not self._has_current_target():
+            return
+        self.hub.update_tuning_badge()
+        overrides = self.tuning.overrides(self.target_id)
+        settings = self.state.settings
+        is_active = self.target_id == self.state.pet_id
+        text = (f"{len(self.form_names)} 种形态 · {len(self.catalog.pet.actions)} 个动作 · "
+                f"{self._audio_count} 个有声 · {overrides.count} 项自定义")
+        if not is_active:
+            text += " · 实时控制召唤到桌面后可用"
+        self.stats.setText(text)
+        self.reset_pet_button.setEnabled(overrides.count > 0)
+        self._sync_forms(overrides)
+
+        self._compute_pools(overrides, settings)
+        modified_changed = False
         for item in self.action_rows:
             entry = item.entry
-            if entry.bucket is not None:
-                masses[item] = self.catalog.pool_weight(
-                    entry, overrides, auto_form_switch_enabled=settings.auto_form_switch_enabled
-                )
-                pools[(entry.form, entry.bucket)][item] = masses[item]
-        shares = {item: share for pool in pools.values() for item, share in _percentages(pool).items()}
-        for item in self.action_rows:
-            item.sync(weights[item.entry.form], overrides, masses.get(item, 0), shares.get(item, 0),
-                      is_active, settings.sound_enabled, self.target_theme)
-        self._update_filters()
+            weights = self._weights[entry.form]
+            mass, share = self._masses.get(item, 0), self._shares.get(item, 0)
+            signature = (
+                tuple((weights.get(key), key in overrides.action_weights, key in overrides.muted_actions)
+                      for key in entry.ids),
+                bool(mass), share, is_active,
+                (settings.sound_enabled, self.target_theme) if item.audio is not None else None,
+            )
+            if self._row_states.get(item) == signature:
+                continue
+            self._row_states[item] = signature
+            previous = item.modified
+            item.sync(weights, overrides, mass, share, is_active, settings.sound_enabled, self.target_theme)
+            modified_changed |= previous != item.modified
+        if self._filter_state != self._filter_signature() or (modified_changed and self._quick_filter == "custom"):
+            self._update_filters()
 
-
+    def _compute_pools(self, overrides, settings):
+        self._weights = {
+            form: self.catalog.defaults_for(form) | overrides.action_weights for form in self.form_names
+        }
+        # Form overrides affect transition eligibility, including when the
+        # first or last override is added or removed.
+        form_mask = tuple((key, value > 0) for key, value in overrides.form_weights.items())
+        for pool, items in self._pools.items():
+            # Script weights may also depend on their underlying entry clips.
+            weights = overrides.action_weights if pool[1].startswith("script:") else tuple(
+                overrides.action_weights.get(key) for item in items for key in item.entry.ids
+            )
+            signature = settings.auto_form_switch_enabled, form_mask, weights
+            if self._pool_states.get(pool) == signature:
+                continue
+            self._pool_states[pool] = signature
+            masses = {
+                item: self.catalog.pool_weight(
+                    item.entry, overrides, auto_form_switch_enabled=settings.auto_form_switch_enabled
+                ) for item in items
+            }
+            self._masses.update(masses)
+            self._shares.update(_percentages(masses))

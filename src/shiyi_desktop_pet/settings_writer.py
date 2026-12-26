@@ -35,6 +35,7 @@ class SettingsWriter(QObject):
         self._running = False
         self._closed = False
         self._generation = 0
+        self._conflict: Exception | None = None
         self._results: list[tuple[_Write, Exception | None]] = []
         self._ready.connect(self._retire, Qt.ConnectionType.QueuedConnection)
         parent.destroyed.connect(self.close)
@@ -47,6 +48,8 @@ class SettingsWriter(QObject):
         with self._condition:
             if self._closed:
                 raise RuntimeError("Settings writer is closed")
+            if self._conflict is not None:
+                raise self._conflict
             self._generation += 1
             self._pending = _Write(self._generation, detached, snapshot)
             if self._thread is None:
@@ -81,6 +84,7 @@ class SettingsWriter(QObject):
                     if isinstance(error, SettingsConflictError):
                         # Drop queued stale-base writes so an external edit conflict
                         # is surfaced instead of silently overwritten.
+                        self._conflict = error
                         self._pending = None
                 self._running = False
                 self._condition.notify_all()
@@ -100,6 +104,11 @@ class SettingsWriter(QObject):
                     error = None
             if isinstance(error, SettingsConflictError) or work.generation == self._generation:
                 self.completed.emit(error)
+
+    def reconciled(self) -> None:
+        """A synchronous commit after draining supersedes a failed snapshot."""
+        with self._condition:
+            self._conflict = None
 
     def drain(self) -> None:
         """Wait without processing unrelated GUI events during a transaction."""

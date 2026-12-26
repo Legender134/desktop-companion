@@ -71,9 +71,11 @@ class AppSettingsController(QObject):
                 muted.add(key)
             else:
                 muted.discard(key)
-        updated = PetOverrides(changed(current.form_weights, form_weights),
-                               changed(current.action_weights, action_weights),
-                               frozenset(muted)).normalized(catalog)
+        updated = PetOverrides(
+            changed(current.form_weights, form_weights),
+            changed(current.action_weights, action_weights),
+            frozenset(muted),
+        ).normalized(catalog, incomplete_addons=pet_id in self._app._pet_snapshot.incomplete_addon_pet_ids)
         self._apply(pet_id, updated, defer)
 
     def reset_pet(self, pet_id: str) -> None:
@@ -95,9 +97,20 @@ class AppSettingsController(QObject):
             if defer:
                 self._app._schedule_save_settings()
             else:
-                self.flush()
+                self.submit_deferred()
+
+    def submit_deferred(self) -> None:
+        """Submit the latest edit immediately, including on slider release."""
+        if not self._dirty or self._app._shut_down:
+            return
+        if getattr(self._app, "_settings_writer", None) is None:
+            self.flush()
+            return
+        self._app._settings_save_timer.stop()
+        self._app._queue_settings()
 
     def flush(self) -> None:
+        """Synchronous persistence barrier for explicit transactions."""
         if self._dirty and not self._app._shut_down:
             try:
                 self._app._save_settings()

@@ -43,7 +43,14 @@ class ConfirmArmStore(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._scopes = {}
         self._entries: dict[str, tuple[float, QTimer, weakref.ReferenceType | None, str, str]] = {}
+
+    def set_scope(self, key: str, scope) -> None:
+        """Keep a confirmation through a remount only for the same operation target."""
+        if self._scopes.get(key) != scope:
+            self.disarm(key)
+            self._scopes[key] = scope
 
     def is_armed(self, key: str) -> bool:
         entry = self._entries.get(key)
@@ -199,7 +206,14 @@ def draw_portrait(painter, box, preview, name, theme):
         painter.drawText(box, CENTER, name[:1])
 
 
-class Portrait(QWidget):
+class _PreviewWidget:
+    def set_preview(self, preview):
+        if preview is not self.preview:
+            self.preview = preview
+            self.update()
+
+
+class Portrait(_PreviewWidget, QWidget):
     def __init__(self, preview, name, theme, side):
         super().__init__()
         self.preview, self.name, self.theme = preview, name, theme
@@ -212,7 +226,7 @@ class Portrait(QWidget):
         draw_portrait(p, QRectF(self.rect()), self.preview, self.name, self.theme)
 
 
-class FigurePlate(QWidget):
+class FigurePlate(_PreviewWidget, QWidget):
     """An uncropped specimen portrait above a fine engraved baseline."""
 
     def __init__(self, preview, name, theme):
@@ -501,7 +515,7 @@ class SpiritPillButton(QPushButton):
         p.drawText(area, LEFT, p.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, area.width()))
 
 
-class PetChoiceButton(SpiritPillButton):
+class PetChoiceButton(_PreviewWidget, SpiritPillButton):
     def __init__(self, pet, preview, theme, selected, callback, *, compact=False, status=""):
         super().__init__("", callback, name=f"pet_{pet.pet_id}", checked=selected,
                          hint=f"切换到{pet.display_name}" if compact else f"浏览{pet.display_name}的小传")
@@ -925,6 +939,7 @@ class ScaleControl(QWidget):
     """Continuous 50%-300% pet scale control with slider, numeric spinbox, and quick presets."""
 
     hinted = Signal(str, str)
+    previewFinished = Signal()
 
     def __init__(
         self,
@@ -1072,7 +1087,16 @@ class ScaleControl(QWidget):
             self._preview_active = True
             self._on_preview(value)
 
+    @property
+    def preview_active(self) -> bool:
+        return self._preview_active or self.slider.isSliderDown()
+
     def _on_slider_released(self) -> None:
+        # Qt clears sliderDown before releasing. An interrupted gesture
+        # without a matching up transition must not commit a stale value.
+        if self.slider.isSliderDown():
+            self._cancel_preview()
+            return
         self._commit_timer.stop()
         self._commit(self.slider.value())
 
@@ -1100,7 +1124,7 @@ class ScaleControl(QWidget):
 
     def sync_value(self, value: int) -> None:
         """Update control to reflect an external scale change without interrupting drags."""
-        if self._retired or self.slider.isSliderDown() or self._commit_timer.isActive():
+        if self._retired or self.preview_active or self._commit_timer.isActive():
             return
         clamped = min(self._maximum, max(self._minimum, int(value)))
         self._last_committed = clamped
@@ -1123,12 +1147,11 @@ class ScaleControl(QWidget):
         with QSignalBlocker(self.spinbox):
             self.spinbox.setValue(clamped)
         self._update_readout(clamped)
-        if clamped == self._last_committed:
-            if was_previewing:
-                self._on_commit(clamped)
-            return
-        self._last_committed = clamped
-        self._on_commit(clamped)
+        if clamped != self._last_committed or was_previewing:
+            self._last_committed = clamped
+            self._on_commit(clamped)
+        if not self._retired:
+            self.previewFinished.emit()
 
     def retire(self) -> None:
         """Deactivate the control while it is still attached to its surface."""
@@ -1151,6 +1174,8 @@ class ScaleControl(QWidget):
         self._update_readout(self._last_committed)
         if was_previewing and self._on_cancel is not None:
             self._on_cancel()
+        if not self._retired:
+            self.previewFinished.emit()
         return True
 
     def hideEvent(self, event):

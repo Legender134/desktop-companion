@@ -21,7 +21,9 @@ from PySide6.QtGui import QImageReader
 
 from ._migration_retirement import file_identity
 from ._pack_archive_io import durable_pack_replace
-from .wallpaper_service import VerifiedWallpaper
+from .wallpaper_service import (
+    VerifiedWallpaper, WallpaperDownloadController, image_was_decoded, remember_decoded_image,
+)
 from .windows_wallpaper import (
     DesktopWallpaperBackend, WallpaperChangedError, WallpaperSnapshot, WallpaperUnsupportedError,
     WindowsDesktopWallpaperBackend, desktop_wallpaper_apartment,
@@ -41,7 +43,9 @@ _EXTENSIONS = {b"png": "png", b"jpeg": "jpg", b"bmp": "bmp", b"webp": "webp"}
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MANAGED_COPY = re.compile(r"(original|applied)-([0-9a-f]{64})\.(png|jpg|bmp|webp)")
 
-OfficialWallpaperRequest = Callable[[str, str | None, Callable[[VerifiedWallpaper | None], None]], None]
+OfficialWallpaperRequest = Callable[
+    [str, str | None, Callable[[VerifiedWallpaper | None], None]], Callable[[], None] | None,
+]
 UserWallpaperLookup = Callable[[str, str | None], Path | None]
 ContextCheck = Callable[[str, str, str | None, int], bool]
 
@@ -56,10 +60,7 @@ def default_sync_root() -> Path:
 class _Picture:
     data: bytes
     extension: str
-
-    @property
-    def sha256(self) -> str:
-        return hashlib.sha256(self.data).hexdigest()
+    sha256: str
 
 
 def _read_bounded(path: Path) -> bytes:
@@ -74,7 +75,8 @@ def _read_bounded(path: Path) -> bytes:
 
 def _read_picture(path: Path, *, for_application: bool = False, expected_sha256: str | None = None) -> _Picture:
     content = _read_bounded(path)
-    if expected_sha256 is not None and hashlib.sha256(content).hexdigest() != expected_sha256:
+    digest = hashlib.sha256(content).hexdigest()
+    if expected_sha256 is not None and digest != expected_sha256:
         raise ValueError("Official wallpaper does not match its catalog digest")
     source = QBuffer()
     source.setData(QByteArray(content))
@@ -89,17 +91,22 @@ def _read_picture(path: Path, *, for_application: bool = False, expected_sha256:
         raise ValueError("Wallpaper dimensions are out of bounds")
     if reader.imageCount() > 1:
         raise ValueError("Animated wallpapers are unsupported")
+    convert = for_application and extension == "webp"
+    if not convert and image_was_decoded(digest):
+        return _Picture(content, extension, digest)
     image = reader.read()
-    if image.isNull():
+    if image.isNull() or image.size() != size:
         raise ValueError("Wallpaper could not be decoded")
-    if for_application and extension == "webp":
+    remember_decoded_image(digest)
+    if convert:
         # Windows does not consistently accept WebP through SPI. Preserve the pixels in PNG.
         output = QBuffer()
         output.open(QIODevice.OpenModeFlag.WriteOnly)
         if not image.save(output, "PNG") or output.size() > _MAX_IMAGE_BYTES:
             raise ValueError("Wallpaper could not be converted to PNG")
-        return _Picture(bytes(output.data()), "png")
-    return _Picture(content, extension)
+        content = bytes(output.data())
+        return _Picture(content, "png", hashlib.sha256(content).hexdigest())
+    return _Picture(content, extension, digest)
 
 
 def validate_local_wallpaper(path: Path) -> None:
@@ -630,6 +637,7 @@ class _Result:
     message: str = ""
     observation: _Observation | None = None
     valid_binding: bool = False
+    manual_applied: bool = False
     failed: bool = False
 
 
@@ -720,6 +728,8 @@ class _WallpaperWorker:
         while work.authorized() and monotonic() < deadline:
             if request.answered.wait(0.025):
                 return request.allowed and work.authorized()
+        if work.authorized():
+            raise TimeoutError("Wallpaper authorization timed out")
         return False
 
     def _run(self) -> None:
@@ -793,6 +803,8 @@ class _WallpaperWorker:
 
     def _set_wallpaper(self, work: _Work) -> _Result:
         transaction = self._transaction
+        if not work.paths and not work.request_official:
+            return _Result()
         observation = work.observation or transaction.observe(manual=work.kind == "manual")
         failure = ""
         for path in work.paths:
@@ -816,7 +828,9 @@ class _WallpaperWorker:
                 transaction.reclaim(self._has_pending, work.paths)
             if not applied:
                 return _Result()
-            return _Result("已设置桌面壁纸。" if work.kind == "manual" else "已更新桌面壁纸。")
+            if work.kind == "manual":
+                return _Result("已设置桌面壁纸。", manual_applied=True)
+            return _Result("已更新桌面壁纸。")
         return _Result(failure, observation if work.request_official else None,
                        failed=bool(failure) and not work.request_official)
 
@@ -846,6 +860,11 @@ class WallpaperSyncController(QObject):
         self._worker = _WallpaperWorker(transaction, self._worker_completed.emit, self._authorization_requested.emit)
         self._user_wallpaper = user_wallpaper
         self._request_official = request_official
+        # Keep supporting injected three-argument resolvers. The application's
+        # bound download service also offers catalog preflight and failure reporting.
+        service = getattr(request_official, "__self__", None)
+        self._downloads = service if isinstance(service, WallpaperDownloadController) else None
+        self._cancel_official: Callable[[], None] | None = None
         self._context_is_current = context_is_current
         self._enabled = False
         self._owner_instance_id: str | None = None
@@ -863,6 +882,9 @@ class WallpaperSyncController(QObject):
         self._options_cancelled = Event()
         self._restore_cancelled = Event()
         self._owner_loss_cancelled = Event()
+        self._manual_generation = 0
+        self._manual_intent: int | None = None
+        self._refresh_after_manual = False
         self._manual_work: _Work | None = None
         self._binding_work: _Work | None = None
         self._binding_done: Callable[[], None] | None = None
@@ -900,7 +922,7 @@ class WallpaperSyncController(QObject):
         self._options_cancelled = Event()
         self._owner_loss_cancelled.set()
         fresh_opt_in = not first and enabled and not previous[0]
-        if fresh_opt_in:
+        if fresh_opt_in or (previous[0] and not enabled):
             self._cancel_manual()
         self.refresh()
         needs_restore = not enabled or self._owner_instance_id is None
@@ -942,7 +964,7 @@ class WallpaperSyncController(QObject):
         if instance_id == self._owner_instance_id:
             self._invalidate()
             self._owner_loss_cancelled.set()
-            if self._manual_work is None:
+            if self._manual_intent is None:
                 self._owner_loss_cancelled = Event()
                 self._worker.submit("owner_loss", _Work(
                     "restore", self._epoch, self._owner_loss_cancelled, restore=True, relinquish=not self._enabled,
@@ -961,10 +983,13 @@ class WallpaperSyncController(QObject):
         self._epoch += 1
         self._pending_official = None
         self._timer.stop()
+        cancel, self._cancel_official = self._cancel_official, None
+        if cancel is not None:
+            cancel()
 
     def _current(self) -> _Context | None:
         if (
-            self._closed or self._migrating or self._manual_work is not None
+            self._closed or self._migrating or self._manual_intent is not None
             or not self._enabled or self._owner_instance_id is None
         ):
             return None
@@ -997,6 +1022,9 @@ class WallpaperSyncController(QObject):
 
     def _refresh_automatic(self) -> None:
         self._invalidate()
+        if self._manual_intent is not None:
+            self._refresh_after_manual = True
+            return
         if self._current() is not None:
             self._timer.start(max(_DEBOUNCE_MS, round((self._retry_at - monotonic()) * 1000)))
 
@@ -1014,11 +1042,16 @@ class WallpaperSyncController(QObject):
                         paths.append(Path(path))
                 except (OSError, ValueError):
                     self._set_message("无法使用绑定的本地壁纸。")
-        if paths or self._request_official is not None:
+        request_official = self._request_official is not None and (
+            self._downloads is None or self._downloads.has_official_candidate(context.pet_id, context.form_id)
+        )
+        if paths or request_official:
             self._worker.submit("wallpaper", _Work(
                 "local", self._epoch, self._cancelled, context=context,
-                paths=tuple(paths), request_official=self._request_official is not None,
+                paths=tuple(paths), request_official=request_official,
             ))
+        else:
+            self._reset_retry()
 
     @Slot(object)
     def _authorize(self, request: _Authorization) -> None:
@@ -1033,7 +1066,10 @@ class WallpaperSyncController(QObject):
         if self._closed or not work.authorized():
             return
         if work is self._manual_work:
-            self._manual_work = None
+            self._manual_work = self._manual_intent = None
+            refresh, self._refresh_after_manual = self._refresh_after_manual, False
+            if refresh and not result.manual_applied:
+                self._refresh_automatic()
         if work.kind == "validate":
             if work is self._binding_work:
                 callback = self._binding_done
@@ -1061,15 +1097,27 @@ class WallpaperSyncController(QObject):
         self._pending_official = (epoch, context, observation)
         emit = self._official_resolved.emit
 
-        def completed(result: VerifiedWallpaper | None) -> None:
+        def completed(result: VerifiedWallpaper | None | _Result) -> None:
             try:
                 emit(epoch, result)
             except RuntimeError:
                 pass  # Qt owner has been disposed
 
         try:
-            self._request_official(context.pet_id, context.form_id, completed)
+            if self._downloads is not None:
+                cancel = self._downloads.request_official(
+                    context.pet_id, context.form_id, completed, failed=lambda: completed(_Result(failed=True)),
+                )
+            else:
+                cancel = self._request_official(context.pet_id, context.form_id, completed)
+            if callable(cancel):
+                if epoch == self._epoch:
+                    self._cancel_official = cancel
+                else:
+                    cancel()
         except (OSError, ValueError, RuntimeError) as error:
+            if epoch != self._epoch or context != self._current():
+                return
             self._pending_official = None
             now = monotonic()
             if now >= self._next_warning:
@@ -1079,11 +1127,16 @@ class WallpaperSyncController(QObject):
             self._set_message("无法获取此宠物的官方壁纸。")
 
     @Slot(int, object)
-    def _receive_official(self, epoch: int, result: VerifiedWallpaper | None) -> None:
+    def _receive_official(self, epoch: int, result: VerifiedWallpaper | None | _Result) -> None:
         pending = self._pending_official
         if pending is None or pending[0] != epoch or pending[1] != self._current():
             return
         self._pending_official = None
+        self._cancel_official = None
+        if isinstance(result, _Result) and result.failed:
+            self._retry_automatic()
+            self._set_message("无法获取此宠物的官方壁纸。")
+            return
         if result is None:
             self._reset_retry()
             return
@@ -1110,16 +1163,44 @@ class WallpaperSyncController(QObject):
             self._binding_work.cancelled.set()
         self._binding_work = self._binding_done = None
 
-    def set_manual_wallpaper(self, path: Path, expected_sha256: str) -> bool:
-        """Queue an explicit selection. Report the result through stateChanged."""
+    def begin_manual_intent(self) -> int:
+        """Reserve a selection before starting its asynchronous download."""
+        self._manual_generation += 1
+        intent_id = self._manual_generation
+        if not self._closed and not self._migrating:
+            refresh = self._refresh_after_manual or self._timer.isActive() or self._pending_official is not None
+            self._cancel_manual()
+            self._manual_intent = self._manual_generation
+            self._refresh_after_manual = refresh
+            self._invalidate()
+        return intent_id
+
+    def is_manual_intent_current(self, intent_id: int) -> bool:
+        return not self._closed and not self._migrating and self._manual_intent == intent_id
+
+    def cancel_manual_intent(self, intent_id: int) -> None:
+        if self.is_manual_intent_current(intent_id):
+            refresh = self._refresh_after_manual
+            self._cancel_manual()
+            if refresh:
+                self._refresh_automatic()
+
+    def set_manual_wallpaper(self, path: Path, expected_sha256: str, intent_id: int | None = None) -> bool:
+        """Queue a selection only if no newer selection or restore superseded it."""
         if self._closed or self._migrating:
             return False
+        if intent_id is not None and (not self.is_manual_intent_current(intent_id) or self._manual_work is not None):
+            return False
         if not isinstance(expected_sha256, str) or not _SHA256.fullmatch(expected_sha256):
+            if intent_id is not None:
+                self.cancel_manual_intent(intent_id)
             self._set_message("壁纸备份或应用失败，可重新尝试。")
             return False
-        self._invalidate()
+        if intent_id is None:
+            intent_id = self.begin_manual_intent()
+            if not self.is_manual_intent_current(intent_id):
+                return False
         self._reset_retry()
-        self._cancel_manual()
         self._restore_cancelled.set()
         self._owner_loss_cancelled.set()
         self._manual_work = _Work("manual", self._epoch, Event(), paths=(path,), digest=expected_sha256)
@@ -1127,6 +1208,8 @@ class WallpaperSyncController(QObject):
         return True
 
     def _cancel_manual(self) -> None:
+        self._manual_intent = None
+        self._refresh_after_manual = False
         if self._manual_work is not None:
             self._manual_work.cancelled.set()
             self._manual_work = None

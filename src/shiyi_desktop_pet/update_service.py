@@ -29,7 +29,10 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 from ._delta_apply import APPLY_SCRIPT, INSTALLER_SCRIPT
-from ._pack_archive_io import catalog_http_url, download_size, open_http, read_bounded, response_http_url, stream_download, validate_http_url
+from ._pack_archive_io import (
+    catalog_http_url, download_size, open_http, read_bounded, response_http_url, stream_download,
+    throttled_download_progress, validate_http_url,
+)
 from ._release_signing import verify_release_manifest
 from .product import APP_IDENTIFIER, PRODUCT_VERSION, RELEASE_SIGNING_PUBLIC_KEYS, resolve_server_url
 
@@ -600,6 +603,7 @@ def cleanup_update_artifacts(
     hd_packs_dir: Path | None = None,
     uhd_packs_dir: Path | None = None,
     user_pets_dir: Path | None = None,
+    before_ns: int | None = None,
 ) -> None:
     """Sweep interrupted updates and pack installs while preserving installed pets."""
     roots = [
@@ -626,12 +630,29 @@ def cleanup_update_artifacts(
                 info = _path_info(path)
                 if info is None:
                     continue
+                # A background sweep must leave new downloads and staging trees alone.
+                if before_ns is not None and max(info.st_ctime_ns, info.st_mtime_ns) >= before_ns:
+                    continue
                 if kind != "updates":
                     is_temp_dir = name == ".tmp" or ".staging-" in name
                     if kind == "hd":
                         is_temp_dir |= path.suffix.casefold() == ".tmp" or ".staging" in name
                     if (stat.S_ISDIR(info.st_mode) and is_temp_dir
                             and (kind == "user" or not (path / "pet.json").exists())):
+                        if name == ".tmp":
+                            # Downloads create staging children under this same lock.
+                            # Detach only the unchanged tree, then delete off-lock.
+                            from .hd_pack_service import _PACK_INSTALL_LOCK
+
+                            with _PACK_INSTALL_LOCK:
+                                current = _path_info(path)
+                                if (current is None or not stat.S_ISDIR(current.st_mode)
+                                        or not os.path.samestat(info, current)
+                                        or current.st_mtime_ns != info.st_mtime_ns
+                                        or current.st_ctime_ns != info.st_ctime_ns
+                                        or (kind == "hd" and (path / "pet.json").exists())):
+                                    continue
+                                path = path.rename(path.with_name(f".staging-{uuid4().hex}"))
                         shutil.rmtree(path)
                     elif kind == "hd" and stat.S_ISREG(info.st_mode) and path.suffix.casefold() == ".tmp":
                         path.unlink()
@@ -649,8 +670,11 @@ def cleanup_update_artifacts(
             except (OSError, ValueError) as error:
                 _LOGGER.warning("Could not clean update artifact %s: %s", path, error)
     if locked_installers:
-        threading.Thread(target=_retry_installer_cleanup, args=(locked_installers,),
-                         name="DesktopCompanionUpdateCleanup", daemon=True).start()
+        try:
+            threading.Thread(target=_retry_installer_cleanup, args=(locked_installers,),
+                             name="DesktopCompanionUpdateCleanup", daemon=True).start()
+        except RuntimeError:
+            _LOGGER.exception("Could not schedule installer cleanup")
 
 
 def _retry_installer_cleanup(installers: dict[Path, os.stat_result]) -> None:
@@ -764,6 +788,7 @@ def download_and_verify_installer(
     )
     open_fn = opener or open_http
     part_created = False
+    report_progress = throttled_download_progress(progress_cb)
     try:
         _check_cancelled(cancel_event)
         with open_fn(request, timeout=timeout) as response:
@@ -771,12 +796,14 @@ def download_and_verify_installer(
                 part_created = True
                 downloaded, digest = stream_download(
                     response, output, max_bytes=_MAX_INSTALLER_BYTES, expected_size=release.size_bytes,
-                    progress_cb=progress_cb, check_cancelled=lambda: _check_cancelled(cancel_event),
+                    progress_cb=report_progress, check_cancelled=lambda: _check_cancelled(cancel_event),
                     disk_path=target_dir, label="安装包",
                 )
         _check_cancelled(cancel_event)
         if downloaded <= 0:
             raise RuntimeError("下载的安装包为空。")
+        report_progress(downloaded, downloaded)
+        _check_cancelled(cancel_event)
         if not hmac.compare_digest(digest, release.sha256.lower()):
             raise ValueError("安装包完整性校验失败（SHA-256 不匹配），已自动清理。")
         part_path.replace(final_path)
@@ -785,6 +812,13 @@ def download_and_verify_installer(
         if part_created:
             part_path.unlink(missing_ok=True)
         raise
+
+
+def _installer_size(path: Path) -> int:
+    info = _path_info(path)
+    if info is None or not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+        raise OSError("安装包不存在或为空。")
+    return info.st_size
 
 
 def launch_installer(installer_path: Path, *, sha256: str, on_started=None) -> Path:
@@ -889,7 +923,11 @@ class UpdateController(QObject):
             name="DesktopCompanionUpdateCheck",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except RuntimeError as error:
+            self._on_check_finished(False, None, None, str(error), silent)
+            return False
         return True
 
     def _fetch_verified_manifest(self) -> ReleaseManifest:
@@ -909,8 +947,9 @@ class UpdateController(QObject):
                 self._checkFinished.emit(False, None, None, str(error), silent)
             return
         plan = None
-        if (self.install_dir is not None and manifest.supports_cas_objects
-                and is_newer_version(manifest.version, self.current_version)):
+        newer = is_newer_version(manifest.version, self.current_version)
+        cached = self._existing_verified_installer(manifest) if newer else None
+        if newer and cached is None and self.install_dir is not None and manifest.supports_cas_objects:
             try:
                 install_dir = _directory(self.install_dir)
                 if _protected_install_root(install_dir):
@@ -931,7 +970,6 @@ class UpdateController(QObject):
             except Exception as error:
                 self._logger.info("Delta update planning failed, using installer: %s", error)
         if not self._stopped:
-            cached = self._existing_verified_installer(manifest) if is_newer_version(manifest.version, self.current_version) else None
             self._checkFinished.emit(True, manifest, cached or plan, "", silent)
 
     def _on_check_finished(self, ok: bool, manifest: object, plan: object, error: str, silent: bool) -> None:
@@ -961,8 +999,8 @@ class UpdateController(QObject):
             cached_size = 0
             if cached is not None:
                 try:
-                    cached_size = cached.stat().st_size
-                except OSError:
+                    cached_size = _installer_size(cached)
+                except (OSError, ValueError):
                     cached = None
             self._delta_plan = plan if isinstance(plan, DeltaUpdatePlan) else None
             delta = self._delta_plan
@@ -1055,17 +1093,16 @@ class UpdateController(QObject):
             name="DesktopCompanionUpdateDownload",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except RuntimeError as error:
+            self._on_download_finished(False, None, str(error), False)
+            return False
         return True
 
     def _run_download(self, release: ReleaseManifest, plan: DeltaUpdatePlan | None, cancel_event: threading.Event) -> None:
-        last_emitted = [-1]
-
         def on_progress(done: int, total: int | None) -> None:
-            if self._stopped:
-                return
-            if last_emitted[0] < 0 or done - last_emitted[0] >= 128 * 1024 or done == total:
-                last_emitted[0] = done
+            if not self._stopped:
                 self._downloadProgress.emit(done, total)
 
         try:
@@ -1089,7 +1126,6 @@ class UpdateController(QObject):
                         raise
                     self._logger.info("Delta update download failed, using installer: %s", error)
                     self._downloadFallback.emit(release)
-                    last_emitted[0] = -1
                 else:
                     if self._stopped:
                         shutil.rmtree(path, ignore_errors=True)
@@ -1099,7 +1135,8 @@ class UpdateController(QObject):
             path = self._download_installer(
                 release,
                 self.updates_dir,
-                progress_cb=on_progress,
+                progress_cb=(on_progress if self._download_installer is download_and_verify_installer
+                             else throttled_download_progress(on_progress)),
                 cancel_event=cancel_event,
             )
         except DownloadCancelledError as error:
@@ -1150,7 +1187,20 @@ class UpdateController(QObject):
         release = self._snapshot.release
         if ok and isinstance(path, Path):
             delta = self._snapshot.update_mode == "delta"
-            size = path.stat().st_size if path.is_file() else self._snapshot.bytes_total
+            try:
+                if delta:
+                    info = _path_info(path)
+                    if info is None or not stat.S_ISDIR(info.st_mode):
+                        raise OSError("增量更新目录不存在。")
+                    size = self._snapshot.bytes_total
+                else:
+                    size = _installer_size(path)
+                    if release and release.size_bytes > 0 and size != release.size_bytes:
+                        raise OSError("安装包大小校验失败，请重新下载。")
+            except (OSError, ValueError) as exc:
+                self._set_snapshot(replace(self._snapshot, phase="error", downloaded_path=None,
+                                           message=f"下载文件无法使用，请重新下载：{exc}"))
+                return
             self._set_snapshot(
                 replace(
                     self._snapshot,

@@ -69,6 +69,7 @@ class SpeechBubbleWindow(QWidget):
         option.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         self._document.setDefaultTextOption(option)
         self._text = ""
+        self._needs_layout = False
         self._streaming = False
         self._stream_preview = False
         self._pending_stream_text: str | None = None
@@ -179,11 +180,15 @@ class SpeechBubbleWindow(QWidget):
     def _set_text(self, text: str) -> None:
         self._fade.stop()
         self._opacity = 1.0
+        first = not self._text
         self._text = text
         self._needs_repaint = True
-        self._document.setPlainText(text)
+        self._needs_layout = True
         if text:
-            self._refresh_font()
+            # Preserve synchronous time-to-first-token on a visible pet.
+            # While hidden only the newest string survives until reanchor.
+            if first or self.isVisible() or not self._stream_preview:
+                self.reanchor()
         else:
             self.setAccessibleName("")
             self.hide()
@@ -207,13 +212,21 @@ class SpeechBubbleWindow(QWidget):
 
     def _clear(self) -> None:
         self._text = ""
-        self._document.setPlainText("")
+        self._needs_layout = False
+        if not self._document.isEmpty():
+            self._document.clear()
         self.setAccessibleName("")
         self.hide()
 
     def _refresh_font(self) -> None:
         if not self._text:
             return
+        self._needs_layout = True
+        self.reanchor()
+
+    def _materialize_text(self) -> None:
+        self._needs_layout = False
+        self._document.setPlainText(self._text)
         font = self.font()
         font.setPointSizeF(_SUBTITLE_POINT_SIZE)
         self._document.setDefaultFont(font)
@@ -221,13 +234,14 @@ class SpeechBubbleWindow(QWidget):
         self._preferred_width = ceil(max(map(metrics.horizontalAdvance, self._text.splitlines() or [""])))
         self._layout_limit = 0
         self._needs_repaint = True
-        self.reanchor()
 
     def eventFilter(self, watched, event) -> bool:
         if watched is self._pet and self._text:
             match event.type():
                 case QEvent.Type.Hide | QEvent.Type.Close:
                     self.hide()
+                    self._stream_timer.stop()
+                    self._flush_stream_text()
                 case QEvent.Type.DevicePixelRatioChange:
                     self._refresh_font()
                 case QEvent.Type.Move | QEvent.Type.Resize | QEvent.Type.Show | QEvent.Type.WindowStateChange:
@@ -264,6 +278,8 @@ class SpeechBubbleWindow(QWidget):
         if not any(not area.isEmpty() for area in areas):
             self.hide()
             return
+        if self._needs_layout:
+            self._materialize_text()
         self._body = body
         work = QRect(work_area_for(body, body.center(), areas))
         margin = min(6, (work.width() - 1) // 2, (work.height() - 1) // 2)

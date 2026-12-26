@@ -22,6 +22,7 @@ from shiyi_desktop_pet.models import RenderedFrame
 from shiyi_desktop_pet.pet_registry import PetRegistry, PetRegistrySnapshot
 from shiyi_desktop_pet.pet_window import PetWindow
 from shiyi_desktop_pet.render_resources import PackRevision, ScopedSurfaceCache, SharedRenderResources
+from shiyi_desktop_pet.ui.previews import PreparedPreview, prepare_preview
 
 from pack_support import dynamic_manifest, write_manifest
 from test_multi_pet_routing import two_pets
@@ -180,7 +181,7 @@ def test_v13_startup_media_schedule_failure_leaves_no_loop_or_stale_load(qtbot, 
 def test_v13_preview_schedule_failure_releases_future_for_next_warmup_tick(qtbot, monkeypatch):
     resources = SharedRenderResources()
     icon = _image("red")
-    pending = SimpleNamespace(load_icon=lambda: icon, source=SimpleNamespace(pet_id="preview"))
+    pending = SimpleNamespace(load_icon=lambda: icon, source=SimpleNamespace(pet_id="preview"), fingerprint=None)
     previews = SimpleNamespace(next_pending=Mock(side_effect=[pending, pending, None]), finish_pending=Mock())
     host = SimpleNamespace(
         _shut_down=False, _preview_job=None, _pet_snapshot=SimpleNamespace(previews=previews),
@@ -194,8 +195,11 @@ def test_v13_preview_schedule_failure_releases_future_for_next_warmup_tick(qtbot
         DesktopPetApplication._warm_next_preview(host)
         qtbot.waitUntil(lambda: host._preview_job[2].done())
         DesktopPetApplication._warm_next_preview(host)
-        previews.finish_pending.assert_called_once_with(pending, icon)
-        host.ui.refresh.assert_called_once_with(force=True)
+        previews.finish_pending.assert_called_once_with(
+            pending, PreparedPreview(pending, prepare_preview("preview", icon), b""),
+        )
+        host.ui.notify_preview_ready.assert_called_once_with("preview")
+        host.ui.refresh.assert_not_called()
     finally:
         resources.shutdown()
         assert resources.wait_for_workers()

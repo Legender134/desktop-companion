@@ -21,6 +21,7 @@ except Exception:  # pragma: no cover - optional multimedia backend fallback
 
 _LOGGER = logging.getLogger(__name__)
 _BACKEND_RETRY_SECONDS = 5.0
+_WAV_RETRY_SECONDS = 2.0
 _START_TIMEOUT_MS = 2_000
 
 
@@ -63,6 +64,7 @@ class ActionAudioPlayer:
         self._backend_available: bool | None = None
         self._backend_retry_at = 0.0
         self._media_devices: QMediaDevices | None = None
+        self._wav_retry_at: dict[Path, float] = {}
         self._wav_effects: dict[Path, QSoundEffect] = {}
         self._active_wav: object | None = None
         self._media_player: object | None = None
@@ -185,15 +187,18 @@ class ActionAudioPlayer:
 
     def discard_wav_cache(self, prepared: dict[Path, QSoundEffect]) -> None:
         """Release a cache that is no longer needed."""
-        for effect in prepared.values():
+        while prepared:
+            _, effect = prepared.popitem()
             self._dispose_wav_effect(effect)
-        prepared.clear()
 
     def install_wav_cache(self, prepared: dict[Path, QSoundEffect]) -> None:
         """Replace the active cache after the pet change has been committed."""
         self.stop()
         previous, self._wav_effects = self._wav_effects, prepared
         self.discard_wav_cache(previous)
+        self._wav_retry_at.clear()
+        for path, effect in tuple(prepared.items()):
+            self._watch_wav_error(path, effect)
 
     def play(
         self,
@@ -385,7 +390,7 @@ class ActionAudioPlayer:
             return
         status = effect.status()
         if status == QSoundEffect.Status.Error:
-            self.stop()
+            self._evict_wav_error(self._active_path, effect)
         elif status == QSoundEffect.Status.Ready and effect.isPlaying():
             self._cancel_start_timeout()
 
@@ -399,6 +404,7 @@ class ActionAudioPlayer:
             except Exception:
                 self._logger.exception("Could not release action audio media")
         self.discard_wav_cache(self._wav_effects)
+        self._wav_retry_at.clear()
 
     def release_pack_media(self, directory: Path, path_blocked: Callable[[Path], bool]) -> None:
         self._path_blocked = path_blocked
@@ -415,12 +421,13 @@ class ActionAudioPlayer:
                 errors.append(error)
         for path in tuple(self._wav_effects):
             if path_in_pack(path, directory):
+                effect = self._wav_effects.pop(path)
                 try:
-                    stop_error = self._dispose_wav_effect(self._wav_effects[path], strict=True)
+                    stop_error = self._dispose_wav_effect(effect, strict=True)
                 except Exception as error:
+                    self._wav_effects[path] = effect
                     errors.append(error)
                 else:
-                    del self._wav_effects[path]
                     if stop_error is not None:
                         errors.append(stop_error)
         if errors:
@@ -466,22 +473,42 @@ class ActionAudioPlayer:
             raise
         return effect
 
+    def _watch_wav_error(self, path: Path, effect: QSoundEffect) -> None:
+        if hasattr(effect, "statusChanged"):
+            effect.statusChanged.connect(lambda: self._evict_wav_error(path, effect))
+        self._evict_wav_error(path, effect)
+
+    def _evict_wav_error(self, path: Path, effect: QSoundEffect) -> bool:
+        if (self._wav_effects.get(path) is not effect or not hasattr(effect, "status")
+                or effect.status() != QSoundEffect.Status.Error):
+            return False
+        del self._wav_effects[path]
+        self._wav_retry_at[path] = monotonic() + _WAV_RETRY_SECONDS
+        if self._active_wav is effect:
+            self._finish_wav(effect, self._playback_token)
+        self._dispose_wav_effect(effect)
+        return True
+
     def _get_or_create_wav_effect(self, path: Path) -> object | None:
         effect = self._wav_effects.get(path)
         if effect is not None:
+            if self._evict_wav_error(path, effect):
+                return None
             # A strict detach may have cleared the native source before raising.
             # Rebind only after the directory is open for playback again.
             read_source = getattr(effect, "source", None)
             source = read_source() if callable(read_source) else None
             if isinstance(source, QUrl) and source.isEmpty():
                 effect.setSource(_wav_source(path))
-            return effect
-        if QSoundEffect is None:
+            return self._wav_effects.get(path)
+        if QSoundEffect is None or monotonic() < self._wav_retry_at.get(path, 0):
             return None
         try:
             effect = self._create_wav_effect(path, self._parent)
+            self._wav_retry_at.pop(path, None)
             self._wav_effects[path] = effect
-            return effect
+            self._watch_wav_error(path, effect)
+            return self._wav_effects.get(path)
         except Exception as error:
             self._logger.warning("Could not initialize sound effect %s: %s", path, error)
             return None
@@ -516,11 +543,18 @@ class ActionAudioPlayer:
         return (read_state() if read_state is not None else state) == QMediaPlayer.PlaybackState.PlayingState
 
     def _on_media_playback_state(self, player: QMediaPlayer, source: QUrl, token: int, state: object) -> None:
-        if (
-            token == self._playback_token and self._active_media is player and player.source() == source
-            and state == QMediaPlayer.PlaybackState.PlayingState and self._media_reports_playing(player, state)
-        ):
+        if token != self._playback_token or self._active_media is not player or player.source() != source:
+            return
+        if state == QMediaPlayer.PlaybackState.PlayingState and self._media_reports_playing(player, state):
             self._cancel_start_timeout()
+        elif state == QMediaPlayer.PlaybackState.StoppedState and self._start_timeout is None:
+            # EndOfMedia may follow StoppedState in the same event turn.
+            def confirm() -> None:
+                if (token == self._playback_token and self._active_media is player
+                        and player.source() == source and player.playbackState() == state):
+                    self._finish_media(token)
+
+            QTimer.singleShot(0, self._start_timer, confirm)
 
     def _on_media_status_changed(self, player: QMediaPlayer, source: QUrl, token: int, status: object) -> None:
         if (

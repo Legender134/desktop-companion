@@ -156,6 +156,7 @@ def test_unavailable_pet_overrides_survive_an_unrelated_save_and_failed_refresh(
     try:
         assert app.catalog.pet_id == "shiyi"
         app.dispatch_menu(MenuCommand("ui_theme", "dark"))
+        store.drain()
         pending = sections(store.path)
         assert pending["instance.main"]["pet_id"] == "visitor"
         assert pending["pet.visitor"] == {"action_weights": "future:25,jumping:0,waving:9"}

@@ -19,7 +19,9 @@ from shiyi_desktop_pet.audio_player import ActionAudioPlayer
 from shiyi_desktop_pet.hd_pack_service import PackFileAccess, PackFileChange, PackInstallTransaction
 from shiyi_desktop_pet.llm_provider import CompletionFinish, TextDelta
 from shiyi_desktop_pet.menu_controller import MenuCommand
-from shiyi_desktop_pet.music_pack import FormMusicDefinition, MusicPackDefinition, MusicTrackDefinition
+from shiyi_desktop_pet.music_pack import (
+    BUILTIN_MUSIC_CATALOG_NAME, FormMusicDefinition, MusicPackDefinition, MusicTrackDefinition,
+)
 from shiyi_desktop_pet.settings import AppSettings
 from shiyi_desktop_pet.voice_controller import VoiceController
 from shiyi_desktop_pet.voice_pack import VoiceClipDefinition, VoicePackDefinition
@@ -92,9 +94,7 @@ def test_spawn_reserves_pack_directory_before_worker_and_closes_admission_throug
 def test_music_menu_removal_drains_off_gui_and_ignores_other_directory_preview(desktop, qtbot, monkeypatch):
     start, _, _ = desktop
     app = start(AppSettings())
-    music = app.music_packs.pack_dir("ost")
-    music.mkdir(parents=True)
-    (music / "song.ogg").write_bytes(b"track")
+    music = _installed_music_pack(app.music_packs)
     preview_dir = app.addon_packs.addon_root / "shiyi" / "preview"
     job = Future()
     assert job.set_running_or_notify_cancel()
@@ -683,6 +683,16 @@ def test_v06_clear_then_raise_restores_same_wav_and_attempts_voice_release(deskt
 
 
 
+def _installed_music_pack(controller):
+    installed = controller.pack_dir("ost")
+    installed.mkdir(parents=True)
+    (installed / "track.ogg").write_bytes(b"user audio")
+    (installed / BUILTIN_MUSIC_CATALOG_NAME).write_text(
+        '{"schemaVersion":1,"tracks":[{"id":"score","title":"Score","file":"track.ogg"}]}', encoding="utf-8",
+    )
+    return installed
+
+
 def test_music_removal_finishes_once_after_runtime_error_from_qt_release(desktop, qtbot, monkeypatch):
     from shiyi_desktop_pet import modular_pack_service as service
 
@@ -696,10 +706,9 @@ def test_music_removal_finishes_once_after_runtime_error_from_qt_release(desktop
     start, _, _ = desktop
     app = start(AppSettings())
     controller = app.music_packs
-    installed = controller.pack_dir("ost")
-    installed.mkdir(parents=True)
+    installed = _installed_music_pack(controller)
+    removal_check = hd_pack_service.PackRemovalCheck.capture(installed, BUILTIN_MUSIC_CATALOG_NAME)
     file = installed / "track.ogg"
-    file.write_bytes(b"user audio")
     backend, output = Backend(), _FakeAudioOutput()
     app.music._backend_factory = lambda _: (backend, output)
     app.music.configure(sound_enabled=True)
@@ -727,7 +736,7 @@ def test_music_removal_finishes_once_after_runtime_error_from_qt_release(desktop
         assert controller.remove_pack("ost")
     assert signal.args == ["ost"]
     assert completions == [("ost", "injected Qt clear failure"), ("ost", "")]
-    exchanges.assert_called_once_with((installed,))
+    exchanges.assert_called_once_with((installed,), checks={installed: removal_check})
     assert not installed.exists() and not controller.is_busy
 
 
@@ -735,8 +744,7 @@ def test_music_removal_start_failure_releases_busy_and_can_retry(desktop, qtbot,
     start, _, _ = desktop
     app = start(AppSettings())
     controller = app.music_packs
-    installed = controller.pack_dir("ost")
-    installed.mkdir(parents=True)
+    installed = _installed_music_pack(controller)
     real_start = Thread.start
 
     def refuse_start(thread):

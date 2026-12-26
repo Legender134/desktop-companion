@@ -10,6 +10,9 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Callable
 
+from ._video_native import device_lost
+from .hardware_capabilities import register_video_device, unregister_video_device
+
 if TYPE_CHECKING:
     from PySide6.QtGui import QImage
 
@@ -255,6 +258,8 @@ if sys.platform == "win32":
 
             self.user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
             self.user32.SetWindowRgn.restype = ctypes.c_int
+            self.user32.GetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN]
+            self.user32.GetWindowRgn.restype = ctypes.c_int
 
             self.gdi32.CreateRectRgn.argtypes = [
                 ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -339,6 +344,8 @@ class DCompPresenter:
         self._pet_hwnd = int(pet_hwnd)
         self._visual_hwnd: int = 0
         self._dev = ctypes.c_void_p()
+        self.device_generation = 0
+        self.video_device_lost = False
         self._ctx = ctypes.c_void_p()
         self._multithread = ctypes.c_void_p()
         self._video_support_enabled = False
@@ -362,6 +369,10 @@ class DCompPresenter:
         self._visible = False
         self._click_through: bool | None = None
         self._pet_layered_configured = False
+        self._original_exstyle: int | None = None
+        self._original_region = None
+        self._region_changed = False
+        self._style_changed = False
         self._retired_visuals: list[
             tuple[float, int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         ] = []
@@ -395,7 +406,7 @@ class DCompPresenter:
 
     @property
     def video_support_enabled(self) -> bool:
-        return self._video_support_enabled
+        return self._video_support_enabled and not self._video_shader_failed
 
     @property
     def video_active(self) -> bool:
@@ -452,6 +463,9 @@ class DCompPresenter:
             _com_release(self._ctx)
             _com_release(self._dev)
         _check_hr(hr, "D3D11CreateDevice")
+        self.device_generation += 1
+        self.video_device_lost = False
+        register_video_device(self.d3d_device)
 
         hr = _com_call(
             self._dev, 0, ctypes.c_long,
@@ -567,6 +581,8 @@ class DCompPresenter:
         retired[:] = keep
 
     def _release_device_resources(self) -> None:
+        if self.d3d_device:
+            unregister_video_device(self.d3d_device)
         self._drain_retired_visuals(force=True)
         self._video_active = False
         self._video_support_enabled = False
@@ -593,24 +609,71 @@ class DCompPresenter:
         _com_release(self._dev)
         self._sc_size = (0, 0)
         self._last_matrix = None
+        self._commit_pending = False
+
+    def recover_video_device(self) -> None:
+        """Drop all objects from the removed device before accepting new samples."""
+        self._release_device_resources()
+        try:
+            self._create_device_resources()
+        except Exception:
+            self.close()
+            raise
+
+    def _read_exstyle(self) -> int:
+        ctypes.set_last_error(0)
+        ex = self._api.get_window_long(self._pet_hwnd, _GWL_EXSTYLE)
+        if not ex and ctypes.get_last_error():
+            raise ctypes.WinError(ctypes.get_last_error())
+        return ex
+
+    def _write_exstyle(self, ex: int) -> None:
+        # Zero is also a valid previous style.
+        ctypes.set_last_error(0)
+        if not self._api.set_window_long(self._pet_hwnd, _GWL_EXSTYLE, ex) and ctypes.get_last_error():
+            raise ctypes.WinError(ctypes.get_last_error())
+        self._style_changed = True
+
+    def _set_hit_region(self, empty: bool) -> None:
+        region = self._api.gdi32.CreateRectRgn(0, 0, 0, 0) if empty else None
+        if empty and not region:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not self._api.user32.SetWindowRgn(self._pet_hwnd, region, False):
+                raise ctypes.WinError(ctypes.get_last_error())
+        except Exception:
+            if region:
+                self._api.gdi32.DeleteObject(region)
+            raise
+        self._region_changed = True  # The HWND now owns the supplied HRGN.
 
     def _configure_pet_hit_window(self) -> None:
-        """Switch pet_hwnd from UpdateLayeredWindow mode to LWA_ALPHA=1 hit-test mode."""
-        # Clip to an empty region first so toggling WS_EX_LAYERED on an already-visible
-        # HWND (e.g. after Qt setWindowFlag) never flashes an opaque rectangle.
-        empty_rgn = self._api.gdi32.CreateRectRgn(0, 0, 0, 0)
-        if empty_rgn:
-            if not self._api.user32.SetWindowRgn(self._pet_hwnd, empty_rgn, False):
-                self._api.gdi32.DeleteObject(empty_rgn)
-        ex = self._api.get_window_long(self._pet_hwnd, _GWL_EXSTYLE)
-        # Toggle WS_EX_LAYERED off->on so Win32 resets any prior UpdateLayeredWindow state.
-        if ex & _WS_EX_LAYERED:
-            self._api.set_window_long(self._pet_hwnd, _GWL_EXSTYLE, ex & ~_WS_EX_LAYERED)
-        self._api.set_window_long(
-            self._pet_hwnd, _GWL_EXSTYLE, ex | _WS_EX_LAYERED | _WS_EX_TRANSPARENT,
-        )
-        if not self._api.user32.SetLayeredWindowAttributes(self._pet_hwnd, 0, 1, _LWA_ALPHA):
-            raise ctypes.WinError(ctypes.get_last_error())
+        """Switch to LWA_ALPHA=1 and retain the pre-DComp state across Qt repairs."""
+        ex = self._read_exstyle()
+        if getattr(self, "_original_exstyle", None) is None:
+            original = None
+            get_region = getattr(self._api.user32, "GetWindowRgn", None)
+            if get_region is not None:
+                original = self._api.gdi32.CreateRectRgn(0, 0, 0, 0)
+                if not original:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if not get_region(self._pet_hwnd, original):
+                    self._api.gdi32.DeleteObject(original)
+                    original = None  # No custom region.
+            self._original_region = original
+            self._original_exstyle = ex
+            self._region_changed = self._style_changed = False
+        try:
+            # Clip before resetting Qt's UpdateLayeredWindow state to avoid a flash.
+            self._set_hit_region(True)
+            if ex & _WS_EX_LAYERED:
+                self._write_exstyle(ex & ~_WS_EX_LAYERED)
+            self._write_exstyle(ex | _WS_EX_LAYERED | _WS_EX_TRANSPARENT)
+            if not self._api.user32.SetLayeredWindowAttributes(self._pet_hwnd, 0, 1, _LWA_ALPHA):
+                raise ctypes.WinError(ctypes.get_last_error())
+        except Exception:
+            self._restore_pet_hit_window()
+            raise
         self._pet_layered_configured = True
         # Start click-through until cursor enters an opaque pet body pixel.
         self._click_through = True
@@ -619,7 +682,7 @@ class DCompPresenter:
         """Restore LWA_ALPHA=1 hit-test state if Qt/Win32 reset WS_EX_LAYERED (e.g. setWindowFlag)."""
         if self._closed or not self._pet_hwnd:
             return False
-        ex = self._api.get_window_long(self._pet_hwnd, _GWL_EXSTYLE)
+        ex = self._read_exstyle()
         alpha = ctypes.c_ubyte(0)
         flags = wintypes.DWORD(0)
         has_lwa = bool(
@@ -641,20 +704,34 @@ class DCompPresenter:
 
     def _restore_pet_hit_window(self) -> None:
         """Restore pet_hwnd back to standard Qt UpdateLayeredWindow mode on close/fallback."""
-        if not self._pet_layered_configured or not self._pet_hwnd:
+        original = getattr(self, "_original_exstyle", None)
+        if original is None:
             return
         self._pet_layered_configured = False
-        try:
-            self._api.user32.SetWindowRgn(self._pet_hwnd, None, False)
-            ex = self._api.get_window_long(self._pet_hwnd, _GWL_EXSTYLE)
-            clean = ex & ~_WS_EX_TRANSPARENT
-            # Toggle WS_EX_LAYERED off->on so Qt's QBackingStore UpdateLayeredWindow works again.
-            if clean & _WS_EX_LAYERED:
-                self._api.set_window_long(self._pet_hwnd, _GWL_EXSTYLE, clean & ~_WS_EX_LAYERED)
-            self._api.set_window_long(self._pet_hwnd, _GWL_EXSTYLE, clean | _WS_EX_LAYERED)
-        except Exception:
-            pass
         self._click_through = None
+        if self._style_changed:
+            try:
+                ex = self._read_exstyle()
+                # Keep unrelated changes (notably Qt's always-on-top toggle).
+                bits = _WS_EX_LAYERED | _WS_EX_TRANSPARENT
+                restore = (ex & ~bits) | (original & bits)
+                if ex & _WS_EX_LAYERED:
+                    self._write_exstyle(ex & ~_WS_EX_LAYERED)
+                self._write_exstyle(restore)
+                self._style_changed = False
+            except Exception:
+                _LOGGER.debug("Could not restore pet window style", exc_info=True)
+        region, self._original_region = self._original_region, None
+        try:
+            if self._region_changed and self._api.user32.SetWindowRgn(self._pet_hwnd, region, False):
+                region = None
+                self._region_changed = False
+        except Exception:
+            _LOGGER.debug("Could not restore pet window region", exc_info=True)
+        finally:
+            if region:
+                self._api.gdi32.DeleteObject(region)
+            self._original_exstyle = None
 
     def set_click_through(self, click_through: bool) -> None:
         """Toggle cross-process mouse click-through on pet_hwnd without clipping visual_hwnd."""
@@ -663,18 +740,14 @@ class DCompPresenter:
         desired = bool(click_through)
         if self._click_through is desired:
             return
+        ex = self._read_exstyle()
+        self._write_exstyle(ex | _WS_EX_TRANSPARENT if desired else ex & ~_WS_EX_TRANSPARENT)
+        try:
+            self._set_hit_region(desired)
+        except Exception:
+            self._write_exstyle(ex)
+            raise
         self._click_through = desired
-        ex = self._api.get_window_long(self._pet_hwnd, _GWL_EXSTYLE)
-        if desired:
-            self._api.set_window_long(self._pet_hwnd, _GWL_EXSTYLE, ex | _WS_EX_TRANSPARENT)
-            # Empty region ensures zero pixels are composited for pet_hwnd while click-through.
-            empty_rgn = self._api.gdi32.CreateRectRgn(0, 0, 0, 0)
-            if empty_rgn:
-                if not self._api.user32.SetWindowRgn(self._pet_hwnd, empty_rgn, False):
-                    self._api.gdi32.DeleteObject(empty_rgn)
-        else:
-            self._api.user32.SetWindowRgn(self._pet_hwnd, None, False)
-            self._api.set_window_long(self._pet_hwnd, _GWL_EXSTYLE, ex & ~_WS_EX_TRANSPARENT)
 
     def set_physical_offset(self, dx: int, dy: int) -> bool:
         """Translate the visual HWND only, retaining the physical client size."""
@@ -717,6 +790,17 @@ class DCompPresenter:
     ) -> bool:
         x, y, w, h = rect
         need_zorder = force_zorder or not self._visible
+        if force_zorder:
+            # Inserting after a pinned HWND at the topmost-band boundary can
+            # leave an unpinned visual immediately adjacent but in the wrong band.
+            pet_style = self._read_exstyle()
+            visual_style = self._api.get_window_long(self._visual_hwnd, _GWL_EXSTYLE)
+            if (pet_style ^ visual_style) & _WS_EX_TOPMOST:
+                band = -1 if pet_style & _WS_EX_TOPMOST else -2  # HWND_TOPMOST / HWND_NOTOPMOST
+                self._api.user32.SetWindowPos(
+                    self._visual_hwnd, band, 0, 0, 0, 0,
+                    _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_NOSENDCHANGING,
+                )
         if self._visible and self._last_rect == rect and not need_zorder:
             self._geometry_dirty = False
             return True
@@ -832,6 +916,8 @@ class DCompPresenter:
         if self._swapchain.value:
             if self._sc_size == (width, height):
                 return False
+            if self._video_shader is not None:
+                self._video_shader.release_target()
             _check_hr(
                 _com_call(
                     self._swapchain, 13, ctypes.c_long,
@@ -875,6 +961,8 @@ class DCompPresenter:
         swapped = False
         roots_changed = False
         try:
+            if self._video_shader is not None:
+                self._video_shader.release_target()
             new_hwnd = self._create_visual_hwnd(rect)
             flags = _SWP_NOACTIVATE | _SWP_NOSENDCHANGING | _SWP_SHOWWINDOW
             if not self._api.user32.SetWindowPos(new_hwnd, self._pet_hwnd, x, y, w, h, flags):
@@ -953,6 +1041,7 @@ class DCompPresenter:
             self._swapchain = new_swapchain
             self._sc_size = (src_w, src_h)
             self._last_matrix = matrix_key
+            self._commit_pending = False
             self._last_rect = rect
             self._geometry_dirty = False
             self._visible = True
@@ -984,6 +1073,8 @@ class DCompPresenter:
                         _com_call(self._dcomp_dev, 3, ctypes.c_long, ())
                     except Exception:
                         pass
+                if self._video_shader is not None:
+                    self._video_shader.release_target()
                 _com_release(new_swapchain)
                 _com_release(new_visual)
                 _com_release(new_target)
@@ -1093,10 +1184,42 @@ class DCompPresenter:
                     self._commit_pending = False
         except Exception as error:
             self._last_matrix = None
+            self.video_device_lost = device_lost(error)
             _LOGGER.warning("DirectComposition video frame failed: %s", error)
             return False
         self._video_active = True
         return True
+
+    def preview_scale(self) -> bool:
+        """Rescale already committed content without replacing its HWND or swapchain."""
+        if (not self.active or not self._visible or not self._swapchain.value
+                or self._last_matrix is None or self._commit_pending or min(self._sc_size) <= 0):
+            return False
+        rect = self._pet_physical_rect()
+        if rect is None:
+            return False
+        w, h = rect[2:]
+        sx, sy = w / self._sc_size[0], h / self._sc_size[1]
+        mirrored = self._last_matrix[0] < 0
+        key = (-sx if mirrored else sx, 0.0, 0.0, sy, float(w) if mirrored else 0.0, 0.0)
+        try:
+            self._drain_retired_visuals()
+            if key != self._last_matrix:
+                matrix = _D2D_MATRIX_3X2_F(*key)
+                _check_hr(_com_call(self._dcomp_visual, 8, ctypes.c_long,
+                                    (ctypes.POINTER(_D2D_MATRIX_3X2_F),), ctypes.byref(matrix)),
+                          "IDCompositionVisual::SetTransform(preview)")
+                self._commit_pending = True
+            if not self._sync_geometry_rect(rect):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if self._commit_pending:
+                _check_hr(_com_call(self._dcomp_dev, 3, ctypes.c_long, ()), "IDCompositionDevice::Commit")
+                self._commit_pending = False
+            self._last_matrix = key
+            return True
+        except OSError:
+            self._last_matrix = None
+            return False
 
     def present(
         self,

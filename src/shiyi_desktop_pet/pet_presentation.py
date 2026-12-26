@@ -167,7 +167,7 @@ class PetPresentation:
     ) -> None:
         dpr_key = round(max(1.0, float(self.window.devicePixelRatioF())) * 1000)
         identity = (frame.identity, scale_percent, dpr_key)
-        if self.displayed_frame != identity:
+        if self.displayed_frame != identity or self.window.scale_preview_active != preview:
             self.window.set_frame(
                 frame, scale_percent, preview=preview, prescaled=prescaled, prescaled_mask=prescaled_mask,
             )
@@ -193,6 +193,8 @@ class PetPresentation:
             self.hover_snapshot = _EMPTY_HOVER_SNAPSHOT
             self._hover_key = None
             return changed
+        # The visual can move one physical pixel while the Qt HWND stays put.
+        # The translated bounds below invalidate the key even outside the body.
         body_global = self.window.body_global_rect()
         visible = self.window.isVisible() and not self.window.isMinimized()
         # Visibility controls routing, independently of sampled pixel coverage.

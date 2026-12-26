@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 import logging
 from threading import Condition, Thread
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from ._mf_video_decoder import (
@@ -13,9 +14,10 @@ from ._mf_video_decoder import (
     HardwareVideoFallbackError,
     MFSharedDeviceManager,
     MFVideoAtlasReader,
+    VideoAssetError,
 )
 from ._pet_pack_files import _stat_regular_atlas_file
-from ._video_native import release, retain_device
+from ._video_native import device_lost, release, retain_device
 from .async_preloader import PreloadCancelled
 from .hardware_capabilities import DEFAULT_VIDEO_BREAKER, can_use_hardware_video
 
@@ -30,6 +32,8 @@ _LOG = logging.getLogger(__name__)
 _REAL_MF_READER = MFVideoAtlasReader
 _LOOKAHEAD_WINDOW = 5  # Current target + up to 4 future frames (well within NVDEC DPB).
 _SEEK_THRESHOLD_FRAMES = 24
+_PENDING_GRACE_SECONDS = 0.16
+_PENDING_MISSES = 3
 
 
 class VideoPlayback:
@@ -57,6 +61,11 @@ class VideoPlayback:
         self._generation = 0
         self._ready_generation = 0
         self._ready: dict[int, DecodedGpuFrame] = {}
+        self._missing_since: float | None = None
+        self._last_miss: int | None = None
+        self._misses = 0
+        self.failed_video: VideoAtlasDefinition | None = None
+        self.lost_device = False
         self._closed = False
         self.finished = False
         self._notify = notify
@@ -71,8 +80,23 @@ class VideoPlayback:
             raise
 
     @property
+    def failed_asset(self) -> bool:
+        return self.failed_video is not None
+
+    @property
     def target(self) -> int:
         return self._target
+
+    @property
+    def overdue(self) -> bool:
+        """Only exact claims reset grace. Late completions cannot starve WebP."""
+        return self._misses >= _PENDING_MISSES or (
+            self._missing_since is not None and monotonic() - self._missing_since >= _PENDING_GRACE_SECONDS
+        )
+
+    def _reset_progress(self) -> None:
+        self._missing_since = self._last_miss = None
+        self._misses = 0
 
     def has_ready(self, index: int) -> bool:
         with self._condition:
@@ -109,6 +133,7 @@ class VideoPlayback:
             self._mode = mode
             self._session = session
             self._generation += 1
+            self._reset_progress()
             self._ready_generation = self._generation
             self._condition.notify()
         if previous is not None:
@@ -120,7 +145,7 @@ class VideoPlayback:
     def request(self, index: int) -> bool:
         """Claim only the exact cell. A miss leaves the WebP scheduler in charge."""
         with self._condition:
-            if self._closed:
+            if self._closed or self.finished:
                 return False
             if index != self._target:
                 self._target = index
@@ -128,10 +153,17 @@ class VideoPlayback:
             if self._ready_generation != self._generation:
                 return False
             if index == self.index:
+                self._reset_progress()
                 return True
             decoded = self._ready.pop(index, None)
             if decoded is None:
+                if self._missing_since is None:
+                    self._missing_since = monotonic()
+                if self._last_miss != index:
+                    self._misses += 1
+                    self._last_miss = index
                 return False
+            self._reset_progress()
             previous, self.frame = self.frame, decoded
             self.index = index
             self._condition.notify()
@@ -145,6 +177,7 @@ class VideoPlayback:
             self._condition.notify()
             frame, self.frame = self.frame, None
             self.index = -1
+            self.mask = None
         if frame is not None:
             frame.release()
 
@@ -215,21 +248,35 @@ class VideoPlayback:
         except Exception as exc:
             with self._condition:
                 closed = self._closed
+                self._closed = True
                 current_gen = self._generation
                 active_video = self.video
             failed_gen = locals().get("generation", current_gen)
             failed_video = locals().get("video", active_video)
             if not closed and current_gen == failed_gen:
-                DEFAULT_VIDEO_BREAKER.record_failure(failed_video.codec, str(exc))
+                if device_lost(exc):
+                    self.lost_device = True
+                    DEFAULT_VIDEO_BREAKER.record_device_failure(failed_video.codec, self.device, str(exc))
+                elif isinstance(exc, HardwareVideoFallbackError) and not isinstance(exc, VideoAssetError):
+                    DEFAULT_VIDEO_BREAKER.record_failure(failed_video.codec, str(exc))
+                else:
+                    # Missing/invalid paths, containers, EOF and sample I/O only
+                    # disable the affected source for this pack revision.
+                    self.failed_video = failed_video
                 _LOG.warning("Video decoder failed for %s, using WebP: %s", failed_video.codec, exc)
         finally:
+            with self._condition:
+                self._closed = True
             if manager is not None:
                 try:
                     manager.close()
                 except Exception:
                     pass
             release(self._device_ref)
-            self.finished = True
+            with self._condition:
+                self.finished = True
+                if self._closed:
+                    self.mask = None
             self._wake_window()
 
     def _wake_window(self) -> None:
@@ -263,7 +310,6 @@ class VideoPlayback:
             if needed is None:
                 continue
             jumped = False
-            prev_position = position
             if needed < position:
                 no_seek_until = -1
                 if can_seek_position and needed >= _SEEK_THRESHOLD_FRAMES:
@@ -283,7 +329,7 @@ class VideoPlayback:
                     position = 0
                     no_seek_until = needed + _SEEK_THRESHOLD_FRAMES
                     continue
-                raise HardwareVideoFallbackError("Video ended before the declared frameCount")
+                raise VideoAssetError("Video ended before the declared frameCount")
             if jumped:
                 ts = getattr(frame, "timestamp_100ns", None)
                 est = round(ts * fps / 10_000_000) if isinstance(ts, int) and ts >= 0 else 0
@@ -293,8 +339,9 @@ class VideoPlayback:
                     position = 0
                     no_seek_until = needed + _SEEK_THRESHOLD_FRAMES
                     continue
-                if est <= prev_position and needed >= prev_position:
-                    no_seek_until = needed + _SEEK_THRESHOLD_FRAMES
+                # A keyframe can be many GOP frames before the target. Decode
+                # forward even when that first seek advanced the old position.
+                no_seek_until = needed + _SEEK_THRESHOLD_FRAMES
                 current, position = est, est + 1
             else:
                 current, position = position, position + 1
@@ -307,9 +354,8 @@ class VideoPlayback:
                     return
                 self._ready_generation = generation
                 self._ready[current] = frame
-                notify = (
-                    current == self._target
-                    or (self.index != self._target and self._target in self._ready)
-                )
+                # The exact cell is published once. Lookahead doesn't change
+                # readiness, and request() claims an already-buffered cell inline.
+                notify = current == self._target
             if notify:
                 self._wake_window()

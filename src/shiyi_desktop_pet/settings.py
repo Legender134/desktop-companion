@@ -89,7 +89,7 @@ class PetOverrides:
     def count(self) -> int:
         return len(self.form_weights) + len(self.action_weights) + len(self.muted_actions)
 
-    def normalized(self, catalog: TuningCatalog | None = None) -> PetOverrides:
+    def normalized(self, catalog: TuningCatalog | None = None, *, incomplete_addons: bool = False) -> PetOverrides:
         forms = _clamped_weights(self.form_weights)
         actions = _clamped_weights(self.action_weights)
         muted = frozenset(key for key in self.muted_actions if is_valid_pet_id(key))
@@ -100,6 +100,9 @@ class PetOverrides:
                  if key in catalog.form_defaults and value != catalog.form_defaults[key]}
         if not any(forms.get(key, value) for key, value in catalog.form_defaults.items()):
             forms.clear()
+        if incomplete_addons:
+            # The base catalog cannot tell which missing actions were uninstalled.
+            return PetOverrides(forms, actions, muted)
         actions = {key: value for key, value in actions.items()
                    if key in catalog.action_defaults and not catalog.action_matches_default(key, value)}
         return PetOverrides(forms, actions, muted & catalog.mute_ids)
@@ -233,7 +236,9 @@ class AppSettings:
                 continue
             pet = snapshot.by_id(pet_id)
             if pet is not None and pet.pet_id == pet_id:
-                tuning = overrides.normalized(TuningCatalog(pet))
+                tuning = overrides.normalized(
+                    TuningCatalog(pet), incomplete_addons=pet_id in snapshot.incomplete_addon_pet_ids,
+                )
             elif (not snapshot.scan_complete or pet_id in snapshot.unavailable_pet_ids
                   or (pet is None and pet_id.lower() in snapshot.unavailable_pet_ids)):
                 # A temporary read failure can hide a pack without uninstalling it.
@@ -672,6 +677,8 @@ class SettingsStore:
             for key in self._install_retirements.keys() - retained_ids - {install_id}:
                 del self._install_retirements[key]
             self.save_generation += 1
+            if self.writer is not None:
+                self.writer.reconciled()
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)

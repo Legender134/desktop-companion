@@ -1,6 +1,7 @@
 """Local palettes, accessible accent ink and Windows appearance integration."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 import ctypes
 import os
 from pathlib import Path
@@ -164,15 +165,26 @@ def make_theme(mode: str, pet_id: str, form: str, sampled: str = "#68c4ae") -> T
         def role(which):
             return pal.color(which).name()
         r = QPalette.ColorRole
-        bg, fg, hl = role(r.Window), role(r.WindowText), role(r.Highlight)
-        dark = _luminance(bg) < .3
-        colors = _semantic_colors(dark)
-        colors.update(danger_line=colors["danger_fg"], armed_line=colors["armed_fg"],
-                      warning_line=colors["warning"])
-        return Theme(dark, True, bg, bg, role(r.Button), fg, fg, fg,
-                     hl, accessible_ink(hl, bg), bg, role(r.HighlightedText),
-                     hl, role(r.HighlightedText), fg, bg, **colors)
+        return _high_contrast_theme(role(r.Window), role(r.WindowText), role(r.Highlight),
+                                    role(r.Button), role(r.HighlightedText))
     dark = system_is_dark() if mode == "system" else mode == "dark"
+    return resolve_theme(dark, raw)
+
+
+@lru_cache(maxsize=16)
+def _high_contrast_theme(bg, fg, hl, button, highlighted_text):
+    dark = _luminance(bg) < .3
+    colors = _semantic_colors(dark)
+    colors.update(danger_line=colors["danger_fg"], armed_line=colors["armed_fg"],
+                  warning_line=colors["warning"])
+    return Theme(dark, True, bg, bg, button, fg, fg, fg,
+                 hl, accessible_ink(hl, bg), bg, highlighted_text,
+                 hl, highlighted_text, fg, bg, **colors)
+
+
+@lru_cache(maxsize=128)
+def resolve_theme(dark: bool, raw: str) -> Theme:
+    """Cache only resolved inputs so system and palette changes stay live."""
     if dark:
         canvas, panel, raised, line = "#161e20", "#1d282b", "#273336", "#394549"
         text, muted = "#edf3ef", "#adbfbd"

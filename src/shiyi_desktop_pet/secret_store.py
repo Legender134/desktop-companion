@@ -71,6 +71,8 @@ class SecretStore(Protocol):
 
     def has_secret(self, provider_id: str, *, origin: str | None = None) -> bool: ...
 
+    def secret_status(self, provider_id: str, *, origin: str) -> tuple[bool, bool]: ...
+
     def list_keys(self) -> tuple[str, ...]: ...
 
 
@@ -190,6 +192,15 @@ class SessionSecretStore:
         with self._lock:
             return provider_id in self._records
 
+    def secret_status(self, provider_id: str, *, origin: str) -> tuple[bool, bool]:
+        _validate_provider_id(provider_id)
+        canonical = normalize_origin(origin)
+        with self._lock:
+            record = self._records.get(provider_id)
+            if record is None:
+                return False, False
+            return record.origin == canonical, record.origin != canonical
+
     def list_keys(self) -> tuple[str, ...]:
         with self._lock:
             return tuple(sorted(self._records))
@@ -287,6 +298,7 @@ class WindowsSecretStore:
         except (OSError, RuntimeError):
             raise SecretStoreUnavailableError("The Windows credential storage directory is unavailable.") from None
         self._dpapi = _WindowsDPAPI()
+        self._status_cache: dict[str, tuple[tuple[int, ...] | None, str | None]] = {}
 
     def set_secret(self, provider_id: str, secret: str, *, origin: str) -> None:
         record = _make_record(provider_id, secret, origin)
@@ -302,6 +314,7 @@ class WindowsSecretStore:
         path = self._base_dir / _record_filename(provider_id)
         with self._lock:
             self._write_record(path, payload)
+            self._status_cache.pop(provider_id, None)
             bind_store_secret(path, secret)
 
     def _write_record(self, path: Path, payload: dict[str, str]) -> None:
@@ -411,11 +424,52 @@ class WindowsSecretStore:
                 path.unlink(missing_ok=True)
             except OSError:
                 raise SecretStoreWriteError("Could not remove the encrypted credential.") from None
+            self._status_cache.pop(provider_id, None)
             bind_store_secret(path, None)
+
+    @staticmethod
+    def _record_generation(path: Path) -> tuple[int, ...] | None:
+        # Atomic replacements, including those from other stores, change file identity.
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise SecretStoreReadError("Could not read the encrypted credential.") from None
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                info.st_mode, getattr(info, "st_file_attributes", 0))
+
+    def _status_origin(self, provider_id: str) -> str | None:
+        _validate_provider_id(provider_id)
+        path = self._base_dir / _record_filename(provider_id)
+        with self._lock:
+            generation = self._record_generation(path)
+            cached = self._status_cache.get(provider_id)
+            if cached is not None and cached[0] == generation:
+                return cached[1]
+            self._status_cache.pop(provider_id, None)
+            record = self._read_record(path)
+            stored = None
+            if record is not None:
+                if record[0] != provider_id:
+                    raise SecretStoreCorruptError("Invalid encrypted credential record.")
+                bind_store_secret(path, self._unprotect(*record))
+                stored = record[1]
+            if len(self._status_cache) >= _MAX_RECORDS:
+                self._status_cache.pop(next(iter(self._status_cache)))
+            self._status_cache[provider_id] = generation, stored
+            return stored
+
+    def secret_status(self, provider_id: str, *, origin: str) -> tuple[bool, bool]:
+        """UI metadata only. Credential use always reads and authenticates the record."""
+        canonical = normalize_origin(origin)
+        stored = self._status_origin(provider_id)
+        return stored == canonical, stored is not None and stored != canonical
 
     def has_secret(self, provider_id: str, *, origin: str | None = None) -> bool:
         canonical = normalize_origin(origin) if origin is not None else None
-        return self._get_secret(provider_id, canonical) is not None
+        stored = self._status_origin(provider_id)
+        return stored is not None and (canonical is None or stored == canonical)
 
     def _record_paths(self) -> list[Path]:
         try:

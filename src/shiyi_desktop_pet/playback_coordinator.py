@@ -88,6 +88,12 @@ class PlaybackCoordinator(QObject):
         super().__init__()
         self.behavior = behavior
         self.timeline = timeline
+        self._clock_start = timeline.started_ms
+        self._clock_wall = timeline.started_ms
+        self._clock_source = 0.0
+        self._clock_speed: float | None = None
+        self._move_end_ms: float | None = None
+        self._weights_cache: dict[bool, tuple[tuple, tuple[tuple[ActionKey, int], ...]]] = {}
         self.gaze_smoother = GazeSmoother()
         self.last_tick_ms = 0.0
         self.fixed_look_degrees: float | None = None
@@ -209,6 +215,7 @@ class PlaybackCoordinator(QObject):
     ) -> None:
         self.action_audio_manual = manual
         self.action_visual_only = visual_only
+        self._reset_clock(now_ms)
         self.timeline.start(action, now_ms, performed_action=performed_action)
 
     @staticmethod
@@ -606,7 +613,10 @@ class PlaybackCoordinator(QObject):
             if motion.phase not in {"takeoff", "land"} and motion.action is not None:
                 definition = app.catalog.definition(motion.action)
                 spec = app.catalog.spec(motion.action)
-                if self.showcase_active and spec.loops is None and definition.role is ActionRole.BURST_MOVE:
+                if definition.role is ActionRole.MOVE and spec.loops is not None:
+                    # Travel ends at the destination even for a one-cycle authored run.
+                    spec = replace(spec, loops=None)
+                elif self.showcase_active and spec.loops is None and definition.role is ActionRole.BURST_MOVE:
                     spec = replace(spec, loops=1)
             elif self.showcase_active and spec.loops is None:
                 spec = replace(spec, loops=1)
@@ -665,10 +675,10 @@ class PlaybackCoordinator(QObject):
     def _delay_to_source_time(self, app: PetRuntime, now_ms: int, source_ms: int) -> int:
         speed = self.speed_multiplier(app)
         # Use the first tick that maps to this boundary under adjusted_time's rounding.
-        elapsed = math.floor((source_ms - 0.5) * speed)
-        if round(elapsed / speed) < source_ms:
+        elapsed = math.floor((source_ms - self._clock_source - 0.5) * speed)
+        if round(self._clock_source + elapsed / speed) < source_ms:
             elapsed += 1
-        deadline = self.timeline.started_ms + elapsed
+        deadline = self._clock_wall + elapsed
         return max(1, deadline - now_ms)
 
     def _manual_spec(self, app: PetRuntime, definition: PetActionDefinition) -> AnimationSpec:
@@ -790,6 +800,8 @@ class PlaybackCoordinator(QObject):
                 spec = replace(spec, loops=1)
             step = self.timeline.advance(adjusted_now, spec)
             self._show_wander_frame(app, transition, step.frame_index)
+            if motion.phase == "land":
+                motion.target = target = clamp_position(target, app._pet_size(), area)
             if self.showcase_active and motion.position is not None:
                 self._move_showcase_body(app, motion.position)
             if step.finished and motion.phase == "takeoff":
@@ -810,12 +822,11 @@ class PlaybackCoordinator(QObject):
         pose_ready = self._show_wander_frame(app, action, index)
         if burst_step is not None and not pose_ready:
             return
-        if self.showcase_active:
-            target = clamp_position(target, app._pet_size(), area)
         current = motion.position or app._pet_position()
         position = motion.travel_position(
             app, current, target, area, definition, elapsed_ms, delta_seconds
         )
+        target = motion.target
         motion.position = position
         if self.showcase_active:
             self._move_showcase_body(app, position)
@@ -857,8 +868,8 @@ class PlaybackCoordinator(QObject):
         )
         app._move_window(Point(x, y))
 
-    def finish_wander(self, app: PetRuntime, now_ms: int, target: Point) -> None:
-        if not self._can_wander(app) or app.wander_target != target:
+    def finish_wander(self, app: PetRuntime, now_ms: int, target: Point | None) -> None:
+        if target is None or not self._can_wander(app) or app.wander_target != target:
             return
         action = app._motion.action
         burst = action is not None and app.catalog.definition(action).role is ActionRole.BURST_MOVE
@@ -1046,7 +1057,13 @@ class PlaybackCoordinator(QObject):
     ) -> None:
         elapsed = max(0, now_ms - self.timeline.started_ms - self._move_start_fraction_ms)
         if spec.loops is not None:
-            end = spec.cycle_ms * spec.loops * self.speed_multiplier(app)
+            # Geometry travels in wall time. Only the remaining source time
+            # changes duration when the playback rate changes.
+            end = self._move_end_ms
+            if end is None:
+                end = self._clock_wall - self.timeline.started_ms + (
+                    spec.cycle_ms * spec.loops - self._clock_source
+                ) * self.speed_multiplier(app)
             elapsed = end if finished else min(end, elapsed)
         delta_ms = elapsed - self._move_elapsed_ms
         if delta_ms > 0:
@@ -1103,11 +1120,43 @@ class PlaybackCoordinator(QObject):
     def speed_multiplier(self, app: PetRuntime) -> float:
         return _ANIMATION_SPEED.get(app._settings.animation_speed, 1.0)
 
+    def _reset_clock(self, started_ms: int) -> None:
+        self._clock_start = self._clock_wall = started_ms
+        self._clock_source = 0.0
+        self._clock_speed = None
+        self._move_end_ms = None
+
+    def speed_changed(self, app: PetRuntime, previous: str, now_ms: int) -> None:
+        # The first speed change can precede the first frame callback.
+        if self._clock_start != self.timeline.started_ms:
+            self._reset_clock(self.timeline.started_ms)
+        old = _ANIMATION_SPEED.get(previous, 1.0)
+        self._clock_speed = old
+        self.adjusted_time(app, now_ms)
+        # A sequence step's extra hold has its own wall-time deadline.
+        until = app._runtime_hold_until_ms
+        if until is not None and until > now_ms:
+            app._runtime_hold_until_ms = now_ms + round((until - now_ms) / old * self.speed_multiplier(app))
+
     def adjusted_time(self, app: PetRuntime, now_ms: int) -> int:
-        elapsed = max(0, now_ms - self.timeline.started_ms)
-        return self.timeline.started_ms + round(
-            elapsed / self.speed_multiplier(app)
-        )
+        if self._clock_start != self.timeline.started_ms:
+            self._reset_clock(self.timeline.started_ms)
+        speed = self.speed_multiplier(app)
+        elapsed = max(0, now_ms - self._clock_wall)
+        if self._clock_speed is not None and speed != self._clock_speed:
+            # A speed command may be the first callback inside the final hold.
+            # Save the endpoint using the segment that actually crossed it.
+            if self._move_end_ms is None:
+                spec = app.catalog.spec(self.timeline.action)
+                remaining = (spec.cycle_ms * (spec.loops or 1) - self._clock_source) * self._clock_speed
+                if 0 <= remaining <= elapsed:
+                    self._move_end_ms = self._clock_wall - self.timeline.started_ms + remaining
+            # Integrate the old segment exactly once, retaining fractional ms.
+            self._clock_source += elapsed / self._clock_speed
+            self._clock_wall += elapsed
+            elapsed = 0
+        self._clock_speed = speed
+        return self.timeline.started_ms + round(self._clock_source + elapsed / speed)
 
     def request_fixed_look(self, app: PetRuntime, degrees: float) -> None:
         current_form = app._current_form()
@@ -1139,8 +1188,9 @@ class PlaybackCoordinator(QObject):
         cursor: QPoint,
         cursor_angle: Callable[..., float | None],
     ) -> None:
+        # Local refresh also covers direct ticks. The host owns cross-pet routing.
+        app._presentation.refresh_hover_snapshot(cursor)
         now_ms = app._now_ms()
-        app._refresh_hover_snapshot(cursor)
         cursor_moved = cursor != self.last_cursor_position
         if cursor_moved:
             self.last_cursor_position = QPoint(cursor)
@@ -1175,6 +1225,7 @@ class PlaybackCoordinator(QObject):
                         app.catalog.idle_action_for(app._current_form()), now_ms
                     )
                     self.render_current_frame(app)
+                    app._sync_animation_timer_pacing()
                     app._schedule_wander()
                     self.schedule_autonomous(app)
             return
@@ -1308,19 +1359,19 @@ class PlaybackCoordinator(QObject):
 
     def autonomous_eligible(self, app: PetRuntime) -> bool:
         return (
-            app._settings.autonomous_actions_enabled
+            not app._shut_down
+            and self.behavior.mode in {BehaviorMode.IDLE, BehaviorMode.GAZE}
+            and self.behavior.current_action is None
+            and self.fixed_look_degrees is None
+            and not self.showcase_active
+            and app._settings.autonomous_actions_enabled
             and not app._settings.wander_enabled
-            and bool(self._interaction_weights(app, manual=False))
             and not (
                 app._settings.gaze_enabled
                 and app._settings.gaze_mode == "always"
                 and app.catalog.supports_gaze_for(app._current_form())
             )
-            and self.behavior.mode in {BehaviorMode.IDLE, BehaviorMode.GAZE}
-            and self.behavior.current_action is None
-            and self.fixed_look_degrees is None
-            and not self.showcase_active
-            and not app._shut_down
+            and bool(self._interaction_weights(app, manual=False))
         )
 
     def gaze_delays_autonomous(self, app: PetRuntime) -> bool:
@@ -1485,8 +1536,18 @@ class PlaybackCoordinator(QObject):
 
     def _interaction_weights(
         self, app: PetRuntime, *, manual: bool
-    ) -> list[tuple[ActionKey, int]]:
+    ) -> tuple[tuple[ActionKey, int], ...]:
         form = app._current_form()
+        # Keep only the latest structural pool for each mode. Cooldowns,
+        # group history and RNG remain live on every selection.
+        tuning = app._settings.pet_overrides.get(app.catalog.pet_id)
+        key = (app.catalog, getattr(app, "pack_revision", None), form,
+               tuple(tuning.action_weights.items()) if tuning else (),
+               app.multiform.peer_rotation, app.multiform.uses_weighted_rotation,
+               app._settings.auto_form_switch_enabled)
+        cached = self._weights_cache.get(manual)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         allowed = set(app.catalog.interaction_actions_for(form))
         fixed = {
             bound
@@ -1523,7 +1584,9 @@ class PlaybackCoordinator(QObject):
             weight = app._effective_action_weight(action, defaults.get(action, 0))
             if weight > 0:
                 weights.append((action, weight))
-        return weights
+        result = tuple(weights)
+        self._weights_cache[manual] = key, result
+        return result
 
     def random_candidates(
         self, app: PetRuntime, *, manual: bool

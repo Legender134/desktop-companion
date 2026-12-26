@@ -1,6 +1,6 @@
 """AI conversation, provider credentials, and per-pet persona settings."""
 
-from PySide6.QtCore import QObject, QSignalBlocker, Qt
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, QTimer
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QComboBox, QFormLayout, QLineEdit, QPlainTextEdit, QSizePolicy, QWidget
 
@@ -104,7 +104,12 @@ class AIChatPage(HubPage):
         self._persona_signature = None
         self._persona_defaults = {}
         self._conversation_status = ""
-        self._transcript_text = ""
+        self._transcript_key = None
+        self._partial_reply = ""
+        self._secret_timer = QTimer(self)
+        self._secret_timer.setSingleShot(True)
+        self._secret_timer.setInterval(150)
+        self._secret_timer.timeout.connect(self._refresh_secret_status)
         self._control_theme = None
         self._service_expanded = not self.app.settings.ai_enabled
         self._persona_expanded = False
@@ -354,6 +359,7 @@ class AIChatPage(HubPage):
             self.hub.chat_drafts.pop(scope, None)
 
     def persist_drafts(self):
+        self._secret_timer.stop()
         self.discard_typed_key()
         self._persist_message()
         self._persist_persona()
@@ -363,6 +369,8 @@ class AIChatPage(HubPage):
 
     def _bind_editor(self):
         scope = self._scope_for_target()
+        self.hub.arm_store.set_scope("chatClearHistory", scope)
+        self.hub.arm_store.set_scope("chatResetPersona", self.pet_id)
         if self._editor_scope != scope:
             self._persist_message()
             self._editor_scope = scope
@@ -461,8 +469,10 @@ class AIChatPage(HubPage):
         self._sync_conversation()
 
     def _scope_changed(self):
+        previous = self._applied
         self.sync()
-        self._show_draft(reload_key=True)
+        if previous == self._applied:
+            self._show_draft(reload_key=True)
 
     def _matching_instance(self):
         visible = self.app.instance_router.visible_instances()
@@ -501,18 +511,6 @@ class AIChatPage(HubPage):
             self.service_summary.setText("未启用 · 展开进行服务与密钥配置")
         self.stop.setEnabled(busy)
         self.clear.setEnabled(bool(snapshot and (snapshot.messages or snapshot.incomplete or busy)))
-        lines = []
-        if snapshot is not None:
-            companion = self.target.currentText()
-            for message in snapshot.messages:
-                name = "你" if message.role == "user" else companion
-                lines.append(f"{name}：{message.content}")
-            if snapshot.partial_text:
-                lines.append(f"{companion}：{snapshot.partial_text}")
-            if snapshot.incomplete is not None:
-                item = snapshot.incomplete
-                lines.append(f"你：{item.user_text}")
-                lines.append(f"{companion}（未完成）：{item.assistant_text}")
         error = snapshot.error_code if snapshot else None
         if error is None and snapshot and snapshot.incomplete:
             error = snapshot.incomplete.reason
@@ -521,7 +519,7 @@ class AIChatPage(HubPage):
         )
         self._conversation_tone = "info" if busy else ("warning" if error == "cancelled" else ("error" if error else "info"))
         self._sync_composer()
-        self._update_transcript("\n\n".join(lines))
+        self._sync_transcript(snapshot)
 
     def _set_status_label(self, target, text, tone="info"):
         set_label_role(target, tone)
@@ -530,7 +528,9 @@ class AIChatPage(HubPage):
 
     def _can_send(self):
         scope = self._scope_for_target()
-        return (self.app.settings.ai_enabled and self._draft_is_applied()
+        # _show_draft validates on every provider, endpoint, model, key or
+        # enabled-state change. Streaming does not change these inputs.
+        return (self.app.settings.ai_enabled and not self._pending_config
                 and scope is not None and self._editor_scope == scope
                 and not self.message.too_long() and not self.service.snapshot(scope[0]).busy)
 
@@ -546,26 +546,50 @@ class AIChatPage(HubPage):
             status, tone = self._conversation_status, getattr(self, "_conversation_tone", "info")
         self._set_status_label(self.chat_status, status, tone)
 
-    def _update_transcript(self, text):
-        previous = self._transcript_text
-        if previous == text:
+    def _sync_transcript(self, snapshot):
+        companion = self.target.currentText()
+        messages = snapshot.messages if snapshot else ()
+        partial = snapshot.partial_text if snapshot else ""
+        incomplete = snapshot.incomplete if snapshot else None
+        # A live snapshot creates a fresh tuple around the same immutable
+        # messages. Include the full tuple to detect edits and history eviction.
+        key = (self._editor_scope, companion, snapshot.request_id if snapshot else None,
+               len(messages), messages, incomplete)
+        previous = self._partial_reply
+        if key == self._transcript_key and partial == previous:
             return
+        if (key == self._transcript_key and incomplete is None and partial.startswith(previous)):
+            delta = partial[len(previous):]
+            if not previous:
+                delta = ("\n\n" if messages else "") + f"{companion}：{delta}"
+            self._update_transcript(delta, append=True)
+        else:
+            lines = [f"{'你' if msg.role == 'user' else companion}：{msg.content}" for msg in messages]
+            if partial:
+                lines.append(f"{companion}：{partial}")
+            if incomplete is not None:
+                lines.append(f"你：{incomplete.user_text}")
+                lines.append(f"{companion}（未完成）：{incomplete.assistant_text}")
+            self._update_transcript("\n\n".join(lines))
+        self._transcript_key = key
+        self._partial_reply = partial
+
+    def _update_transcript(self, text, *, append=False):
         scroll = self.transcript.verticalScrollBar()
         position = scroll.value()
         at_end = position == scroll.maximum()
-        if previous and text.startswith(previous):
+        if append:
             cursor = QTextCursor(self.transcript.document())
             cursor.movePosition(QTextCursor.MoveOperation.End)
-            cursor.insertText(text[len(previous):])
+            cursor.insertText(text)
         else:
             self.transcript.setPlainText(text)
-        self._transcript_text = text
         scroll.setValue(scroll.maximum() if at_end else position)
 
     def _send(self):
         raw = self.message.text()
         text = raw.strip()
-        if not text or not self._can_send():
+        if not text or not self._can_send() or not self._draft_is_applied():
             return
         scope = self._editor_scope
         instance = self._matching_instance()
@@ -638,15 +662,31 @@ class AIChatPage(HubPage):
         except (LLMProviderError, SecretStoreError, ValueError):
             self.draft_destination.setText("请输入有效且不含密钥的接口地址和模型名称。")
             self.key_status.clear()
+            self._secret_timer.stop()
             self._key_binding = None
+            self.hub.arm_store.set_scope("chatClearKey", None)
             return
         self.draft_destination.setText(f"消息发送地址  {base}/chat/completions")
-        if self._key_binding == (provider, origin) and not reload_key:
+        binding = provider, origin
+        self.hub.arm_store.set_scope("chatClearKey", (binding, self.service.credential_generation(provider)))
+        if self._key_binding == binding and not reload_key:
+            if self._secret_timer.isActive():
+                self._secret_timer.start()
             return
-        self._key_binding = provider, origin
+        self._key_binding = binding
+        if reload_key:
+            self._refresh_secret_status()
+        else:
+            self.key_status.clear()
+            self._secret_timer.start()
+
+    def _refresh_secret_status(self):
+        self._secret_timer.stop()
+        if self._key_binding is None:
+            return
+        provider, origin = self._key_binding
         try:
-            present = self.store.has_secret(provider, origin=origin)
-            replaces_other_origin = not present and self.store.has_secret(provider)
+            present, replaces_other_origin = self.store.secret_status(provider, origin=origin)
         except SecretStoreError:
             self.key_status.setText("无法读取此服务地址的密钥。")
             return
@@ -713,6 +753,9 @@ class AIChatPage(HubPage):
     def _key_changed(self, text):
         self._remember_typed_key(text, editing=False)
         self._show_draft()
+        if text and self._secret_timer.isActive():
+            # Show the replacement warning before the user saves a new key.
+            self._refresh_secret_status()
 
     def _finish_key_edit(self):
         self._typed_key_completed = bool(self._typed_key)

@@ -329,6 +329,11 @@ class MultiformController:
             )
         return self._rotate_from_residence(target)
 
+    def form_request_is_noop(self, form: str, action: ActionKey | None, switch_mode: str) -> bool:
+        # While transitioning, selecting the outgoing form can queue a return.
+        return (form == self._current_form and action is None
+                and not (self.playing_form_switch and switch_mode == "transition"))
+
     def request_form(
         self,
         form: str,
@@ -341,14 +346,14 @@ class MultiformController:
     ) -> RuntimeCommand | None:
         if form not in self._form_map:
             raise KeyError(form)
+        if self.form_request_is_noop(form, action, switch_mode):
+            return None
         request = _PendingRequest(
             _RequestKind.FORM, form, True, hold_form, action,
             music_resume_token=music_resume_token if action is not None else None,
         )
         if self.playing_form_switch and switch_mode == "transition":
             return self._request_transition(request, now_ms)
-        if form == self._current_form and action is None:
-            return None
         if switch_mode == "instant" or (form == self._current_form and not self.playing_sequence):
             return self._start_selected_request(request, form, now_ms)
         if self._selected_entry is not None and self._selected_entry.key == form and not self.exit_requested:

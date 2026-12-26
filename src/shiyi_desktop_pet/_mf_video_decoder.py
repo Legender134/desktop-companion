@@ -79,6 +79,10 @@ class HardwareVideoFallbackError(RuntimeError):
     """The GPU video path failed and playback should use the WebP fallback."""
 
 
+class VideoAssetError(HardwareVideoFallbackError):
+    """An individual source failed before or during playback."""
+
+
 class MFSharedDeviceManager:
     """Bind the presenter's shared D3D11 device to Media Foundation."""
 
@@ -211,11 +215,14 @@ class MFVideoAtlasReader:
                                 (_DISABLE_DXVA, 0), (_LOW_LATENCY, 1)):
                 check_hr(com_call(attributes, 21, HRESULT, (PGUID, UINT), C.byref(guid), value),
                          "SetUINT32(source reader attribute)")
-            check_hr(create_reader(str(self.path.resolve()), attributes, C.byref(self._reader)),
-                     "MFCreateSourceReaderFromURL")
-            self._call(4, (UINT, BOOL), _ALL_STREAMS, 0, label="SetStreamSelection(all streams)")
-            self._call(4, (UINT, BOOL), _FIRST_VIDEO_STREAM, 1, label="SetStreamSelection(video)")
-            self._check_native_codec()
+            try:
+                check_hr(create_reader(str(self.path.resolve()), attributes, C.byref(self._reader)),
+                         "MFCreateSourceReaderFromURL")
+                self._call(4, (UINT, BOOL), _ALL_STREAMS, 0, label="SetStreamSelection(all streams)")
+                self._call(4, (UINT, BOOL), _FIRST_VIDEO_STREAM, 1, label="SetStreamSelection(video)")
+                self._check_native_codec()
+            except OSError as exc:
+                raise VideoAssetError(str(exc)) from exc
             check_hr(create_type(C.byref(media_type)), "MFCreateMediaType")
             for key, value in ((_MAJOR_TYPE, _VIDEO_TYPE), (_SUBTYPE, self._output_subtype)):
                 check_hr(com_call(media_type, 24, HRESULT, (PGUID, PGUID), C.byref(key), C.byref(value)),
@@ -244,7 +251,7 @@ class MFVideoAtlasReader:
             subtype = bytes(self._subtype(media_type))
             actual_codec = next((name for name, types in _INPUT_SUBTYPES.items() if subtype in types), None)
             if actual_codec is None or (self.codec is not None and actual_codec != self.codec):
-                raise HardwareVideoFallbackError(
+                raise VideoAssetError(
                     f"Video stream codec {actual_codec or 'unknown'} does not match {self.codec or 'an atlas codec'}"
                 )
             if actual_codec == "h264" and self.is_p010:
@@ -265,7 +272,7 @@ class MFVideoAtlasReader:
             self.width = dimensions.value >> 32
             self.height = dimensions.value & 0xFFFFFFFF
             if self.width == 0 or self.height == 0:
-                raise HardwareVideoFallbackError("Decoded video dimensions are empty")
+                raise VideoAssetError("Decoded video dimensions are empty")
         finally:
             release(media_type)
 
@@ -282,11 +289,14 @@ class MFVideoAtlasReader:
             try:
                 flags = UINT()
                 timestamp = C.c_int64()
-                self._call(9, (UINT, UINT, C.POINTER(UINT), C.POINTER(UINT), C.POINTER(C.c_int64), PPTR),
-                           _FIRST_VIDEO_STREAM, 0, None, C.byref(flags), C.byref(timestamp), C.byref(sample),
-                           label="ReadSample")
+                try:
+                    self._call(9, (UINT, UINT, C.POINTER(UINT), C.POINTER(UINT), C.POINTER(C.c_int64), PPTR),
+                               _FIRST_VIDEO_STREAM, 0, None, C.byref(flags), C.byref(timestamp), C.byref(sample),
+                               label="ReadSample")
+                except OSError as exc:
+                    raise VideoAssetError(str(exc)) from exc
                 if flags.value & _READER_ERROR:
-                    raise HardwareVideoFallbackError("Source reader reported a video stream error")
+                    raise VideoAssetError("Source reader reported a video stream error")
                 if flags.value & _NATIVE_TYPE_CHANGED:
                     self._check_native_codec()
                 if flags.value & _CURRENT_TYPE_CHANGED:
@@ -345,7 +355,7 @@ class MFVideoAtlasReader:
                        label="SetCurrentPosition")
             self._eof = False
         except OSError as exc:
-            raise HardwareVideoFallbackError(str(exc)) from exc
+            raise VideoAssetError(str(exc)) from exc
 
     def seek_start(self) -> None:
         self.seek_position(0)

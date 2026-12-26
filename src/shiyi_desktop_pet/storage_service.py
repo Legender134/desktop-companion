@@ -671,6 +671,9 @@ class _MigrationDestinations:
 class _StagedCopies:
     directories: dict[Path, tuple[int, int, int]] = field(default_factory=dict)
     files: dict[Path, tuple[os.stat_result, str]] = field(default_factory=dict)
+    # At most one exclusive writer can be interrupted. Keep its creation
+    # identity and the maximum prefix it could have written, even on ENOSPC.
+    incomplete: tuple[Path, os.stat_result, int] | None = None
 
     def mkdir(self, staging: Path, relative: Path) -> None:
         for parent in (*reversed(relative.parents), relative):
@@ -820,12 +823,18 @@ class StorageMigrationController(QObject):
             for relative, info in inventory.files.items():
                 hasher = hashlib.sha256()
                 with (source / relative).open("rb") as fin, (staging / relative).open("xb") as fout:
+                    created = os.fstat(fout.fileno())
+                    attempted = 0
+                    copies.incomplete = relative, created, attempted
                     if file_identity(info) != file_identity(os.fstat(fin.fileno())):
                         raise OSError(f"迁移校验失败，源文件已被替换：{relative}")
                     while chunk := fin.read(_COPY_CHUNK_BYTES):
                         if self._stopped:
                             raise RuntimeError("应用正在退出，已中止迁移。")
-                        fout.write(chunk)
+                        attempted += len(chunk)
+                        copies.incomplete = relative, created, attempted
+                        if fout.write(chunk) != len(chunk):
+                            raise OSError(f"迁移写入不完整：{relative}")
                         hasher.update(chunk)
                         copied += len(chunk)
                         now = time.monotonic()
@@ -838,6 +847,7 @@ class StorageMigrationController(QObject):
                     fout.flush()
                     digest = hasher.hexdigest()
                     copies.files[relative] = os.fstat(fout.fileno()), digest
+                    copies.incomplete = None
                 digests[relative] = digest
                 if relative.parts[:2] == (_WALLPAPER_SUBDIR, "objects") and digest != relative.stem:
                     raise OSError(f"迁移校验失败，壁纸缓存摘要不一致：{relative}")
@@ -905,17 +915,45 @@ class StorageMigrationController(QObject):
     def _retire_staged_copies(
         self, source: Path, staging: Path, identity: tuple[int, int, int], copies: _StagedCopies,
     ) -> None:
-        for relative, (staged_file, digest) in copies.files.items():
+        def check_path(relative: Path) -> os.stat_result | None:
             self._verify_staging_identity(staging, identity)
             path = staging / relative
             _check_existing_ancestors(path)
             try:
-                _ordinary_stat(path)
+                info = _ordinary_stat(path)
             except FileNotFoundError:
-                continue  # The candidate may already have been moved out of staging.
+                return None  # The candidate may already have been moved out of staging.
             for parent in relative.parents:
                 if parent != Path(".") and _directory_identity(staging / parent) != copies.directories[parent]:
                     raise OSError(f"迁移暂存目录已被替换：{staging / parent}")
+            return info
+
+        if copies.incomplete is not None:
+            relative, created, attempted = copies.incomplete
+            current = check_path(relative)
+            if current is not None:
+                if (not created.st_ino or not os.path.samestat(created, current)
+                        or not stat.S_ISREG(current.st_mode) or current.st_size > attempted):
+                    raise OSError(f"迁移暂存文件已被替换：{relative}")
+                # A failed write can leave a short prefix. Only discard bytes
+                # that still match the source, using the same locked deletion.
+                prefix = hashlib.sha256()
+                remaining = current.st_size
+                if remaining:
+                    original = source / relative
+                    _check_existing_ancestors(original)
+                    with original.open("rb") as stream:
+                        while remaining:
+                            chunk = stream.read(min(_COPY_CHUNK_BYTES, remaining))
+                            if not chunk:
+                                raise OSError(f"迁移源文件已更改：{relative}")
+                            prefix.update(chunk)
+                            remaining -= len(chunk)
+                retire_verified_file(staging / relative, None, current, prefix.hexdigest())
+        for relative, (staged_file, digest) in copies.files.items():
+            if check_path(relative) is None:
+                continue
+            path = staging / relative
             original = source / relative
             _check_existing_ancestors(original)
             retire_verified_file(path, original, staged_file, digest)

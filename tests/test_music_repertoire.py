@@ -853,7 +853,7 @@ def test_restored_guzheng_registers_silent_music_for_both_instances(music_deskto
 
 
 @pytest.mark.parametrize("route", ["single-ui", "multi-ui", "explicit-id"])
-def test_first_song_import_from_empty_global_library(tmp_path, music_desktop, monkeypatch, route):
+def test_first_song_import_from_empty_global_library(tmp_path, music_desktop, monkeypatch, qtbot, route):
     open_desktop, _ = music_desktop
     definition = _multiform_definition(tmp_path)
     app, player, _, _ = open_desktop(definition, empty=True)
@@ -867,13 +867,15 @@ def test_first_song_import_from_empty_global_library(tmp_path, music_desktop, mo
     assert not app.music.tracks and not app.ui.state_for(pet.instance_id).has_music
     assert app.ui.state_for(pet.instance_id).can_import_music
     if route == "explicit-id":
-        app.dispatch_menu(MenuCommand("music_import", instance_id=pet.instance_id))
+        with qtbot.waitSignal(app.music.importFinished):
+            app.dispatch_menu(MenuCommand("music_import", instance_id=pet.instance_id))
     else:
         monkeypatch.setattr(app.music_packs, "all_known_entries", lambda: ())
         hub = app.ui.open_hub("actions", instance_id=pet.instance_id)
         import_button = hub.page.findChild(QAbstractButton, "hubMusicImport")
         assert import_button is not None
-        import_button.click()
+        with qtbot.waitSignal(app.music.importFinished):
+            import_button.click()
         hub.close()
     choose.assert_called_once()
     assert player.play_count == 1 and app.music.playing
@@ -1050,10 +1052,11 @@ def test_form_music_autoplay_shuffle_ducking_import_and_ui(tmp_path, qapp, qtbot
         app.dispatch_menu(MenuCommand("music_toggle"))
         assert not app.music.paused and fake_player.playing
 
-        # Import a custom local track and play immediately
+        # Start playback when the worker finishes importing a local track.
         custom_mp3 = tmp_path / "仙路漫漫.mp3"
         custom_mp3.write_bytes(b"ID3-custom-track")
-        app.dispatch_menu(MenuCommand("music_import", [str(custom_mp3)]))
+        with qtbot.waitSignal(app.music.importFinished):
+            app.dispatch_menu(MenuCommand("music_import", [str(custom_mp3)]))
         assert app.music.current_track is not None and app.music.current_track.is_custom
         assert app.music.current_track.title == "仙路漫漫"
         assert len(app.music.tracks) == 3

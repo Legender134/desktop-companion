@@ -8,7 +8,7 @@ import json
 from math import sqrt
 from pathlib import Path
 
-from PySide6.QtCore import QIODevice, QRect, QSaveFile, Qt
+from PySide6.QtCore import QBuffer, QIODevice, QRect, QSaveFile, Qt
 from PySide6.QtGui import QColor, QImage, QImageReader, QPainter
 
 _CACHE_VERSION = 1
@@ -130,7 +130,8 @@ def _read_cached_preview(path: Path, fingerprint: str) -> PetPreview | None:
     return PetPreview(image.copy(0, 0, aw, ah), image.copy(aw, 0, fw, fh), color)
 
 
-def _write_cached_preview(path: Path, fingerprint: str, preview: PetPreview) -> None:
+def encode_preview_png(preview: PetPreview, fingerprint: str) -> bytes:
+    """Encode both images into the cache format without accessing the filesystem."""
     aw, ah = preview.avatar.width(), preview.avatar.height()
     fw, fh = preview.figure.width(), preview.figure.height()
     image = QImage(aw + fw, max(ah, fh), QImage.Format.Format_RGBA8888)
@@ -141,13 +142,20 @@ def _write_cached_preview(path: Path, fingerprint: str, preview: PetPreview) -> 
     painter.drawImage(aw, 0, preview.figure)
     painter.end()
     image.setText(_CACHE_METADATA, json.dumps((fingerprint, preview.color, aw, ah, fw, fh)))
+    buffer = QBuffer()
+    if buffer.open(QIODevice.OpenModeFlag.WriteOnly) and image.save(buffer, "PNG"):
+        return bytes(buffer.data())
+    return b""
+
+
+def _write_cached_preview(path: Path, data: bytes) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
         return
     output = QSaveFile(str(path))
     if output.open(QIODevice.OpenModeFlag.WriteOnly):
-        if image.save(output, "PNG"):
+        if output.write(data) == len(data):
             output.commit()
         else:
             output.cancelWriting()
@@ -159,6 +167,47 @@ class _PendingPreview:
     cache_path: Path
     fingerprint: str | None
     source: _PreviewSource
+
+
+def prepare_preview(pet_id: str, icon: QImage | None) -> PetPreview | None:
+    """Crop and sample a detached image. Safe to run on a decode worker."""
+    if not isinstance(icon, QImage) or icon.isNull():
+        return None
+    bounds = _ink_bounds(icon)
+    if bounds.isEmpty():
+        return None
+    body = icon.copy(bounds)
+    upper = body.copy(0, 0, body.width(), max(1, round(body.height() * .52)))
+    shoulders = upper.copy(_ink_bounds(upper))
+    head = shoulders
+    if pet_id == "shiyi":
+        # Her curled tail rises beside the right ear in the icon frame.
+        side = min(shoulders.height(), max(1, round(body.width() * .56)))
+        head = shoulders.copy(0, 0, side, side)
+    elif shoulders.width() < shoulders.height() * .62:
+        # A tall standing figure needs a closer cut. Keep the full upper
+        # region for chibi figures with a crown or a high hair ornament.
+        head = shoulders.copy(0, 0, shoulders.width(), shoulders.width())
+    # Budget pixels, not a fixed bounding box: slender figures can retain
+    # nearly twice as much vertical detail at the same storage cost.
+    width, height = body.width(), body.height()
+    scale = min(1., sqrt(_FIGURE_PIXELS / (width * height)), _FIGURE_SIDE / max(width, height))
+    figure = _fit(body, max(1, int(width * scale)), max(1, int(height * scale)))
+    return PetPreview(_fit(head, _AVATAR_SIDE, _AVATAR_SIDE), figure, dominant_color(head))
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedPreview:
+    pending: _PendingPreview
+    preview: PetPreview | None
+    png: bytes
+
+
+def prepare_pending_preview(pending: _PendingPreview, image: QImage | None) -> PreparedPreview:
+    """Worker half of warmup. Publication and source checks stay with the store."""
+    preview = prepare_preview(pending.source.pet_id, image)
+    png = encode_preview_png(preview, pending.fingerprint) if preview and pending.fingerprint else b""
+    return PreparedPreview(pending, preview, png)
 
 
 class PetPreviewStore:
@@ -195,9 +244,19 @@ class PetPreviewStore:
     def next_pending(self) -> _PendingPreview | None:
         return next(iter(self._pending.values()), None)
 
-    def finish_pending(self, pending: _PendingPreview, image: QImage | None) -> None:
+    def finish_pending(self, pending: _PendingPreview, image: QImage | PreparedPreview | None) -> None:
         pet_id = pending.source.pet_id
-        if self._pending.get(pet_id) is pending:
+        if self._pending.get(pet_id) is not pending:
+            return
+        if isinstance(image, PreparedPreview):
+            if image.pending is not pending:
+                return
+            self._pending.pop(pet_id)
+            if image.preview is not None and pending.source.matches():
+                self._by_id[pet_id] = image.preview
+                if image.png:
+                    _write_cached_preview(pending.cache_path, image.png)
+        else:
             self.capture(pet_id, image if pending.source.matches() else None)
 
     def ensure(self, pet_id: str) -> PetPreview | None:
@@ -212,35 +271,14 @@ class PetPreviewStore:
 
     def capture(self, pet_id: str, icon: QImage | None) -> None:
         pending = self._pending.pop(pet_id, None)
-        if not isinstance(icon, QImage) or icon.isNull():
+        preview = prepare_preview(pet_id, icon)
+        if preview is None:
             return
-        bounds = _ink_bounds(icon)
-        if bounds.isEmpty():
-            return
-        body = icon.copy(bounds)
-        upper = body.copy(0, 0, body.width(), max(1, round(body.height() * .52)))
-        shoulders = upper.copy(_ink_bounds(upper))
-        head = shoulders
-        if pet_id == "shiyi":
-            # Her curled tail rises beside the right ear in the icon frame.
-            side = min(shoulders.height(), max(1, round(body.width() * .56)))
-            head = shoulders.copy(0, 0, side, side)
-        elif shoulders.width() < shoulders.height() * .62:
-            # A tall standing figure needs a closer cut. Keep the full upper
-            # region for chibi figures with a crown or a high hair ornament.
-            head = shoulders.copy(0, 0, shoulders.width(), shoulders.width())
-        # Budget pixels, not a fixed bounding box: slender figures can retain
-        # nearly twice as much vertical detail at the same storage cost.
-        width, height = body.width(), body.height()
-        scale = min(1., sqrt(_FIGURE_PIXELS / (width * height)), _FIGURE_SIDE / max(width, height))
-        figure = _fit(body, max(1, int(width * scale)), max(1, int(height * scale)))
-        preview = PetPreview(_fit(head, _AVATAR_SIDE, _AVATAR_SIDE), figure, dominant_color(head))
         self._by_id[pet_id] = preview
-        if (
-            pending is not None and pending.fingerprint is not None
-            and pending.source.matches()
-        ):
-            _write_cached_preview(pending.cache_path, pending.fingerprint, preview)
+        if pending is not None and pending.fingerprint is not None and pending.source.matches():
+            data = encode_preview_png(preview, pending.fingerprint)
+            if data:
+                _write_cached_preview(pending.cache_path, data)
 
     @property
     def byte_count(self) -> int:

@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 import urllib.request
 from uuid import uuid4
 
-from PySide6.QtCore import QFile, QIODevice, QObject, Qt, Signal, Slot
+from PySide6.QtCore import QByteArray, QBuffer, QFile, QIODevice, QObject, Qt, Signal, Slot
 from PySide6.QtGui import QImageReader
 
 from ._pack_archive_io import (
@@ -376,39 +376,67 @@ def _remove_temporary_file(path: Path | None) -> None:
             _LOGGER.warning("Could not remove wallpaper temporary file %s: %s", path, error)
 
 
-def _verify_image(path: Path, asset: WallpaperAsset) -> None:
+# Only successful decodes of the exact bytes are reusable. Never cache paths
+# or pixels. Consumers still check the digest, format, dimensions and animation.
+_decoded_images: dict[str, None] = {}
+_decode_lock = threading.Lock()
+
+
+def image_was_decoded(digest: str) -> bool:
+    with _decode_lock:
+        return digest in _decoded_images
+
+
+def remember_decoded_image(digest: str) -> None:
+    with _decode_lock:
+        _decoded_images[digest] = None
+        if len(_decoded_images) > _MAX_CATALOG_ENTRIES:
+            del _decoded_images[next(iter(_decoded_images))]
+
+
+def _verify_image(path: Path, asset: WallpaperAsset, cancel_event: threading.Event | None = None) -> None:
     device = QFile(os.fspath(path))
     if not device.open(QIODevice.OpenModeFlag.ReadOnly):
         raise RuntimeError("无法读取壁纸图像。")
     try:
-        reader = QImageReader(device)
+        # Bind the successful decode to exactly the bytes hashed, even if
+        # the cache path is replaced while it is being verified.
+        content = QByteArray()
+        digest = hashlib.sha256()
+        while content.size() < asset.size_bytes:
+            _check_cancelled(cancel_event)
+            chunk = device.read(min(1024 * 1024, asset.size_bytes - content.size()))
+            if not chunk:
+                break
+            digest.update(chunk)
+            content.append(chunk)
+        if (content.size() != asset.size_bytes or not device.atEnd()
+                or not hmac.compare_digest(digest.hexdigest(), asset.sha256.lower())):
+            raise RuntimeError("壁纸校验失败（SHA-256 不一致），请重试下载")
+        _check_cancelled(cancel_event)
+        source = QBuffer(content)
+        source.open(QIODevice.OpenModeFlag.ReadOnly)
+        reader = QImageReader(source)
         reader.setDecideFormatFromContent(True)
         size = reader.size()
         if (_IMAGE_FORMATS.get(bytes(reader.format()).lower()) != asset.mime_type
                 or (size.width(), size.height()) != (asset.width, asset.height)):
             raise RuntimeError("壁纸格式或图像尺寸与目录不一致。")
+        if image_was_decoded(asset.sha256.lower()):
+            return
         image = reader.read()
         if image.isNull() or image.size() != size:
             raise RuntimeError("无法解码壁纸图像。")
+        remember_decoded_image(asset.sha256.lower())
     finally:
         device.close()
 
 
 def _cached_object_is_valid(path: Path, asset: WallpaperAsset, cancel_event: threading.Event | None) -> bool:
     try:
-        with path.open("rb") as source:
-            hasher = hashlib.sha256()
-            remaining = asset.size_bytes
-            while remaining:
-                _check_cancelled(cancel_event)
-                chunk = source.read(min(remaining, 1024 * 1024))
-                if not chunk:
-                    return False
-                hasher.update(chunk)
-                remaining -= len(chunk)
-            if source.read(1) or not hmac.compare_digest(hasher.hexdigest(), asset.sha256.lower()):
-                return False
-        _verify_image(path, asset)
+        _check_cancelled(cancel_event)
+        _verify_image(path, asset, cancel_event)
+        _check_cancelled(cancel_event)
         return True
     except DownloadCancelledError:
         raise
@@ -444,7 +472,7 @@ def _save_wallpaper(
             raise RuntimeError("壁纸校验失败（SHA-256 不一致），请重试下载")
         if verify_image:
             _check_cancelled(cancel_event)
-            _verify_image(tmp_path, asset)
+            _verify_image(tmp_path, asset, cancel_event)
         target = contained_path(target.parent, target.name)
         _check_cancelled(cancel_event)
         os.replace(tmp_path, target)
@@ -513,7 +541,17 @@ class _DownloadRequest:
     cancel_event: threading.Event
     legacy: bool
     notify_pet: bool
+    automatic: bool
+    failed: Callable[[], None] | None
     done: Callable[[VerifiedWallpaper | None], None] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _OfficialRequest:
+    pet_id: str
+    form_id: str | None
+    done: Callable[[VerifiedWallpaper | None], None]
+    failed: Callable[[], None] | None
 
 
 class WallpaperDownloadController(QObject):
@@ -555,7 +593,8 @@ class WallpaperDownloadController(QObject):
         self._worker: threading.Thread | None = None
         self._catalog_worker: threading.Thread | None = None
         self._catalog_cancel: threading.Event | None = None
-        self._pending_official: tuple[str, str | None, Callable[[VerifiedWallpaper | None], None]] | None = None
+        self._pending_official: _OfficialRequest | None = None
+        self._retiring: dict[str, threading.Thread] = {}
         self._stopped = False
         self.progress_pet_id: str | None = None
         self.progress_asset_id: str | None = None
@@ -566,11 +605,12 @@ class WallpaperDownloadController(QObject):
 
     @property
     def busy(self) -> bool:
-        return self.download_busy or self.catalog_busy
+        return self.download_busy or self.catalog_busy or self._active is not None or bool(self._retiring)
 
     @property
     def download_busy(self) -> bool:
-        return self._active_pet_id is not None
+        """Manual download guard. Automatic jobs yield immediately to explicit requests."""
+        return self._active is not None and not self._active.automatic
 
     @property
     def catalog_busy(self) -> bool:
@@ -660,30 +700,60 @@ class WallpaperDownloadController(QObject):
         self.stateChanged.emit()
         self._start_pending_official()
 
+    def has_official_candidate(self, pet_id: str, form_id: str | None) -> bool:
+        return self.catalog_busy or (
+            self.catalog is not None and self.catalog.default_for(pet_id, form_id, trusted_only=True) is not None
+        )
+
+    def cancel_official(self, done: Callable | None = None) -> None:
+        """Retire only matching automatic work. Keep storage leased until I/O exits."""
+        pending, active = self._pending_official, self._active
+        if pending is not None and (done is None or pending.done is done):
+            self._pending_official = None
+            pending.done(None)
+        if active is not None and active.automatic and (done is None or active.done is done):
+            active.cancel_event.set()
+            if self._worker is not None:
+                self._retiring[active.id] = self._worker
+            self._worker = self._active = self._active_pet_id = None
+            self._bytes_downloaded = self._bytes_total = 0
+            self._message = ""
+            if active.done is not None:
+                active.done(None)
+            self.assetCancelled.emit(active.asset.id, active.id)
+            self.stateChanged.emit()
+
     def request_official(
         self, pet_id: str, form_id: str | None, done: Callable[[VerifiedWallpaper | None], None],
-    ) -> None:
-        """Fetch the latest requested official default that can be applied automatically."""
+        *, failed: Callable[[], None] | None = None,
+    ) -> Callable[[], None] | None:
+        """Fetch the latest default. The returned cancellation is scoped to this request."""
         if self._stopped or self.catalog is None or self.storage_switch_in_progress():
             done(None)
-            return
-        previous = self._pending_official
-        self._pending_official = (pet_id, form_id, done)
-        if previous is not None:
-            previous[2](None)
+            return None
+        self.cancel_official()
+        # A caller may reuse the same callback for successive requests.
+        pending = _OfficialRequest(pet_id, form_id, lambda result: done(result), failed)
+        self._pending_official = pending
         self._start_pending_official()
+        return lambda: self.cancel_official(pending.done)
 
     def _start_pending_official(self) -> None:
         if self._stopped or self.busy or self._pending_official is None:
             return
-        pet_id, form_id, done = self._pending_official
-        self._pending_official = None
-        asset = self.catalog.default_for(pet_id, form_id, trusted_only=True) if self.catalog is not None else None
-        if asset is None or self._start_download(asset, None, automatic=True, done=done) is None:
-            done(None)
+        pending, self._pending_official = self._pending_official, None
+        asset = self.catalog.default_for(pending.pet_id, pending.form_id, trusted_only=True)
+        if asset is None:
+            pending.done(None)
+        elif self._start_download(asset, None, automatic=True, done=pending.done, failed=pending.failed) is None:
+            if pending.failed is not None:
+                pending.failed()
+            else:
+                pending.done(None)
 
     def _start_download(
         self, asset: WallpaperAsset, destination: Path | None, *, legacy: bool = False,
+        failed: Callable[[], None] | None = None,
         notify_pet: bool = False, automatic: bool = False, done: Callable[[VerifiedWallpaper | None], None] | None = None,
     ) -> str | None:
         catalog = self.catalog
@@ -700,7 +770,13 @@ class WallpaperDownloadController(QObject):
             destination = Path(destination)
             if not legacy and destination.suffix.lower() not in _IMAGE_EXTENSIONS[asset.mime_type]:
                 destination = destination.with_suffix(asset.extension)
-        request = self._active = _DownloadRequest(uuid4().hex, asset, destination, threading.Event(), legacy, notify_pet, done)
+        if not automatic:
+            self.cancel_official()
+        if self._active is not None or self._stopped or (automatic and self._retiring):
+            return None
+        request = self._active = _DownloadRequest(
+            uuid4().hex, asset, destination, threading.Event(), legacy, notify_pet, automatic, failed, done,
+        )
         self._active_pet_id = asset.pet_id
         self._bytes_downloaded = 0
         self._bytes_total = asset.size_bytes
@@ -771,7 +847,7 @@ class WallpaperDownloadController(QObject):
                     return cache_path
                 with cache_path.open("rb") as source:
                     return _save_wallpaper(source, asset, destination, on_progress=report_progress,
-                                           cancel_event=cancel_event, verify_image=True, on_commit=on_commit)
+                                           cancel_event=cancel_event, verify_image=False, on_commit=on_commit)
             if destination is None:
                 destination = cache_path
         assert destination is not None
@@ -811,6 +887,10 @@ class WallpaperDownloadController(QObject):
 
     @Slot(str, str, str, bool)
     def _on_done(self, request_id: str, saved_path: str, error_message: str, cancelled: bool = False) -> None:
+        if self._retiring.pop(request_id, None) is not None:
+            self.stateChanged.emit()
+            self._start_pending_official()
+            return
         request = self._active
         if self._stopped or request is None or request.id != request_id:
             return
@@ -833,7 +913,9 @@ class WallpaperDownloadController(QObject):
         self.stateChanged.emit()
         if self._stopped:
             return
-        if request.done is not None:
+        if error_message and not cancelled and request.failed is not None:
+            request.failed()
+        elif request.done is not None:
             allowed = not cancel_requested and not error_message and not request.cancel_event.is_set()
             request.done(VerifiedWallpaper(Path(saved_path), asset.sha256) if allowed else None)
         if self._stopped:
@@ -863,13 +945,14 @@ class WallpaperDownloadController(QObject):
             if self._catalog_cancel is not None:
                 self._catalog_cancel.set()
         drained = True
-        for worker in (self._worker, self._catalog_worker):
+        for worker in (self._worker, self._catalog_worker, *self._retiring.values()):
             if worker is not None and worker.is_alive():
                 # A socket read can outlast shutdown. The worker will clean up afterward.
                 worker.join(timeout=max(0.0, deadline - monotonic()))
                 drained &= not worker.is_alive()
         if drained:
             self._worker = self._catalog_worker = None
+            self._retiring.clear()
         self._catalog_cancel = None
         self._active = self._pending_official = None
         self._active_pet_id = None

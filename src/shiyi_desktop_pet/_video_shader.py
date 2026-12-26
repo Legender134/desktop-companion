@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from functools import lru_cache
+from threading import Lock
 
 from ._dcomp_presenter import _DXGI_SAMPLE_DESC, _check_hr, _com_call, _com_release
 
@@ -170,6 +172,34 @@ class _ShaderParams(ctypes.Structure):
     ]
 
 
+_compile_lock = Lock()
+
+
+@lru_cache(maxsize=8)
+def _shader_bytecode(source: bytes, target: bytes, flags: int) -> bytes:
+    compile_shader = ctypes.WinDLL("d3dcompiler_47").D3DCompile
+    compile_shader.argtypes = [
+        ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, _PTR, _PTR,
+        ctypes.c_char_p, ctypes.c_char_p, _UINT, _UINT, _OUT_PTR, _OUT_PTR,
+    ]
+    compile_shader.restype = ctypes.c_long
+    blob, errors = _PTR(), _PTR()
+    try:
+        hr = compile_shader(source, len(source), None, None, None, b"main", target,
+                            flags, 0, ctypes.byref(blob), ctypes.byref(errors))
+        label = f"D3DCompile({target.decode()})"
+        if hr < 0 and errors.value:
+            address = _com_call(errors, 3, _PTR, ())
+            length = _com_call(errors, 4, ctypes.c_size_t, ())
+            diagnostic = ctypes.string_at(address, length).decode(errors="replace").rstrip("\0\r\n")
+            label += f": {diagnostic}"
+        _check_hr(hr, label)
+        return ctypes.string_at(_com_call(blob, 3, _PTR, ()), _com_call(blob, 4, ctypes.c_size_t, ()))
+    finally:
+        _com_release(errors)
+        _com_release(blob)
+
+
 class _VideoShader:
     def __init__(self, device: _PTR, context: _PTR) -> None:
         self._device = device
@@ -181,6 +211,8 @@ class _VideoShader:
         self._texture = _PTR()
         self._luma = _PTR()
         self._chroma = _PTR()
+        self._rtv = _PTR()
+        self._backbuffer_address: int | None = None
         self._texture_key: tuple[int, int, int] | None = None
         try:
             self._create_shaders()
@@ -207,37 +239,17 @@ class _VideoShader:
             raise
 
     def _create_shaders(self) -> None:
-        compile_shader = ctypes.WinDLL("d3dcompiler_47").D3DCompile
-        compile_shader.argtypes = [
-            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, _PTR, _PTR,
-            ctypes.c_char_p, ctypes.c_char_p, _UINT, _UINT, _OUT_PTR, _OUT_PTR,
-        ]
-        compile_shader.restype = ctypes.c_long
         for source, target, slot, shader in (
             (_VS_SOURCE, b"vs_5_0", 12, self._vs),
             (_PS_SOURCE, b"ps_5_0", 15, self._ps),
         ):
-            blob, errors = _PTR(), _PTR()
-            try:
-                hr = compile_shader(source, len(source), None, None, None, b"main", target,
-                                    0, 0, ctypes.byref(blob), ctypes.byref(errors))
-                label = f"D3DCompile({target.decode()})"
-                if hr < 0 and errors.value:
-                    address = _com_call(errors, 3, _PTR, ())
-                    length = _com_call(errors, 4, ctypes.c_size_t, ())
-                    diagnostic = ctypes.string_at(address, length).decode(errors="replace").rstrip("\0\r\n")
-                    label += f": {diagnostic}"
-                _check_hr(hr, label)
-                address = _com_call(blob, 3, _PTR, ())
-                length = _com_call(blob, 4, ctypes.c_size_t, ())
-                _check_hr(
-                    _com_call(self._device, slot, ctypes.c_long, (_PTR, ctypes.c_size_t, _PTR, _OUT_PTR),
-                              address, length, None, ctypes.byref(shader)),
-                    f"CreateShader({target.decode()})",
-                )
-            finally:
-                _com_release(errors)
-                _com_release(blob)
+            with _compile_lock:
+                code = _shader_bytecode(source, target, 0)
+            _check_hr(
+                _com_call(self._device, slot, ctypes.c_long, (_PTR, ctypes.c_size_t, _PTR, _OUT_PTR),
+                          code, len(code), None, ctypes.byref(shader)),
+                f"CreateShader({target.decode()})",
+            )
 
     def _ensure_texture(self, width: int, height: int, is_p010: bool) -> None:
         pixel_format = _DXGI_FORMAT_P010 if is_p010 else _DXGI_FORMAT_NV12
@@ -307,16 +319,22 @@ class _VideoShader:
             content_w / desc.width, content_h / desc.height, content_h / desc.height,
             float(mirror), float(not full_range), alpha_floor, opacity, float(is_p010),
         )
-        rtv = _PTR()
-        try:
+        self._draw(source, subresource, self._render_target(backbuffer), params, output_size)
+
+    def _render_target(self, backbuffer: _PTR) -> _PTR:
+        if self._backbuffer_address != backbuffer.value:
+            self.release_target()
             _check_hr(
                 _com_call(self._device, 9, ctypes.c_long, (_PTR, _PTR, _OUT_PTR),
-                          backbuffer, None, ctypes.byref(rtv)),
+                          backbuffer, None, ctypes.byref(self._rtv)),
                 "ID3D11Device::CreateRenderTargetView",
             )
-            self._draw(source, subresource, rtv, params, output_size)
-        finally:
-            _com_release(rtv)
+            self._backbuffer_address = backbuffer.value
+        return self._rtv
+
+    def release_target(self) -> None:
+        _com_release(self._rtv)
+        self._backbuffer_address = None
 
     def _draw(
         self, source: _PTR, subresource: int, rtv: _PTR,
@@ -362,6 +380,7 @@ class _VideoShader:
         self._texture_key = None
 
     def close(self) -> None:
+        self.release_target()
         self._release_texture()
         for resource in (self._params, self._sampler, self._ps, self._vs):
             _com_release(resource)

@@ -825,9 +825,16 @@ class MenuController:
         previous_filter = getattr(menu, "_shiyi_detail_help_filter", None)
         if previous_filter is not None:
             menu.removeEventFilter(previous_filter)
+            previous_filter.setParent(None)
             previous_filter.deleteLater()
             menu._shiyi_detail_help_filter = None
+        # clear() removes the menu actions, but their submenus and radio
+        # groups remain QObject children. Retire the whole previous tree.
         menu.clear()
+        for child in getattr(menu, "_shiyi_retained", ()):
+            if isinstance(child, (_DetailMenu, QActionGroup)) and child.parent() is menu:
+                child.setParent(None)
+                child.deleteLater()
         bindings: list[_ActionBinding] = []
         groups: dict[str, QActionGroup] = {}
         retained: list[object] = []

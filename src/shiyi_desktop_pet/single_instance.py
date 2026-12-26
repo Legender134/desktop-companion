@@ -101,15 +101,20 @@ class SingleInstanceGuard(QObject):
         if self._mutex is not None:
             return False
 
-        mutex = self._mutex_factory(self.instance_name)
-        self._mutex = mutex
-        if bool(getattr(mutex, "already_exists", False)):
+        # A duplicate handle keeps the mutex alive even if the old owner
+        # exits during IPC. Release it before trying to become the owner.
+        for attempt in range(2):
+            mutex = self._mutex_factory(self.instance_name)
+            self._mutex = mutex
+            if not getattr(mutex, "already_exists", False):
+                break
             try:
                 self.last_delivery_succeeded = self._send(command)
             finally:
                 mutex.close()
                 self._mutex = None
-            return False
+            if self.last_delivery_succeeded or command != "activate" or attempt:
+                return False
 
         server = QLocalServer(self)
         self._server = server

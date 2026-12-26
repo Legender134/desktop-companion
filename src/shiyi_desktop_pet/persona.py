@@ -57,6 +57,11 @@ class PetPersonaDefinition:
                 raise ValueError("Invalid persona action mapping.")
             object.__setattr__(self, key, MappingProxyType(dict(mapping)))
 
+    def __deepcopy__(self, memo: dict) -> PetPersonaDefinition:
+        # Both mapping proxies own private copies containing only strings.
+        memo[id(self)] = self
+        return self
+
     def to_dict(self) -> dict:
         return {key: getattr(self, key) for key in _LIMITS} | {
             "actionHints": dict(self.action_hints), "moodActions": dict(self.mood_actions),

@@ -6,14 +6,15 @@ import base64
 import codecs
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from http.client import HTTPConnection, HTTPResponse, HTTPSConnection, IncompleteRead
+from http.client import HTTPConnection, HTTPResponse, HTTPSConnection as _HTTPSConnection, IncompleteRead
 import ipaddress
 import json
+import logging
 import math
 from queue import Empty, Full, Queue
 import re
-from socket import SHUT_RDWR, socket
-from threading import Event, Lock, Thread
+import socket
+from threading import BoundedSemaphore, Event, Lock, Thread
 from time import monotonic
 from types import MappingProxyType
 from typing import Protocol
@@ -78,16 +79,30 @@ class LLMProvider(Protocol):
     ) -> Iterator[TextDelta | CompletionFinish]: ...
 
 
+_EXIT_GRACE_SECONDS = 1.0
+# Four live conversation permits plus room for one wave of uninterruptible
+# cancelled OS calls. Never start unbounded replacement threads.
+_TRANSPORT_THREADS = BoundedSemaphore(8)
+_LOGGER = logging.getLogger(__name__)
+
+
 class ChatCancellation(Event):
     """A request's cancellation signal and the worker that owns its transport."""
 
     transport: Thread | None = None
+    transfer: _Transfer | None = None
+
+    def set(self) -> None:
+        super().set()
+        transfer = self.transfer
+        if transfer is not None:
+            transfer.stop()
 
     def wait_for_transport_exit(self) -> None:
-        # Only the background conversation worker joins, after it has already
-        # delivered the result, cancellation or timeout to the mailbox.
         if self.transport is not None:
-            self.transport.join()
+            self.transport.join(_EXIT_GRACE_SECONDS)
+            if self.transport.is_alive():
+                _LOGGER.warning("Cancelled chat transport still exiting after grace period")
 
 
 class TTSAdapter(Protocol):
@@ -122,14 +137,20 @@ _FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_c
 _POLL_INTERVAL = 0.05
 
 
-def _resolve_https_proxy(target_host: str) -> tuple[str, int, dict[str, str] | None] | None:
+def _resolve_https_proxy(
+    target_host: str, transfer: _Transfer | None = None,
+) -> tuple[str, int, dict[str, str] | None] | None:
     """Resolve an HTTP CONNECT proxy for non-loopback HTTPS targets via system/env proxy settings."""
     if not target_host or target_host == "localhost" or _is_loopback(target_host):
         return None
     try:
         if proxy_bypass(target_host):
             return None
+        if transfer is not None:
+            transfer.remaining()
         proxies = getproxies()
+    except LLMProviderError:
+        raise
     except Exception:
         return None
     raw_proxy = (proxies.get("https") or proxies.get("http") or "").strip()
@@ -199,35 +220,77 @@ class _Transfer:
         self._cancel_event = cancel_event
         self._stopped = Event()
         self._lock = Lock()
-        self._socket: socket | None = None
+        self._socket: socket.socket | None = None
 
     @property
     def cancelled(self) -> bool:
         return self._cancel_event.is_set() or self._stopped.is_set()
 
-    def attach(self, connection_socket: socket) -> bool:
+    def remaining(self) -> float:
+        if self.cancelled:
+            raise LLMProviderError("transport")
+        now = monotonic()
+        if now >= self.deadline:
+            raise LLMProviderError("total_timeout")
+        if now >= self.connect_deadline:
+            raise LLMProviderError("connect_timeout")
+        return min(self.deadline, self.connect_deadline) - now
+
+    def attach(self, connection_socket: socket.socket, *, connected: bool = True) -> bool:
         with self._lock:
             if self.cancelled:
                 return False
-            now = monotonic()
-            if now >= self.deadline:
-                raise LLMProviderError("total_timeout")
-            if now >= self.connect_deadline:
-                raise LLMProviderError("connect_timeout")
+            self.remaining()
             self._socket = connection_socket
-            self.connected.set()
+            if connected:
+                self.connected.set()
             return True
+
+    def create_connection(self, address, timeout, source_address) -> socket.socket:
+        """http.client hook. DNS and every address attempt share one budget."""
+        self.remaining()
+        addresses = socket.getaddrinfo(*address, type=socket.SOCK_STREAM)
+        self.remaining()
+        failure = "transport"
+        for family, kind, proto, _, endpoint in addresses:
+            self.remaining()
+            try:
+                sock = socket.socket(family, kind, proto)
+            except OSError:
+                continue
+            try:
+                if not self.attach(sock, connected=False):
+                    raise LLMProviderError("transport")
+                if source_address:
+                    sock.bind(source_address)
+                sock.settimeout(self.remaining())
+                sock.connect(endpoint)
+                # HTTPConnection may immediately issue a CONNECT tunnel request.
+                sock.settimeout(self.remaining())
+                return sock
+            except OSError as error:
+                sock.close()
+                self.remaining()
+                failure = "connect_timeout" if isinstance(error, TimeoutError) else "transport"
+            except BaseException:
+                sock.close()
+                raise
+        raise LLMProviderError(failure)
 
     def stop(self) -> None:
         self._stopped.set()
         with self._lock:
-            if self._socket is not None:
-                # Unblock the reader even if HTTPConnection transferred ownership
-                # of this socket to a Connection: close response.
-                try:
-                    self._socket.shutdown(SHUT_RDWR)
-                except OSError:
-                    pass
+            sock, self._socket = self._socket, None
+        if sock is not None:
+            # shutdown interrupts reads even after ownership passed to HTTPResponse.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except (OSError, AttributeError):
+                pass
 
     def publish(self, event: TextDelta | CompletionFinish | _Failure) -> None:
         while not self.cancelled:
@@ -236,6 +299,23 @@ class _Transfer:
                 return
             except Full:
                 continue
+
+
+class HTTPSConnection(_HTTPSConnection):
+    """Keep http.client's CONNECT and SSL context, but expose the TLS socket before handshake."""
+
+    transfer: _Transfer
+
+    def connect(self) -> None:
+        HTTPConnection.connect(self)
+        self.sock.settimeout(self.transfer.remaining())
+        self.sock = self._context.wrap_socket(
+            self.sock, server_hostname=self._tunnel_host or self.host, do_handshake_on_connect=False,
+        )
+        if not self.transfer.attach(self.sock, connected=False):
+            raise LLMProviderError("transport")
+        self.sock.settimeout(self.transfer.remaining())
+        self.sock.do_handshake()
 
 
 class OpenAICompatibleProvider:
@@ -284,8 +364,16 @@ class OpenAICompatibleProvider:
             raise LLMProviderError("total_timeout")
         connect_deadline = now + self._connect_timeout
         transfer = _Transfer(cancel_event, deadline, connect_deadline)
-        worker = Thread(target=self._run, args=(body, transfer), daemon=True, name="chat-provider-stream")
-        worker.start()
+        if not _TRANSPORT_THREADS.acquire(blocking=False):
+            raise LLMProviderError("transport")
+        try:
+            worker = Thread(target=self._run, args=(body, transfer), daemon=True, name="chat-provider-stream")
+            if isinstance(cancel_event, ChatCancellation):
+                cancel_event.transfer = transfer
+            worker.start()
+        except BaseException:
+            _TRANSPORT_THREADS.release()
+            raise
         if isinstance(cancel_event, ChatCancellation):
             cancel_event.transport = worker
         try:
@@ -313,6 +401,8 @@ class OpenAICompatibleProvider:
                     return
         finally:
             transfer.stop()
+            if isinstance(cancel_event, ChatCancellation):
+                cancel_event.transfer = None
 
     @staticmethod
     def _request_body(request: ChatCompletionRequest) -> bytes:
@@ -365,28 +455,31 @@ class OpenAICompatibleProvider:
             # Transport internals and credential backends can include sensitive
             # request or response values in their exception details.
             transfer.publish(_Failure("transport"))
+        finally:
+            _TRANSPORT_THREADS.release()
 
     def _send(self, body: bytes, transfer: _Transfer) -> None:
-        if transfer.cancelled:
-            return
+        transfer.remaining()
         headers = self._headers()
-        if transfer.cancelled:
-            return
+        transfer.remaining()
         url = urlsplit(self._base_url)
-        connect_timeout = min(self._connect_timeout, self._total_timeout)
         if url.scheme == "https":
-            proxy = _resolve_https_proxy(url.hostname or "")
+            proxy = _resolve_https_proxy(url.hostname or "", transfer)
+            connect_timeout = transfer.remaining()
             if proxy is not None:
                 proxy_host, proxy_port, tunnel_headers = proxy
                 connection = HTTPSConnection(proxy_host, proxy_port, timeout=connect_timeout)
                 connection.set_tunnel(url.hostname or "", url.port or 443, headers=tunnel_headers)
             else:
                 connection = HTTPSConnection(url.hostname, url.port, timeout=connect_timeout)
+            connection.transfer = transfer
         else:
-            connection = HTTPConnection(url.hostname, url.port, timeout=connect_timeout)
+            connection = HTTPConnection(url.hostname, url.port, timeout=transfer.remaining())
+        connection._create_connection = transfer.create_connection
         # http.client's optional wire trace prints headers and bodies directly to stdout.
         connection.set_debuglevel(0)
         try:
+            transfer.remaining()
             connection.connect()
             connection_socket = connection.sock
             if connection_socket is None:
@@ -395,11 +488,12 @@ class OpenAICompatibleProvider:
                 raise LLMProviderError("invalid_config")
             if not transfer.attach(connection_socket):
                 return
-            connection_socket.settimeout(self._read_timeout)
+            remaining = transfer.deadline - monotonic()
+            if remaining <= 0:
+                raise LLMProviderError("total_timeout")
+            connection_socket.settimeout(min(self._read_timeout, remaining))
             if transfer.cancelled:
                 return
-            if monotonic() >= transfer.deadline:
-                raise LLMProviderError("total_timeout")
             connection.request("POST", url.path + "/chat/completions", body, headers)
             with connection.getresponse() as response:
                 status = response.status

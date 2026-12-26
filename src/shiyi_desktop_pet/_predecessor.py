@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import errno
 import hashlib
 import json
 import os
@@ -75,12 +76,25 @@ def prepare_predecessor(
     target: Path, candidate: Path | None, transaction_id: str, *, vault: Path,
     check_cancelled: Callable[[], None] | None = None,
     before_copy: Callable[[dict], None] | None = None,
+    release_readers: Callable[[], None] | None = None,
 ) -> dict | None:
     """Return compact journal evidence. Keep the unbounded inventory outside the pack."""
     identity = _identity(target)
     if identity is None:
         return None
-    entries, size = _inventory(target, check_cancelled)
+    try:
+        entries, size = _inventory(target, check_cancelled)
+    except OSError as error:
+        # An exclusive Windows media reader may prevent even the initial
+        # inventory. Only fall back before any preservation bytes are written.
+        # The Windows CRT used by os.open can reduce a sharing violation
+        # to EACCES without preserving the native error code.
+        code = getattr(error, "winerror", None)
+        crt_denial = os.name == "nt" and code is None and error.errno == errno.EACCES
+        if release_readers is None or (code not in {32, 33} and not crt_denial):
+            raise
+        release_readers()
+        entries, size = _inventory(target, check_cancelled)
     replacement = _inventory(candidate, check_cancelled)[0] if candidate is not None else None
     if replacement is not None and (entries["."] is None) != (replacement["."] is None):
         raise OSError(f"目标资源路径类型无效：{target}")
