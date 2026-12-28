@@ -94,6 +94,7 @@ a = Analysis(
     binaries=qt_plugins,
     datas=[
         *resource_datas,
+        (str(repo_root / "LICENSE"), "."),
         (str(repo_root / "THIRD_PARTY_NOTICES.md"), "."),
     ],
     hiddenimports=["PySide6.QtNetwork", "PySide6.QtMultimedia"],

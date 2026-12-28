@@ -62,7 +62,7 @@ def test_freezer_and_wheel_collect_only_release_resources(
     (source / "packaging").mkdir()
     for filename in ("DesktopCompanion.spec", "bundled-pets.json"):
         shutil.copy2(repo_root / "packaging" / filename, source / "packaging")
-    for filename in ("pyproject.toml", "THIRD_PARTY_NOTICES.md"):
+    for filename in ("pyproject.toml", "LICENSE", "THIRD_PARTY_NOTICES.md"):
         shutil.copy2(repo_root / filename, source)
     if multi_atlas:
         pack = resources / "pets" / "shiyi"
@@ -99,7 +99,8 @@ def test_freezer_and_wheel_collect_only_release_resources(
             Path(destination).as_posix(): Path(source)
             for destination, source in format_binaries_and_datas(datas)
         }
-        assert collected.pop("THIRD_PARTY_NOTICES.md").is_file()
+        for filename in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+            assert collected.pop(filename).read_bytes() == (repo_root / filename).read_bytes()
         assert collected == {name: package / name for name in expected}
         raise Collected
 
@@ -119,6 +120,9 @@ def test_freezer_and_wheel_collect_only_release_resources(
     assert wheel.name == f"desktop_companion-{__version__}-py3-none-any.whl"
     prefix = "shiyi_desktop_pet/"
     with ZipFile(wheel) as archive:
+        for filename in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+            member = f"desktop_companion-{__version__}.dist-info/licenses/{filename}"
+            assert archive.read(member) == (repo_root / filename).read_bytes()
         wheel_resources = {
             name.removeprefix(prefix)
             for name in archive.namelist()

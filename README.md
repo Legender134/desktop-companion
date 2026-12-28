@@ -199,7 +199,8 @@ Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 - **断网环境使用**：内置「十一」及所有已下载至本地 `%APPDATA%\DesktopCompanion\` 的灵伴、原画/母带包与音乐包均可 100% 离线正常运行；云端商店卡片在断网时优雅降级并提供「重试连接」按钮。
 - **校验安装包完整性**：在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 DesktopCompanion-3.9.7-setup.exe` 并与发布页 `SHA256SUMS.txt` 比对。
 - **同人内容声明**：南宫婉、宋玉与紫灵为基于《凡人修仙传》角色制作的非官方同人桌面宠物，仅用于学习与交流，相关角色与原作权利归其各自权利人所有，请勿用于商业用途。
-- **第三方开源许可**：见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **原创代码与文档** 允许按[非商业使用许可](LICENSE)使用、修改和再分发。商用须事先取得相关权利人的书面授权。该许可不涵盖角色、美术、音频等素材。
+- **其他贡献与第三方许可** 见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ### 灵伴制作工作流（开发者）
 
