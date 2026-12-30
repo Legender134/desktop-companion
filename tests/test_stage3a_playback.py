@@ -59,6 +59,10 @@ def wide_playback(qapp, qtbot, tmp_path, monkeypatch):
 
     shared = app_module.SharedRenderResources
     monkeypatch.setattr(app_module, "SharedRenderResources", lambda: shared(strip_workers=4))
+    # Cache seeds and simulated monitor changes below start on a 1x display.
+    # The initial placement and the live window must agree even on a high-DPI host.
+    monkeypatch.setattr(app_module.DesktopPetApplication, "_placement_dpr", lambda self, placement: 1.0)
+    monkeypatch.setattr(app_module.PetWindow, "devicePixelRatioF", lambda self: 1.0)
     controller, *_ = _controller(
         qapp, pet_registry=PetRegistry(tmp_path, None),
         settings=AppSettings(pet_id=manifest["id"], gaze_enabled=False, sound_enabled=True),
@@ -75,6 +79,72 @@ def wide_playback(qapp, qtbot, tmp_path, monkeypatch):
         yield pet, clock
     finally:
         controller.shutdown()
+
+
+@pytest.mark.parametrize("case", [
+    "live", "small", "preview", "showcase", "loop", "opening", "stale", "mapped", "hd",
+])
+def test_only_live_linear_uhd_reclaims_past_the_fallback_window(wide_playback, monkeypatch, case):
+    pet, _ = wide_playback
+    catalog = pet.catalog
+    pet._set_strip_context("spellA", None)
+    monkeypatch.setattr(catalog, "pack_tier", "hd" if case == "hd" else "uhd")
+    index = 24
+    if case == "mapped":
+        spec = catalog.definition("spellA")
+        layer = replace(spec.layers[0], frame_map=tuple(reversed(range(30))))
+        monkeypatch.setitem(catalog._action_map, "spellA", replace(spec, layers=(layer,)))
+    if case == "preview":
+        monkeypatch.setattr(pet, "_preview_scale_percent", 125)
+    if case == "showcase":
+        monkeypatch.setattr(type(pet), "_showcase_active", property(lambda self: True))
+    pet._strip_playhead = (pet._playback_token, "spellA", index - int(case == "stale"))
+    cache = pet._render_session.surface_cache
+    trim = Mock()
+    monkeypatch.setattr(cache, "trim_spent_streams", trim)
+    request = Mock(return_value=True)
+    monkeypatch.setattr(pet, "_request_strip_row", request)
+    # Make the tiny final row 6/20 of the budget without allocating a large image.
+    unit = cache.max_bytes // (25 if case == "small" else 20)
+    monkeypatch.setattr(pet, "_wide_cell_bytes", lambda *args: unit)
+    pet._queue_wide_horizon(
+        "spellA", index, 100, 1.0, "full", False, case == "loop",
+        preparing_rows=frozenset() if case == "opening" else None,
+    )
+    assert request.called  # Even a partial loop plan went through the reservation path.
+    if case == "live":
+        trim.assert_called_once_with(frozenset({"spellA"}), before=index - 2)
+        pet._set_strip_context(catalog.idle_action_for(pet._current_form()), None)
+        trim.assert_called_with(frozenset())
+    else:
+        trim.assert_not_called()
+
+
+def test_wide_tail_cleanup_waits_for_stable_idle_and_stops_on_replay(wide_playback, monkeypatch):
+    pet, _ = wide_playback
+    cache = pet._render_session.surface_cache
+    trim = Mock()
+    monkeypatch.setattr(cache, "trim_spent_streams", trim)
+    idle = pet.catalog.idle_action_for(pet._current_form())
+    mapped = pet.catalog.definition("spellB")
+    layer = replace(mapped.layers[0], frame_map=tuple(reversed(range(9))))
+    monkeypatch.setitem(pet.catalog._action_map, "spellB", replace(mapped, layers=(layer,)))
+    pet._set_strip_context("spellA", None)
+    assert not pet._wide_trim.isActive()
+    pet._set_strip_context(idle, None)
+    assert pet._wide_trim.isActive()
+    trim.reset_mock()
+    pet._preview_scale_percent = 125
+    pet._trim_spent_wide_streams()
+    trim.assert_not_called()
+    pet._preview_scale_percent = None
+    pet._trim_spent_wide_streams()
+    trim.assert_called_once_with(frozenset({"spellA"}))
+    pet._set_strip_context("spellA", None)
+    trim.assert_called_with(frozenset())
+    assert not pet._wide_trim.isActive()
+    pet._trim_spent_wide_streams()
+    trim.assert_called_with(frozenset())
 
 
 def test_parallel_opening_requires_every_pose_and_keeps_idle_and_audio_order(wide_playback, qtbot, monkeypatch):
@@ -129,6 +199,25 @@ def test_parallel_opening_requires_every_pose_and_keeps_idle_and_audio_order(wid
     assert pet.window.current_frame.identity[1:4:2] == ("spellA", 0)
     assert pet.timeline.action == "spellA"
     assert timeline == [("warm", "spell.wav"), ("audio", 1040)]
+
+
+def test_opening_callback_cost_does_not_skip_the_first_due_frame(wide_playback, qtbot, monkeypatch):
+    pet, clock = wide_playback
+    arm = Mock()
+    monkeypatch.setattr(pet.animation_timer, "start_at_ms", arm)
+
+    def start_audio(*args, **kwargs):
+        assert pet.window.current_frame.identity[1:4:2] == ("spellA", 0)
+        clock[0] += 22  # Cross one 17 ms boundary while the first pose is visible.
+
+    monkeypatch.setattr(pet.host.sfx_arbitrator, "play_sfx", start_audio)
+    pet.trigger_action("spellA")
+    qtbot.waitUntil(lambda: pet.timeline.action == "spellA")
+    assert pet.timeline.started_ms == 1000
+    assert arm.call_args.args == (1017, 1022)
+    pet._animation_tick()
+    assert pet.window.current_frame.identity[1:4:2] == ("spellA", 1)
+    assert arm.call_args.args == (1034, 1022)
 
 
 def test_wide_retrigger_rejects_superseded_aba_occurrence_and_releases_pins(wide_playback, qtbot, monkeypatch):
@@ -291,6 +380,31 @@ def test_remap_opening_gates_on_fifth_source_row_and_reserves_only_opening_cells
     assert pet.window.current_frame.identity == catalog.frame_request_key("spellA", 0)
 
 
+def test_row_keys_match_individual_pose_after_mapping_and_atlas_offset(wide_playback, monkeypatch):
+    pet, _ = wide_playback
+    catalog = pet.catalog
+    action = catalog.definition("spellA")
+    # The same atlas cell can occur twice, with empty poses between visits.
+    mapping = (7, None, 7, 0, 1, 10) * 5
+    layer = replace(action.layers[0], row=1, start_column=2, frame_map=mapping)
+    monkeypatch.setitem(catalog._action_map, "spellA", replace(action, layers=(layer,), pixel_ratio=2.375))
+    monkeypatch.setattr(catalog, "_row_frames_cache", {})
+
+    for quality in ("full", "simplified"):
+        expected = {}
+        for index, cell in enumerate(mapping):
+            key = catalog.strip_surface_key("spellA", index, quality)
+            if cell is None:
+                assert key is None
+            else:
+                row, col = divmod(8 + cell, 6)
+                assert key == (catalog.pet_id, "cell", "spellA", row, col, 2375)
+                expected.setdefault(row, []).append(key)
+        for row in range(5):
+            keys = catalog.row_frame_identities("spellA", "spellA", row, quality, canonical=True)
+            assert keys == tuple(expected.get(row, ()))
+
+
 def test_rolling_horizon_expands_from_six_to_eight_rows_with_queue_latency(wide_playback):
     pet, _ = wide_playback
     preloader = pet._preloader
@@ -300,6 +414,43 @@ def test_rolling_horizon_expands_from_six_to_eight_rows_with_queue_latency(wide_
             preloader._strip_latencies.clear()
             preloader._strip_latencies.extend([latency] * 10)
         assert preloader.strip_horizon_rows(100) == rows
+
+
+@pytest.mark.parametrize(("tier", "speed", "opening", "expected"), [
+    ("standard", 1.0, False, 6),
+    ("hd", 1.0, False, 6),
+    ("uhd", 1.0, True, 6),
+    ("uhd", 1.0, False, 8),
+    ("uhd", 1.2, False, 7),
+    ("uhd", 1.5, False, 6),
+])
+def test_fast_uhd_wide_refill_buffers_bursts_within_existing_budget(
+    wide_playback, monkeypatch, tier, speed, opening, expected,
+):
+    pet, _ = wide_playback
+    catalog = pet.catalog
+    monkeypatch.setattr(catalog, "pack_tier", tier)
+    monkeypatch.setattr(pet._playback, "speed_multiplier", lambda app: speed)
+    plans = Mock(wraps=catalog.upcoming_strip_batch_plans)
+    monkeypatch.setattr(catalog, "upcoming_strip_batch_plans", plans)
+    identities = Mock(wraps=catalog.row_frame_identities)
+    monkeypatch.setattr(catalog, "row_frame_identities", identities)
+    reserve = Mock(side_effect=[False, False, True])
+    monkeypatch.setattr(pet._preloader.surface_cache, "reserve_stream_plan", reserve)
+    request = Mock(return_value=True)
+    monkeypatch.setattr(pet, "_request_strip_row", request)
+    assert not pet._queue_wide_horizon(
+        "spellA", 0, 100, 1.0, "full", True, False, preparing_rows=frozenset() if opening else None,
+    )
+    assert plans.call_args.kwargs["horizon_rows"] == expected
+    # The small fixture ends after five rows. Only the three affordable ones
+    # can be scheduled, even if the desired horizon is larger.
+    assert reserve.call_count == 3
+    assert [call.args[2] for call in identities.call_args_list] == list(range(5))
+    for call, count in zip(reserve.call_args_list, (5, 4, 3), strict=True):
+        planned = {key for key in call.args[1] if key[2] == "spellA"}
+        assert planned == {catalog.strip_surface_key("spellA", i) for i in range(6 * count)}
+    assert [call.args[2] for call in request.call_args_list] == [0, 1, 2]
 
 
 def test_refill_runs_after_presentation_and_coalesces_drop_of_stale_work(wide_playback, qapp, monkeypatch):
@@ -369,8 +520,9 @@ def test_strip_fallback_cannot_advance_a_pose_from_an_old_loop(wide_playback, mo
     assert pet._fallback_presentation_count == 0
 
 
+@pytest.mark.parametrize("target_dpr", [1.75, 2.0])
 def test_dpr_miss_keeps_pixels_while_worker_rehydrates_and_hide_rejects_stale_refresh(
-    wide_playback, qtbot, monkeypatch,
+    wide_playback, qtbot, monkeypatch, target_dpr,
 ):
     pet, _ = wide_playback
     old = pet.window.current_frame
@@ -378,8 +530,7 @@ def test_dpr_miss_keeps_pixels_while_worker_rehydrates_and_hide_rejects_stale_re
     started, release = Event(), Event()
     render = pet.catalog.preload_frame
     render_threads = []
-    ratio = [2.0]
-    monkeypatch.setattr(pet.window, "devicePixelRatioF", lambda: ratio[0])
+    monkeypatch.setattr(pet.window, "devicePixelRatioF", lambda: target_dpr)
 
     def rehydrate(*args, **kwargs):
         render_threads.append(get_ident())
@@ -402,7 +553,7 @@ def test_dpr_miss_keeps_pixels_while_worker_rehydrates_and_hide_rejects_stale_re
     finally:
         release.set()
     pet.window.show()
-    qtbot.waitUntil(lambda: pet.window._scaled_image.devicePixelRatio() == 2.0)
+    qtbot.waitUntil(lambda: pet.window._scaled_image.devicePixelRatio() == target_dpr)
     assert pet.window.current_frame.identity == old.identity
 
 
@@ -632,14 +783,22 @@ def test_v15_lost_dpr_result_has_bounded_recovery(wide_playback, qtbot, monkeypa
     pet, _ = wide_playback
     previous = pet.window.current_frame
     monkeypatch.setattr(pet.window, "devicePixelRatioF", lambda: 2.0)
-    monkeypatch.setattr(pet._preloader, "request_frame", Mock())
-    pet.window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
-    refresh = pet._dpr_refresh
-    assert refresh is not None and not pet.animation_timer.isActive()
-    pet._preloader.frameReady.emit(pet._preloader.generation, refresh.key)
-    qtbot.waitUntil(lambda: pet._dpr_refresh is None, timeout=2500)
-    assert pet.window.current_frame is previous
-    assert pet.animation_timer.isActive() and pet._preloader._watched_frame is None
+    # Observe cleanup synchronously. A subsequent idle tick is allowed to
+    # register a new watch for the very same cell before a polling wait returns.
+    def on_timeout():
+        assert pet._dpr_refresh is None and pet.window.current_frame is previous
+        assert pet.animation_timer.isActive() and pet._preloader._watched_frame is None
+        assert pet._preloader._watch_owner is None and pet._preloader._watch_delivery is None
+
+    pet._dpr_timeout.timeout.connect(on_timeout)
+    with qtbot.waitSignal(pet._dpr_timeout.timeout, timeout=2500):
+        with monkeypatch.context() as lost:
+            lost.setattr(pet._preloader, "request_frame", Mock())
+            pet.window.event(QEvent(QEvent.Type.DevicePixelRatioChange))
+        refresh = pet._dpr_refresh
+        assert refresh is not None and not pet.animation_timer.isActive()
+        pet._preloader.frameReady.emit(pet._preloader.generation, refresh.key)
+    qtbot.waitUntil(lambda: pet.window._scaled_image.devicePixelRatio() == 2.0, timeout=1500)
 
 
 @pytest.mark.parametrize("stale", ["generation", "revision", "token", "epoch", "hide", "close"])

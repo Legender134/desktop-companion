@@ -11,7 +11,8 @@ from dataclasses import replace
 import logging
 import math
 import sys
-from time import monotonic
+from functools import partial
+from time import monotonic, perf_counter_ns
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import (
@@ -36,10 +37,15 @@ from .async_preloader import PreloadCancelled, SurfaceCache, scale_surface, surf
 from .hardware_capabilities import DEFAULT_VIDEO_BREAKER, prewarm_hardware_capabilities
 from .hit_zones import BodyHit
 from .render_resources import DecodeSession, ScopedSurfaceCache
-from .models import ActionId, ActionKey, RenderedFrame, VideoAtlasDefinition
+from .models import ActionId, ActionKey, ActionRole, RenderedFrame, VideoAtlasDefinition
 
 if TYPE_CHECKING:
-    from ._video_playback import VideoPlayback
+    from threading import Thread
+
+    from ._dcomp_idle import IdleAtlas, IdleClock, IdlePose
+    from .async_preloader import AsyncAtlasPreloader
+    from ._idle_primer import StripPrimer
+    from ._video_playback import BufferedPoses, VideoPlayback
 
 _LOGGER = logging.getLogger(__name__)
 _WM_CANCELMODE = 0x001F
@@ -331,18 +337,21 @@ class PetWindow(QWidget):
         instance_id: str = "main",
         use_window_mask: bool = True,
         enable_dcomp: bool = False,
+        video_decode_mode: str = "auto",
         decode_session: DecodeSession | None = None,
     ) -> None:
         super().__init__(parent)
-        prewarm_hardware_capabilities()
+        prewarm_hardware_capabilities(video=enable_dcomp and video_decode_mode == "auto" and catalog.has_video)
         self.instance_id = instance_id
         self._closing = False
         self._catalog = catalog
         self._use_window_mask = bool(use_window_mask)
         self._enable_dcomp = bool(enable_dcomp)
         self._dcomp: DCompPresenter | None = None
-        self._video_decode_mode = "auto"
+        self._video_decode_mode = video_decode_mode
         self._video: VideoPlayback | None = None
+        self._click_video: VideoPlayback | None = None
+        self._click_sheet_action: ActionKey | None = None
         self._video_device_generation = 0
         self._failed_video_assets: set[VideoAtlasDefinition] = set()
         self._video_retry_after = 0.0
@@ -353,6 +362,11 @@ class PetWindow(QWidget):
         self._video_pose_target: tuple[VideoAtlasDefinition, int] | None = None
         self._video_hit = None
         self._presented_video_hit = None
+        self._idle_pose: IdlePose | None = None
+        self._pose_source = None
+        self._pose_frames: dict[int, RenderedFrame] = {}
+        self._strip_primer: StripPrimer | None = None
+        self._graphics_retirement: Thread | None = None
         self._video_ready.connect(self._on_video_ready, Qt.ConnectionType.QueuedConnection)
         self._dcomp_hwnd: int = 0
         self._dcomp_phys_offset = QPoint()
@@ -467,18 +481,43 @@ class PetWindow(QWidget):
         if mode == self._video_decode_mode:
             return
         self._video_decode_mode = mode
+        if mode == "auto" and self._enable_dcomp and self._catalog.has_video:
+            prewarm_hardware_capabilities(video=True)
         self._failed_video_assets.clear()
         self._video_retry_after = 0.0
         redraw = (self._current_frame is not None and getattr(self._catalog, "has_video", False)
                   and self.isVisible() and not self._is_media_blocked())
-        self.release_video(keep_hit=redraw)
-        if redraw:
+        # Repainting the last UI sample can rewind a compositor loop that
+        # has already advanced. Keep it until the next exact replacement.
+        resumed = None
+        if (redraw and self._video_opening_target is None and self.hardware_accelerated
+                and hasattr(self._dcomp, "cancel_idle_decoder") and self._dcomp.cancel_idle_decoder()):
+            resumed = self._retained_loop()
+        moving = resumed is not None or (redraw and not self._scale_preview and self._video_opening_target is None
+                  and self.hardware_accelerated and not self.isMinimized()
+                  and self._dcomp_presented_key == self._dcomp_frame_key()
+                  and hasattr(self._dcomp, "continue_until_redraw")
+                  and self._dcomp.continue_until_redraw(self._current_frame))
+        # With a hidden window the current pixels are still attached. Defer
+        # retiring them until the new reader can actually start on show.
+        retained = (not self.isVisible() and self._video_opening_target is None
+                    and self._retained_loop() is not None)
+        self.release_video(keep_hit=redraw or retained, retire_idle=not (moving or retained))
+        if resumed is not None and resumed.video is not None and mode == "auto":
+            self._request_video(resumed.key[0][1], resumed.index_now())
+        elif redraw and not moving:
             self._present_current_frame()
         if mode == "webp_only":
             self._video_opening_target = None
             self.video_frame_available.emit()
 
-    def release_video(self, *, keep_hit: bool = False) -> None:
+    def release_video(self, *, keep_hit: bool = False, retire_idle: bool = False) -> None:
+        self.cancel_click_video()
+        self._idle_pose = None
+        self._pose_source = None
+        self._pose_frames.clear()
+        if retire_idle and hasattr(self._dcomp, "retire_idle"):
+            self._dcomp.retire_idle()
         # A matching repaint can lose its worker outside _on_video_ready. Finish
         # WebP recovery before waking the receiver, unless it cancels or already ran.
         opening = self._video_opening_target
@@ -490,28 +529,110 @@ class PetWindow(QWidget):
             self._presented_video_hit = None
         playback, self._video = self._video, None
         if playback is not None:
-            try:
-                self.destroyed.disconnect(playback.close)
-            except (RuntimeError, TypeError):
-                pass
-            playback.close()
+            self._retire_reader(playback)
             if not playback.finished:
                 self._retiring_video = playback
-                self._retiring_videos = [p for p in self._retiring_videos if not p.finished]
-                self._retiring_videos.append(playback)
         if self._video_hit is not None and not keep_hit:
             self._video_hit = None
             self._invalidate_video_input()
 
+    def _retire_reader(self, playback: VideoPlayback) -> None:
+        try:
+            self.destroyed.disconnect(playback.close)
+        except (RuntimeError, TypeError):
+            pass
+        playback.close()
+        self._retiring_videos = [p for p in self._retiring_videos if not p.finished]
+        if not playback.finished:
+            self._retiring_videos.append(playback)
+
+    def cancel_click_video(self) -> None:
+        self._click_sheet_action = None
+        playback, self._click_video = self._click_video, None
+        if playback is not None:
+            self._retire_reader(playback)
+            if hasattr(self._dcomp, "discard_preview"):
+                self._dcomp.discard_preview()
+
+    def warm_click_video(self, action: ActionKey) -> None:
+        """Only a complete, playing idle sheet can spare a reader for the pending click."""
+        live = self._video
+        atlas = getattr(self._dcomp, "_idle_atlas", None)
+        if (not self.body_click_pending or self._click_video is not None or self._scale_preview
+                or self._video_opening_target is not None or self._video_pose_target is not None
+                or live is None or live.finished or live.buffered is not None
+                or atlas is None or not atlas.active or not atlas.complete or atlas.retired
+                or atlas.video is not live.video or not self._valid_video_output(live, live.video)
+                or any(not p.finished for p in self._retiring_videos)
+                or self._catalog.is_wide_action(action)):
+            return
+        source = self._catalog.video_cell(action, 0)
+        if source is None or (source[0] is live.video and live.has_ready(source[1])):
+            return
+        from ._video_playback import VideoPlayback
+
+        try:
+            self._click_video = VideoPlayback(
+                source[0], live.device, source[1], self._video_decode_mode, self._render_session,
+                self._video_ready.emit, speculative=True,
+            )
+            self.destroyed.connect(self._click_video.close)
+            self._click_sheet_action = action
+        except Exception:
+            self.cancel_click_video()
+            _LOGGER.debug("Click prefetch unavailable", exc_info=True)
+
+    def _take_click_video(self, source: tuple[VideoAtlasDefinition, int]) -> None:
+        preview, live = self._click_video, self._video
+        if (preview is None or live is None or live.finished or not self._dispatching_single_click
+                or self._video_opening_target is not None or self._video_pose_target is not None
+                or preview.video is not source[0] or preview.target != source[1]
+                or preview.finished or preview.mask is None or preview.mask_failed
+                or preview.device != live.device or not self._valid_video_output(live, preview.video)
+                or not preview.has_ready(source[1]) or not preview.request(source[1])):
+            return
+        # Consume only after an exact claim. Normal cancellation still closes
+        # mismatches, and all other intents leave the foreground reader alone.
+        self._click_video = None
+        self.release_video(keep_hit=True)
+        self._video = preview
+
+    def confirmed_click_clock(self, action: ActionKey, quality: str, stretch: float) -> IdleClock | None:
+        """Let a confirmed single click display the prepared sequence from cell zero."""
+        if not self._dispatching_single_click or self._video is None or self._scale_preview:
+            return None
+        atlas = getattr(self._dcomp, "_saved_idle", None)
+        if (atlas is None or atlas.preview is None or atlas.retired or atlas.video is not self._video.video
+                or atlas.key[0] != (self._catalog.pet_id, action, quality) or atlas.first != self._video.target
+                or atlas.prefix() < 4):
+            return None
+        from ._dcomp_idle import IdleClock
+
+        return IdleClock(0., stretch, 0, perf_counter_ns(), start_on_commit=True)
+
+    def confirmed_click_delay_ms(self, action: ActionKey) -> int:
+        """Account for the first compositor interval before starting the action clock."""
+        atlas = getattr(self._dcomp, "_idle_atlas", None)
+        if (not self._dispatching_single_click or atlas is None or not atlas.active or atlas.retired
+                or atlas.clock is None or not atlas.clock.start_on_commit or atlas.key[0][1] != action):
+            return 0
+        return max(0, round((atlas.clock.start_ns - perf_counter_ns()) / 1_000_000))
+
     def wait_for_video_workers(self, deadline: float | None = None) -> bool:
-        """Wait up to *deadline* (monotonic seconds) for retiring video workers to finish."""
+        """Wait for video and graphics releases against one monotonic deadline."""
         if deadline is None:
             deadline = monotonic() + 0.35
         self.release_video()
+        strip = self._strip_primer
+        if strip is not None:
+            strip.cancel()
+            strip.join(max(0.0, deadline - monotonic()))
+            if not strip.is_alive():
+                self._strip_primer = None
         workers = [p for p in self._retiring_videos if not p.finished]
         if self._retiring_video is not None and not self._retiring_video.finished and self._retiring_video not in workers:
             workers.append(self._retiring_video)
-        all_done = True
+        all_done = self._strip_primer is None
         for playback in workers:
             timeout = max(0.0, deadline - monotonic())
             if not playback.join(timeout=timeout):
@@ -519,6 +640,12 @@ class PetWindow(QWidget):
         self._retiring_videos = [p for p in self._retiring_videos if not p.finished]
         if self._retiring_video is not None and self._retiring_video.finished:
             self._retiring_video = None
+        graphics = self._graphics_retirement
+        if graphics is not None:
+            graphics.join(max(0., deadline - monotonic()))
+            if graphics.is_alive():
+                return False
+            self._graphics_retirement = None
         return all_done
 
     def _invalidate_video_input(self) -> None:
@@ -547,7 +674,22 @@ class PetWindow(QWidget):
             except Exception:
                 self._teardown_dcomp(permanent=True)
 
-    def _request_video(self, action: ActionKey, index: int) -> bool:
+    def _claim_video(self, action: ActionKey, index: int, cell: int, *, wide_window: int) -> bool:
+        definition = self._catalog.definition(action)
+        loop = None
+        wide_end = None
+        # A remapped pose may skip or repeat source cells. Motion clips can
+        # hand off to an adjacent landing clip instead of looping.
+        if (definition.role is ActionRole.IDLE and definition.spec.loops is None
+                and definition.layers[0].frame_map is None):
+            first = cell - index
+            loop = first, first + definition.spec.frame_count
+        elif (wide_window and definition.role is ActionRole.INTERACTION and definition.spec.loops == 1
+                and not definition.spec.hold_ms and definition.layers[0].frame_map is None):
+            wide_end = cell + min(wide_window, definition.spec.frame_count - index)
+        return self._video.request(cell, loop=loop, wide_end=wide_end)
+
+    def _request_video(self, action: ActionKey, index: int, *, wide_window: int = 0) -> bool:
         presenter = self._dcomp
         if (self._video_decode_mode == "webp_only" or self._closing or not self.hardware_accelerated
                 or not getattr(presenter, "video_support_enabled", False)
@@ -576,7 +718,7 @@ class PetWindow(QWidget):
                 # device. Never reprobe or claim the same sample twice.
                 if self._video.index == cell == self._video.target and self._video.frame is not None:
                     return True
-                return self._video.request(cell)
+                return self._claim_video(action, index, cell, wide_window=wide_window)
             from . import _video_playback as _vp_mod
 
             if not _vp_mod.can_use_hardware_video(
@@ -584,7 +726,16 @@ class PetWindow(QWidget):
             ):
                 return False
             if self._video is not None:
-                if not self._video.switch(video, cell, self._video_decode_mode, self._render_session):
+                outgoing = None
+                previous = self._current_frame
+                if (index == 0 and previous is not None and self.video_hw_active
+                        and self._catalog.is_wide_action(action)
+                        and self._video_source(previous) == (self._video.video, self._video.index)
+                        and self._catalog.definition(previous.identity[1]).role is ActionRole.IDLE):
+                    outgoing = previous.identity[1]
+                if not self._video.switch(
+                    video, cell, self._video_decode_mode, self._render_session, outgoing=outgoing,
+                ):
                     self.release_video(keep_hit=True)
             if self._video is None:
                 VideoPlayback = _vp_mod.VideoPlayback
@@ -602,7 +753,7 @@ class PetWindow(QWidget):
                 )
                 self._video_device_generation = generation
                 self.destroyed.connect(self._video.close)
-            return self._video.request(cell)
+            return self._claim_video(action, index, cell, wide_window=wide_window)
         except Exception as exc:
             self._video_retry_after = monotonic() + 0.5
             self.release_video(keep_hit=True)
@@ -631,12 +782,12 @@ class PetWindow(QWidget):
             video.codec, video.bit_depth, decode_mode=self._video_decode_mode, d3d_device=presenter.d3d_device,
         )
 
-    def cancel_video_opening(self) -> None:
+    def cancel_video_opening(self, *, keep_reader: bool = False) -> None:
         target = self._video_opening_target
         self._video_opening_target = None
         if self._video_pose_target == target:
             self._video_pose_target = None
-        if self._video is not None and target == (self._video.video, self._video.target):
+        if not keep_reader and self._video is not None and target == (self._video.video, self._video.target):
             current = self._video_source(self._current_frame) if self._current_frame is not None else None
             if current != (self._video.video, self._video.index):
                 self.release_video(keep_hit=True)
@@ -648,6 +799,8 @@ class PetWindow(QWidget):
         source = self._catalog.video_cell(action, index)
         if source is None:
             return False, None
+        if self._click_video is not None:
+            self._take_click_video(source)
         pose = self.video_pose(action, index, quality, consume_opening=True)
         if pose is not None:
             return True, pose
@@ -673,19 +826,442 @@ class PetWindow(QWidget):
             and (self._video.video, self._video.target) == source and self._video_decode_mode != "webp_only"
         )
 
+    def prepare_idle_return(self, action: ActionKey, index: int, idle: ActionKey) -> None:
+        """Open idle early only if the decoder can retain every remaining action frame."""
+        playback, previous = self._video, self._current_frame
+        if (playback is None or previous is None or playback.buffered is not None
+                or self._video_opening_target is not None or self._video_pose_target is not None
+                or not self.video_hw_active or playback.mask is None or playback.overdue
+                or self._video_source(previous) != (playback.video, playback.index)
+                or previous.identity[1] != action or previous.identity[3] >= index):
+            return
+        definition = self._catalog.definition(action)
+        spec = definition.spec
+        if (definition.role is not ActionRole.INTERACTION or spec.loops != 1 or spec.hold_ms
+                or not 0 <= index < spec.frame_count
+                or definition.layers[0].frame_map is not None
+                or spec.cycle_ms - spec.frame_start_ms(index) > 100
+                or playback.device != self._dcomp.d3d_device
+                or self._video_device_generation != getattr(self._dcomp, "device_generation", 0)
+                or not self.can_use_video_opening(idle)):
+            return
+        target = self._catalog.video_cell(idle, 0)
+        if target is None or target[0] == playback.video:
+            return
+        remaining = []
+        for pose in range(index, spec.frame_count):
+            source = self._catalog.video_cell(action, pose)
+            if source is None or source[0] != playback.video:
+                return
+            remaining.append(source[1])
+        # An incomplete tail leaves the current reader and its queue untouched.
+        playback.switch(
+            *target, self._video_decode_mode, self._render_session, outgoing=action, required=tuple(remaining),
+        )
+
+    def has_buffered_video(self, action: ActionKey) -> bool:
+        buffered = getattr(self._video, "buffered", None)
+        return buffered is not None and buffered.action == action
+
+    def _valid_video_output(
+        self, playback: VideoPlayback, video: VideoAtlasDefinition, *, cached: bool = False,
+    ) -> bool:
+        return (
+            not playback.lost_device and not self._closing
+            and self._video is playback and self.isVisible() and not self.isMinimized()
+            and self.hardware_accelerated and (cached or getattr(self._dcomp, "video_active", False))
+            and getattr(self._dcomp, "video_support_enabled", False)
+            and not self._is_media_blocked() and self._video_decode_mode != "webp_only"
+            and self._video_device_generation == getattr(self._dcomp, "device_generation", 0)
+            and playback.device == self._dcomp.d3d_device
+            and not DEFAULT_VIDEO_BREAKER.is_tripped(video.codec, device=playback.device)
+        )
+
+    def _buffered_video(
+        self, action: ActionKey, source: tuple[VideoAtlasDefinition, int] | None,
+    ) -> BufferedPoses | None:
+        playback = self._video
+        buffered = getattr(playback, "buffered", None)
+        if (buffered is None or source is None or buffered.action != action or buffered.video != source[0]
+                or source[1] not in buffered.frames or not self._valid_video_output(playback, buffered.video)):
+            return None
+        return buffered
+
+    def buffered_video_pose(self, action: ActionKey, index: int, quality: str) -> RenderedFrame | None:
+        """Never seek or wrap to a prefix while another atlas opens."""
+        if self._buffered_video(action, self._catalog.video_cell(action, index)) is None:
+            return None
+        return self._catalog.make_strip_rendered_frame(action, index, quality, QImage())
+
+    def reset_walk_sheets(self) -> None:
+        if hasattr(self._dcomp, "clear_walk"):
+            self._dcomp.clear_walk()
+
+    def prepare_walk_sheet(self, action: ActionKey, quality: str) -> bool:
+        """Prepare one optional movement clip. Return False only while another one fills."""
+        current, catalog = self._video, self._catalog
+        if (current is None or current.finished or self._video_decode_mode != "auto"
+                or self._scale_preview or not self.video_hw_active or not hasattr(self._dcomp, "prepare_walk")):
+            return True
+        if self._dcomp.walk_pending():
+            return False
+        source = catalog.video_cell(action, 0)
+        if source is None:
+            return True
+        video, first = source
+        definition = catalog.definition(action)
+        spec = definition.spec
+        if (video in self._failed_video_assets or spec is None or spec.loops not in (None, 1)
+                or definition.mirror_of is not None or spec.hold_ms or catalog.is_wide_action(action)
+                or definition.role not in (ActionRole.MOVE, ActionRole.INTERACTION, ActionRole.BURST_MOVE)
+                or len(definition.layers) != 1 or definition.layers[0].frame_map is not None
+                or not 10 <= spec.frame_count <= 512 or video.fps <= 0
+                or first < 0 or first + spec.frame_count > video.frame_count):
+            return True
+        from ._dcomp_idle import IdlePose
+
+        frame = catalog.make_strip_rendered_frame(action, 0, quality, QImage())
+        if frame.canonical_x_flipped:
+            return True
+        _, _, width, height = surface_sizes(frame, self._scale_percent, self.devicePixelRatioF())
+        paired = {action: (spec, False)}
+        for key in catalog.action_ids:
+            left = catalog.definition(key)
+            reflected = left.mirror_of == action
+            # Some forms share one unreflected strip in both directions.
+            shared = (definition.role is ActionRole.MOVE and left.mirror_of is None
+                      and definition.direction == 1 and left.direction == -1)
+            if ((reflected or shared) and left.role is definition.role and left.spec is not None
+                    and replace(left.spec, movement=spec.movement) == spec
+                    and left.layers == definition.layers and catalog.video_cell(left.action_id, 0) == source):
+                paired[left.action_id] = (left.spec, reflected)
+        self._dcomp.prepare_walk(IdlePose(
+            frame, video, None, first, spec, (width, height), None,
+            opacity=definition.layers[0].opacity_percent / 100,
+        ), paired, current)
+        return True
+
+    def can_resume_idle(self, action: ActionKey, quality: str) -> bool:
+        """Allow a form opening from an exact cached sheet without waiting for a seek."""
+        return self._prepare_idle_pose(action, 0, quality, None) is not None
+
+    def playing_cached_idle(self, action: ActionKey) -> bool:
+        """The compositor can outlive a cancelled decoder and keep the old pose moving."""
+        atlas = getattr(self._dcomp, "_idle_atlas", None)
+        return bool(
+            atlas is not None and atlas.active and atlas.clock is not None and not atlas.retired
+            and atlas.key[0][1] == action
+        )
+
+    def covers_idle(self, action: ActionKey, quality: str, clock: IdleClock) -> bool:
+        """A previous strip cell must not rewind a complete, clocked loop."""
+        atlas = getattr(self._dcomp, "_idle_atlas", None)
+        return bool(
+            atlas is not None and atlas.active and atlas.complete and atlas.clock is clock
+            and atlas.spec.loops is None and not atlas.motion
+            and (not atlas.retired or atlas.decoder_until > monotonic())
+            and atlas.key[0] == (self._catalog.pet_id, action, quality)
+        )
+
+    def wait_for_idle_video(self, action: ActionKey, index: int, quality: str, clock: IdleClock) -> bool:
+        """Keep the WebP loop running until the new video and its input map agree."""
+        atlas = getattr(self._dcomp, "_idle_atlas", None)
+        if atlas is None:
+            return False
+        if not atlas.retired:
+            # Closing a reader can take longer than a quick hide/show. Its
+            # old target must never replace the sheet that kept advancing.
+            return bool(self._video is None and atlas.video is not None and self._waiting_video is atlas.video
+                        and self._video_decode_mode == "auto" and self._retiring_video is not None
+                        and self.covers_idle(action, quality, clock) and self._retained_loop() is atlas)
+        if (atlas.video is not None or not atlas.active or atlas.clock is None or atlas.decoder_until <= monotonic()
+                or atlas.key[0] != (self._catalog.pet_id, action, quality)
+                or self._video_decode_mode != "auto" or self._video_opening_target is not None
+                or self._video_pose_target is not None or self._scale_preview
+                or self._closing or self._is_media_blocked()):
+            return False
+        source = self._catalog.video_cell(action, index)
+        if source is None or atlas.spec is not self._catalog.spec(action):
+            return False
+        video, cell = source
+        playback = self._video
+        if playback is None:
+            self._request_video(action, index)
+            playback = self._video
+        if (playback is None or playback.video is not video or playback.finished or playback.mask_failed
+                or not self._valid_video_output(playback, video, cached=True)):
+            return False
+        # Leave the foreground reader parked at a single exact sample. Seeking
+        # to every new UI tick can indefinitely outrun a cold decoder.
+        target = playback.target
+        first = cell - index
+        if not first <= target < first + atlas.spec.frame_count:
+            return False
+        if playback.index != target and not self._claim_video(action, target - first, target, wide_window=0):
+            return True
+        if playback.mask is None:
+            return True
+        pose = self._prepare_idle_pose(action, index, quality, clock, staging=True)
+        return pose is not None and self._dcomp.stage_idle_decoder(pose)
+
+    def _prepare_idle_pose(
+        self, action: ActionKey, index: int, quality: str, clock: IdleClock | None, *, staging: bool = False,
+        preview: VideoPlayback | None = None,
+    ) -> IdlePose | None:
+        playback = self._video
+        if (playback is None or playback.finished or playback.mask_failed
+                or self._scale_preview or not hasattr(self._dcomp, "can_play_idle")):
+            return None
+        source = self._catalog.video_cell(action, index)
+        # A WebP fallback can be covering a complete GPU sheet while the reader
+        # is late. Reusing those verified cells does not require a live video frame.
+        if source is None or not self._valid_video_output(playback, source[0], cached=True):
+            return None
+        video, cell = source
+        definition = self._catalog.definition(action)
+        spec = definition.spec
+        first = cell - index
+        if spec is None:
+            return None
+        idle = definition.role is ActionRole.IDLE and spec.loops is None
+        finite = ((clock is not None or preview is not None) and definition.role is ActionRole.INTERACTION and spec.loops == 1
+                  and not spec.hold_ms and 160 <= spec.frame_count <= 512)
+        movement_sheet = (self._dcomp.walk_for(action)
+                          if not idle and hasattr(self._dcomp, "walk_for") else None)
+        movement = movement_sheet is not None
+        if (not (idle or finite or movement) or definition.layers[0].frame_map is not None
+                or not (10 if movement else 22) <= spec.frame_count <= 512
+                # For a completed movement pair the authored durations drive
+                # the clock. The source FPS is used only to identify cells.
+                or (not movement and video.fps < 48)
+                or first < 0 or first + spec.frame_count > video.frame_count):
+            return None
+        if preview is not None:
+            if (not finite or preview is not self._click_video or preview.video is not video or preview.finished
+                    or preview.mask_failed or preview.lost_device or preview.device != playback.device
+                    or preview.target != cell or preview.mask is None or not preview.has_ready(cell)):
+                return None
+            playback = preview
+        live = (playback.video is video and playback.mask is not None and playback.buffered is None
+                and (preview is not None or playback.index == playback.target))
+        mask = playback.mask
+        if not live:
+            # The reader may still own the outgoing clip or be seeking to
+            # idle. Only a fully published sheet can supply the input mask.
+            atlas = getattr(self._dcomp, "_idle_atlas", None)
+            if atlas is None or atlas.video is not video or (
+                    atlas.spec is not spec and action not in getattr(atlas, "motion", ())):
+                atlas = movement_sheet if movement else getattr(self._dcomp, "_saved_idle", None)
+            if (atlas is None or atlas.video is not video or atlas.mask is None or not atlas.complete
+                    or atlas.retired or video in self._failed_video_assets or monotonic() < self._video_retry_after):
+                return None
+            mask = atlas.mask
+        from ._dcomp_idle import IdlePose
+
+        # Only geometry and identity survive the next cycle. Never keep
+        # sampled pixels, clocks, masks or a reader here.
+        key = self._catalog, action, quality
+        if key != self._pose_source:
+            self._pose_source = key
+            self._pose_frames.clear()
+        frame = self._pose_frames.get(index)
+        if frame is None:
+            frame = self._catalog.make_strip_rendered_frame(action, index, quality, QImage())
+            self._pose_frames[index] = frame
+        _, _, width, height = surface_sizes(frame, self._scale_percent, self.devicePixelRatioF())
+        pose = IdlePose(
+            frame, video, mask, first, spec, (width, height), clock,
+            prime=playback.prime_idle, opacity=definition.layers[0].opacity_percent / 100,
+        )
+        if preview is not None:
+            return pose if live else None
+        if staging:
+            return pose if live and idle else None
+        if (movement or not live or clock is None or not self.video_hw_active) and not self._dcomp.can_play_idle(pose):
+            return None
+        return pose
+
+    def _park_idle_reader(self, action: ActionKey, pose: IdlePose) -> bool:
+        """Retarget once on return and release the outgoing tail when its successor arrives."""
+        playback = self._video
+        # A completed movement clip owns its pixels and input map. Keep the
+        # base reader parked so it cannot queue a seek or evict the next turn.
+        if playback.buffered is None and hasattr(self._dcomp, "walk_for"):
+            clip = self._dcomp.walk_for(action)
+            if (clip is not None and clip.complete and clip.mask is pose.mask and clip.matches(pose)):
+                return True
+        target = playback.target
+        if playback.video is not pose.video or not pose.first <= target < pose.first + pose.spec.frame_count:
+            self._request_video(action, pose.index)
+        elif playback.index != target and playback.has_ready(target):
+            self._claim_video(action, target - pose.first, target, wide_window=0)
+        return bool(self._idle_pose is pose and self._video is playback and playback.video is pose.video
+                    and not playback.finished)
+
+    def _has_idle_mask(self, pose: IdlePose) -> bool:
+        if pose.mask is None or self._video is None:
+            return False
+        if pose.video is not self._video.video:
+            clip = self._dcomp.walk_for(pose.frame.identity[1]) if hasattr(self._dcomp, "walk_for") else None
+            return bool(clip is not None and clip.complete and clip.mask is pose.mask
+                        and clip.matches(pose) and self._dcomp.can_play_idle(pose))
+        if self._video.mask is pose.mask:
+            return True
+        atlas = getattr(self._dcomp, "_idle_atlas", None)
+        if atlas is None or atlas.mask is not pose.mask:
+            atlas = getattr(self._dcomp, "_saved_idle", None)
+        if (atlas is None or atlas.mask is not pose.mask) and hasattr(self._dcomp, "walk_for"):
+            atlas = self._dcomp.walk_for(pose.frame.identity[1])
+        return bool(atlas is not None and atlas.mask is pose.mask and self._dcomp.can_play_idle(pose))
+
+    def prepare_idle_strip(
+        self, frame: RenderedFrame, image: QImage, clock: IdleClock, *, native: bool = False,
+        preloader: AsyncAtlasPreloader | None = None,
+    ) -> bool:
+        """Return true only while a matching video loop covers this exact WebP strip."""
+        self._idle_pose = None
+        if (self._video is not None or self._closing or self._scale_preview or self._is_media_blocked()
+                or not hasattr(self._dcomp, "can_play_idle") or frame.mirrored or frame.canonical_x_flipped
+                or frame.image is not image or frame.body_image is not image or image.isNull()
+                or image.format() != QImage.Format.Format_ARGB32_Premultiplied or len(frame.identity) != 5):
+            return False
+        _, action, _, index, _ = frame.identity
+        definition = self._catalog.definition(action)
+        spec = definition.spec
+        if (definition.role is not ActionRole.IDLE or len(definition.layers) != 1
+                or definition.layers[0].frame_map is not None or spec is None or spec.loops is not None
+                or not 2 <= spec.frame_count <= 512
+                or (self._video_decode_mode != "webp_only" and self._catalog.video_cell(action, index) is not None)):
+            return False
+        from ._dcomp_idle import IdlePose
+
+        prime = None if native else self._prime_idle_strip
+        if native and preloader is not None and spec.frame_count <= 32:
+            prime = partial(self._prime_idle_strip, preloader=preloader)
+        self._idle_pose = IdlePose(
+            frame, None, None, 0, spec, image.size().toTuple(), clock,
+            prime=prime, hit_image=image if native else None,
+        )
+        if native:
+            return False
+        if (hasattr(self._dcomp, "stage_idle_decoder")
+                and self._dcomp.stage_idle_decoder(self._idle_pose)):
+            self._idle_pose = None
+            return True
+        return False
+
+    def _prime_idle_strip(
+        self, pose: IdlePose, atlas: IdleAtlas, *, preloader: AsyncAtlasPreloader | None = None,
+    ) -> StripPrimer | None:
+        """Resolve keys on the GUI thread. Workers never read the window or catalog."""
+        if self._strip_primer is not None and self._strip_primer.is_alive():
+            atlas.prime_pending = True
+            return None
+        from ._idle_primer import StripPrimer
+
+        _, action, quality = pose.frame.identity[:3]
+        scale, dpr = self._scale_percent, max(1.0, self.devicePixelRatioF())
+        cap = self._catalog.caps_strip_surface(action, scale, dpr, hardware=True)
+        keys = []
+        if preloader is not None:
+            # Limit small native loops to spare space for the decoded image
+            # and its presentation surface. Larger loops fill as they play.
+            available = self._surface_cache.max_bytes - self._surface_cache.bytes_used
+            needed = pose.size[0] * pose.size[1] * 8 * pose.spec.frame_count
+            if (preloader.surface_cache is not self._surface_cache or self._use_window_mask
+                    or pose.hit_image is None or pose.hit_image.size().toTuple() != pose.size
+                    or needed > min(64 * 1024 * 1024, available)):
+                return None
+        for index in range(pose.spec.frame_count):
+            if preloader is None:
+                cell = self._catalog.strip_surface_key(action, index, quality)
+                if cell is None:
+                    return None
+            else:
+                cell = self._catalog.frame_request_key(action, index, quality)
+                preloader.request_frame(
+                    cell, partial(self._catalog.rendered_frame, action, index, quality), scale, dpr,
+                    cap_to_native=cap, idle_lookahead=True,
+                )
+            keys.append((cell, scale, round(dpr * 1000), cap))
+        if atlas.uses_scaled_cells:
+            QTimer.singleShot(0, self, partial(
+                # A slow first allocation or a busy decoder should not force
+                # another full playback cycle to collect the missing cells.
+                self._warm_scaled_strip, atlas, dict(enumerate(keys)), monotonic() + 2.,
+            ))
+            return None
+        primer = StripPrimer(
+            atlas, self._surface_cache, tuple(keys), self._dcomp.upload_bgra,
+            max_wait=.25 if preloader is not None else None,
+        )
+        try:
+            primer.start()
+        except (OSError, RuntimeError):
+            return None
+        self._strip_primer = primer
+        return primer
+
+    def _warm_scaled_strip(self, atlas: IdleAtlas, remaining: dict[int, tuple], deadline: float) -> None:
+        # DXGI stays on the window thread. Submit at most one unseen cell
+        # per turn. Normal playback fills any misses after this short burst.
+        display = self._dcomp
+        if (self._closing or display is None or display._idle_atlas is not atlas
+                or not atlas.surface or atlas.retired or atlas.complete or monotonic() >= deadline):
+            return
+        delay = 12
+        try:
+            for index, key in tuple(remaining.items()):
+                if index in atlas.captured:
+                    del remaining[index]
+                    continue
+                ready = self._surface_cache.cached_frame(key)
+                if ready is None:
+                    continue
+                del remaining[index]
+                frame, image, mask = ready
+                if (mask is None and not frame.mirrored and not frame.canonical_x_flipped
+                        and frame.image is image and frame.body_image is image):
+                    atlas.capture_scaled(display, index, image)
+                    # Windows can round a short positive timeout up to a
+                    # whole timer interval. Yield to posted events between
+                    # ready cells. Only sleep when we need the decoder.
+                    delay = 0
+                    break
+        except Exception as error:
+            _LOGGER.debug("Continuing with live scaled uploads: %s", error)
+            return
+        if remaining:
+            QTimer.singleShot(delay, self, partial(self._warm_scaled_strip, atlas, remaining, deadline))
+
     def video_pose(
         self, action: ActionKey, index: int, quality: str, *, consume_opening: bool = False,
+        wide_window: int = 0, idle_clock: IdleClock | None = None,
     ) -> RenderedFrame | None:
         """Skip WebP decoding only if this exact GPU pose has its own input mask."""
+        self._idle_pose = None
         opening = self._video_opening_target
         if opening is not None and self._catalog.video_cell(action, index) != opening:
             return None
         self._video_pose_target = None
-        if self._request_video(action, index) and self._video.mask is not None:
+        if not consume_opening and self.has_buffered_video(action):
+            if (pose := self.buffered_video_pose(action, index, quality)) is not None:
+                return pose
+        if opening is None and ((idle_clock is not None and not consume_opening)
+                                or (index == 0 and getattr(self._dcomp, "_idle_atlas", None) is not None)):
+            self._idle_pose = self._prepare_idle_pose(action, index, quality, idle_clock)
+            if self._idle_pose is not None and self._dcomp.can_play_idle(self._idle_pose):
+                if self._park_idle_reader(action, self._idle_pose):
+                    return self._idle_pose.frame
+                self._idle_pose = None
+        if self._request_video(action, index, wide_window=wide_window) and self._video.mask is not None:
             # Only the opening receiver or prepare_video_opening consumes the reservation.
             if consume_opening:
                 self._video_opening_target = None
+            if self._idle_pose is not None:
+                return self._idle_pose.frame
             return self._catalog.make_strip_rendered_frame(action, index, quality, QImage())
+        self._idle_pose = None
         if (opening is None and self._video is not None and not self._video.finished
                 and not self._video.mask_failed and self._video.video.hitmask_path is not None
                 and self._video.index != self._video.target
@@ -693,6 +1269,28 @@ class PetWindow(QWidget):
             # Until a new set_frame, the queued presentation still belongs to the old pose.
             self._video_pose_target = self._video.video, self._video.target
         return None
+
+    def take_idle_fallback(self, action: ActionKey, index: int) -> int | None:
+        """Return a late idle cell only for the currently displayed GPU clip."""
+        playback = self._video
+        if (playback is None or self._video_opening_target is not None
+                or self._video_pose_target is not None or self._video_decode_mode != "auto"):
+            return None
+        missing = playback.take_idle_fallback(index)
+        if (missing is None or not self.video_hw_active
+                or self._catalog.video_cell(action, index) != (playback.video, playback.index)):
+            return None
+        return missing
+
+    def video_caught_up(self, action: ActionKey, index: int) -> bool:
+        """A single late sample is insufficient to retire a live WebP fallback."""
+        playback = self._video
+        return bool(
+            playback is not None and playback.buffered is None and playback.frame is not None
+            and playback.index == playback.target and self.video_hw_active
+            and self._catalog.video_cell(action, index) == (playback.video, playback.index)
+            and playback.has_ready(playback.index + 1) and playback.has_ready(playback.index + 2)
+        )
 
     @property
     def video_pending(self) -> bool:
@@ -702,6 +1300,57 @@ class PetWindow(QWidget):
         return (not playback.overdue
                 and not DEFAULT_VIDEO_BREAKER.is_tripped(playback.video.codec, device=playback.device)
                 and (playback.mask is not None or playback.video.hitmask_path is not None))
+
+    @property
+    def video_starting(self) -> bool:
+        """The decoder is warming its first sample with a WebP pose on screen."""
+        playback = self._video
+        return bool(playback is not None and playback.index < 0 and not playback.finished
+                    and not playback.mask_failed and playback.video.hitmask_path is not None
+                    and not self.video_hw_active)
+
+    def can_show_cached_idle(self, action: ActionKey, quality: str) -> bool:
+        """Bridge an exact pending pose without interfering with a video handoff."""
+        if self._video_opening_target is not None:
+            return False
+        if self.video_starting:
+            return True
+        frame, playback = self._current_frame, self._video
+        if frame is None or playback is None:
+            return False
+        if playback.index < 0:
+            # The outgoing wide pose still owns the visible hit mask while
+            # the reader seeks to the first idle cell. Authorize only the
+            # requested idle atlas, never a replay of the outgoing prefix.
+            source = self._video_source(frame)
+            idle = self._catalog.video_cell(action, 0)
+            if (source is None or idle is None or idle[0] != playback.video
+                    or self._video_pose_target != (playback.video, playback.target)
+                    or self._catalog.definition(action).role is not ActionRole.IDLE
+                    or frame.identity[2] != quality or not self._catalog.is_wide_action(frame.identity[1])):
+                return False
+            if playback.buffered is not None:
+                return self._buffered_video(frame.identity[1], source) is not None
+            # A late final sample can prevent the preemptive switch. We
+            # need no retained texture to replace an already displayed pose
+            # with its cached idle successor. Never reuse it for a GPU draw.
+            hit = self._presented_video_hit
+            return (
+                hit is not None and hit[1] == source[1] and hit is self._video_hit
+                and self._valid_video_output(playback, source[0])
+                and self._dcomp_presented_key == self._dcomp_frame_key()
+            )
+        if (playback.mask is None
+                or frame.identity[:3] != (self._catalog.pet_id, action, quality)):
+            return False
+        source = self._video_source(frame)
+        return source is not None and source[0] == playback.video
+
+    def is_decoding_pose(self, action: ActionKey, index: int) -> bool:
+        """An exact request may still be decoding after the WebP fallback deadline."""
+        target = self._video_pose_target
+        return (target is not None and self._video_decode_mode == "auto"
+                and target == self._catalog.video_cell(action, index))
 
     def is_video_pending_for(self, action: ActionKey, index: int) -> bool:
         """Return whether the exact (action, index) GPU video pose is actively decoding."""
@@ -732,7 +1381,25 @@ class PetWindow(QWidget):
                     and getattr(self._catalog, "has_video", False) and self.isVisible()
                     and not self._is_media_blocked()
                     and (source := self._video_source(self._current_frame)) and source[0] == waiting):
-                self._present_current_frame()
+                atlas = self._retained_loop()
+                if atlas is not None and atlas.video is waiting:
+                    self._request_video(atlas.key[0][1], atlas.index_now())
+                else:
+                    self._present_current_frame()
+            return
+        if playback is self._click_video:
+            action = self._click_sheet_action
+            if (action is not None and self.body_click_pending and self._current_frame is not None
+                    and not playback.finished and playback.mask is not None and playback.has_ready(playback.target)
+                    and hasattr(self._dcomp, "prime_preview")):
+                self._click_sheet_action = None
+                try:
+                    quality = self._current_frame.identity[2]
+                    pose = self._prepare_idle_pose(action, 0, quality, None, preview=playback)
+                    if pose is not None:
+                        self._dcomp.prime_preview(pose)
+                except Exception:
+                    _LOGGER.debug("Click prefetch unavailable", exc_info=True)
             return
         if playback is not self._video or self._closing or not self.isVisible() or self._is_media_blocked():
             return
@@ -742,6 +1409,12 @@ class PetWindow(QWidget):
         opening = self._video_opening_target
         pose = self._video_pose_target
         if playback.finished:
+            if (opening is None and pose is None and self._current_frame is not None
+                    and (current_source := self._video_source(self._current_frame)) is not None
+                    and self._buffered_video(self._current_frame.identity[1], current_source) is not None):
+                # A failed speculative idle read does not invalidate the
+                # outgoing samples. Retire on the next non-buffered request.
+                return
             # Device recreation discards the WebP swapchain too.
             redraw = playback.lost_device or self.video_hw_active or self._scaled_image.isNull()
             self._retire_failed_video(playback)
@@ -756,6 +1429,12 @@ class PetWindow(QWidget):
             self._video_pose_target = None
         elif (self._current_frame is not None
               and self._video_source(self._current_frame) == (playback.video, playback.target)):
+            # A ready sample is not the phase currently visible on a moving loop.
+            atlas = getattr(self._dcomp, "_idle_atlas", None)
+            if (opening is None and pose is None and atlas is not None and atlas.active
+                    and atlas.clock is not None and ((atlas.retired and atlas.decoder_until > monotonic())
+                        or (atlas.video is playback.video and self._retained_loop() is atlas))):
+                return
             # The opening WebP may already be displayed while MF warms up.
             if not self.video_hw_active or playback.index != playback.target:
                 self._present_current_frame()
@@ -781,8 +1460,9 @@ class PetWindow(QWidget):
 
     def _present_video(self, frame: RenderedFrame) -> bool:
         source = self._video_source(frame)
+        buffered = self._buffered_video(frame.identity[1], source) if source is not None else None
         target = self._video_opening_target or self._video_pose_target
-        if target is not None:
+        if target is not None and buffered is None:
             if source != target:
                 # A repaint must not undo a newer request, even within the same MP4.
                 return False
@@ -793,13 +1473,33 @@ class PetWindow(QWidget):
             self.release_video()
             return False
         video, cell = source
-        if not self._request_video(frame.identity[1], frame.identity[3]):
+        idle = self._idle_pose
+        if (idle is not None and (idle.frame is not frame or buffered is not None
+                or self._video is None or not self._has_idle_mask(idle)
+                or idle.video is not video or not self._valid_video_output(self._video, video, cached=True)
+                or self._video.finished or self._scale_preview
+                or idle.size != surface_sizes(frame, self._scale_percent, self.devicePixelRatioF())[2:])):
+            idle = None
+        if idle is not None:
+            try:
+                if self._dcomp.play_idle(idle):
+                    self._video_hit = idle.mask, cell
+                    return True
+            except Exception as error:
+                if device_lost(error):
+                    DEFAULT_VIDEO_BREAKER.record_device_failure(video.codec, self._video.device, str(error))
+                    self.release_video(keep_hit=True)
+                    self._recover_video_device()
+                    return False
+                raise
+        if buffered is None and not self._request_video(frame.identity[1], frame.identity[3]):
             if self._video is not None:
                 if DEFAULT_VIDEO_BREAKER.is_tripped(self._video.video.codec, device=self._video.device):
                     self.release_video(keep_hit=True)
             return False
         playback = self._video
-        gpu = playback.frame
+        gpu = buffered.frames[cell] if buffered is not None else playback.frame
+        mask = buffered.mask if buffered is not None else playback.mask
         try:
             if gpu.height % 2:
                 raise ValueError("Invalid stacked alpha height")
@@ -809,10 +1509,11 @@ class PetWindow(QWidget):
                 gpu.texture, gpu.subresource_index, content_w=gpu.width, content_h=gpu.height // 2,
                 dst_w=width, dst_h=height, is_p010=gpu.is_p010, full_range=video.color_range == "full",
                 mirror=frame.canonical_x_flipped, opacity=layer.opacity_percent / 100,
+                **({"idle_pose": idle} if idle is not None else {}),
             ):
                 raise RuntimeError("DirectComposition rejected the video frame")
-            if playback.mask is not None:
-                self._video_hit = playback.mask, cell
+            if mask is not None:
+                self._video_hit = mask, cell
             return True
         except Exception as exc:
             lost = device_lost(exc) or getattr(self._dcomp, "video_device_lost", False)
@@ -914,7 +1615,8 @@ class PetWindow(QWidget):
         self._dcomp_hit_timer.start()
         return True
 
-    def _teardown_dcomp(self, *, permanent: bool = False) -> None:
+    def _teardown_dcomp(self, *, permanent: bool = False) -> bool:
+        """Release the presenter and report whether its owner's cache was cleared."""
         self.release_video()
         self._dcomp_hit_timer.stop()
         presenter, self._dcomp = self._dcomp, None
@@ -923,11 +1625,25 @@ class PetWindow(QWidget):
         self._dcomp_presented_key = None
         if permanent:
             self._dcomp_failed = True
+        cleared = False
         if presenter is not None:
             self._last_dcomp_hresult = getattr(presenter, "creation_hresult", None)
-            presenter.close()
+            if self._closing and callable(getattr(type(presenter), "retire", None)):
+                from .async_preloader import collect_retired_images
+
+                # A native close event can arrive before the host hides the pet.
+                # Hand off the pixel references while the device is still here.
+                images = None
+                try:
+                    images = collect_retired_images(self._clear_surface_cache)
+                    cleared = True
+                finally:
+                    self._graphics_retirement = presenter.retire(images)
+            else:
+                presenter.close()
         if self.testAttribute(Qt.WidgetAttribute.WA_PaintOnScreen):
             self.setAttribute(Qt.WidgetAttribute.WA_PaintOnScreen, False)
+        return cleared
 
     def _sync_dcomp_click_through(self, *, verify: bool = True) -> None:
         presenter = self._dcomp
@@ -985,9 +1701,9 @@ class PetWindow(QWidget):
         if not self._dcomp_hit_timer.isActive():
             self._dcomp_hit_timer.start()
 
-    def _dcomp_frame_key(self) -> tuple[object, ...] | None:
+    def _dcomp_frame_key(self, *, retained: bool = False) -> tuple[object, ...] | None:
         frame = self._current_frame
-        if frame is None or (self._scaled_image.isNull() and not self.video_hw_active):
+        if frame is None or (not retained and self._scaled_image.isNull() and not self.video_hw_active):
             return None
         return (
             frame.identity,
@@ -1018,7 +1734,21 @@ class PetWindow(QWidget):
             return
         previous_hit = self._video_hit
         self._video_hit = None
-        if frame is not None and getattr(self._catalog, "has_video", False) and self.isVisible():
+        strip = self._idle_pose
+        if strip is not None:
+            if (strip.video is not None or strip.frame is not frame or self._scale_preview
+                    or self._closing or self._is_media_blocked()):
+                strip = None
+            elif strip.hit_image is not None:
+                # Native sprites have a distinct hit-test resolution. The
+                # compositor receives only the exact, already scaled surface.
+                strip = replace(
+                    strip, frame=replace(frame, image=self._scaled_image), size=self._scaled_image.size().toTuple(),
+                    hit_image=None if self._actor_footprint else frame.body_image,
+                )
+            elif frame.image is not self._scaled_image:
+                strip = None
+        if frame is not None and strip is None and getattr(self._catalog, "has_video", False) and self.isVisible():
             presented = self._present_video(frame)
             if presented:
                 self._fallback_serial = None
@@ -1079,7 +1809,12 @@ class PetWindow(QWidget):
             and self._current_frame is not None
             and not self._scaled_image.isNull()
         ):
-            if presenter.present(self._scaled_image, mirrored=self._current_frame.mirrored):
+            image, mirror = self._scaled_image, self._current_frame.mirrored
+            if mirror and self._current_frame.canonical_x_flipped:
+                # Present and a DComp transform commit can land on different refreshes.
+                # Keep the shared source and its hit mask in canonical coordinates.
+                image, mirror = presenter.mirrored_strip(image), False
+            if presenter.present(image, mirrored=mirror, **({"idle_pose": strip} if strip is not None else {})):
                 self._presented_video_hit = None
                 self._dcomp_presented_key = self._dcomp_frame_key()
                 self._finish_frame_presentation()
@@ -1194,11 +1929,12 @@ class PetWindow(QWidget):
         self._transition_buffer.release()
         self._discard_frame_presentation()
         self.cancel_pending_click()
-        self._teardown_dcomp(permanent=False)
+        cleared = self._teardown_dcomp(permanent=False)
         self._scaled_image = QImage()
         self._scaled_mask = None
         self._preview_base_image = None
-        self._clear_surface_cache()
+        if not cleared:
+            self._clear_surface_cache()
         if self._current_frame is not None:
             self._current_frame = self._current_frame.body_only()
 
@@ -1208,7 +1944,7 @@ class PetWindow(QWidget):
     def set_render_session(self, session: DecodeSession) -> None:
         previous = self._render_session
         if previous is not session:
-            self.release_video()
+            self.release_video(retire_idle=True)
             if self._fallback_running:
                 self._surface_serial += 1
             self._fallback_serial = None
@@ -1516,6 +2252,8 @@ class PetWindow(QWidget):
         self._discard_frame_presentation()
         self._surface_serial += 1
         previous = self._current_frame
+        if self._idle_pose is not None and self._idle_pose.frame is not frame:
+            self._idle_pose = None
         # A cached fallback may trail the clock by one or two cells. It must
         # not retarget a late decoder away from the exact requested cell.
         if (self._video is None or not self._video.overdue or self._video_pose_target is None
@@ -1523,9 +2261,16 @@ class PetWindow(QWidget):
                 or source[0] != self._video.video or source[1] == self._video.target):
             self._video_pose_target = None
         self._video_hit = None
-        if self._video is not None and self._video.mask is not None:
-            if self._video_source(frame) == (self._video.video, self._video.index):
+        if self._video is not None:
+            source = self._video_source(frame)
+            if (self._idle_pose is not None and self._idle_pose.frame is frame
+                    and source is not None and self._idle_pose.video is source[0]
+                    and self._has_idle_mask(self._idle_pose)):
+                self._video_hit = self._idle_pose.mask, source[1]
+            elif self._video.mask is not None and source == (self._video.video, self._video.index):
                 self._video_hit = self._video.mask, self._video.index
+            elif source is not None and (saved := self._buffered_video(frame.identity[1], source)) is not None:
+                self._video_hit = saved.mask, source[1]
         form_key = self.body_hit_context()[1] if self.body_hit_context is not None else self._last_form_key
         screen_dpr = max(1.0, float(self.devicePixelRatioF()))
         gpu_only_fast = (
@@ -1913,6 +2658,9 @@ class PetWindow(QWidget):
         v = (local_position.y() - body.y()) / body_h
         if self._video_hit is not None:
             mask, index = self._video_hit
+            atlas = getattr(self._dcomp, "_idle_atlas", None)
+            if atlas is not None and atlas.active:
+                index = atlas.hit_cell(mask, index)
             if not mask.hit_test(index, u, v, mirrored=frame.canonical_x_flipped):
                 return None
             return int(u * frame.body_rect.width()), int(v * frame.body_rect.height())
@@ -1921,6 +2669,9 @@ class PetWindow(QWidget):
             return None
         width = image.width()
         x, y = int(u * width), int(v * image.height())
+        atlas = getattr(self._dcomp, "_idle_atlas", None)
+        if atlas is not None and atlas.active and (alpha := atlas.strip_mask(frame)) is not None:
+            return (x, y) if alpha.pixelIndex(int(u * alpha.width()), int(v * alpha.height())) else None
         source_x = width - 1 - x if frame.mirrored else x
         return (x, y) if image.pixelColor(source_x, y).alpha() > 0 else None
 
@@ -1956,7 +2707,9 @@ class PetWindow(QWidget):
 
     def set_catalog(self, catalog: AnimationCatalog) -> None:
         """Replace the active catalog without recreating the window."""
-        self.release_video()
+        if self._enable_dcomp and self._video_decode_mode == "auto" and catalog.has_video:
+            prewarm_hardware_capabilities(video=True)
+        self.release_video(retire_idle=True)
         self._failed_video_assets.clear()
         self.cancel_pending_click()
         self._discard_frame_presentation()
@@ -1992,6 +2745,30 @@ class PetWindow(QWidget):
         if self.isVisible():
             self.stacking_changed.emit(self.instance_id)
 
+    def retime_loop(self, action: ActionKey, clock: IdleClock | None) -> bool:
+        if clock is None or self._video_opening_target is not None or self._video_pose_target is not None:
+            return False
+        atlas = self._retained_loop(switching=True)
+        if (atlas is None or atlas.key[0][1] != action
+                or not self._dcomp.retime_loop(self._current_frame, clock, visible=self.isVisible())):
+            return False
+        if self._idle_pose is not None and self._idle_pose.frame is self._current_frame:
+            self._idle_pose = replace(self._idle_pose, clock=clock)
+        return True
+
+    def _retained_loop(self, *, switching: bool = False) -> IdleAtlas | None:
+        atlas = getattr(self._dcomp, "_idle_atlas", None)
+        frame = self._current_frame
+        if (atlas is None or frame is None or self._closing or self._scale_preview
+                or self._is_media_blocked() or not atlas.active
+                or (atlas.retired and not (switching and atlas.decoder_until > monotonic()))
+                or not atlas.complete or atlas.clock is None or atlas.motion or atlas.spec.loops is not None
+                or atlas.key[0] != frame.identity[:3] or atlas.key[1] != frame.canonical_x_flipped
+                or self._dcomp_presented_key is None
+                or self._dcomp_presented_key != self._dcomp_frame_key(retained=True)):
+            return None
+        return atlas
+
     def showEvent(self, event: QEvent) -> None:
         super().showEvent(event)
         if self._render_session is not None:
@@ -1999,7 +2776,19 @@ class PetWindow(QWidget):
         if self._dcomp_eligible() and self._ensure_dcomp():
             if self._dcomp is not None:
                 self._dcomp.sync_geometry(visible=True, force_zorder=True)
-            if self._current_frame is not None and (
+            atlas = self._retained_loop()
+            if atlas is not None:
+                # Reopen at the current phase, never at the last pre-hide sample.
+                if self._video_decode_mode == "auto" and self._catalog.has_video:
+                    self._request_video(atlas.key[0][1], atlas.index_now())
+                if ((atlas.video is not None and self._video_decode_mode == "webp_only")
+                        or (atlas.video is None and self._video is not None)):
+                    self._dcomp.continue_until_redraw(self._current_frame)
+                if atlas.active and self.hardware_accelerated:
+                    self._finish_frame_presentation()
+                else:
+                    self._present_current_frame()
+            elif self._current_frame is not None and (
                 not self._scaled_image.isNull() or getattr(self._catalog, "has_video", False)
             ):
                 self._present_current_frame(dcomp_checked=True)
@@ -2027,7 +2816,12 @@ class PetWindow(QWidget):
             self._render_session.set_visible(False)
         self._dcomp_hit_timer.stop()
         if self._dcomp is not None and self._dcomp.active:
-            self._dcomp.hide()
+            if hasattr(self._dcomp, "cancel_idle_decoder"):
+                self._dcomp.cancel_idle_decoder()
+            if self._retained_loop() is not None:
+                self._dcomp.hide(keep_loop=True)
+            else:
+                self._dcomp.hide()
         super().hideEvent(event)
         self.visual_visibility_changed.emit(False)
         self.input_geometry_changed.emit(self.instance_id)
@@ -2233,21 +3027,26 @@ class PetWindow(QWidget):
                 self._cancel_pointer_capture()
                 super().mouseMoveEvent(event)
                 return
-            if not self._drag_active:
+            starting = not self._drag_active
+            if starting:
                 # The window itself can move under a stationary pointer.
                 movement = event.globalPosition() - press_position
                 threshold = QGuiApplication.styleHints().startDragDistance()
                 if movement.manhattanLength() < threshold:
                     event.accept()
                     return
-                self._drag_active = True
-                self.cancel_pending_click()
-                self.drag_started.emit()
-                if self.active_drag_press is not press_position:
-                    event.accept()
-                    return
-            target = (event.globalPosition() - offset).toPoint()
-            self.drag_moved.emit(target)
+            # A drag can replace a wide action with a smaller idle pose. Submit
+            # that pose at its final position, without a move at the old anchor.
+            with self.presentation_tick() if starting and self.hardware_accelerated else nullcontext():
+                if starting:
+                    self._drag_active = True
+                    self.cancel_pending_click()
+                    self.drag_started.emit()
+                    if self.active_drag_press is not press_position:
+                        event.accept()
+                        return
+                target = (event.globalPosition() - offset).toPoint()
+                self.drag_moved.emit(target)
             event.accept()
             return
         self.input_geometry_changed.emit(self.instance_id)

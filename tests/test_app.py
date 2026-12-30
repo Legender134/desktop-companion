@@ -68,6 +68,22 @@ def test_digit_and_random_action_mapping_uses_the_current_pack(qapp, pet_id, slo
         controller.shutdown()
 
 
+def test_primary_runtime_shares_playback_flags_during_landing_and_form_resume(qapp, monkeypatch):
+    controller, *_ = _controller(qapp)
+    try:
+        controller.start()
+        pet = controller.primary_instance
+        assert pet is not None
+        for field in ("_in_playback_tick", "_visual_suspended"):
+            assert getattr(controller, field) is False
+            with monkeypatch.context() as patch:
+                patch.setattr(pet, field, True)
+                assert getattr(controller, field) is True
+            assert getattr(controller, field) is False
+    finally:
+        controller.shutdown()
+
+
 @pytest.mark.parametrize("locked", [False, True])
 def test_guzheng_fixed_digits_and_double_click_stay_in_form_and_refresh_the_matrix(qapp, qtbot, locked):
     controller, _, _, hooks, _ = _controller(
@@ -722,7 +738,7 @@ def test_remaining_menu_commands_hook_digit_and_activation(qapp):
     controller.dispatch_menu(MenuCommand("center"))
     controller.dispatch_menu(MenuCommand("about"))
     assert about == [
-        ("关于桌面灵伴", "桌面灵伴 3.9.7\n可用宠物：4（南宫婉Q版、十一、宋玉、紫灵）")
+        ("关于桌面灵伴", "桌面灵伴 3.9.8\n可用宠物：4（南宫婉Q版、十一、宋玉、紫灵）")
     ]
 
     hooks[0].digit_pressed.emit(4)

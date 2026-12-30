@@ -8,6 +8,7 @@ import ctypes
 from dataclasses import InitVar, dataclass, field, replace
 from functools import partial
 from itertools import islice
+from math import ceil
 import os
 from pathlib import Path
 from random import Random
@@ -79,6 +80,10 @@ if TYPE_CHECKING:
 
 
 _VOICE_TOGGLES = {"voice_enabled", "voice_subtitles_enabled", "voice_autoplay_enabled", "voice_on_click_enabled"}
+_UHD_WIDE_BUFFER_MS = 700
+# Include the current sample. Keep about 120 ms ahead in 60 fps one-shot
+# effects without growing the queue for slow playback, previews or loops.
+_WIDE_VIDEO_SAMPLES = {"normal": 8, "fast": 11}
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
@@ -336,12 +341,13 @@ class PetInstance(QObject):
                 self.catalog, instance_id=self.instance_id, decode_session=self._render_session,
                 use_window_mask=sys.platform != "win32",
                 enable_dcomp=_dcomp_enabled(),
+                video_decode_mode=self._settings.video_decode_mode,
             )
         else:
             self.window = window_factory(self.catalog)
             self.window.set_render_session(self._render_session)
-        if self._settings.video_decode_mode != "auto":
-            self.window.set_video_decode_mode(self._settings.video_decode_mode)
+            if self._settings.video_decode_mode != "auto":
+                self.window.set_video_decode_mode(self._settings.video_decode_mode)
         try:
             self.window.instance_id = self.instance_id
             self.window.body_hit_context = lambda: (self.generation, self.stable_form_id)
@@ -374,6 +380,7 @@ class PetInstance(QObject):
                 )
         self._playback_token = 0
         self._timeline_serial = 0
+        self._idle_standby_serial = -1
         self._preparing_pose_serial: int | None = None
         self._voice_form_serial = 0
         self._in_playback_tick = False
@@ -385,6 +392,7 @@ class PetInstance(QObject):
         self._outgoing_idle: tuple[ActionKey, int, int] | None = None
         self._opening_surface = None
         self._stream_request: tuple[object, int, int, bool] | None = None
+        self._covered_request: tuple[object, int, int, bool] | None = None
         self._opening_native: RenderedFrame | None = None
         self._dpr_refresh: _DprRefresh | None = None
         self._dpr_timeout = QTimer(self)
@@ -395,6 +403,10 @@ class PetInstance(QObject):
         self._visual_suspended = False
         self._hidden_deadlines: set[str] = set()
         self._active_strip_action: tuple[ActionKey, tuple[str, str] | None] | None = None
+        self._wide_trim = QTimer(self)
+        self._wide_trim.setSingleShot(True)
+        self._wide_trim.setInterval(5000)
+        self._wide_trim.timeout.connect(self._trim_spent_wide_streams)
         self._strip_coverage: tuple[object, ...] | None = None
         self._strip_plan = object()
         self._click_prefix: object | None = None
@@ -408,6 +420,11 @@ class PetInstance(QObject):
         self._strip_occurrence: tuple[tuple[object, ...], int] | None = None
         self._fallback_presentation_count = 0
         self._last_resident_form: str | None = None
+        self._walk_form = None
+        self._walk_clips: list[ActionKey] = []
+        self._walk_recheck = False
+        self._walk_rows = []
+        self._walk_due = 0.0
         self._preloader.preloadFinished.connect(self._on_preload_finished, Qt.ConnectionType.QueuedConnection)
         self._preloader.frameReady.connect(self._on_stream_frame_ready, Qt.ConnectionType.QueuedConnection)
         self._preloader.frameFailed.connect(self._on_stream_frame_failed, Qt.ConnectionType.QueuedConnection)
@@ -528,19 +545,28 @@ class PetInstance(QObject):
             return
         zones = self.catalog.hit_zones_for(hit.form_id) if hit.zone_eligible else ()
         zone = next((z for z in sorted(zones, key=lambda z: -z.priority) if z.contains(hit.nx, hit.ny)), None)
-        if zone is not None:
-            candidate = max((
-                choice for choice in zone.actions
-                if hit.form_id in self.catalog.forms_for_action(choice.action)
-                and not self.catalog.is_speaking_action(choice.action)
-            ), key=lambda choice: choice.weight, default=None)
-            if candidate is not None:
-                self._warm_click_prefix(candidate.action)
+        choices = [
+            (choice.action, choice.weight) for choice in zone.actions
+            if hit.form_id in self.catalog.forms_for_action(choice.action)
+            and not self.catalog.is_speaking_action(choice.action)
+        ] if zone is not None else []
+        if not choices:
+            choices = self._playback.random_candidates(self, manual=True)
+        if not choices:
+            return
+        if type(self._rng) is not Random:
+            self._warm_click_prefix(max(choices, key=lambda item: item[1])[0])
+            return
+        # A double click, a cooldown change, or another draw can still supersede
+        # this guess. The actual click always performs its own selection.
+        preview = Random(0)
+        preview.setstate(self._rng.getstate())
+        ticket = preview.randrange(sum(weight for _, weight in choices))
+        for action, weight in choices:
+            if ticket < weight:
+                self._warm_click_prefix(action)
                 return
-        choices = self._playback.random_candidates(self, manual=True)
-        if choices:
-            action, _ = max(choices, key=lambda item: item[1])
-            self._warm_click_prefix(action)
+            ticket -= weight
 
     def handle_body_click(self, hit: BodyHit) -> None:
         if (self._shut_down or hit.instance_id != self.instance_id or self.is_stale(hit.generation)
@@ -650,7 +676,7 @@ class PetInstance(QObject):
 
     def _suspend_pack_rendering(self) -> None:
         self.window.cancel_pending_click()
-        self.window.release_video()
+        self.window.release_video(retire_idle=True)
         if self._pack_paused_timers is None:
             self._pack_paused_timers = (self.wander_timer.remainingTime(), self.autonomous_timer.remainingTime())
         self.wander_timer.stop()
@@ -706,7 +732,10 @@ class PetInstance(QObject):
             # Cancellation returns whether there was a runtime to cancel.
             ("runtime", lambda: self._hard_cancel_runtime(show_cleanup=False) or None),
             ("preloader", partial(self._preloader.shutdown, deadline=deadline)),
-            ("video workers", partial(self.window.wait_for_video_workers, deadline=deadline)),
+            # While other pets are live the retirement timer retries pending
+            # video and graphics releases. Only shutdown needs a blocking join.
+            ("video workers", partial(self.window.wait_for_video_workers,
+                                      deadline=deadline if self.host._shut_down else monotonic())),
             ("session", self._render_session.detach),
             ("audio cache", self._audio_player.clear_cache),
             ("frame cache", self.catalog.clear_frame_cache),
@@ -2289,6 +2318,9 @@ class PetInstance(QObject):
         self._pack_paused_timers = None
         self._opening_surface = None
         self._last_resident_form = None
+        self._walk_form = None
+        self._walk_rows = []
+        self._walk_clips = []
         self._playback_token += 1
         self._preloader.set_render_session(self._render_session)
         if previous_multiform.engaged:
@@ -2635,9 +2667,14 @@ class PetInstance(QObject):
         else:
             self.gaze_timer.stop()
 
-    def _sync_animation_timer_pacing(self, presented_at: int | None = None) -> None:
+    def _sync_animation_timer_pacing(self, presented_at: int | None = None, *, speed_changed: bool = False) -> None:
+        if self._visual_suspended:
+            if (speed_changed and self._started and not self._shut_down
+                    and self._paused_idle_frame is None and self._pending_transaction is None):
+                self.window.retime_loop(self.timeline.action, self._playback.idle_clock(self))
+            return
         if (not self._started or self._shut_down or self._paused_idle_frame is not None
-                or self._visual_suspended or self._dpr_refresh is not None
+                or self._dpr_refresh is not None
                 or self.window.presentation_active
                 or self.host._pack_media_blocked(self.catalog.manifest_path)
                 or (self._pending_playback is not None and not self._pending_idle_active()
@@ -2652,6 +2689,11 @@ class PetInstance(QObject):
         delay = self._pending_idle_delay(reference) if self._pending_idle_active() else (
             self._playback.next_frame_delay_ms(self, reference, motion_samples=motion_samples)
         )
+        if (speed_changed and self._pending_transaction is None
+                and not self.window.retime_loop(self.timeline.action, self._playback.idle_clock(self))
+                and self.window.playing_cached_idle(self.timeline.action)):
+            # A different cached clip may still need a normal presentation.
+            delay = 1
         self._animation_deadline = reference + delay
         wake = reference + min(delay, *motion_samples) if motion_samples else self._animation_deadline
         self._motion_deadline = wake if wake < self._animation_deadline else None
@@ -2705,14 +2747,29 @@ class PetInstance(QObject):
 
     def _pending_idle_delay(self, now_ms: int) -> int:
         outgoing = self._outgoing_idle
-        return self.catalog.spec(outgoing[0]).ms_until_next_frame(now_ms - outgoing[1]) if outgoing else 16
+        if outgoing is None:
+            return 16
+        idle, started_ms, _ = outgoing
+        spec = self.catalog.spec(idle)
+        if (idle, started_ms) == (self.timeline.action, self.timeline.started_ms):
+            elapsed = self._playback.adjusted_time(self, now_ms) - started_ms
+            boundary = elapsed + spec.ms_until_next_frame(elapsed)
+            return self._playback._delay_to_source_time(self, now_ms, boundary)
+        return spec.ms_until_next_frame(now_ms - started_ms)
 
     def _render_pending_idle(self, now_ms: int) -> None:
         outgoing = self._outgoing_idle
         if outgoing is not None:
             idle, started_ms, ready_duration_ms = outgoing
             spec = self.catalog.spec(idle)
+            if (idle, started_ms) == (self.timeline.action, self.timeline.started_ms):
+                now_ms = self._playback.adjusted_time(self, now_ms)
             elapsed = max(0, now_ms - started_ms)
+            if self._pending_video_opening():
+                pose = self.window.buffered_video_pose(idle, spec.frame_index_at(elapsed), self._effects_quality())
+                if pose is not None:
+                    self._show_frame(pose, lookahead=False)
+                return
             if not self._show_cached_pose(idle, spec.frame_index_at(elapsed)) and ready_duration_ms > 0:
                 # Loop the ready prefix when the visible idle advances into a cold row.
                 self._show_cached_pose(idle, spec.frame_index_at(elapsed % ready_duration_ms))
@@ -2731,6 +2788,8 @@ class PetInstance(QObject):
         return spec.frame_start_ms(ready)
 
     def _release_strip_plan(self) -> None:
+        self._wide_trim.stop()
+        self._render_session.surface_cache.trim_spent_streams(frozenset())
         if self._opening_runway is not None:
             self._preloader.release_opening_reservation(self._opening_runway)
             self._opening_runway = None
@@ -2758,20 +2817,23 @@ class PetInstance(QObject):
         if lent is not None:
             self._preloader.surface_cache.restore_resident_tail(self._wide_idle_plan, lent)
 
-    def _reset_strip_selection(self) -> None:
-        self._release_strip_plan()
+    def _clear_strip_refill(self) -> None:
         self._refill_pending = None
         self._refill_denied = None
         self._strip_refill = None
         self._strip_playhead = None
         self._strip_occurrence = None
+        self._strip_coverage = None
+
+    def _reset_strip_selection(self) -> None:
+        self._release_strip_plan()
+        self._clear_strip_refill()
         self._outgoing_idle = None
         self._wide_rows_ready = False
-        self._stream_request = None
+        self._stream_request = self._covered_request = None
         self._retire_dpr_refresh()
         self._dpr_rejected_strip = None
         self._active_strip_action = None
-        self._strip_coverage = None
 
     def _cancel_playback_preload(self, *, resume_pacing: bool = True, superseded: bool = False) -> None:
         self._pack_paused_opening = None
@@ -2804,13 +2866,37 @@ class PetInstance(QObject):
             if self._active_strip_action is not None:
                 self._release_strip_plan()
                 self._preloader.cancel_strip_work()
+                if (overlay is None and self.catalog.is_wide_action(self._active_strip_action[0])
+                        and self.catalog.definition(visual_action).role is ActionRole.IDLE):
+                    self._wide_trim.start()
             self._active_strip_action = context
-            self._refill_pending = None
-            self._refill_denied = None
-            self._strip_coverage = None
-            self._strip_refill = None
-            self._strip_playhead = None
-            self._strip_occurrence = None
+            self._clear_strip_refill()
+
+    def _retire_wide_fallback(self, action: ActionKey, index: int) -> None:
+        """Stop speculative strips when the same action has recovered on the GPU."""
+        head = self._strip_playhead
+        if (head is None or head[:2] != (self._playback_token, action) or index <= head[2] + 1
+                or self._opening_runway is not None or not self.window.video_caught_up(action, index)):
+            return
+        # Preserve ready cells, pinned work, the return-to-idle reservation
+        # and all sibling plans. A subsequent miss must be able to refill.
+        self._clear_strip_refill()
+        self._preloader.cancel_strip_work()
+        self._preloader.surface_cache.release_stream_plan(self._strip_plan)
+
+    def _trim_spent_wide_streams(self) -> None:
+        if (self._shut_down or self._visual_suspended or self._pending_transaction is not None
+                or self._dpr_refresh is not None or self._preview_scale_percent is not None
+                or self._showcase_active or self._playback._preview_clip
+                or self._active_strip_action != (self.catalog.idle_action_for(self._current_form()), None)):
+            return
+        # Mapped or looping animations can reuse their final cells at the start.
+        actions = frozenset(
+            action for action in self.catalog.action_ids
+            if self.catalog.is_wide_action(action) and self.catalog.spec(action).loops == 1
+            and self.catalog.definition(action).layers[0].frame_map is None
+        )
+        self._render_session.surface_cache.trim_spent_streams(actions)
 
     def _ready_surface(
         self, identity: object, scale: int, dpr: float, cap: bool, *, resident: bool = False,
@@ -2831,6 +2917,7 @@ class PetInstance(QObject):
 
     def _present_opening(self, transaction: PlaybackTransaction, ready) -> None:
         # Hold the exact pixels across the callback, even if lookahead evicts their cache entry.
+        serial = self._timeline_serial
         previous = self._opening_surface
         previous_native = self._opening_native
         if transaction.native_opening:
@@ -2850,7 +2937,10 @@ class PetInstance(QObject):
         finally:
             self._opening_surface = previous
             self._opening_native = previous_native
-        self._sync_animation_timer_pacing()
+        # Starting subtitles or audio after frame zero can cross the first
+        # boundary. Schedule from the new timeline's origin so an overdue
+        # wake samples the live media clock immediately.
+        self._sync_animation_timer_pacing(self.timeline.started_ms if self._timeline_serial != serial else None)
 
     def _playback_binding(self) -> tuple[object, ...]:
         return self.pet_id, self.catalog, self.generation, self.pack_revision, self._playback
@@ -2967,13 +3057,18 @@ class PetInstance(QObject):
                 duration = self._cached_idle_duration(idle, scale, dpr, quality, self._cap_to_native(idle))
                 if duration or wide:
                     self._outgoing_idle = idle, started, duration
+        if self._outgoing_idle is not None and self.window.playing_cached_idle(self._outgoing_idle[0]):
+            # A timed-out opening releases the reader, but this idle still
+            # advances independently. Never replace it with a short prefix.
+            self._outgoing_idle = None
         if allow_video_opening and self._started and overlay is None and catalog.has_video and (grouped or streaming):
             video_claimed, video_pose = self.window.prepare_video_opening(visual, 0, quality)
             if video_claimed:
-                # Hold the current frame cleanly during the ~15-25 ms GPU decode
-                # instead of letting _render_pending_idle snap back to cached WebP
-                # idle prefix frames or retarget the video worker back to idle.
-                self._outgoing_idle = None
+                # Keep only the live idle clock and its exact decoded lookahead.
+                # On exhaustion, hold the last frame without a WebP prefix jump.
+                if (video_pose is not None or not wide or self.timeline.action != idle
+                        or not self.window.has_buffered_video(idle)):
+                    self._outgoing_idle = None
                 video_tx = replace(transaction, grouped=False, video_opening=True)
                 if wide:
                     self._protect_wide_return(idle, scale, dpr, quality)
@@ -2991,7 +3086,11 @@ class PetInstance(QObject):
                     self._present_opening(video_tx, None)
                     return
                 self._pending_transaction = video_tx
-                QTimer.singleShot(500, self, partial(self._expire_video_opening, video_tx))
+                action_clip = (not wide and owner is PlaybackOwner.MANUAL and opening_identity is not None
+                               and catalog.definition(visual).role is ActionRole.INTERACTION)
+                if action_clip:
+                    QTimer.singleShot(95, self, partial(self._backup_video_opening, video_tx))
+                QTimer.singleShot(185 if action_clip else 500, self, partial(self._expire_video_opening, video_tx))
                 self._sync_animation_timer_pacing()
                 return
         if self._outgoing_idle is not None and self.window.video_hw_active:
@@ -3123,15 +3222,29 @@ class PetInstance(QObject):
             )
             self._queue_action_rows(visual, 0, quality)
 
-    def _watch_stream_frame(self, key: object, scale: int, dpr: float, cap: bool) -> None:
+    def _watch_stream_frame(self, key: object, scale: int, dpr: float, cap: bool, *, covered: bool = False) -> None:
         self._stream_request = (key, scale, round(dpr * 1000), cap)
+        self._covered_request = self._stream_request if covered else None
         self._preloader.watch_frame(key, scale, dpr, cap_to_native=cap)
+
+    def _backup_video_opening(self, pending: PlaybackTransaction) -> None:
+        if (self._pending_transaction is not pending or not pending.video_opening
+                or self._shut_down or self._visual_suspended or self._preview_scale_percent is not None
+                or self.catalog is not pending.catalog or self.generation != pending.generation
+                or self._current_form() != pending.form or self.host._pack_media_blocked(self.catalog.manifest_path)
+                or not self.window.is_video_opening_in_flight(pending.action, 0)):
+            return
+        self._request_speculative_opening(pending.action, object())
 
     def _expire_video_opening(self, pending: PlaybackTransaction) -> None:
         if self._pending_transaction is pending and pending.video_opening:
             self._on_video_frame_available(expired=True)
 
     def _on_video_frame_available(self, *, expired: bool = False) -> None:
+        if self._settings.video_decode_mode == "webp_only":
+            # A decoder change may evict individual motion sheets. Revisit
+            # the list on return to video, keeping the ones still available.
+            self._walk_recheck = True
         pending = self._pending_transaction
         if pending is not None and pending.video_opening:
             if (self._shut_down or self._visual_suspended or pending.token != self._playback_token
@@ -3143,7 +3256,12 @@ class PetInstance(QObject):
                 self._restore_behavior_timers()
                 return
             quality = pending.target[3]
-            pose = None if expired else self.window.video_pose(pending.action, 0, quality, consume_opening=True)
+            action_clip = (not pending.wide and pending.owner is PlaybackOwner.MANUAL
+                           and pending.opening_identity is not None
+                           and self.catalog.definition(pending.action).role is ActionRole.INTERACTION)
+            # The ready signal and timer can both be queued after a long UI turn.
+            accept = not expired or (action_clip and self.window.is_video_opening_in_flight(pending.action, 0))
+            pose = self.window.video_pose(pending.action, 0, quality, consume_opening=True) if accept else None
             if pose is not None:
                 self._pending_transaction = None
                 self._outgoing_idle = None
@@ -3153,7 +3271,10 @@ class PetInstance(QObject):
             if expired or not self.window.is_video_opening_in_flight(pending.action, 0):
                 # Video opening failed or was disabled; seamlessly fall back to WebP opening.
                 self._pending_transaction = None
-                self.window.cancel_video_opening()
+                if expired and action_clip:
+                    self.window.cancel_video_opening(keep_reader=True)
+                else:
+                    self.window.cancel_video_opening()
                 with self._recover_atlas_errors():
                     self._start_when_ready(
                         pending.action, pending.owner, pending.start,
@@ -3175,7 +3296,11 @@ class PetInstance(QObject):
         if pending is not None and pending.grouped and self._wide_rows_ready and key == self._stream_request:
             self._on_preload_finished(generation, pending, None)
             return
-        if key == self._stream_request and pending is None and not self.window.presentation_active:
+        # A clocked loop already covers this deadline. Keep watching for
+        # errors, but don't re-arm a ready notification for the same cell
+        # while cache admission is still pending. The next tick samples it.
+        if (key == self._stream_request and self._stream_request is not self._covered_request
+                and pending is None and not self.window.presentation_active):
             # A late row can still paint its current pose before the following source deadline.
             self._animation_tick(surface_arrived=True)
 
@@ -3300,6 +3425,7 @@ class PetInstance(QObject):
         self._visual_suspended = not visible
         self.host._publish_input_snapshot()
         if not visible:
+            self._walk_form = None
             if not self._applying_pin:
                 self.voice.cancel_automatic()
             self.animation_timer.stop()
@@ -3672,12 +3798,14 @@ class PetInstance(QObject):
         if self._deferred_showcase_music:
             self._sync_form_music()
 
-    def _show_ready_strip(self, action: ActionKey, index: int, quality: str, ready) -> None:
+    def _show_ready_strip(self, action: ActionKey, index: int, quality: str, ready, *, idle_clock=None) -> None:
         frame, scaled, mask = ready
         if frame.identity[1:4] != (action, quality, index) or self.catalog.definition(action).mirror_of is not None:
             frame = self.catalog.make_strip_rendered_frame(action, index, quality, scaled)
         if mask is not None and frame.mirrored:
             mask = mask.flipped(Qt.Orientation.Horizontal)
+        if idle_clock is not None and mask is None and self.window.prepare_idle_strip(frame, scaled, idle_clock):
+            return
         self._show_frame(frame, prescaled=scaled, prescaled_mask=mask, lookahead=False)
 
     def _show_cached_pose(
@@ -3830,25 +3958,95 @@ class PetInstance(QObject):
             displayed = self._presentation.displayed_frame
             if displayed is not None and displayed[0] == catalog.frame_request_key(action, index, quality):
                 return True
-        self._stream_request = None
-        if overlay is None and catalog.has_video and self._opening_surface is None:
-            pose = self.window.video_pose(action, index, quality)
-            if pose is not None:
-                # Keep the action clock and the atomic geometry tick. A GPU-only pose
-                # needs neither a WebP surface nor speculative strip decoding.
-                self._set_strip_context(action, None)
-                self._show_frame(pose, lookahead=False)
+        self._stream_request = self._covered_request = None
+        idle_clock = None
+        # With wandering enabled the base mode stays WANDER between trips.
+        # A planned target hands the window back to the movement timeline.
+        if (loop is True and overlay is None and self._in_playback_tick
+                and self.behavior.mode in (BehaviorMode.IDLE, BehaviorMode.WANDER) and self.wander_target is None
+                and self._preview_scale_percent is None and self._pending_transaction is None
+                and self.timeline.action == action and not self._playback._preview_clip
+                and not self._showcase_active and self._opening_surface is None and self.window.hardware_accelerated):
+            idle_clock = self._playback.idle_clock(self)
+            if (idle_clock is not None and catalog.has_video
+                    and self.window.wait_for_idle_video(action, index, quality, idle_clock)):
                 return True
-            if not synchronous and self.window.is_video_pending_for(action, index):
+        if overlay is None and catalog.has_video and self._opening_surface is None:
+            manual = (
+                self._in_playback_tick and self.behavior.mode is BehaviorMode.MANUAL_ACTION
+                and self._preview_scale_percent is None and self._pending_transaction is None
+                and not self._playback._preview_clip and not self._showcase_active
+            )
+            if (self._in_playback_tick and self.behavior.mode is BehaviorMode.WANDER
+                    and self._motion.phase in ("takeoff", "travel", "land") and self.wander_target is not None
+                    and self._preview_scale_percent is None and self._pending_transaction is None
+                    and not self._playback._preview_clip and not self._showcase_active
+                    and not synchronous and self.timeline.action == action
+                    and self.window.hardware_accelerated):
+                idle_clock = self._playback.idle_clock(self)
+            if (synchronous and index == 0 and self._opening_native is not None and self._handling_click_action
+                    and self.behavior.mode is BehaviorMode.MANUAL_ACTION and self.window.hardware_accelerated
+                    and not catalog.is_wide_action(action) and catalog.definition(action).role is ActionRole.INTERACTION):
+                idle_clock = self.window.confirmed_click_clock(action, quality, self._playback.speed_multiplier(self))
+            manual_wide = manual and catalog.is_wide_action(action)
+            if (manual and loop is False and not manual_wide and self.window.hardware_accelerated
+                    and self.behavior.current_action == self.timeline.action == action
+                    and catalog.definition(action).role is ActionRole.INTERACTION and index >= 1):
+                idle_clock = self._playback.idle_clock(self)
+            if manual and (manual_wide or loop is False):
+                remaining = catalog.spec(action).frame_count - index
+                if 1 <= remaining <= 4:
+                    self.window.prepare_idle_return(action, index, catalog.idle_action_for(self._current_form()))
+                elif (manual_wide and 4 < remaining <= 48 and self._idle_standby_serial != self._timeline_serial
+                      and self.window.video_hw_active):
+                    self._idle_standby_serial = self._timeline_serial
+                    self._prepare_idle_standby(action, quality)
+            samples = _WIDE_VIDEO_SAMPLES.get(self._settings.animation_speed, 0) if manual_wide else 0
+            pose = self.window.video_pose(action, index, quality, wide_window=samples, idle_clock=idle_clock)
+            if pose is not None:
+                # The current GPU pose needs no WebP surface of its own.
+                self._set_strip_context(action, None)
+                if manual_wide and remaining > 48 and self._strip_playhead is not None:
+                    self._retire_wide_fallback(action, index)
+                self._show_frame(pose, lookahead=False)
+                if (idle_clock is not None and catalog.pack_tier == "uhd" and self._walk_due <= monotonic()
+                        and catalog.definition(action).role is ActionRole.IDLE and self.window.playing_cached_idle(action)):
+                    self._warm_walk_row()
+                if (self._in_playback_tick and self._preview_scale_percent is None
+                        and self._pending_transaction is None and not self._playback._preview_clip
+                        and not self._showcase_active and self.catalog is catalog and catalog.pack_tier == "uhd"
+                        and catalog.definition(action).role is ActionRole.IDLE
+                        and (next_index := self.window.take_idle_fallback(action, index)) is not None):
+                    self._prime_idle_gap(action, next_index, quality)
+                return True
+            pending = not synchronous and self.window.is_video_pending_for(action, index)
+            if pending or (not synchronous and self._walk_form is not None and not self._walk_recheck
+                           and catalog.definition(action).role is ActionRole.MOVE
+                           and self.window.is_decoding_pose(action, index)):
                 # Wait for the in-flight GPU frame (~0.5 ms) instead of triggering a
                 # multi-hundred-MB WebP strip refill storm.
                 scale = self._effective_scale_percent()
                 dpr = max(1.0, float(self.window.devicePixelRatioF()))
                 cap = self._cap_to_native(visual_action)
-                self._stream_request = (
-                    catalog.frame_request_key(action, index, quality), scale, round(dpr * 1000), cap,
-                )
-                return False
+                # The first idle row and past fallback rows can already be
+                # resident. Bridge a late sample without a cold read or a
+                # change to the decoder's fallback deadline.
+                if (self._preview_scale_percent is None and self._pending_transaction is None
+                        and catalog.definition(action).role in (ActionRole.IDLE, ActionRole.MOVE)
+                        and self.window.can_show_cached_idle(action, quality)):
+                    cell = catalog.strip_surface_key(action, index, quality)
+                    ready = None if cell is None else self._preloader.cached_frame(
+                        cell, scale, dpr, cap_to_native=cap,
+                    )
+                    if ready is not None:
+                        self._set_strip_context(action, None)
+                        self._show_ready_strip(action, index, quality, ready)
+                        return True
+                if pending:
+                    self._stream_request = (
+                        catalog.frame_request_key(action, index, quality), scale, round(dpr * 1000), cap,
+                    )
+                    return False
         wide = (self._started and overlay is None and catalog.is_wide_action(visual_action)
                 and catalog._simple_strip_layer(visual_action, quality) is not None)
         if self._started and (wide or catalog.streams_action(visual_action)):
@@ -3897,7 +4095,7 @@ class PetInstance(QObject):
                         return True
                     if ready is not None:
                         if simple_strip:
-                            self._show_ready_strip(visual_action, index, quality, ready)
+                            self._show_ready_strip(visual_action, index, quality, ready, idle_clock=idle_clock)
                             self._strip_occurrence = occurrence, index
                         else:
                             frame, scaled, mask = ready
@@ -3906,8 +4104,9 @@ class PetInstance(QObject):
                                                  loop=loop, resident=resident)
                         return True
                     if not synchronous or wide:
-                        self._watch_stream_frame(key, scale, dpr, cap)
-                        if occurrence is not None and not synchronous:
+                        covered = idle_clock is not None and self.window.covers_idle(visual_action, quality, idle_clock)
+                        self._watch_stream_frame(key, scale, dpr, cap, covered=covered)
+                        if occurrence is not None and not synchronous and not covered:
                             self._present_stream_fallback(occurrence, visual_action, index, scale, dpr, cap, quality)
                         self._defer_strip_refill(coverage, visual_action, index, scale, dpr, quality, overlay=overlay,
                                                  loop=loop, resident=resident)
@@ -3991,12 +4190,18 @@ class PetInstance(QObject):
                     ready = self._ready_surface(identity, scale, dpr, cap)
                     if ready is not None:
                         frame, scaled, mask = ready
+                        if idle_clock is not None and mask is None:
+                            self.window.prepare_idle_strip(
+                                frame, frame.image, idle_clock, native=True, preloader=self._preloader,
+                            )
                         self._show_frame(frame, prescaled=scaled, prescaled_mask=mask)
                         return True
                     self._preloader.request_frame(identity, render, scale, dpr, cap_to_native=cap, urgent=True)
                     self._watch_stream_frame(identity, scale, dpr, cap)
         if frame is None:
             return False
+        if idle_clock is not None:
+            self.window.prepare_idle_strip(frame, frame.image, idle_clock, native=True, preloader=self._preloader)
         self._show_frame(frame)
         return True
 
@@ -4100,9 +4305,10 @@ class PetInstance(QObject):
                            is_current=is_current, on_frame=on_frame, on_decoded=on_decoded)
 
         identities = opening_cells if opening_cells is not None else row_cells
-        row_bytes = catalog.strip_surface_bytes(action, scale, dpr, quality, cap_to_native=cap)
         if wide or opening_cells is not None:
             row_bytes = self._wide_cell_bytes(action, atlas, scale, dpr, quality, cap) * len(set(identities))
+        else:
+            row_bytes = catalog.strip_surface_bytes(action, scale, dpr, quality, cap_to_native=cap)
         cell = catalog._atlas_definitions[atlas]
         native_size = cell.cell_width, cell.cell_height
         ratio = catalog.definition(action).pixel_ratio or catalog.pixel_ratio
@@ -4146,8 +4352,11 @@ class PetInstance(QObject):
             action, atlas, row, col, scale, dpr, quality, resident=resident, overlay=overlay, opening=opening is not None,
         )
         if opening is None:
+            idle_prefetch = (overlay is None and self.catalog.pack_tier == "uhd"
+                             and self.catalog.definition(action).role is ActionRole.IDLE)
             return self._preloader.request_strip_batch(
-                key, decode, scale, dpr, stream_publish=True, pinned=pinned, urgent=urgent, **options,
+                key, decode, scale, dpr, stream_publish=True, pinned=pinned, urgent=urgent,
+                idle_prefetch=idle_prefetch, **options,
             )
         self._preloader.request_opening_strip_batch(
             key, decode, opening, scale, dpr, opening_identity=opening.opening_identity, **options,
@@ -4171,6 +4380,7 @@ class PetInstance(QObject):
     def _queue_strip_horizon(
         self, action: ActionKey, frame_index: int, scale: int, dpr: float, quality: str,
         *, overlay: tuple[str, str] | None = None, loop: bool | None = None, resident: bool = False,
+        horizon_rows: int | None = None,
     ) -> bool:
         catalog = self.catalog
         cap = self._cap_to_native(action)
@@ -4185,9 +4395,19 @@ class PetInstance(QObject):
             cap_to_native=cap, horizon_out=horizon,
         )
         if overlay is None:
+            if horizon_rows is not None:
+                args["horizon_rows"] = horizon_rows
+            # A loop already running in the compositor usually has every
+            # upcoming cell. Avoid building an extra key list on cold starts.
+            if resident and self.window.playing_cached_idle(action):
+                args["are_cached"] = lambda keys: self._preloader.are_frames_cached(
+                    keys, scale, dpr, cap_to_native=cap,
+                )
             plans = catalog.upcoming_strip_batch_plans(
                 action, frame_index, scale, dpr, quality, loop=loop, use_canonical_key=True, **args,
             )
+            if horizon_rows is not None and not plans:
+                return True
         else:
             plans = catalog.upcoming_transition_batch_plans(*overlay, frame_index, scale, dpr, quality, **args)
         if horizon:
@@ -4223,9 +4443,15 @@ class PetInstance(QObject):
         row_count = 6
         speed = self._playback.speed_multiplier(self)
         if preparing_rows is None and opening is None and cell is not None:
+            row_ms = row_duration * speed
             row_count = self._preloader.strip_horizon_rows(
-                row_duration * speed, latency_class=self._strip_latency_class(action, cell[2], scale, dpr, cap),
+                row_ms, latency_class=self._strip_latency_class(action, cell[2], scale, dpr, cap),
             )
+            if row_ms > 0 and catalog.pack_tier == "uhd" and catalog.is_wide_action(action):
+                # Keep room for a burst of delayed reads plus decoding before
+                # p90 can react. The current row may be almost spent. The shared
+                # ledger below can still shrink this plan to fit sibling pins.
+                row_count = min(8, max(row_count, 1 + ceil(_UHD_WIDE_BUFFER_MS / row_ms)))
         current = self.window.current_frame
         displayed = None
         if (current is not None and len(current.identity) == 5 and current.identity[0] == catalog.pet_id
@@ -4238,16 +4464,20 @@ class PetInstance(QObject):
             action, index, scale, dpr, quality, loop=loop, available_stream_bytes=cache.max_bytes,
             cap_to_native=cap, use_canonical_key=True, horizon_rows=row_count,
         )
+        # A simple strip layer has one atlas. Reuse the immutable row keys
+        # while shrinking a plan and probing which cells still need decoding.
+        row_keys = {
+            (atlas, row): catalog.row_frame_identities(action, atlas, row, quality, canonical=True)
+            for atlas, row, _ in desired if (atlas, row) not in opening_rows
+        }
+        size = self._wide_cell_bytes(action, desired[0][0], scale, dpr, quality, cap) if row_keys else 0
         for count in range(max(1, len(desired)), 0, -1):
             candidates = desired[:count]
             planned = {}
             if displayed is not None:
                 planned[displayed] = self._wide_cell_bytes(current.identity[1], displayed[2], scale, dpr, quality, cap)
             for atlas, row, _ in candidates:
-                if (atlas, row) in opening_rows:
-                    continue
-                size = self._wide_cell_bytes(action, atlas, scale, dpr, quality, cap)
-                for identity in catalog.row_frame_identities(action, atlas, row, quality, canonical=True):
+                for identity in row_keys.get((atlas, row), ()):
                     planned[identity] = size
             if cache.reserve_stream_plan(self._strip_plan, planned, scale, dpr, cap_to_native=cap):
                 break
@@ -4282,7 +4512,7 @@ class PetInstance(QObject):
         for atlas, row, col in candidates:
             if (atlas, row) in opening_rows:
                 continue
-            identities = catalog.row_frame_identities(action, atlas, row, quality, canonical=True)
+            identities = row_keys[atlas, row]
             if not self._preloader.are_frames_cached(identities, scale, dpr, cap_to_native=cap):
                 if self._request_strip_row(
                     action, atlas, row, col, scale, dpr, quality,
@@ -4290,6 +4520,16 @@ class PetInstance(QObject):
                     urgent=cell is not None and cell[2:4] == (atlas, row),
                 ) is False:
                     accepted = False
+        # Keep the two previous poses used by _present_stream_fallback.
+        if (preparing_rows is None and opening is None and cell is not None
+                and spec.loops == 1 and not loop and catalog.pack_tier == "uhd"
+                and catalog.is_wide_action(action) and self._preview_scale_percent is None
+                and not self._showcase_active and not self._playback._preview_clip
+                and self._strip_playhead == (self._playback_token, action, index)
+                and catalog.definition(action).layers[0].frame_map is None
+                and (index - 2) * self._wide_cell_bytes(action, cell[2], scale, dpr, quality, cap)
+                >= cache.max_bytes):
+            self._render_session.surface_cache.trim_spent_streams(frozenset((action,)), before=index - 2)
         return accepted
 
     def _is_resident_prefix(self, action: ActionKey, atlas: str, row: int, quality: str) -> bool:
@@ -4305,12 +4545,17 @@ class PetInstance(QObject):
         if (not self._started or self._shut_down or self._visual_suspended or self._pending_transaction is not None
                 or self._paused_idle_frame is not None or self._preview_scale_percent is not None
                 or self.host._pack_media_blocked(self.catalog.manifest_path)
-                or action not in self.catalog.action_ids or not self.catalog.streams_action(action)
-                or self.window.can_use_video_opening(action, 0)):
+                or action not in self.catalog.action_ids or not self.catalog.streams_action(action)):
             return
+        if self.window.can_use_video_opening(action, 0):
+            self.window.warm_click_video(action)
+            return
+        self._click_prefix = object()
+        self._request_speculative_opening(action, self._click_prefix)
+
+    def _request_speculative_opening(self, action: ActionKey, token: object) -> None:
         scale, dpr_key, cap, quality = self._target_surface_parameters(action)
         dpr = dpr_key / 1000
-        token = self._click_prefix = object()
         for (atlas, row), keys in self.catalog.opening_strip_cells(action, quality, row_count=2).items():
             if self._preloader.are_frames_cached(keys, scale, dpr, cap_to_native=cap):
                 continue
@@ -4322,9 +4567,121 @@ class PetInstance(QObject):
             )
 
     def _cancel_click_prefix(self) -> None:
+        self.window.cancel_click_video()
         token, self._click_prefix = self._click_prefix, None
         if token is not None:
             self._preloader.cancel_speculative(token)
+
+    def _warm_walk_row(self) -> None:
+        """Prepare one row per idle tick, yielding to any real request."""
+        self._walk_due = monotonic() + 0.07
+        catalog = self.catalog
+        if (self._shut_down or not self._started or self._pending_transaction is not None
+                or self._visual_suspended or self._paused_idle_frame is not None
+                or self._preview_scale_percent is not None or self._click_prefix is not None
+                or self.window.body_click_pending or self._preloader.inflight_strip_bytes()):
+            return
+        form = self._current_form()
+        scale, dpr_key, _, quality = self._target_surface_parameters()
+        budget = self._resident_budget_bytes()
+        signature = (catalog, form, scale, dpr_key, quality, budget, self._settings.wander_enabled)
+        refresh = self._walk_form != signature or self._walk_recheck
+        if not refresh and not self._walk_rows and not self._walk_clips:
+            self._walk_due = monotonic() + 1.0
+            return
+        if self.host._pack_media_blocked(catalog.manifest_path):
+            return
+        dpr = dpr_key / 1000
+        if refresh:
+            if self._walk_form != signature:
+                self.window.reset_walk_sheets()
+            self._walk_recheck = False
+            self._walk_clips = []
+            self._walk_form = signature
+            self._walk_rows = self._idle_spares(form, scale, dpr, quality, budget)
+        if self._walk_clips and self.window.prepare_walk_sheet(self._walk_clips[0], quality):
+            self._walk_clips.pop(0)
+        while self._walk_rows:
+            action, atlas, row, cells, resident = self._walk_rows.pop(0)
+            if self._preloader.are_frames_cached(cells, scale, dpr, cap_to_native=self._cap_to_native(action)):
+                continue
+            key, decode, options = self._strip_row_request(
+                action, atlas, row, cells[0][4], scale, dpr, quality, resident=resident,
+                opening=True, opening_cells=cells,
+            )
+            self._preloader.request_strip_batch(
+                key, decode, scale, dpr, pinned=True, speculative=object(), idle_prefetch=True,
+                stream_publish=True, **options,
+            )
+            break
+        if not self._walk_rows and not self._walk_clips:
+            self._walk_due = monotonic() + 1.0
+
+    def _idle_spares(self, form, scale, dpr, quality, budget):
+        catalog = self.catalog
+        walk = []
+        peers = []
+
+        def rows(action, limit, space, resident):
+            if (not catalog.streams_action(action) or catalog.is_wide_action(action)
+                    or catalog.video_cell(action, 0) is None):
+                return [], 0
+            cost = catalog.strip_surface_bytes(action, scale, dpr, quality, cap_to_native=self._cap_to_native(action))
+            count = min(limit, space // cost) if cost > 0 else 0
+            if count <= 0:
+                return [], 0
+            cells = catalog.opening_strip_cells(action, quality, row_count=count)
+            batch = [(action, a, r, k, resident) for (a, r), k in islice(cells.items(), count)]
+            return batch, len(batch) * cost
+
+        if self._settings.wander_enabled and catalog.allows_wander_for(form):
+            moves = catalog.movement_actions_for(form, 1, include_burst=False)
+            action = max(moves, key=lambda option: option.autoplay_weight, default=None)
+            if action is not None and action.role is ActionRole.MOVE:
+                self._walk_clips = [key for key in (
+                    action.action_id, catalog.bound_burst_for(form, 1), action.takeoff_action, action.land_action,
+                ) if key is not None]
+                walk, _ = rows(action.action_id, 26, min(490 * 1024**2, budget * 3 // 5), True)
+        remaining = min(144 * 1024**2, budget // 5)
+        for other in catalog.form_keys:
+            if other == form:
+                continue
+            opening, used = rows(catalog.idle_action_for(other), 2, remaining, False)
+            peers.extend(opening)
+            remaining -= used
+        return walk[:2] + peers + walk[2:]
+
+    def _prime_idle_gap(self, action: ActionKey, index: int, quality: str) -> None:
+        """Use the existing strip workers to cover one late read, within the resident budget."""
+        catalog = self.catalog
+        scale = self._effective_scale_percent()
+        dpr = max(1.0, self.window.devicePixelRatioF())
+        cap = self._cap_to_native(action)
+        if not catalog.prefers_resident_surfaces(
+            action, scale, dpr, budget_bytes=self._resident_budget_bytes(), cap_to_native=cap,
+        ):
+            return
+        # The second row can fall outside an older prefetch horizon.
+        # Refresh both the row plan and the worker's valid-key set.
+        self._queue_strip_horizon(
+            action, index, scale, dpr, quality, loop=True, resident=True, horizon_rows=2,
+        )
+
+    def _prepare_idle_standby(self, action: ActionKey, quality: str) -> None:
+        """Cover a late hardware seek with one exact idle row, once per wide action."""
+        catalog = self.catalog
+        spec = catalog.spec(action)
+        if spec.loops != 1 or spec.hold_ms or catalog.definition(action).layers[0].frame_map is not None:
+            return
+        idle = catalog.idle_action_for(self._current_form())
+        cell = catalog.strip_surface_key(idle, 0, quality)
+        if cell is None or not self.window.can_use_video_opening(idle):
+            return
+        atlas, row, col = cell[2:5]
+        scale, dpr = self._effective_scale_percent(), max(1.0, self.window.devicePixelRatioF())
+        keys = catalog.row_frame_identities(idle, atlas, row, quality, canonical=True)
+        if keys and not self._preloader.are_frames_cached(keys, scale, dpr, cap_to_native=self._cap_to_native(idle)):
+            self._request_strip_row(idle, atlas, row, col, scale, dpr, quality, resident=True)
 
     def _prefetch_action_opening(
         self, action: ActionKey | None, *, row_count: int = 2, pin_resident: bool = False

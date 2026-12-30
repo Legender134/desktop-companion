@@ -6,7 +6,8 @@ Example (PowerShell, with a real, read-only UHD pet and wide add-on):
         --base $base --addon $addon --case offerHandkerchief --dpi 175 --scale 100
 
 Use --dual for a second pet playing idle. Repeat with --backend dcomp, or
---case clock for a visible, unfocused ABBA comparison of Windows power policy.
+use --webp-only to exercise image strips even on a video-capable device.
+Use --case clock for a visible, unfocused ABBA comparison of Windows power policy.
 Surface and synthetic diagnostics never establish visible Windows acceptance.
 """
 
@@ -17,7 +18,6 @@ from collections import Counter
 from contextlib import ExitStack, contextmanager
 import ctypes
 from ctypes import wintypes
-from dataclasses import replace
 import hashlib
 import json
 import math
@@ -172,11 +172,26 @@ def _sample_metrics(samples, expected):
                                        if b.time_ns - samples[0].time_ns <= 1_000_000_000))
 
 
-def _report(trial, sampler, label, **fields):
+def _opening_second(samples, spec):
+    """Count authored poses due in the first second, even if no second sample arrives."""
+    expected = spec.frame_index_at(min(1000, spec.cycle_ms) - 1) + 1
+    deadline = samples[0].time_ns + 1_000_000_000 if samples else 0
+    exact = len({p.index for p in samples if p.exact and 0 <= p.index < expected and p.time_ns < deadline})
+    return dict(expected=expected, exact=exact, missed=expected - exact)
+
+
+def _report(trial, sampler, label, *, action_spec=None, **fields):
     desktop = sampler.observations() if sampler else None
     submitted = _sample_metrics(trial.submitted, trial.expected_poses)
     observed = _sample_metrics(desktop, trial.expected_poses) if desktop is not None else None
+    # A sampled idle loop may already be partway through its cycle. Only a
+    # triggered action has a known prefix to check against its authored timing.
+    if action_spec is not None:
+        submitted["opening_second"] = _opening_second(trial.submitted, action_spec)
+        if observed is not None:
+            observed["opening_second"] = _opening_second(desktop, action_spec)
     wide._emit("trial", phase=label, action=trial.action, submitted=submitted, desktop=observed,
+               video_submissions=trial.video_submissions,
                opening_submit_ms=(wide._ms(trial.submitted[0].time_ns - trial.triggered_ns)
                                   if trial.submitted else None),
                opening_visible_ms=wide._ms(desktop[0].time_ns - trial.triggered_ns) if desktop else None,
@@ -290,6 +305,9 @@ def _measure(host, args, sampler, stack):
         before = rows.copy()
         with wide._watch_playback(pet, trial, sampler):
             trial.triggered_ns = perf_counter_ns()
+            # Observing an already running idle loop doesn't restart its timeline.
+            if not startup:
+                trial.start_ns = trial.triggered_ns
             if startup:
                 pet.window._exact = pet.window.current_frame.identity[3] == 0
                 pet.start(startup=True)
@@ -365,7 +383,7 @@ def _measure(host, args, sampler, stack):
             pet.trigger_action(action)
             opened = wide._wait_until(lambda: bool(trial.start_ns and trial.submitted or budget_errors), 5000)
             finished = opened and not budget_errors and trial.wait(lambda: bool(trial.end_ns), spec.cycle_ms + 3000)
-            _report(trial, sampler, "cold" if not cached else "partially_cached",
+            _report(trial, sampler, "cold" if not cached else "partially_cached", action_spec=spec,
                     cached_opening=[cached, prefix], cached_idle=[idle_cached, idle_total],
                     resident_before=resident_before, resident_after=cache.resident_bytes,
                     completed=finished, row_decodes=dict(rows - before), opening_budget_errors=budget_errors,
@@ -400,16 +418,16 @@ def _run(args, scratch):
     atlas = next(a for a in definition.atlases if a.key == idle_action.layers[0].atlas_id)
     if (atlas.cell_width, atlas.cell_height) != (1152, 1488) or not atlas.row_strips:
         raise wide.Inconclusive("Expected a UHD idle atlas with 1152 x 1488 strip cells")
-    # Match PetRegistry's installed-tier metadata when bypassing its directory scan.
-    definition = replace(definition, is_hd_pack=True, pack_tier="uhd")
-    wide._emit("fixture", synthetic_base=args.synthetic_base, case=args.case,
+    wide._emit("fixture", synthetic_base=args.synthetic_base, case=args.case, webp_only=args.webp_only,
+               pack_tier=definition.pack_tier,
                voice="sidecar" if args.voice_source else ("generated" if args.synthetic_base else "installed"),
                manifest_sha256=hashlib.sha256(definition.manifest_path.read_bytes()).hexdigest(),
                addon_sha256=hashlib.sha256((args.addon / "addon.json").read_bytes()).hexdigest())
     store = SettingsStore(scratch / "settings.ini")
     store.save(AppSettings(pet_id=definition.pet_id, wander_enabled=False, gaze_enabled=False,
                            autonomous_actions_enabled=False, auto_form_switch_enabled=False,
-                           form_switch_mode="instant", voice_enabled=args.mode == "windows",
+                           form_switch_mode="instant", video_decode_mode="webp_only" if args.webp_only else "auto",
+                           voice_enabled=args.mode == "windows",
                            sound_enabled=args.mode == "windows", voice_subtitles_enabled=True,
                            voice_autoplay_enabled=True, scale_percent=args.scale, auto_update_check_enabled=False,
                            relative_x=0.28 if args.dual else 0.5, relative_y=0.6))
@@ -447,8 +465,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("windows", "surface"), required=True)
     parser.add_argument("--case", choices=("idle", "clock", "moveLeft", "moveRight", "offerHandkerchief",
-                                           "reincarnationLight", "ringInferno"), required=True)
+                                           *wide._ACTIONS), required=True)
     parser.add_argument("--backend", choices=("raster", "dcomp"), default="raster")
+    parser.add_argument("--webp-only", action="store_true", help="disable video in the isolated test profile")
     parser.add_argument("--dpi", type=int, choices=(100, 175, 200), default=175)
     parser.add_argument("--scale", type=int, choices=(100, 150, 200), default=100)
     parser.add_argument("--dual", action="store_true")

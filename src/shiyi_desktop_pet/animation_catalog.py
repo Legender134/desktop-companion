@@ -1096,7 +1096,10 @@ class AnimationCatalog(_LayeredAnimationFrames):
             return ()
         entries = self._row_frame_map(action, effects_quality).get((atlas_id, row), ())
         if canonical:
-            return tuple(self._strip_cell_key(*simple, fidx) for fidx, _, _ in entries)
+            # The row map has already resolved frame maps and atlas offsets.
+            definition, layer = simple
+            ratio = round(max(1.0, float(definition.pixel_ratio or self.pixel_ratio)) * 1000)
+            return tuple((self.pet_id, "cell", layer.atlas_id, row, col, ratio) for _, _, col in entries)
         return tuple(
             (self.pet_id, action, effects_quality, fidx, ((atlas_id, lidx),))
             for fidx, lidx, _ in entries
@@ -1140,6 +1143,7 @@ class AnimationCatalog(_LayeredAnimationFrames):
         use_canonical_key: bool = False,
         horizon_out: list[tuple[str, int]] | None = None,
         horizon_rows: int | None = None,
+        are_cached: Callable[[tuple[object, ...]], bool] | None = None,
     ) -> tuple[tuple[str, int, int], ...]:
         """Return upcoming (atlas_id, row, start_col) strip plans within a bounded total row horizon."""
         simple = self._simple_strip_layer(action, effects_quality)
@@ -1193,6 +1197,16 @@ class AnimationCatalog(_LayeredAnimationFrames):
             return ()
         if horizon_out is not None:
             horizon_out.extend(row_unplayed.keys())
+        if use_canonical_key and is_cached is not None and are_cached is not None:
+            # A warm loop usually has every cell. Probe it under one cache lock.
+            # On a miss the single-cell check below also accounts for terminal errors.
+            ratio = round(pixel_ratio * 1000)
+            cells = tuple(
+                (self.pet_id, "cell", atlas_id, row, col, ratio)
+                for (atlas_id, row), poses in row_unplayed.items() for _, _, col in poses
+            )
+            if are_cached(cells):
+                return ()
         upcoming: list[tuple[str, int, int]] = []
         for key, unplayed in row_unplayed.items():
             first_uncached_col: int | None = None

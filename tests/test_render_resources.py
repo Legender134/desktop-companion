@@ -6,6 +6,7 @@ from dataclasses import replace
 from gc import collect
 from os import utime
 from pathlib import Path
+import stat
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,7 +19,7 @@ from shiyi_desktop_pet.animation_catalog import AnimationCatalog, AtlasFrameErro
 from shiyi_desktop_pet.app import DesktopPetApplication
 from shiyi_desktop_pet._animation_atlas import _inspect_atlases
 from shiyi_desktop_pet.async_preloader import AsyncAtlasPreloader, DecodeBudgetBusy, PreloadCancelled
-from shiyi_desktop_pet.models import RenderedFrame
+from shiyi_desktop_pet.models import RenderedFrame, VideoAtlasDefinition
 from shiyi_desktop_pet.pet_registry import PetRegistry, PetRegistrySnapshot
 from shiyi_desktop_pet.pet_window import PetWindow
 from shiyi_desktop_pet.render_resources import PackRevision, ScopedSurfaceCache, SharedRenderResources
@@ -37,6 +38,102 @@ def _image(color: str, width: int = 4, height: int = 2) -> QImage:
 def _frame(identity, color="red") -> RenderedFrame:
     image = _image(color)
     return RenderedFrame(image, image, QRect(0, 0, 4, 2), QPoint(), identity)
+
+
+@pytest.mark.parametrize("promote", ["urgent", "pinned", "ordinary", "aged", "decoded"])
+def test_idle_prefetch_leaves_room_for_immediate_requests(tmp_path, monkeypatch, qtbot, promote):
+    from shiyi_desktop_pet import async_preloader
+
+    # Freeze the age policy so the test depends on event ordering only.
+    monkeypatch.setattr(async_preloader, "_IDLE_PREFETCH_GRACE_SECONDS", 60)
+    resources = SharedRenderResources(decode_budget_bytes=128, strip_workers=4)
+    session = resources.open_session("pet", PackRevision(tmp_path / "pet.json", "uhd", "overlay", 1))
+    preloader = AsyncAtlasPreloader(decode_session=session)
+    started = [Event() for _ in range(4)]
+    finish_read, finish_scale = Event(), Event()
+    calls = []
+
+    def request(i, **options):
+        def work(current, publish, decoded):
+            calls.append(i)
+            started[i].set()
+            if i < 2:
+                assert finish_read.wait(5)
+            decoded()
+            assert finish_scale.wait(5)
+
+        return preloader.request_strip_batch(
+            i, work, 100, 1.0, decode_bytes=32, decoded_callback=True, **options,
+        )
+
+    try:
+        for i in range(3):
+            assert request(i, idle_prefetch=True)
+        assert started[0].wait(2) and started[1].wait(2)
+        with preloader._condition:
+            assert preloader._shared_strip_submission is None
+            assert tuple(preloader._strip_queue) == (2,)
+        assert request(3) and started[3].wait(2)  # Unrelated requests can pass the waiting row.
+        if promote == "decoded":
+            finish_read.set()  # No need to wait for scaling.
+        elif promote == "aged":
+            with preloader._condition:
+                preloader._strip_queue[2].queued_at -= 61
+                preloader._wake_strip_workers()
+        else:
+            assert request(2, idle_prefetch=promote != "ordinary", urgent=promote == "urgent",
+                           pinned=promote == "pinned")
+        assert started[2].wait(2)
+        assert sorted(calls) == list(range(4))
+        finish_read.set()
+        finish_scale.set()
+        qtbot.waitUntil(lambda: resources.metrics()["active_strip_rows"] == 0)
+        assert resources.metrics()["decode_bytes"] == 0
+    finally:
+        finish_read.set()
+        finish_scale.set()
+        preloader.shutdown()
+        resources.shutdown()
+        assert resources.wait_for_workers()
+
+
+def test_begin_shutdown_preserves_active_read_and_releases_its_strip_budget(tmp_path):
+    resources = SharedRenderResources(decode_budget_bytes=128, strip_workers=1)
+    revision = PackRevision(tmp_path / "pet.json", "uhd", "overlay", 1)
+    session = resources.open_session("pet", revision)
+    started, resume, queued = Event(), Event(), Event()
+
+    def hold_read():
+        with session.processing():
+            started.set()
+            resume.wait(5)
+
+    try:
+        resources.schedule_strip(object(), hold_read, priority=0, amount=128)
+        assert started.wait(2)
+        resources.schedule_strip(object(), queued.set, priority=0, amount=64)
+        assert resources.metrics()["queued_strip_rows"] == 1
+
+        resources.begin_shutdown()
+        assert not resources.wait_for_workers(deadline=0)
+        assert resources.metrics()["queued_strip_rows"] == 0
+        assert resources.metrics()["decode_bytes"] == 128
+        for strip in (False, True):
+            with pytest.raises(PreloadCancelled):
+                resources.schedule(object(), queued.set, strip=strip, priority=0)
+        barrier = resources.invalidate_revision(revision)
+        assert barrier is not None and not barrier.is_set()
+        resources.shutdown()
+        assert not barrier.is_set()
+        resume.set()
+        assert barrier.wait(2)
+        assert resources.wait_for_workers()
+        assert not queued.is_set()
+        assert resources.metrics()["active_strip_rows"] == resources.metrics()["decode_bytes"] == 0
+    finally:
+        resume.set()
+        resources.shutdown()
+        resources.wait_for_workers()
 
 
 def _fail_start(monkeypatch, name, *, attempt=1):
@@ -294,6 +391,104 @@ def _definition(root: Path, color: str):
     return replace(definition, atlases=(atlas,))
 
 
+def test_revision_equality_keeps_source_and_directories_even_with_same_fingerprint(tmp_path):
+    revision = PackRevision(tmp_path / "pet.json", "uhd", "same", 1, (tmp_path,), "pet")
+    elsewhere = replace(revision, source=tmp_path / "other.json")
+    addon = replace(revision, asset_directories=(tmp_path, tmp_path / "addon"))
+    entries = {revision: "base", elsewhere: "other", addon: "addon"}
+    assert len(entries) == 3
+    assert entries[replace(revision, file_stamps=((revision.source,),))] == "base"
+    assert entries[replace(addon)] == "addon"
+
+
+def test_revision_resolves_each_asset_root_once_and_tracks_individual_files(tmp_path, monkeypatch):
+    definition = _definition(tmp_path, "red")
+    atlas = definition.atlases[0]
+    addon = tmp_path / "addon"
+    addon.mkdir()
+    movie, mask = addon / "clip.mp4", addon / "mask.bin"
+    movie.write_bytes(b"movie")
+    mask.write_bytes(b"mask")
+    video = VideoAtlasDefinition(movie, "av1", hitmask_path=mask)
+    atlas = replace(atlas, path=atlas.row_strips[0], video=video)
+    definition = replace(definition, atlases=(atlas,))
+    paths = {path.resolve() for path in (definition.manifest_path, *atlas.row_strips, movie, mask)}
+    expected = []
+    for path in sorted(paths):
+        info = path.stat()
+        expected.append((path, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    resolutions = []
+    resolve = Path.resolve
+
+    def observe(path, *args, **kwargs):
+        resolutions.append(path)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", observe)
+    revision = PackRevision.from_definition(definition)
+    assert revision.file_stamps == tuple(expected)
+    assert revision.asset_directories == tuple(sorted({path.parent for path in paths}))
+    assert sorted(resolutions) == sorted((definition.manifest_path, atlas.path.parent, addon))
+    assert revision.sources_match()
+    mask.write_bytes(b"replacement")
+    assert not revision.sources_match()
+    assert PackRevision.from_definition(definition) != revision
+
+
+def test_revision_tracks_missing_assets(tmp_path):
+    definition = _definition(tmp_path, "red")
+    atlas = definition.atlases[0]
+    missing = atlas.path.with_name("missing.webp")
+    definition = replace(definition, atlases=(replace(atlas, path=missing),))
+    revision = PackRevision.from_definition(definition)
+    assert (missing.resolve(),) in revision.file_stamps
+    assert revision.sources_match()
+    _write_atlas(missing, "lime", 2)
+    assert not revision.sources_match()
+
+
+def test_revision_follows_a_link_for_unvalidated_definitions(tmp_path):
+    definition = _definition(tmp_path, "red")
+    atlas = definition.atlases[0]
+    link = tmp_path / "alias.webp"
+    try:
+        link.symlink_to(atlas.path)
+    except OSError:
+        pytest.skip("Creating a symbolic link is unavailable")
+    revision = PackRevision.from_definition(replace(definition, atlases=(replace(atlas, path=link),)))
+    assert {stamp[0] for stamp in revision.file_stamps} == {
+        definition.manifest_path.resolve(), atlas.path.resolve(), *(path.resolve() for path in atlas.row_strips)
+    }
+    assert revision.asset_directories == (atlas.path.parent.resolve(),)
+
+
+@pytest.mark.parametrize(("mode", "attributes"), [
+    (stat.S_IFREG, stat.FILE_ATTRIBUTE_REPARSE_POINT),
+    (stat.S_IFLNK, 0),
+])
+def test_revision_resolves_link_metadata_without_following_it_for_the_initial_stat(
+    tmp_path, monkeypatch, mode, attributes,
+):
+    definition = _definition(tmp_path, "red")
+    atlas = definition.atlases[0]
+    alias = tmp_path / "alias.webp"
+    original_stat, original_resolve = Path.stat, Path.resolve
+
+    def inspect(path, *, follow_symlinks=True):
+        if path == alias and not follow_symlinks:
+            return SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    def resolve(path, *args, **kwargs):
+        return original_resolve(atlas.path if path == alias else path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", inspect)
+    monkeypatch.setattr(Path, "resolve", resolve)
+    revision = PackRevision.from_definition(replace(definition, atlases=(replace(atlas, path=alias),)))
+    assert revision.file_stamps == PackRevision.from_definition(definition).file_stamps
+    assert revision.sources_match()
+
+
 def test_revision_isolates_source_tier_overlay_and_reloads(tmp_path):
     shared = SharedRenderResources()
     first_definition = _definition(tmp_path / "one", "red")
@@ -528,6 +723,100 @@ def test_scoped_resident_claims_survive_oversized_stream_and_priority_borrowing(
         a.clear()
         assert shared.surface_cache.resident_bytes == protected.image.sizeInBytes()
         assert b.get_ready(("b", 100, 1000, False))[0] is protected
+    finally:
+        shared.shutdown()
+
+
+def test_idle_trim_only_reclaims_private_unplanned_tails_one_cell_at_a_time(tmp_path, monkeypatch):
+    shared = SharedRenderResources(surface_cache_bytes=320)
+    revision = PackRevision(tmp_path / "pet.json", "uhd", "overlay", 1)
+    a = shared.open_session("a", revision).surface_cache
+    b = shared.open_session("b", revision).surface_cache
+    queued = []
+
+    def schedule(owner, work, *, strip, priority):
+        assert not strip and priority > 2
+        queued.append(work)
+
+    monkeypatch.setattr(shared, "schedule", schedule)
+    try:
+        for key, index in (("open", 0), ("near", 9), ("end", 10), ("shared", 11),
+                           ("planned", 12), ("resident", 13), ("other", 14), ("last", 15)):
+            action = "idle" if key == "other" else "spell"
+            frame = _frame(("pet", action, "full", index, ()))
+            assert a.put(key, 100, 1, frame.image, frame=frame, resident=key == "resident")
+        assert b.get("shared", 100, 1) is not None
+        assert b.reserve_stream_plan("next", {"planned": 32}, 100, 1)
+        assert shared.surface_cache.bytes_used == a.bytes_used == 256
+        a.trim_spent_streams(frozenset({"spell"}))
+        queued.pop()()
+        assert a.get("end", 100, 1) is None
+        assert shared.surface_cache.bytes_used == a.bytes_used == 224
+        a.trim_spent_streams(frozenset())  # A replay preempts cleanup.
+        queued.pop()()
+        assert not queued and a.get("last", 100, 1) is not None
+        a.trim_spent_streams(frozenset({"spell"}))
+        queued.pop()()
+        queued.pop()()
+        assert not queued and a.get("last", 100, 1) is None
+        assert shared.surface_cache.bytes_used == a.bytes_used == 192
+        assert shared.surface_cache.resident_bytes == shared.surface_cache.planned_stream_bytes == 32
+        assert b.bytes_used == 32
+        for key in ("open", "near", "shared", "planned", "resident", "other"):
+            assert a.get(key, 100, 1) is not None
+        b.release_stream_plan("next")
+        a.trim_spent_streams(frozenset({"spell"}))
+        a.clear()
+        frame = _frame(("pet", "spell", "full", 20, ()))
+        assert a.put("new", 100, 1, frame.image, frame=frame)
+        queued.pop()()
+        assert not queued and a.get("new", 100, 1) is frame.image
+        assert shared.surface_cache.bytes_used == 64
+    finally:
+        shared.shutdown()
+
+
+def test_live_trim_keeps_previous_fallbacks_and_respects_new_pins(tmp_path, monkeypatch):
+    shared = SharedRenderResources(surface_cache_bytes=320)
+    revision = PackRevision(tmp_path / "pet.json", "uhd", "overlay", 1)
+    a = shared.open_session("a", revision).surface_cache
+    b = shared.open_session("b", revision).surface_cache
+    queued = []
+    monkeypatch.setattr(shared, "schedule", lambda owner, work, **kwargs: queued.append(work))
+    try:
+        for i in range(9, 18):
+            frame = _frame(("pet", "spell", "full", i, ()))
+            assert a.put(i, 100, 1, frame.image, frame=frame)
+        actions = frozenset({"spell"})
+        a.trim_spent_streams(actions, before=14)
+        queued.pop()()
+        # Leave the oldest reusable cell for natural LRU eviction. Clearing
+        # later cells first would strand a large prefix in the idle cache.
+        assert not queued and shared.surface_cache.bytes_used == 9 * 32
+        assert a.get(9, 100, 1) is not None  # Simulate recent use of the prefix.
+        a.trim_spent_streams(actions, before=11)
+        a.trim_spent_streams(actions, before=14)
+        assert len(queued) == 1
+        assert b.reserve_stream_plan("live", {11: 32}, 100, 1)
+        assert b.get(12, 100, 1) is not None
+        for _ in range(3):
+            queued.pop()()
+        assert not queued
+        assert a.get(10, 100, 1) is None and a.get(13, 100, 1) is None
+        for index in (9, 11, 12, 14, 15, 16, 17):
+            assert a.get(index, 100, 1) is not None
+        assert shared.surface_cache.bytes_used == 7 * 32
+        a.trim_spent_streams(actions, before=17)
+        a.trim_spent_streams(frozenset())
+        queued.pop()()
+        assert not queued and a.get(14, 100, 1) is not None
+        b.release_stream_plan("live")
+        a.trim_spent_streams(actions)
+        for _ in range(6):
+            queued.pop()()
+        assert not queued
+        assert a.get(9, 100, 1) is not None and b.get(12, 100, 1) is not None
+        assert shared.surface_cache.bytes_used == 2 * 32
     finally:
         shared.shutdown()
 

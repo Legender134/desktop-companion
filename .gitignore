@@ -1,5 +1,7 @@
 .venv/
 build/
+src/shiyi_desktop_pet/_native_webp/
+src/shiyi_desktop_pet/_native_d3d11/
 dist/
 .pytest_cache/
 __pycache__/

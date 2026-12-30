@@ -420,3 +420,34 @@ def test_shared_action_honors_explicit_group_but_bare_action_keeps_form(
     app.dispatch_menu(MenuCommand("action", "spell"))
     assert app.multiform.current_form == "fullHuman"
     assert app.current_action == "spell"
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_uhd_form_opens_at_the_first_visible_cell_not_the_request_time(qapp, monkeypatch, cached):
+    app, *_ = _controller(qapp, settings=AppSettings(
+        pet_id="songyu", form_switch_mode="instant", gaze_enabled=False, sound_enabled=False,
+    ))
+    try:
+        pet = app.primary_instance
+        clock = [5000]
+        monkeypatch.setattr(app, "_now_ms", lambda: clock[0])
+        pet._show_action_frame("idle", 0, synchronous=True)
+        old = pet.window.current_frame
+        assert old and old.identity[1] == "idle"
+        monkeypatch.setattr(pet, "_started", True)
+        monkeypatch.setattr(pet.catalog, "pack_tier", "uhd")
+        monkeypatch.setattr(pet.catalog, "streams_action", lambda action: action == "bellIdle")
+        monkeypatch.setattr(pet.window, "can_resume_idle", lambda action, quality: cached)
+        opening = Mock()
+        monkeypatch.setattr(pet, "_start_when_ready", opening)
+        pet._request_form("bell")
+        assert opening.call_count == 1 and opening.call_args.args[0] == "bellIdle"
+        assert opening.call_args.kwargs["allow_video_opening"] is cached
+        assert pet.window.current_frame is old
+        clock[0] += 230
+        monkeypatch.setattr(pet.catalog, "streams_action", lambda action: False)
+        opening.call_args.args[2]()
+        assert app.timeline.action == "bellIdle" and app.timeline.started_ms == clock[0]
+        assert pet.window.current_frame.identity[1:4] == ("bellIdle", "full", 0)
+    finally:
+        app.shutdown()

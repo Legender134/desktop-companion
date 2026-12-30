@@ -190,7 +190,10 @@ class WindowsDesktopWallpaperBackend:
             raise WallpaperUnsupportedError("Windows background mode is not a static picture")
         if spotlight not in (None, 0) or background not in (None, 0):
             raise WallpaperUnavailableError("Windows background type is ambiguous")
-        if background is None and sys.getwindowsversion().build >= 22000:
+        # Windows 11 can omit BackgroundType for a static picture. With
+        # Spotlight explicitly off we can still verify the shared picture,
+        # slideshow status and layout against the shell, SPI and registry.
+        if background is None and spotlight is None and sys.getwindowsversion().build >= 22000:
             raise WallpaperUnavailableError("Windows background mode could not be confirmed")
 
     def snapshot(self) -> WallpaperSnapshot:

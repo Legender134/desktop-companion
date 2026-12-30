@@ -18,6 +18,8 @@ from shiboken6 import isValid
 
 _LOG = logging.getLogger(__name__)
 _NS_PER_MS = 1_000_000
+_BACKUP_DELAY_MS = 2
+_MAX_QT_INTERVAL_MS = (1 << 31) - 1
 
 
 class _WindowsTimer:
@@ -225,7 +227,7 @@ class FrameScheduler(QObject):
         self._fallback.setSingleShot(True)
         self._fallback.setTimerType(Qt.TimerType.PreciseTimer)
         self._fallback.timeout.connect(self._dispatch)
-        self._wake.connect(self._dispatch, Qt.ConnectionType.QueuedConnection)
+        self._wake.connect(self._native_ready, Qt.ConnectionType.QueuedConnection)
         self._native: _NativeWake | None = None
         self._try_native = sys.platform == "win32"
         if parent is not None:
@@ -255,6 +257,7 @@ class FrameScheduler(QObject):
             (alarm.deadline_ns for timer, alarm in self._alarms.items() if timer not in self._active_timers),
             default=None,
         )
+        backup_delay = 0
         if self._try_native:
             try:
                 if self._native is None:
@@ -262,7 +265,9 @@ class FrameScheduler(QObject):
                 if self._native.error is not None:
                     raise self._native.error
                 self._native.set_deadline(deadline)
-                return
+                # If the wait thread is starved, Qt can still reach the same
+                # alarm table. A late queued wake rechecks current deadlines.
+                backup_delay = _BACKUP_DELAY_MS
             except (AttributeError, OSError, RuntimeError):
                 _LOG.warning("Could not use Windows frame timer, using Qt", exc_info=True)
                 self._try_native = False
@@ -272,14 +277,21 @@ class FrameScheduler(QObject):
         if deadline is None:
             self._fallback.stop()
         else:
-            self._fallback.start(max(0, _ceil_ms(deadline - self.now_ns())))
+            delay = _ceil_ms(deadline - self.now_ns()) + backup_delay
+            self._fallback.start(min(_MAX_QT_INTERVAL_MS, max(0, delay)))
+
+    @Slot()
+    def _native_ready(self) -> None:
+        # Only this message consumes the pending wake. The Qt backup can win
+        # while the worker is still posting it or the message is queued.
+        if self._native is not None:
+            self._native.consume()
+        self._dispatch()
 
     @Slot()
     def _dispatch(self) -> None:
         if self._closed:
             return
-        if self._native is not None:
-            self._native.consume()
         try:
             now = self.now_ns()
             due = [

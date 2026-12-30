@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEasingCurve, QEvent, QRect, QRectF, QTimer, QVariantAnimation, Qt
 from PySide6.QtGui import (
-    QColor, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen,
+    QColor, QFontMetricsF, QGuiApplication, QImage, QPainter, QPainterPath, QPen,
     QTextCursor, QTextDocument, QTextOption,
 )
 from PySide6.QtWidgets import QApplication, QWidget
@@ -17,6 +17,7 @@ from .ui.theme import make_theme, platform_hints, reduced_motion
 
 if TYPE_CHECKING:
     from .pet_window import PetWindow
+    from .voice_pack import VoicePackDefinition
 
 
 _MAX_WIDTH = 360
@@ -43,6 +44,37 @@ def prewarm_subtitle_font() -> None:
     document.setPlainText(text)
     document.setTextWidth(min(_MAX_WIDTH - 2 * _PADDING_X, ceil(metrics.horizontalAdvance(text)) + 1))
     document.size()
+
+
+def prewarm_voice_subtitles(pack: VoicePackDefinition, dpr: float) -> None:
+    """Prime Qt's GUI-thread glyph cache at the pet's actual display scale."""
+    # Measuring a generic CJK sample leaves the first real subtitle paying
+    # for unseen glyphs at paint time. Bound both the sample and the scratch
+    # image. Actual captions are still laid out from their complete text.
+    sample = "".join(dict.fromkeys("".join(clip.text for clip in pack.clips)))[:512]
+    if not sample:
+        return
+    font = QApplication.font("QWidget")
+    font.setPointSizeF(_SUBTITLE_POINT_SIZE)
+    document = QTextDocument()
+    document.setDefaultFont(font)
+    document.setDocumentMargin(0)
+    document.setPlainText(sample)
+    document.setTextWidth(_MAX_WIDTH - 2 * _PADDING_X)
+    ratio = max(1.0, min(dpr, 4.0))
+    image = QImage(
+        ceil(_MAX_WIDTH * ratio), ceil(min(document.size().height(), 512) * ratio),
+        QImage.Format.Format_ARGB32_Premultiplied,
+    )
+    if image.isNull():
+        return
+    image.setDevicePixelRatio(ratio)
+    image.fill(0)
+    painter = QPainter(image)
+    try:
+        document.drawContents(painter)
+    finally:
+        painter.end()
 
 
 class SpeechBubbleWindow(QWidget):

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes as C
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import sys
 from threading import Lock, Thread
@@ -239,7 +239,9 @@ def _mf_decoder_availability() -> dict[str, bool]:
 
 _probe_lock = Lock()
 _default_profile: HardwareCapabilityProfile | None = None
+_pending_profile = replace(_fallback_profile(), summary_label="正在检测硬件能力…")
 _prewarm_started = False
+_video_prewarm_started = False
 _adapter_profiles: dict[tuple[int, int, int, int], HardwareCapabilityProfile] = {}
 
 
@@ -264,19 +266,41 @@ def unregister_video_device(address: int) -> None:
 
 def cached_hardware_capabilities() -> HardwareCapabilityProfile:
     """Return the last published default snapshot without entering the probe lock."""
-    return _default_profile or _fallback_profile()
+    return _default_profile or (_pending_profile if _prewarm_started else _fallback_profile())
 
 
-def prewarm_hardware_capabilities() -> None:
-    """Start once from the GUI thread, before the first Display page opens."""
-    global _prewarm_started
-    if _prewarm_started or _default_profile is not None or sys.platform != "win32":
+def prewarm_hardware_capabilities(*, video: bool = False) -> None:
+    """Start from the GUI thread. The first video pet can arrive after a raster pet."""
+    global _prewarm_started, _video_prewarm_started
+    probe = not _prewarm_started and _default_profile is None
+    warm_video = video and not _video_prewarm_started
+    if sys.platform != "win32" or not (probe or warm_video):
         return
-    _prewarm_started = True
+
+    def prepare() -> None:
+        profile = probe_hardware_capabilities()
+        if warm_video and profile.hw_codecs and profile.dcomp_available:
+            # Reuse the cached probe result when available. No D3D object or borrowed
+            # device pointer crosses threads, even if the window closes now.
+            try:
+                from ._video_shader import video_shader_bytecode
+
+                video_shader_bytecode()
+            except Exception:
+                # The presenter retains its normal retry and fallback path.
+                _LOG.debug("Could not warm video shaders", exc_info=True)
+
+    if probe:
+        _prewarm_started = True
+    if warm_video:
+        _video_prewarm_started = True
     try:
-        Thread(target=probe_hardware_capabilities, daemon=True, name="VideoCapabilities").start()
+        Thread(target=prepare, daemon=True, name="VideoCapabilities").start()
     except RuntimeError:
-        _prewarm_started = False
+        if probe:
+            _prewarm_started = False
+        if warm_video:
+            _video_prewarm_started = False
 
 
 def _probe_device(device: PTR, force_refresh: bool) -> HardwareCapabilityProfile:

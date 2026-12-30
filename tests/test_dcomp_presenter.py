@@ -50,6 +50,214 @@ def _asymmetric_frame(
     )
 
 
+@pytest.mark.parametrize("width", [1, 3, 4, 11, 128, 673])
+def test_mirrored_strip_keeps_source_pixels_and_ignores_padding(monkeypatch, width):
+    from shiyi_desktop_pet import _dcomp_presenter as dc
+
+    presenter = object.__new__(DCompPresenter)
+    pitch = (width + 3) * 4
+    native_export = dc._mirror_bgra
+    for height in (5, 11):
+        source = bytes((i * 53 + height) % 256 for i in range(pitch * height))
+        img = QImage(source, width, height, pitch, QImage.Format.Format_ARGB32_Premultiplied)
+        for native in (native_export, None):
+            monkeypatch.setattr(dc, "_mirror_bgra", native)
+            actual = presenter.mirrored_strip(img)
+            assert actual.size() == img.size()
+            for y in range(height):
+                for x in range(width):
+                    assert actual.pixel(x, y) == img.pixel(width - x - 1, y)
+            assert bytes(img.constBits()) == source
+
+
+def test_canonical_strip_does_not_flip_the_video_visual_or_change_hits(qtbot):
+    from dataclasses import replace
+
+    window = PetWindow(AnimationCatalog.load_default(), use_window_mask=False)
+    qtbot.addWidget(window)
+    window.set_frame(_asymmetric_frame(), 100)
+    window.show()
+    qtbot.waitUntil(lambda: window.frame_presented)
+    presented = []
+    real = object.__new__(DCompPresenter)
+
+    def present(image, *, mirrored):
+        presented.append((image.copy(), mirrored))
+        return True
+
+    window._dcomp = SimpleNamespace(
+        active=True, present=present, mirrored_strip=real.mirrored_strip, close=lambda: None, hide=lambda: None,
+    )
+    for rev in (True, False, True):
+        current = replace(_asymmetric_frame(mirrored=rev), canonical_x_flipped=rev)
+        with window.presentation_tick():
+            window.set_frame(current, 100)
+        image, transformed = presented[-1]
+        assert not transformed and window.frame_presented
+        source = window._scaled_image
+        assert image == (source.flipped(Qt.Orientation.Horizontal) if rev else source)
+        assert window.current_frame.mirrored is rev
+        assert window.body_hit_test(QPointF(150, 100)) is rev
+        assert window.body_hit_test(QPointF(50, 100)) is not rev
+    window.close()
+
+
+@pytest.mark.parametrize("resident", [True, False])
+def test_retire_takes_pixels_only_after_releasing_private_claims(monkeypatch, resident):
+    from shiyi_desktop_pet import _dcomp_presenter as backend
+    from shiyi_desktop_pet.async_preloader import SurfaceCache, collect_retired_images, defer_image_disposal
+
+    cache = SurfaceCache()
+    retired, visible = object(), object()
+    frame = _asymmetric_frame()
+    mask = frame.image.createAlphaMask()
+    tag = object()
+    other = _asymmetric_frame()
+    for key in range(18):
+        assert cache.put(key, 100, 1., frame.image, frame=frame, mask=mask, owner=retired,
+                         tag=tag, resident=resident)
+    for owner in (retired, visible):
+        assert cache.put("shared", 100, 1., other.image, frame=other, owner=owner, resident=resident)
+    with defer_image_disposal():
+        images = collect_retired_images(lambda: cache.release_owner(retired))
+        assert cache.owner_stats(retired) == (0, 0) and cache.owner_stats(visible)[0] == 1
+        assert len(images) >= 18 and all(image is frame.image or image is mask for image in images)
+        assert any(image is mask for image in images)
+        assert collect_retired_images(lambda: cache.release_owner(retired)) == []
+    assert cache.contains_ready("shared", 100, 1.)
+    assert not cache.contains_ready(17, 100, 1.)
+    batches = []
+    monkeypatch.setattr(backend, "time", SimpleNamespace(sleep=lambda _: batches.append(len(images))))
+    backend._release_devices([], images=images)
+    assert not images and batches and all(0 < a - b <= 8 for a, b in zip(batches, batches[1:]))
+    assert cache.contains_ready("shared", 100, 1.)
+    cache.release_owner(visible)
+    assert not cache.bytes_used
+
+
+@pytest.mark.parametrize("status", [0, 1, -2147417850, None])
+def test_graphics_worker_balances_only_its_own_com_initialization(monkeypatch, status):
+    from shiyi_desktop_pet import _dcomp_presenter as backend, _video_native as native
+
+    events = []
+    ole = Mock()
+    ole.CoInitializeEx.side_effect = lambda pointer, flags: events.append(("init", pointer, flags)) or status
+    ole.CoUninitialize.side_effect = lambda: events.append("done")
+    monkeypatch.setattr(backend, "sys", Mock(platform="win32"))
+    monkeypatch.setattr(native, "load_library", Mock(
+        return_value=ole, side_effect=OSError("unavailable") if status is None else None,
+    ))
+    monkeypatch.setattr(backend, "_com_release", lambda ptr: events.append(ptr.value), raising=False)
+    backend._release_devices([ctypes.c_void_p(82), ctypes.c_void_p(23)], worker=True)
+    assert events == ([("init", None, 0)] if status is not None else []) + [82, 23] + (
+        ["done"] if status in (0, 1) else []
+    )
+
+
+@pytest.mark.parametrize("outcome", ["worker", "thread unavailable", "close failed", "no multithread"])
+def test_retire_closes_the_window_on_its_owner_and_pins_only_the_devices(monkeypatch, outcome):
+    from threading import current_thread
+
+    from shiyi_desktop_pet import _dcomp_presenter as backend
+
+    presenter = object.__new__(DCompPresenter)
+    presenter._closed = False
+    presenter._multithread = outcome != "no multithread"
+    presenter._dcomp_dev, presenter._dev = ctypes.c_void_p(82), ctypes.c_void_p(23)
+    owner = current_thread()
+    events = []
+
+    def addref(ptr, slot, *args):
+        assert current_thread() is owner and slot == 1
+        events.append(("pin", ptr.value))
+
+    def close():
+        assert current_thread() is owner
+        events.append(("close", None))
+        presenter._closed = True
+        presenter._dcomp_dev.value = presenter._dev.value = None
+        if outcome == "close failed":
+            raise OSError("close")
+
+    def release(device):
+        events.append(("owner" if current_thread() is owner else "worker", device.value))
+        device.value = None
+
+    monkeypatch.setattr(backend, "_com_call", addref, raising=False)
+    monkeypatch.setattr(backend, "_com_release", release, raising=False)
+    monkeypatch.setattr(presenter, "close", close)
+    if outcome == "thread unavailable":
+        thread = Mock()
+        thread.return_value.start.side_effect = RuntimeError("thread unavailable")
+        monkeypatch.setattr(backend, "Thread", thread)
+    if outcome == "close failed":
+        with pytest.raises(OSError, match="close"):
+            presenter.retire()
+    else:
+        worker = presenter.retire()
+        if outcome == "worker":
+            worker.join(2)
+            assert not worker.is_alive()
+        else:
+            assert worker is None
+    assert presenter.retire() is None
+    if outcome == "no multithread":
+        assert events == [("close", None)]
+    else:
+        task = "worker" if outcome == "worker" else "owner"
+        assert events == [("pin", 82), ("pin", 23), ("close", None), (task, 82), (task, 23)]
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_close_retires_exclusive_pixels_with_the_presenter_on_both_paths(qtbot, monkeypatch, native):
+    from shiyi_desktop_pet.async_preloader import SurfaceCache
+
+    window = PetWindow(AnimationCatalog.load_default())
+    qtbot.addWidget(window)
+    cache = SurfaceCache()
+    owner = object()
+    frame = _asymmetric_frame()
+    assert cache.put(0, 100, 1., frame.image, frame=frame, owner=owner)
+    received = []
+    worker = Mock()
+    worker.is_alive.return_value = False
+
+    class Presenter:
+        active = True
+
+        def retire(self, images):
+            received.append((cache.owner_stats(owner), images))
+            return worker
+
+    monkeypatch.setattr(window, "_clear_surface_cache", lambda: cache.release_owner(owner))
+    window._dcomp = Presenter()
+    if native:
+        assert window.close()
+    else:
+        window.begin_close()
+        window.release_render_buffers()
+    assert window._dcomp is None and window._graphics_retirement is worker
+    assert len(received) == 1 and received[0][0] == (0, 0)
+    assert any(image is frame.image for image in received[0][1])
+    assert window.wait_for_video_workers()
+    worker.join.assert_called_once()
+
+
+def test_graphics_release_remains_reachable_until_the_retirement_retry(qtbot, monkeypatch):
+    window = PetWindow(AnimationCatalog.load_default())
+    qtbot.addWidget(window)
+    worker = window._graphics_retirement = Mock()
+    monkeypatch.setattr(pet_window_module, "monotonic", lambda: 50.)
+    worker.is_alive.return_value = True
+    assert not window.wait_for_video_workers(deadline=49.)
+    worker.join.assert_called_once_with(0.)
+    assert window._graphics_retirement is worker
+    worker.is_alive.return_value = False
+    assert window.wait_for_video_workers(deadline=50.25)
+    worker.join.assert_called_with(.25)
+    assert window._graphics_retirement is None
+
+
 def test_dcomp_stays_inactive_for_hidden_masked_and_offscreen_windows(qtbot):
     catalog = AnimationCatalog.load_default()
 

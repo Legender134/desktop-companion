@@ -6,6 +6,10 @@
 
 ## Runtime and redistributed build components
 
+### libwebp 1.6.0
+
+可选的 Windows x64 图集解码组件使用 [WebM 项目的 libwebp](https://chromium.googlesource.com/webm/libwebp/+/refs/tags/v1.6.0/)，遵循 BSD-3-Clause 许可。包含此组件的构建会在 `shiyi_desktop_pet/_native_webp` 目录中随 DLL 分发上游的 `COPYING` 和 `PATENTS`。
+
 ### Python 3.12.10
 
 - Project: Python

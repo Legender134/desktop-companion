@@ -80,6 +80,115 @@ def test_destroyed_pet_removes_its_deadline(scheduled):
     assert not scheduler._fallback.isActive()
 
 
+def test_late_primary_wake_does_not_repeat_or_steal_a_rearmed_pose(scheduled):
+    now, scheduler, owner = scheduled
+    deadlines = []
+    consumed = []
+    scheduler._try_native = True
+    scheduler._native = SimpleNamespace(
+        error=None, set_deadline=deadlines.append, consume=lambda: consumed.append(True), close=lambda: None,
+    )
+    a, b = scheduler.timer(owner), scheduler.timer(owner)
+    seen = []
+
+    def on_first():
+        seen.append("first")
+        b.stop()
+        a.start(37)
+
+    a.timeout.connect(on_first)
+    b.timeout.connect(lambda: seen.append("second"))
+    b.start(20)
+    a.start(10)
+    assert deadlines[-1] == now[0] + 10_000_000
+    assert scheduler._fallback.isActive() and scheduler._fallback.interval() == 12
+    now[0] += 12_000_000
+    scheduler._fallback.timeout.emit()
+    assert seen == ["first"] and a.remainingTime() == 37
+    assert not consumed  # The outstanding worker message still covers the next alarm.
+    scheduler._wake.emit()
+    QCoreApplication.processEvents()
+    assert consumed == [True]
+    assert seen == ["first"] and a.remainingTime() == 37 and not b.isActive()
+    a.stop()
+    assert not scheduler._fallback.isActive() and deadlines[-1] is None
+    scheduler._wake.emit()
+    QCoreApplication.processEvents()
+    assert seen == ["first"] and not scheduler._fallback.isActive()
+
+
+def test_gui_can_deliver_while_the_native_wait_thread_is_delayed(qapp, qtbot, monkeypatch):
+    waiting, release, retired = Event(), Event(), Event()
+
+    class DelayedWait:
+        def wait(self, _delay):
+            waiting.set()
+            release.wait(10)
+
+        def changed(self):
+            pass
+
+        def cancel(self):
+            pass
+
+        def close(self):
+            retired.set()
+
+    monkeypatch.setattr(frame_scheduler, "_WindowsTimer", DelayedWait)
+    scheduler = FrameScheduler()
+    scheduler._try_native = True
+    owner = QObject()
+    timer = scheduler.timer(owner)
+    shown = []
+    timer.timeout.connect(lambda: shown.append(scheduler.now_ns()))
+    try:
+        timer.start(5000)
+        assert waiting.wait(3)
+        timer.start(10)
+        planned = scheduler._alarms[timer].deadline_ns
+        qtbot.waitUntil(lambda: bool(shown), timeout=3000)
+        assert scheduler.backend == "waitable" and not timer.isActive()
+        assert shown[0] >= planned and not scheduler._fallback.isActive()
+        release.set()
+        scheduler.close()
+        QCoreApplication.processEvents()
+        assert len(shown) == 1 and retired.is_set()
+    finally:
+        release.set()
+        scheduler.close()
+
+
+def test_native_and_guard_shutdown_disarm_together(scheduled):
+    _, scheduler, owner = scheduled
+    closed = []
+    scheduler._try_native = True
+    scheduler._native = SimpleNamespace(
+        error=None, set_deadline=lambda _t: None, consume=lambda: None, close=lambda: closed.append(True),
+    )
+    timer = scheduler.timer(owner)
+    timer.start(29)
+    assert scheduler._fallback.isActive()
+    scheduler.close()
+    assert closed == [True] and not timer.isActive() and not scheduler._fallback.isActive()
+    scheduler._fallback.timeout.emit()
+    assert not scheduler._fallback.isActive()
+
+
+def test_native_backup_does_not_overflow_qt_at_maximum_interval(scheduled):
+    _, scheduler, owner = scheduled
+    scheduler._try_native = True
+    scheduler._native = SimpleNamespace(
+        error=None, set_deadline=lambda _t: None, consume=lambda: None, close=lambda: None,
+    )
+    timer = scheduler.timer(owner)
+    maximum = (1 << 31) - 1
+    timer.start(maximum)
+    assert timer.isActive() and timer.remainingTime() == maximum
+    assert scheduler._fallback.interval() == maximum
+    timer.stop()
+    assert not scheduler._fallback.isActive()
+
+
 def test_fallback_on_unavailable_native_timer(qapp, qtbot, monkeypatch):
     def unavailable():
         raise OSError("timer unavailable")
@@ -227,9 +336,15 @@ def test_native_coalesces_while_gui_blocked_then_rearms_and_cancels(qapp, qtbot)
         assert len(posts) == 1 and posts[0] != gui and not callbacks
         qtbot.waitUntil(lambda: bool(callbacks), timeout=1000)
         assert callbacks == [("first", gui)]
-        with qtbot.waitSignal(second.timeout, timeout=1000):
-            second.start(3)
-        assert callbacks[-1] == ("second", gui) and len(posts) == 2
+        # Let the worker post before pumping Qt. Otherwise its backup timer
+        # can legitimately deliver the frame before the posting thread runs.
+        posted.clear()
+        second.start(3)
+        assert posted.wait(1.0)
+        assert len(posts) == 2 and posts[1] == posts[0]
+        assert callbacks == [("first", gui)]
+        qtbot.waitUntil(lambda: len(callbacks) == 2, timeout=1000)
+        assert callbacks == [("first", gui), ("second", gui)] and len(posts) == 2
         first.start(5000)
     finally:
         scheduler.close()

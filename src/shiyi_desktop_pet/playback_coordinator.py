@@ -22,6 +22,7 @@ from .multiform import MultiformController, RuntimeCommand, RuntimeCommandKind
 from .wander_motion import mirrored_sequence_actions, motion_delay_ms, movement_speed, transition_action
 
 if TYPE_CHECKING:
+    from ._dcomp_idle import IdleClock
     from .animation_catalog import AnimationCatalog
     from .app import DesktopPetApplication
     from .pet_instance import PetInstance
@@ -92,6 +93,7 @@ class PlaybackCoordinator(QObject):
         self._clock_wall = timeline.started_ms
         self._clock_source = 0.0
         self._clock_speed: float | None = None
+        self._idle_clock: IdleClock | None = None
         self._move_end_ms: float | None = None
         self._weights_cache: dict[bool, tuple[tuple, tuple[tuple[ActionKey, int], ...]]] = {}
         self.gaze_smoother = GazeSmoother()
@@ -259,6 +261,14 @@ class PlaybackCoordinator(QObject):
                 self.schedule_autonomous(app)
                 app._show_cleanup_frame()
                 app._sync_animation_timer_pacing()
+            elif (command.kind is RuntimeCommandKind.SET_FORM and self._needs_form_opening(app)):
+                # Keep the outgoing pixels moving until the new form has its
+                # exact first pose. The base clock starts inside the callback.
+                idle = app.catalog.idle_action_for(app._current_form())
+                app._start_when_ready(
+                    idle, PlaybackOwner.BASE, lambda: self.resume_base(app),
+                    allow_video_opening=app.window.can_resume_idle(idle, app._effects_quality()),
+                )
             else:
                 self.resume_base(app)
             return
@@ -431,6 +441,9 @@ class PlaybackCoordinator(QObject):
             if app._shut_down or app._paused_idle_frame is not None:
                 return
             now_ms = self._start_move_clock(app) if definition.role is ActionRole.MOVE else app._now_ms()
+            if (explicit and definition.role is ActionRole.INTERACTION
+                    and getattr(app.window, "dispatching_single_click", False) is True):
+                now_ms += app.window.confirmed_click_delay_ms(action)
             if app._started and not visual_only:
                 app.music.ensure_playing_for_action(
                     action, instance_id=app.instance_id, generation=app.generation,
@@ -773,7 +786,17 @@ class PlaybackCoordinator(QObject):
     def _show_wander_idle(self, app: PetRuntime, now_ms: int) -> None:
         app.window.snap_motion_origin()
         idle = app.catalog.idle_action_for(app._current_form())
-        ready = self._show_wander_frame(app, idle, 0)
+        # Landing can enqueue another action before the next timer tick.
+        # Start an already complete idle sheet on its first presentation so
+        # it keeps moving even while the foreground reader opens that action.
+        clocked = (self._visible_speech is None and not self.showcase_active and app._in_playback_tick
+                   and app.window.hardware_accelerated and app.window.can_resume_idle(idle, app._effects_quality()))
+        if clocked:
+            self.start(idle, max(now_ms, app._now_ms()))
+            self.adjusted_time(app, self.timeline.started_ms)
+            ready = app._show_action_frame(idle, 0, loop=True) is not False
+        else:
+            ready = self._show_wander_frame(app, idle, 0)
         if not ready:
             prepared = app._default_idle_frame
             if prepared.identity == app.catalog.frame_request_key(idle, 0, app._effects_quality()):
@@ -781,7 +804,8 @@ class PlaybackCoordinator(QObject):
                 ready = True
         if ready and self._visible_speech is None:
             app.window.flush_opening_pose()
-        self.start(idle, max(now_ms, app._now_ms()))
+        if not clocked:
+            self.start(idle, max(now_ms, app._now_ms()))
 
     def advance_wander(self, app: PetRuntime, now_ms: int, delta_seconds: float) -> None:
         if not self._can_wander(app) or app.wander_target is None:
@@ -1120,10 +1144,34 @@ class PlaybackCoordinator(QObject):
     def speed_multiplier(self, app: PetRuntime) -> float:
         return _ANIMATION_SPEED.get(app._settings.animation_speed, 1.0)
 
+    def idle_clock(self, app: PetRuntime) -> IdleClock | None:
+        """Project the current speed segment onto the desktop compositor's clock."""
+        if self._clock_start != self.timeline.started_ms or self._clock_speed is None:
+            return None
+        stretch = self._clock_speed
+        origin = self._clock_wall - self._clock_source * stretch
+        current = self._idle_clock
+        if current is not None and current.origin_ms == origin and current.stretch == stretch:
+            return current
+
+        from time import perf_counter_ns
+
+        from ._dcomp_idle import IdleClock
+
+        # A delayed clock sample must not become a persistent phase error.
+        before = perf_counter_ns()
+        wall = app._now_ms()
+        after = perf_counter_ns()
+        if after - before >= 1_000_000:
+            return None
+        self._idle_clock = IdleClock(origin, stretch, wall, (before + after) // 2)
+        return self._idle_clock
+
     def _reset_clock(self, started_ms: int) -> None:
         self._clock_start = self._clock_wall = started_ms
         self._clock_source = 0.0
         self._clock_speed = None
+        self._idle_clock = None
         self._move_end_ms = None
 
     def speed_changed(self, app: PetRuntime, previous: str, now_ms: int) -> None:
@@ -1345,6 +1393,16 @@ class PlaybackCoordinator(QObject):
             app._show_action_frame(action, step.frame_index)
         else:
             self.render_base(app, now_ms)
+
+    def _needs_form_opening(self, app: PetRuntime) -> bool:
+        if (not app._started or app.catalog.pack_tier != "uhd" or app._visual_suspended
+                or app._paused_idle_frame is not None or app._preview_scale_percent is not None
+                or self.fixed_look_degrees is not None or self._visible_speech is not None
+                or self.behavior.mode not in (BehaviorMode.IDLE, BehaviorMode.WANDER)):
+            return False
+        idle = app.catalog.idle_action_for(app._current_form())
+        frame = app.window.current_frame
+        return (frame is not None and frame.identity[1] != idle and app.catalog.streams_action(idle))
 
     def resume_base(self, app: PetRuntime) -> None:
         self._preview_clip = False

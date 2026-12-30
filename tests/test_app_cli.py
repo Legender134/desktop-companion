@@ -37,7 +37,20 @@ def test_self_test_reports_resources_qt_and_webp(source_pet_ids):
     assert report["atlas"] == {"width": 1536, "height": 2288, "frames": 74}
     assert report["pets"] == source_pet_ids
     assert report["webp_plugin"] is True
+    assert report["jpeg_plugin"] is True
     assert report["qt"]
+
+
+def test_self_test_rejects_a_build_missing_the_wallpaper_jpeg_reader(monkeypatch):
+    class NoJpeg:
+        @staticmethod
+        def supportedImageFormats():
+            return [b"png", b"webp", b"bmp"]
+
+    monkeypatch.setattr(app_cli, "QImageReader", NoJpeg)
+    report = run_self_test(_catalog)
+    assert report["ok"] is False
+    assert report["jpeg_plugin"] is False
 
 
 def test_cli_modes_are_mutually_exclusive():

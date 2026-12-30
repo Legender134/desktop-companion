@@ -13,6 +13,7 @@ def test_frozen_exe_self_test(repo_root: Path, release_pet_ids):
     report = json.loads(result.stdout)
     assert report["ok"] is True
     assert report["webp_plugin"] is True
+    assert report["jpeg_plugin"] is True
     assert report["atlas"]["frames"] == 74
     assert report["pets"] == release_pet_ids
     print(result.stdout.strip())

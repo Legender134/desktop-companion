@@ -25,6 +25,7 @@ entry_script.write_text(
 required_plugin_names = {
     "qwindows.dll",
     "qico.dll",
+    "qjpeg.dll",
     "qwebp.dll",
     "qmodernwindowsstyle.dll",
     "windowsmediaplugin.dll",
@@ -88,10 +89,22 @@ resource_datas = [
     if path.is_file() and include_resource(path)
 ]
 
+webp_worker = source_root / "shiyi_desktop_pet" / "_native_webp"
+webp_dll = webp_worker / "dc_webp.dll"
+media_binaries = []
+if webp_dll.is_file():
+    destination = "shiyi_desktop_pet/_native_webp"
+    media_binaries.append((str(webp_dll), destination))
+    for notice in ("COPYING", "PATENTS"):
+        resource_datas.append((str(webp_worker / notice), destination))
+draw_dll = source_root / "shiyi_desktop_pet" / "_native_d3d11" / "dc_draw.dll"
+if draw_dll.is_file():
+    media_binaries.append((str(draw_dll), "shiyi_desktop_pet/_native_d3d11"))
+
 a = Analysis(
     [str(entry_script)],
     pathex=[str(source_root)],
-    binaries=qt_plugins,
+    binaries=qt_plugins + media_binaries,
     datas=[
         *resource_datas,
         (str(repo_root / "LICENSE"), "."),

@@ -170,7 +170,7 @@ class HubPage(QWidget):
             if sys.platform == "win32":
                 apply = self.button("设为桌面壁纸", MenuCommand("set_wallpaper_asset", asset.id),
                                     name=f"{page}SetWallpaper_{asset.id}")
-                apply.setToolTip(f"立即将「{asset.title}」设为桌面壁纸")
+                apply.setToolTip(f"将「{asset.title}」设为桌面壁纸。若 Wallpaper Engine 正在显示动态壁纸，将停止其播放。")
                 apply.setEnabled(not wallpapers.download_busy)
                 layout.addWidget(apply)
 
@@ -1764,7 +1764,7 @@ class DisplayPage(HubPage):
         settings = self.state.settings
         card, layout = self.group("桌面壁纸")
         for key, title, detail in (
-            ("wallpaper_sync_enabled", "随灵伴/形态联动桌面壁纸（默认关闭）", "首次切换时备份当前静态壁纸，关闭联动时恢复。"),
+            ("wallpaper_sync_enabled", "随灵伴/形态联动桌面壁纸（默认关闭）", "联动时备份原图，并让 Wallpaper Engine 暂停显示。关闭联动时恢复原图和播放。"),
             ("wallpaper_restore_on_exit", "退出时恢复原壁纸", ""),
         ):
             enabled = getattr(settings, key)

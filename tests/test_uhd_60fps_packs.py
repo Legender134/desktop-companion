@@ -1311,6 +1311,33 @@ def test_uhd_hard_row_horizon_prevents_wrap_eviction_and_preview_uses_overlay(qa
     assert horizon == [("main", 0), ("main", 1)]
     assert plans == ()
 
+    # A warm probe uses the unplayed cells only, and still reports both rows
+    # so the preloader can prune jobs outside this horizon.
+    horizon.clear()
+    probes = []
+
+    def all_ready(keys):
+        probes.append(keys)
+        return all(key in cached_rows_0_1 for key in keys)
+
+    assert catalog.upcoming_strip_batch_plans(
+        "idle", 2, 100, 1.0, loop=True, use_canonical_key=True, horizon_out=horizon,
+        available_stream_bytes=strip_bytes * 3, are_cached=all_ready,
+        is_cached=lambda key: pytest.fail(f"Redundant single-cell probe for {key}"),
+    ) == ()
+    assert horizon == [("main", 0), ("main", 1)]
+    assert probes == [tuple(catalog.strip_surface_key("idle", f, "full") for f in range(2, 8))]
+
+    # An incomplete group must consult individual terminal states before
+    # choosing the first column to refill, including across a loop boundary.
+    ready_or_terminal = {catalog.strip_surface_key("idle", f, "full") for f in (30, 31, 0, 1)}
+    assert catalog.upcoming_strip_batch_plans(
+        "idle", 30, 100, 1.0, loop=True, use_canonical_key=True,
+        available_stream_bytes=strip_bytes * 3, are_cached=all_ready,
+        is_cached=ready_or_terminal.__contains__,
+    ) == (("main", 0, 2),)
+    assert probes[-1] == tuple(catalog.strip_surface_key("idle", f, "full") for f in (30, 31, 0, 1, 2, 3))
+
     # Advance playhead to row 2 -> horizon covers rows 2 and 3 only.
     horizon.clear()
     plans = catalog.upcoming_strip_batch_plans(

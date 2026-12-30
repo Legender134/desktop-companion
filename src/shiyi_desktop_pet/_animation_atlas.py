@@ -17,6 +17,7 @@ import sys
 from PySide6.QtCore import QFile, QFileDevice, QIODevice, Qt
 from PySide6.QtGui import QImage, QImageReader
 
+from . import _webp_decoder
 from ._pet_pack_files import (
     _MAX_ATLAS_BYTES,
     _MAX_ATLAS_DIMENSION,
@@ -190,6 +191,9 @@ def _parse_webp_dimensions(data: bytes, label: str) -> tuple[int, int] | None:
     return None
 
 
+_READ_BINARY = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+
+
 def _inspect_webp_header(
     path: Path, atlas: PetAtlasDefinition, label: str
 ) -> tuple[int, int, int]:
@@ -203,14 +207,17 @@ def _inspect_webp_header(
             raise ValueError(f"atlas {label} is not a regular file")
         _check_atlas_file_size(linfo.st_size, label)
 
-        with path.open("rb", buffering=0) as source:
-            info = os.fstat(source.fileno())
+        # A scan can touch thousands of strips. FileIO would query metadata
+        # again when constructing a wrapper for this one 30-byte read.
+        fd = os.open(path, _READ_BINARY)
+        try:
+            info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"atlas {label} is not a regular file")
             size = info.st_size
             _check_atlas_file_size(size, label)
 
-            header = source.read(30)
+            header = os.read(fd, 30)
             if (
                 len(header) < 20
                 or header[:4] != b"RIFF"
@@ -225,10 +232,10 @@ def _inspect_webp_header(
                 return width, height, size
 
             # Unknown or uncommon chunk layout: fall back to Qt's WebP header reader.
-            source.seek(0)
+            os.lseek(fd, 0, os.SEEK_SET)
             device = QFile()
             if not device.open(
-                source.fileno(),
+                fd,
                 QIODevice.OpenModeFlag.ReadOnly,
                 QFileDevice.FileHandleFlag.DontCloseHandle,
             ):
@@ -242,6 +249,8 @@ def _inspect_webp_header(
             finally:
                 device.close()
             return width, height, size
+        finally:
+            os.close(fd)
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as error:
         raise ValueError(f"atlas {label} file is missing") from error
 
@@ -415,9 +424,9 @@ def _decode_webp_path_image(
     path: Path, atlas: PetAtlasDefinition, label: str, dimensions: tuple[int, int]
 ) -> QImage:
     global _QT_LIMIT_STATE
-    with _open_webp_path_reader(path, label) as (reader, _):
-        if _atlas_dimensions(atlas, reader) != dimensions:
-            raise ValueError(f"atlas {label} dimensions changed since loading the pack")
+    reserved_padding = 0
+    reservation = _reserved_source.get()
+    with _open_webp_path_reader(path, label) as (reader, encoded_size):
         width, height = dimensions
         required_mib = (width * height * 4 + _MIB - 1) // _MIB
         # A concurrent oversized read may temporarily raise Qt's process-wide
@@ -429,7 +438,23 @@ def _decode_webp_path_image(
                 break
         if limit_state[0] is not None:
             current_limit = limit_state[0]
-        if current_limit == 0 or required_mib <= current_limit:
+        fits = current_limit == 0 or required_mib <= current_limit
+        if (fits and width * height * 4 >= 8 * _MIB and encoded_size >= 46
+                and _webp_decoder.available() and atlas.row_strips and height == atlas.cell_height):
+            _check_atlas_dimensions(atlas, width, height)
+            # Decode straight into premultiplied storage. Only the extra
+            # trailing stride needs a credit beyond the existing pixel budget.
+            if (_scaling_strip.get() and width > atlas.cell_width
+                    and (reservation is None or reservation[2](width * 4))):
+                reserved_padding = width * 4
+            direct = _webp_decoder.read_strip(
+                reader.device(), encoded_size, width, height, padded=bool(reserved_padding),
+            )
+            if direct is not None:
+                return direct
+        if _atlas_dimensions(atlas, reader) != dimensions:
+            raise ValueError(f"atlas {label} dimensions changed since loading the pack")
+        if fits:
             image = reader.read()
         else:
             # Qt's limit is process-wide. Serialize only the temporary expansion.
@@ -452,10 +477,11 @@ def _decode_webp_path_image(
         raise ValueError(f"atlas {label} decoded dimensions do not match its header")
     if not image.hasAlphaChannel():
         raise ValueError(f"atlas {label} must have alpha")
-    reservation = _reserved_source.get()
+    # A rejected native read already charged the trailing stride until this
+    # read completes. Reuse those bytes if Qt needs the larger conversion buffer.
     if (_scaling_strip.get() and height == atlas.cell_height
             and (scratch := _strip_scratch_bytes(atlas, width))
-            and (reservation is None or reservation[2](scratch))):
+            and (reservation is None or reservation[2](scratch - reserved_padding))):
         padded = image_operations.padded_strip(image)
         if padded is not None:
             return padded
@@ -627,7 +653,7 @@ class _AtlasCache:
         encoded = (self._encoded_size(atlas.row_strips[row]) if row is not None
                    else max(self._encoded_size(path) for path in atlas.row_strips))
         size = self.strip_pixel_size(key) * 4 + encoded
-        # Shared workers atomically acquire scratch only after WebP returns.
+        # Shared workers acquire only the extra storage needed by the chosen path.
         # Standalone admission has no shared ledger and must reserve the peak.
         if scaled and self._shared is None:
             size += _strip_scratch_bytes(atlas, self.dimensions[key][0])

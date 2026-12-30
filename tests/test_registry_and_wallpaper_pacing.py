@@ -35,6 +35,43 @@ def test_remote_or_unknown_win11_background_never_opens_shell_com(monkeypatch, r
     assert registry.call_count == (0 if remote else 2)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop registry")
+@pytest.mark.parametrize("background, spotlight, error", [
+    (None, 0, None),  # Windows 11 static picture without an explicit BackgroundType.
+    (0, None, None),
+    (None, 1, WallpaperUnavailableError),
+    (0, 1, WallpaperUnavailableError),
+    (9, 0, WallpaperUnavailableError),
+    (1, 0, windows_wallpaper.WallpaperUnsupportedError),
+    (2, 0, windows_wallpaper.WallpaperUnsupportedError),
+    (3, 0, windows_wallpaper.WallpaperUnsupportedError),
+])
+def test_static_picture_can_be_confirmed_when_spotlight_is_off(monkeypatch, background, spotlight, error):
+    from contextlib import nullcontext
+    import winreg
+
+    values = {
+        (windows_wallpaper._WALLPAPERS_KEY, "BackgroundType"): background,
+        (windows_wallpaper._SPOTLIGHT_KEY, "EnabledState"): spotlight,
+    }
+
+    def query(key, name):
+        value = values[key, name]
+        if value is None:
+            raise FileNotFoundError
+        return value, winreg.REG_DWORD
+
+    user32 = SimpleNamespace(GetSystemMetrics=lambda _: 0)
+    monkeypatch.setattr(windows_wallpaper, "ctypes", SimpleNamespace(WinDLL=lambda _: user32))
+    monkeypatch.setattr(windows_wallpaper, "sys", SimpleNamespace(
+        platform="win32", getwindowsversion=lambda: SimpleNamespace(build=26300),
+    ))
+    monkeypatch.setattr(winreg, "OpenKey", lambda root, key: nullcontext(key))
+    monkeypatch.setattr(winreg, "QueryValueEx", query)
+    with pytest.raises(error) if error else nullcontext():
+        windows_wallpaper.WindowsDesktopWallpaperBackend._check_background_mode()
+
+
 def test_addon_reuses_only_unchanged_base_headers_and_checks_merged_limits(wide_pack, monkeypatch):
     base, addon, _ = wide_pack
     icon = base.icon_atlas or base.atlases[0].key

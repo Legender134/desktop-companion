@@ -8,6 +8,7 @@ from contextvars import Context, copy_context
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
+import gc
 import logging
 import os
 from pathlib import Path
@@ -94,7 +95,7 @@ from .settings import (AppSettings, InstanceSettings, PetOverrides, SettingsConf
                        VALID_VIDEO_DECODE_MODES, is_valid_instance_id, validate_ai_settings)
 from .settings_writer import SettingsWriter
 from .single_instance import SingleInstanceGuard
-from .speech_bubble import prewarm_subtitle_font
+from .speech_bubble import prewarm_subtitle_font, prewarm_voice_subtitles
 from .startup import StartupManager
 from .tray_controller import TrayController
 from .tuning_controller import AppSettingsController
@@ -148,7 +149,7 @@ def _forward_primary_runtime(cls):
     fields = (
         "instance_id generation window catalog behavior timeline multiform form_autoplay voice gaze_smoother wander_planner "
         "scale_percent menu_controller animation_timer gaze_timer wander_timer autonomous_timer _audio_warmup "
-        "_audio_player _rng _started _playback _motion _presentation _preloader _playback_token "
+        "_audio_player _rng _started _in_playback_tick _visual_suspended _playback _motion _presentation _preloader _playback_token "
         "_pending_transaction _opening_surface _stream_request _active_strip_action _strip_coverage "
         "_last_resident_form _animation_deadline _default_idle_frame _paused_idle_frame "
         "_preview_scale_percent _preview_scale_anchor _pet_icon _body_menu _voice_form _pending_audio "
@@ -219,7 +220,6 @@ class DesktopPetApplication:
         self._retirement_timer.setInterval(100)
         self._retirement_timer.timeout.connect(self._poll_retirements)
         self._startup_loops: set[QEventLoop] = set()
-        self._subtitle_font_warmed = False
         self._shut_down = False
         self._shutdown_complete = False
         self._shutdown_running = False
@@ -330,7 +330,9 @@ class DesktopPetApplication:
                 primary.deleteLater()
                 primary = None
         else:
-            self._pet_snapshot, _, _ = self._startup_media(lambda: self._scan_pets(DEFAULT_PET_ID))
+            self._pet_snapshot, _, _ = self._startup_media(
+                lambda: self._scan_pets(DEFAULT_PET_ID), prime_gui=prewarm_subtitle_font,
+            )
         if primary is not None:
             self.instance_router.register(primary)
             if selected_pet.pet_id != requested:
@@ -582,6 +584,13 @@ class DesktopPetApplication:
             self._save_settings()
         self._publish_pets(self._pet_snapshot)
 
+        # A large registry can leave the oldest generation due for a full
+        # scan. Pay that pause once before showing any window, never from a
+        # playback tick. Respect disabled or customized collection settings.
+        young_limit, _, old_limit = gc.get_threshold()
+        if (self.instances and gc.isenabled() and young_limit > 0 and old_limit > 0
+                and gc.get_count()[2] >= old_limit):
+            gc.collect(2)
 
     @property
     def primary_instance(self) -> PetInstance | None:
@@ -621,7 +630,7 @@ class DesktopPetApplication:
             now = self._now_ms()
             for pet in self.instances.values():
                 pet.playback.speed_changed(pet, previous.animation_speed, now)
-                pet._sync_animation_timer_pacing()
+                pet._sync_animation_timer_pacing(speed_changed=True)
         pet = self.primary_instance
         if pet is not None and pet.instance_id == settings.primary_instance_id:
             pet.scale_percent = settings.scale_percent
@@ -1338,7 +1347,9 @@ class DesktopPetApplication:
         )
         return snapshot, selected, catalog
 
-    def _startup_media[T](self, work: Callable[[], T]) -> T:
+    def _startup_media[T](
+        self, work: Callable[[], T], *, prime_gui: Callable[[], None] | None = None,
+    ) -> T:
         """Deliver the exact startup result while Qt continues dispatching GUI events."""
         if self._shut_down:
             raise _SpawnPreparationInvalidated("Application closed during startup")
@@ -1361,11 +1372,10 @@ class DesktopPetApplication:
         self._startup_loops.add(loop)
         try:
             self.render_resources.schedule(loop, load, strip=False, priority=0)
-            if not getattr(self, "_subtitle_font_warmed", False):
-                # Qt caches fallback font engines per thread. Prime the GUI cache
-                # while the worker scans media, before the first visible pose.
-                self._subtitle_font_warmed = True
-                prewarm_subtitle_font()
+            if prime_gui is not None:
+                # Qt caches glyphs per thread. Overlap this work with the
+                # catalog scan or first pose preparation before showing the pet.
+                prime_gui()
             # GUI events dispatched while we wait must not enter a provisional reload batch.
             Context().run(loop.exec)
         finally:
@@ -1383,7 +1393,9 @@ class DesktopPetApplication:
         placement: InstanceSettings,
         catalog_factory: Callable[[], AnimationCatalog] | None,
     ) -> tuple[PetRegistrySnapshot, PetDefinition | None, _PreparedPet | None]:
-        snapshot, selected, scanned_catalog = self._startup_media(lambda: self._scan_pets(primary.requested_pet_id))
+        snapshot, selected, scanned_catalog = self._startup_media(
+            lambda: self._scan_pets(primary.requested_pet_id), prime_gui=prewarm_subtitle_font,
+        )
         opening_dpr = self._placement_dpr(placement)
         candidates = (selected, snapshot.by_id(DEFAULT_PET_ID), *snapshot.pets)
         tried: set[str] = set()
@@ -1412,7 +1424,10 @@ class DesktopPetApplication:
                 )
 
             try:
-                prepared = self._startup_media(prepare)
+                voice = candidate.voice_pack
+                warm = (partial(prewarm_voice_subtitles, voice, opening_dpr)
+                        if voice is not None and settings.voice_subtitles_enabled else None)
+                prepared = self._startup_media(prepare, prime_gui=warm)
             except (OSError, ValueError, DecodeBudgetBusy) as error:
                 if is_render_budget_error(error):
                     self.logger.warning("Deferred %s: %s", primary.instance_id, error)
@@ -1932,6 +1947,10 @@ class DesktopPetApplication:
         step("preview timer", self._preview_warmup.stop)
         step("update timer", self._update_check_timer.stop)
         step("frame scheduler", self._frame_scheduler.close)
+        # A driver can block during window teardown. Let the render lanes
+        # wind down in parallel, before the shared shutdown deadline expires.
+        step("stop render workers", self.render_resources.begin_shutdown)
+        step("wallpaper sync", self.wallpaper_sync.shutdown)
         for pet in tuple(self.instance_router.instances.values()):
             if not step(f"begin {pet.instance_id}", pet.begin_close):
                 step(f"hide {pet.instance_id}", pet.window.hide)
@@ -1983,7 +2002,6 @@ class DesktopPetApplication:
                 step("preview", self._preview_job[2].cancel)
             for name, cancel in (
                 ("conversation", self.ai_conversation.shutdown),
-                ("wallpaper sync", self.wallpaper_sync.shutdown),
                 ("updates", self.updater.shutdown),
                 ("feedback", self.feedback_client.shutdown),
                 ("hd packs", self.hd_packs.shutdown),
@@ -2005,9 +2023,13 @@ class DesktopPetApplication:
             step("render resources", self.render_resources.shutdown)
             step("wallpapers", partial(self.wallpapers.shutdown, deadline=deadline), check_result=True)
             step("render workers", partial(self.render_resources.wait_for_workers, deadline), check_result=True)
-            step("wallpaper worker", partial(self.wallpaper_sync.wait_for_shutdown,
-                                             max(0.0, deadline - monotonic())), check_result=True)
             step("pack retirements", partial(self._voice_files.wait_for_retirements, deadline), check_result=True)
+            # A real shell restore and the renderer hand-off can exceed one
+            # second. Only this opt-in operation gets time after the UI is gone.
+            restore = self._settings.wallpaper_sync_enabled and self._settings.wallpaper_restore_on_exit
+            wallpaper_deadline = deadline + (2.0 if restore else 0.0)
+            step("wallpaper worker", partial(self.wallpaper_sync.wait_for_shutdown,
+                                             max(0.0, wallpaper_deadline - monotonic())), check_result=True)
             self._shutdown_complete = not self._shutdown_pending
             if self._shutdown_pending:
                 self.logger.warning("Unfinished shutdown steps: %s", sorted(self._shutdown_pending))

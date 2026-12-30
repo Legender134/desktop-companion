@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ctypes as C
+from functools import lru_cache
+from pathlib import Path
 import sys
 import uuid
 
@@ -49,16 +51,43 @@ def dll_function(library, name, *argtypes, restype=HRESULT):
     return function
 
 
+@lru_cache(maxsize=1)
+def _d3d11_helpers():
+    path = Path(__file__).resolve().parent / "_native_d3d11" / "dc_draw.dll"
+    return C.CDLL(str(path)) if path.is_file() else None
+
+
+def d3d11_function(name, *argtypes, restype=HRESULT):
+    """An older or missing optional DLL can fall back per entry point."""
+    try:
+        library = _d3d11_helpers()
+        if library is not None:
+            return dll_function(library, name, *argtypes, restype=restype)
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
 def load_library(name: str):
     if sys.platform != "win32":
         raise OSError("Windows video APIs are unavailable")
     return C.WinDLL(name)
 
 
+@lru_cache(maxsize=256)
+def _com_method(address, restype, argtypes):
+    # Unbound code only. Never retain the COM object, vtable or device.
+    return C.WINFUNCTYPE(restype, PTR, *argtypes)(address)
+
+
 def com_call(ptr, index, restype, argtypes, *args):
-    table = C.cast(ptr, C.POINTER(C.POINTER(PTR)))[0]
-    method = C.WINFUNCTYPE(restype, PTR, *argtypes)(table[index])
-    return method(ptr, *args)
+    address = ptr.value if isinstance(ptr, PTR) else ptr
+    if not address:
+        raise ValueError("Null COM interface")
+    # Read the current slot even if a retired device's address was reused.
+    # Viewing the leading pointer also avoids creating ctypes.cast ownership cycles.
+    table = PPTR.from_address(address)
+    return _com_method(table[index], restype, argtypes)(ptr, *args)
 
 
 def check_hr(result: int, operation: str) -> None:

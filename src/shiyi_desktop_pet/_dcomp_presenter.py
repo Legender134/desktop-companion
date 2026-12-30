@@ -1,24 +1,30 @@
-"""Windows DirectComposition + D3D11 GPU transparent presenter (pure ctypes, zero extra deps)."""
+"""Windows DirectComposition + D3D11 transparent presenter with a ctypes fallback."""
 
 from __future__ import annotations
 
 import ctypes
+from functools import cached_property
 import logging
 import math
 import sys
+from threading import RLock, Thread
 import time
 import uuid
 from typing import TYPE_CHECKING, Callable
 
-from ._video_native import device_lost
+from ._video_native import com_call as _com_call, d3d11_function, device_lost
 from .hardware_capabilities import register_video_device, unregister_video_device
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QImage
 
+    from ._dcomp_idle import IdleAtlas, IdleClock, IdlePose
     from ._video_shader import _VideoShader
 
 _LOGGER = logging.getLogger(__name__)
+_mirror_bgra = d3d11_function(
+    "dc_mirror_bgra_v1", ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+)
 
 _DXGI_FORMAT_B8G8R8A8_UNORM = 87
 _DXGI_USAGE_RENDER_TARGET_OUTPUT = 0x20
@@ -157,14 +163,6 @@ if sys.platform == "win32":
     _VISUAL_CLASS_NAME = "DesktopCompanionDCompVisual"
     _CLASS_REGISTERED = False
     _DEF_WNDPROC_CB: object | None = None
-
-    def _com_call(ptr: ctypes.c_void_p, index: int, restype: object, argtypes: tuple[object, ...], *args: object) -> object:
-        vtbl = ctypes.cast(
-            ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0],
-            ctypes.POINTER(ctypes.c_void_p),
-        )
-        fn = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
-        return fn(ptr, *args)
 
     def _com_release(ptr: ctypes.c_void_p | None) -> None:
         if ptr is not None and ptr.value:
@@ -315,6 +313,36 @@ if sys.platform == "win32":
             return hinst
 
 
+def _release_devices(
+    devices: list[ctypes.c_void_p], *, worker: bool = False, images: list[QImage] | None = None,
+) -> None:
+    uninitialize = None
+    if worker and sys.platform == "win32":
+        from ._video_native import dll_function, load_library
+
+        try:
+            ole = load_library("ole32")
+            initialize = dll_function(ole, "CoInitializeEx", ctypes.c_void_p, ctypes.c_uint32)
+            close = dll_function(ole, "CoUninitialize", restype=None)
+            if initialize(None, 0) >= 0:  # COINIT_MULTITHREADED, including S_FALSE.
+                uninitialize = close
+        except (AttributeError, OSError):
+            _LOGGER.debug("COM initialization unavailable during device release", exc_info=True)
+    try:
+        if images:
+            # list.clear() can hold the GIL across hundreds of image frees.
+            # Drop small batches so input and other windows can run between them.
+            while images:
+                del images[-8:]
+                if images:
+                    time.sleep(0)
+        for device in devices:
+            _com_release(device)
+    finally:
+        if uninitialize is not None:
+            uninitialize()
+
+
 class DCompPresenter:
     """Present premultiplied ARGB32 QImages via D3D11 + DXGI Flip-Model + DirectComposition.
 
@@ -331,11 +359,35 @@ class DCompPresenter:
       (`DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_ALPHA_MODE_PREMULTIPLIED`, `FLIP_SEQUENTIAL`) via
       `UpdateSubresource`, and lets DirectComposition hardware (`IDCompositionVisual::SetTransform`
       with `DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR`) perform arbitrary fractional-DPR
-      scaling and horizontal mirroring with zero shaders and zero extra VRAM copies.
+      scaling and horizontal mirroring. Canonical strips use pixels in display order to
+      avoid changing the visual transform while alternating with video samples.
     - Manages per-pixel cross-process click-through on `pet_hwnd` via `WS_EX_TRANSPARENT` +
       empty/hit `SetWindowRgn` so transparent pixels pass clicks through to apps behind while
       opaque pet body pixels receive all Qt mouse/drag events natively.
     """
+
+    _idle_atlas: IdleAtlas | None = None
+    _saved_idle: IdleAtlas | None = None
+    _clip_retry_after = 0.0
+    _idle_retry_after = 0.0
+    _idle_device_check = 0.0
+    _showing_snapshot = False
+    _mirror_buffer: QImage | None = None
+
+    @cached_property
+    def _draw_lock(self):
+        return RLock()
+
+    def _dxgi(self, pointer, slot, types, *args) -> int:
+        # The worker must not use the immediate context during DXGI operations.
+        # Windows can reenter the window procedure on this same UI thread.
+        with self._draw_lock:
+            return _com_call(pointer, slot, ctypes.c_long, types, *args)
+
+    def _commit(self) -> int:
+        # DirectComposition rejects commits between BeginDraw and EndDraw.
+        with self._draw_lock:
+            return _com_call(self._dcomp_dev, 3, ctypes.c_long, ())
 
     def __init__(self, pet_hwnd: int) -> None:
         if sys.platform != "win32":
@@ -538,7 +590,7 @@ class DCompPresenter:
             _com_call(self._dcomp_target, 3, ctypes.c_long, (ctypes.c_void_p,), self._dcomp_visual),
             "IDCompositionTarget::SetRoot",
         )
-        _check_hr(_com_call(self._dcomp_dev, 3, ctypes.c_long, ()), "IDCompositionDevice::Commit")
+        _check_hr(self._commit(), "IDCompositionDevice::Commit")
 
     def _destroy_retired_entry(
         self,
@@ -581,6 +633,11 @@ class DCompPresenter:
         retired[:] = keep
 
     def _release_device_resources(self) -> None:
+        self._drop_idle()
+        self._idle_retry_after = 0.0
+        self._idle_device_check = 0.0
+        self._clip_retry_after = 0.0
+        self._showing_snapshot = False
         if self.d3d_device:
             unregister_video_device(self.d3d_device)
         self._drain_retired_visuals(force=True)
@@ -594,7 +651,7 @@ class DCompPresenter:
             try:
                 _com_call(self._dcomp_visual, 15, ctypes.c_long, (ctypes.c_void_p,), None)
                 if self._dcomp_dev.value:
-                    _com_call(self._dcomp_dev, 3, ctypes.c_long, ())
+                    self._commit()
             except Exception:
                 pass
         _com_release(self._swapchain)
@@ -843,14 +900,33 @@ class DCompPresenter:
                 _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE | _SWP_NOSENDCHANGING,
             )
 
-    def hide(self) -> None:
+    def hide(self, *, keep_loop: bool = False) -> None:
         self._drain_retired_visuals(force=True)
         self._video_active = False
         if not self._closed and self._visual_hwnd and self._visible:
             self._api.user32.ShowWindow(self._visual_hwnd, _SW_HIDE)
             self._visible = False
+        atlas = self._idle_atlas
+        if (keep_loop and atlas is not None and atlas.active and atlas.complete
+                and atlas.clock is not None and not atlas.retired and not atlas.motion
+                and atlas.spec.loops is None and not self._showing_snapshot):
+            # The swapchain stopped advancing when the loop took over. Keep
+            # only its current surface attached so showing the HWND cannot
+            # reveal an arbitrarily old swapchain frame.
+            self.clear_walk()
+            self._discard_pending_decoder(atlas)
+            return
+        if (atlas is not None or self._saved_idle is not None
+                or self._motion_sheets or self._showing_snapshot):
+            try:
+                self._finish_swapchain(False)
+                self._drop_idle()
+            except OSError:
+                self._release_device_resources()
 
-    def _create_swapchain_for_size(self, width: int, height: int) -> ctypes.c_void_p:
+    def _create_swapchain_for_size(
+        self, width: int, height: int, *, buffers: int = _SWAPCHAIN_BUFFER_COUNT,
+    ) -> ctypes.c_void_p:
         desc = _DXGI_SWAP_CHAIN_DESC1()
         desc.Width = width
         desc.Height = height
@@ -858,14 +934,14 @@ class DCompPresenter:
         desc.Stereo = False
         desc.SampleDesc = _DXGI_SAMPLE_DESC(1, 0)
         desc.BufferUsage = _DXGI_USAGE_RENDER_TARGET_OUTPUT
-        desc.BufferCount = _SWAPCHAIN_BUFFER_COUNT
+        desc.BufferCount = buffers
         desc.Scaling = _DXGI_SCALING_STRETCH
         desc.SwapEffect = _DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
         desc.AlphaMode = _DXGI_ALPHA_MODE_PREMULTIPLIED
         desc.Flags = 0
         swapchain = ctypes.c_void_p()
-        hr = int(_com_call(
-            self._factory, 24, ctypes.c_long,
+        hr = int(self._dxgi(
+            self._factory, 24,
             (
                 ctypes.c_void_p,
                 ctypes.POINTER(_DXGI_SWAP_CHAIN_DESC1),
@@ -881,8 +957,8 @@ class DCompPresenter:
     def _get_backbuffer(self, swapchain: ctypes.c_void_p) -> ctypes.c_void_p:
         backbuf = ctypes.c_void_p()
         _check_hr(
-            _com_call(
-                swapchain, 9, ctypes.c_long,
+            self._dxgi(
+                swapchain, 9,
                 (wintypes.UINT, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)),
                 0, ctypes.byref(_IID_ID3D11Texture2D), ctypes.byref(backbuf),
             ),
@@ -890,24 +966,49 @@ class DCompPresenter:
         )
         return backbuf
 
-    def _upload_to_swapchain(self, swapchain: ctypes.c_void_p, image: "QImage") -> None:
+    def mirrored_strip(self, image: QImage) -> QImage:
+        """Keep the transform fixed across video and canonical WebP uploads."""
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QImage
+
+        if _mirror_bgra is not None and image.format() == QImage.Format.Format_ARGB32_Premultiplied:
+            from shiboken6 import VoidPtr
+
+            buf = self._mirror_buffer
+            if buf is None or buf.size() != image.size():
+                buf = self._mirror_buffer = QImage(image.size(), image.format())
+            if not buf.isNull():
+                source, dest = image.constBits(), buf.bits()
+                if _mirror_bgra(
+                    int(VoidPtr(source)), image.bytesPerLine(), int(VoidPtr(dest)), buf.bytesPerLine(),
+                    image.width(), image.height(),
+                ) >= 0:
+                    return buf
+        return image.flipped(Qt.Orientation.Horizontal)
+
+    def upload_bgra(self, texture: ctypes.c_void_p, image: "QImage", box=None) -> None:
+        """Upload one immutable premultiplied strip to a backbuffer or an idle cell."""
+        bits = image.constBits()
+        pybuf = _Py_buffer()
+        if self._api.py_get_buffer(bits, ctypes.byref(pybuf), 0) != 0:
+            raise RuntimeError("PyObject_GetBuffer failed on QImage.constBits()")
+        try:
+            _com_call(
+                self._ctx, 48, None,
+                (ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT, wintypes.UINT),
+                texture, 0, box, pybuf.buf, image.bytesPerLine(), 0,
+            )
+        finally:
+            self._api.py_release_buffer(ctypes.byref(pybuf))
+
+    def _upload_to_swapchain(
+        self, swapchain: ctypes.c_void_p, image: "QImage", idle_pose: IdlePose | None = None,
+    ) -> None:
         backbuf = self._get_backbuffer(swapchain)
         try:
-            bits = image.constBits()
-            pybuf = _Py_buffer()
-            if self._api.py_get_buffer(bits, ctypes.byref(pybuf), 0) != 0:
-                raise RuntimeError("PyObject_GetBuffer failed on QImage.constBits()")
-            try:
-                _com_call(
-                    self._ctx, 48, None,
-                    (
-                        ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p,
-                        ctypes.c_void_p, wintypes.UINT, wintypes.UINT,
-                    ),
-                    backbuf, 0, None, pybuf.buf, image.bytesPerLine(), 0,
-                )
-            finally:
-                self._api.py_release_buffer(ctypes.byref(pybuf))
+            self.upload_bgra(backbuf, image)
+            if idle_pose is not None:
+                self._capture_idle(idle_pose, backbuf)
         finally:
             _com_release(backbuf)
 
@@ -919,8 +1020,8 @@ class DCompPresenter:
             if self._video_shader is not None:
                 self._video_shader.release_target()
             _check_hr(
-                _com_call(
-                    self._swapchain, 13, ctypes.c_long,
+                self._dxgi(
+                    self._swapchain, 13,
                     (wintypes.UINT, wintypes.UINT, wintypes.UINT, wintypes.UINT, wintypes.UINT),
                     _SWAPCHAIN_BUFFER_COUNT, width, height, _DXGI_FORMAT_B8G8R8A8_UNORM, 0,
                 ),
@@ -994,7 +1095,7 @@ class DCompPresenter:
             new_swapchain = self._create_swapchain_for_size(src_w, src_h)
             render(new_swapchain)
             hr_present = int(
-                _com_call(new_swapchain, 8, ctypes.c_long, (wintypes.UINT, wintypes.UINT), 0, 0)
+                self._dxgi(new_swapchain, 8, (wintypes.UINT, wintypes.UINT), 0, 0)
             )
             if hr_present < 0:
                 return hr_present
@@ -1029,7 +1130,7 @@ class DCompPresenter:
                 _com_call(self._dcomp_target, 3, ctypes.c_long, (ctypes.c_void_p,), None),
                 "IDCompositionTarget::SetRoot(old=None)",
             )
-            _check_hr(_com_call(self._dcomp_dev, 3, ctypes.c_long, ()), "IDCompositionDevice::Commit")
+            _check_hr(self._commit(), "IDCompositionDevice::Commit")
 
             old_hwnd = self._visual_hwnd
             old_target = self._dcomp_target
@@ -1041,11 +1142,17 @@ class DCompPresenter:
             self._swapchain = new_swapchain
             self._sc_size = (src_w, src_h)
             self._last_matrix = matrix_key
+            self._showing_snapshot = False
             self._commit_pending = False
             self._last_rect = rect
             self._geometry_dirty = False
             self._visible = True
             swapped = True
+            if self._idle_atlas is not None:
+                # The old target was detached in the same commit as the new one.
+                self._idle_atlas.forget_visual()
+                if self._idle_atlas.retired:
+                    self._drop_idle()
 
             # Keep the detached old HWND alive briefly after Commit() so DWM latches
             # the atomic root swap before DestroyWindow removes the old node.
@@ -1070,7 +1177,7 @@ class DCompPresenter:
                     try:
                         _com_call(new_target, 3, ctypes.c_long, (ctypes.c_void_p,), None)
                         _com_call(self._dcomp_target, 3, ctypes.c_long, (ctypes.c_void_p,), self._dcomp_visual)
-                        _com_call(self._dcomp_dev, 3, ctypes.c_long, ())
+                        self._commit()
                     except Exception:
                         pass
                 if self._video_shader is not None:
@@ -1083,6 +1190,500 @@ class DCompPresenter:
                         self._api.user32.DestroyWindow(new_hwnd)
                     except Exception:
                         pass
+
+    def prepare_walk(self, pose: IdlePose, aliases, owner) -> None:
+        if (self._idle_atlas is None or self._idle_atlas.retired or self._idle_atlas.motion
+                or not self._idle_atlas.active or not self._idle_atlas.complete
+                or self._idle_atlas.spec.loops is not None or not self._visible or not self.active
+                or self._idle_retry_after > time.monotonic() or self._sc_size != pose.size
+                or not self._multithread):
+            return
+        from ._dcomp_idle import IdleAtlas
+
+        if len(self._motion_sheets) >= 4 or self.walk_for(pose.frame.identity[1]) is not None:
+            return
+        sheet = None
+        try:
+            sheet = IdleAtlas(pose, self._dcomp_dev, self._adapter, draw_lock=self._draw_lock,
+                              paired=any(reverse for _, reverse in aliases.values()))
+            if not sheet.surface:
+                return
+            sheet.motion = aliases
+            sheet.prime_pending = False
+            sheet.primer = owner.prime_idle(pose, sheet, spare=True)
+            if sheet.primer is not None:
+                self._motion_sheets.append(sheet)
+        except Exception:
+            _LOGGER.debug("Movement prefetch unavailable", exc_info=True)
+        finally:
+            if sheet is not None and sheet not in self._motion_sheets:
+                sheet.close()
+
+    @cached_property
+    def _motion_sheets(self) -> list[IdleAtlas]:
+        return []
+
+    def clear_walk(self) -> None:
+        while self._motion_sheets:
+            self._motion_sheets.pop().close()
+
+    def walk_pending(self) -> bool:
+        for sheet in tuple(self._motion_sheets):
+            if sheet.primer is None:
+                continue
+            if sheet.primer.is_alive():
+                return True
+            sheet.primer.publish(sheet)
+            sheet.primer = None
+            if not sheet.complete or sheet.mask is None:
+                self._motion_sheets.remove(sheet)
+                sheet.close()
+        return False
+
+    def walk_for(self, action) -> IdleAtlas | None:
+        active = self._idle_atlas
+        if active is not None and action in active.motion:
+            return active
+        for sheet in self._motion_sheets:
+            if action in sheet.motion:
+                if sheet.primer is not None:
+                    self.walk_pending()
+                if sheet.mask is not None and sheet.complete:
+                    return sheet
+                break
+        return None
+
+    def prime_preview(self, pose: IdlePose) -> None:
+        if (self._idle_atlas is None or self._idle_atlas.retired
+                or self._idle_atlas.motion or not self._idle_atlas.active or not self._idle_atlas.complete
+                or self._idle_atlas.spec.loops is not None or not self._visible or not self.active
+                or self._clip_retry_after > time.monotonic() or self._sc_size != pose.size
+                or not self._multithread or pose.prime is None):
+            return
+        # Reusing a WebP decoder fallback must not disable preparation of
+        # the next interaction. Never replace a pending switch or preview.
+        if self._saved_idle is not None and not self._saved_idle.alternate_for(self._idle_atlas):
+            return
+        from ._dcomp_idle import IdleAtlas
+
+        sheet = None
+        try:
+            sheet = IdleAtlas(pose, self._dcomp_dev, self._adapter, draw_lock=self._draw_lock)
+            if not sheet.surface:
+                return
+            from threading import Event
+            sheet.preview = Event()
+            sheet.prime_pending = False
+            sheet.primer = pose.prime(pose, sheet)
+            if sheet.primer is not None:
+                # Cancellation restores the decoder alternate without rebuilding it.
+                sheet.preview_return, self._saved_idle = self._saved_idle, sheet
+        except Exception:
+            _LOGGER.debug("Interaction prefetch unavailable", exc_info=True)
+        finally:
+            if sheet is not None and sheet is not self._saved_idle:
+                sheet.close()
+
+    def _commit_preview(self, sheet: IdleAtlas) -> None:
+        if (sheet.preview is None or sheet.preview_submitted or sheet.primer is None
+                or not sheet.primer.preview_ready):
+            return
+        # Flush offscreen copies during the double-click delay. This does not
+        # attach any visual and cannot show an unconfirmed action.
+        sheet.preview_submitted = True
+        try:
+            _check_hr(self._commit(), "Commit(click preview)")
+        except OSError as error:
+            self.discard_preview()
+            if device_lost(error):
+                raise
+
+    def discard_preview(self) -> None:
+        sheet = self._saved_idle
+        if sheet is not None and sheet.preview is not None:
+            self._saved_idle, sheet.preview_return = sheet.preview_return, None
+            sheet.close()
+
+    def _clear_saved(self) -> None:
+        if self._saved_idle is not None:
+            self._saved_idle.close()
+            self._saved_idle = None
+
+    def _cache_previous(self, next_atlas: IdleAtlas | None) -> None:
+        old, self._idle_atlas = self._idle_atlas, next_atlas
+        if old is None:
+            return
+        if old.retired and old.decoder_until and next_atlas is not None and old.alternate_for(next_atlas):
+            # Reuse the return slot. Reopening the reader still revalidates
+            # its selection and mask before the next handoff.
+            old.retired = False
+            old.decoder_until = 0.0
+            self._clear_saved()
+            self._saved_idle = old
+        elif ((old.spec.loops is None or old.motion) and old.video is not None and old.mask is not None
+                and old.complete and not old.retired):
+            if old.motion:
+                # A landing followed by a command may show the base pose for
+                # just one tick. Never evict that loop to cache movement.
+                self._motion_sheets.append(old)
+            else:
+                self._clear_saved()
+                self._saved_idle = old
+        else:
+            old.close()
+
+    def _sheet_for(self, pose: IdlePose) -> IdleAtlas | None:
+        if self._idle_atlas is not None and self._idle_atlas.matches(pose):
+            return self._idle_atlas
+        if self._saved_idle is not None and self._saved_idle.matches(pose):
+            return self._saved_idle
+        return self.walk_for(pose.frame.identity[1])
+
+    def _pause_clip_cache(self) -> None:
+        """A failed optional action must not discard the completed base sheet."""
+        self._clip_retry_after = time.monotonic() + 5
+        atlas = self._idle_atlas
+        if atlas is not None:
+            if atlas.spec.loops is None or atlas.active:
+                return
+            atlas.close()
+        self._idle_atlas, self._saved_idle = self._saved_idle, None
+
+    def _drop_idle(self) -> None:
+        self.clear_walk()
+        self._clear_saved()
+        if self._idle_atlas is not None:
+            self._idle_atlas.close()
+            self._idle_atlas = None
+
+    def retime_loop(self, frame, clock: IdleClock, *, visible: bool) -> bool:
+        """Change the running visual's time base without touching either reader."""
+        from ._dcomp_idle import IdlePose
+
+        atlas = self._idle_atlas
+        if (self._visible != visible or not self.active or atlas is None or not atlas.active
+                or atlas.clock is None or atlas.motion or atlas.spec.loops is not None or not atlas.complete
+                or (atlas.retired and not atlas.decoder_until)):
+            return False
+        pose = IdlePose(frame, atlas.video, atlas.mask, atlas.first, atlas.spec, atlas.size, clock)
+        if pose.key != atlas.key:
+            return False
+        try:
+            atlas.play(self._dcomp_dev, self._dcomp_visual, self._swapchain, pose)
+        except OSError as error:
+            # A regular visible tick retries the clock or handles device loss.
+            _LOGGER.debug("Could not retime the current loop: %s", error)
+            return False
+        return True
+
+    def continue_until_redraw(self, frame) -> bool:
+        """Keep this loop visible while a new decoder catches the running clock."""
+        atlas = self._idle_atlas
+        if (atlas is None or atlas.retired or atlas.clock is None or not atlas.active
+                or atlas.spec.loops is not None or atlas.key[0] != frame.identity[:3]):
+            return False
+        atlas.retired = True
+        atlas.decoder_until = time.monotonic() + 7
+        self._decoder_retry_after = 0.0
+        self._idle_retry_after = 0.0
+        return True
+
+    def cancel_idle_decoder(self) -> bool:
+        """A second preference change can return to the still-visible source."""
+        atlas = self._idle_atlas
+        if atlas is None or not atlas.retired or not atlas.decoder_until or not atlas.active or atlas.clock is None:
+            return False
+        atlas.decoder_until = 0.0
+        atlas.retired = False
+        self._discard_pending_decoder(atlas)
+        return True
+
+    def _discard_pending_decoder(self, atlas: IdleAtlas) -> None:
+        if self._saved_idle is not None and not self._saved_idle.alternate_for(atlas):
+            self._clear_saved()
+
+    def _scaled_strip(self, pose: IdlePose) -> bool:
+        return pose.video is None and self._last_rect is not None and self._last_rect[2:] != pose.size
+
+    def _fits_view(self, atlas: IdleAtlas, pose: IdlePose) -> bool:
+        return atlas.matches(pose) and (not self._scaled_strip(pose) or atlas.uses_scaled_cells)
+
+    def _new_playback_sheet(self, pose: IdlePose) -> IdleAtlas:
+        from ._dcomp_idle import IdleAtlas
+
+        if self._scaled_strip(pose):
+            return IdleAtlas(pose, self._dcomp_dev, self._adapter, draw_lock=self._draw_lock, scaled_by=self)
+        atlas = IdleAtlas(pose, self._dcomp_dev, self._adapter, draw_lock=self._draw_lock)
+        while not atlas.surface and self._motion_sheets:
+            # Release short transitions before long movement or idle.
+            spare = min(self._motion_sheets, key=lambda clip: (clip.spec.loops is None, clip.reserved))
+            self._motion_sheets.remove(spare)
+            spare.close()
+            atlas = IdleAtlas(pose, self._dcomp_dev, self._adapter, draw_lock=self._draw_lock)
+        return atlas
+
+    def stage_idle_decoder(self, pose: IdlePose) -> bool:
+        """Keep the current loop on screen only while its exact replacement is loading."""
+        old = self._idle_atlas
+        if (old is None or not old.retired or not old.active or not old.complete
+                or old.clock is None or old.decoder_until <= time.monotonic()
+                or old.motion or old.spec.loops is not None or old.spec is not pose.spec
+                or old.key[:2] != pose.key[:2] or old.size != pose.size
+                or old.video is pose.video or pose.prime is None or pose.clock is None
+                or old.clock.origin_ms != pose.clock.origin_ms or old.clock.stretch != pose.clock.stretch
+                or not self.active or not self._visible or not self._multithread
+                or self._sc_size != pose.size or self._showing_snapshot):
+            return False
+        if self._decoder_retry_after > time.monotonic():
+            return True
+        try:
+            sheet = self._saved_idle
+            if sheet is None or not self._fits_view(sheet, pose):
+                self._clear_saved()
+                sheet = self._new_playback_sheet(pose)
+                self._saved_idle = sheet
+                if not sheet.surface and not self._decoder_retry_after:
+                    # Allow DXGI to reclaim retired surfaces once. Keep playing
+                    # the old loop, then use normal streaming if still full.
+                    self._clear_saved()
+                    self._decoder_retry_after = time.monotonic() + 0.5
+                    return True
+            if sheet.surface and sheet.prime_pending and not sheet.complete:
+                sheet.prime_pending = False
+                sheet.primer = pose.prime(pose, sheet)
+                if sheet.prime_pending:
+                    return True
+            if sheet.primer is not None:
+                if sheet.primer.is_alive():
+                    return True
+                sheet.primer.publish(sheet)
+                sheet.primer = None
+            if sheet.complete:
+                # Normal play_idle() will install it and update its hit mask in
+                # the same presentation. Never swap a partial or stale sheet.
+                sheet.mask = pose.mask
+                return False
+        except Exception as error:
+            _LOGGER.debug("Could not prepare the new idle decoder: %s", error)
+        old.decoder_until = 0.0
+        self._clear_saved()
+        return False
+
+    def retire_idle(self) -> None:
+        """Invalidate the old media session without exposing a stale backbuffer."""
+        self.clear_walk()
+        self._clear_saved()
+        self._clip_retry_after = self._idle_retry_after = 0.0
+        atlas = self._idle_atlas
+        if atlas is None:
+            return
+        atlas.decoder_until = 0.0
+        if not atlas.active:
+            self._drop_idle()
+        elif not atlas.retired or atlas.clock is not None:
+            try:
+                atlas.retire(self._dcomp_dev, self._dcomp_visual, self._swapchain)
+            except OSError as error:
+                # The old visual stays attached only until replacement or teardown.
+                _LOGGER.debug("Could not pause the retiring idle loop: %s", error)
+
+    def _capture_idle(self, pose: IdlePose, backbuffer: ctypes.c_void_p) -> None:
+        # Keep the live video path available for every incomplete or declined cache.
+        finite = pose.spec.loops is not None
+        if (self._clip_retry_after if finite else self._idle_retry_after) > time.monotonic():
+            return
+        try:
+            atlas = self._idle_atlas
+            if atlas is not None and not self._fits_view(atlas, pose):
+                if atlas.active:
+                    return
+                saved = self._saved_idle
+                if saved is not None and self._fits_view(saved, pose):
+                    self._saved_idle = None
+                    self._cache_previous(saved)
+                    atlas = saved
+                elif pose.video is not None and pose.size == atlas.size:
+                    self._cache_previous(None)
+                    atlas = None
+                else:
+                    self._drop_idle()
+                    atlas = None
+            if atlas is None:
+                atlas = self._new_playback_sheet(pose)
+                if not atlas.surface and finite:
+                    self._pause_clip_cache()
+                    return
+                if not atlas.surface and self._saved_idle is not None:
+                    self._clear_saved()
+                    atlas = self._new_playback_sheet(pose)
+                if not atlas.surface:
+                    self._idle_retry_after = time.monotonic() + 5
+                    return
+                self._idle_atlas = atlas
+            if atlas.prime_pending and pose.prime is not None and self._multithread:
+                atlas.prime_pending = False
+                atlas.primer = pose.prime(pose, atlas)
+            if atlas.primer is not None:
+                if atlas.primer.is_alive():
+                    return
+                # Only the UI publishes completed copies. An interrupted
+                # read-ahead can be filled by subsequent live presentations.
+                atlas.primer.publish(atlas)
+                atlas.primer = None
+            image = pose.frame.image if pose.video is None else None
+            if pose.hit_image is not None:
+                image = pose.hit_image
+            if atlas.uses_scaled_cells:
+                atlas.capture_scaled(self, pose.index, image, backbuffer)
+            else:
+                atlas.capture(self._ctx, backbuffer, pose.index, image)
+        except Exception as error:
+            if device_lost(error):
+                self._drop_idle()
+                raise
+            if finite:
+                self._pause_clip_cache()
+            else:
+                self._drop_idle()
+                self._idle_retry_after = time.monotonic() + 30
+            _LOGGER.debug("Playback caching unavailable: %s", error)
+
+    def can_play_idle(self, pose: IdlePose) -> bool:
+        atlas = self._sheet_for(pose)
+        if (atlas is not None and self._geometry_dirty
+                and (atlas.motion or (self._idle_atlas is not None and self._idle_atlas.motion))
+                and self.active and self._visible and self._sc_size == pose.size
+                and atlas.matches(pose) and atlas.complete):
+            # A move-only Qt update does not resize the clip. Follow the hit
+            # window before selecting a cached pose instead of uploading again.
+            rect = self._pet_physical_rect()
+            if rect is not None and rect[2:] == pose.size:
+                self._sync_geometry_rect(rect)
+        return bool(
+            atlas is not None and atlas.matches(pose) and atlas.can_play(pose)
+            and self.active and (pose.video is None or self.video_support_enabled)
+            and (self._clip_retry_after if pose.spec.loops is not None and not atlas.motion else self._idle_retry_after) <= time.monotonic()
+            and self._visible and self._sc_size == pose.size and self._last_rect is not None
+            and not self._commit_pending and not self._geometry_dirty
+            and (self._last_rect[2:] == pose.size or (pose.video is None and atlas.uses_scaled_cells))
+            and self._last_matrix == (
+                self._last_rect[2] / pose.size[0], 0., 0., self._last_rect[3] / pose.size[1], 0., 0.,
+            )
+        )
+
+    def play_idle(self, pose: IdlePose) -> bool:
+        if not self.can_play_idle(pose):
+            return False
+        self._drain_retired_visuals()
+        atlas = self._sheet_for(pose)
+        try:
+            now = time.monotonic()
+            if now >= self._idle_device_check:
+                valid = wintypes.BOOL()
+                _check_hr(_com_call(self._dcomp_dev, 26, ctypes.c_long, (ctypes.POINTER(wintypes.BOOL),),
+                                    ctypes.byref(valid)), "IDCompositionDevice::CheckDeviceState")
+                if not valid:
+                    raise OSError("device lost")
+                self._idle_device_check = now + 1
+            if atlas is self._idle_atlas:
+                atlas.play(self._dcomp_dev, self._dcomp_visual, self._swapchain, pose)
+            else:
+                atlas.play(self._dcomp_dev, self._dcomp_visual, self._swapchain, pose, self._idle_atlas)
+                if atlas.motion:
+                    self._motion_sheets.remove(atlas)
+                else:
+                    self._saved_idle = None
+                self._cache_previous(atlas)
+        except Exception as error:
+            self.video_device_lost = device_lost(error)
+            if self.video_device_lost:
+                raise
+            if atlas.motion and atlas is not self._idle_atlas:
+                self._motion_sheets.remove(atlas)
+                atlas.close()
+            elif pose.spec.loops is not None:
+                if atlas is self._saved_idle:
+                    # The reader may already have been claimed. A rejected
+                    # promotion must still give the decoder alternate back.
+                    self.discard_preview()
+                self._pause_clip_cache()
+            else:
+                if atlas is self._saved_idle:
+                    self._clear_saved()
+                elif not atlas.active:
+                    self._drop_idle()
+                self._idle_retry_after = time.monotonic() + 30
+            _LOGGER.debug("Playback unavailable: %s", error)
+            return False
+        self._showing_snapshot = False
+        self._video_active = pose.video is not None
+        if self._saved_idle is not None:
+            self._commit_preview(self._saved_idle)
+        return True
+
+    def _present_swapchain(self, needs_commit: bool) -> int:
+        # Present and a DComp visual-tree change are not synchronized. Reattaching
+        # the dormant chain immediately can show its pre-loop frame for a refresh.
+        # Commit this exact new pose with RemoveVisual, then use the live chain
+        # again on the next successful Present.
+        atlas = self._idle_atlas
+        snapshot = None
+        if atlas is not None and atlas.active and atlas.size == self._sc_size:
+            buffer = self._get_backbuffer(self._swapchain)
+            try:
+                if atlas.uses_scaled_cells:
+                    snapshot = atlas.scaled_snapshot(self, buffer)
+                else:
+                    snapshot = atlas.snapshot(self._dcomp_dev, self._ctx, buffer)
+            except OSError as error:
+                if device_lost(error):
+                    raise
+                _LOGGER.debug("First-frame surface unavailable: %s", error)
+            finally:
+                _com_release(buffer)
+        try:
+            status = int(self._dxgi(self._swapchain, 8, (wintypes.UINT, wintypes.UINT), 0, 0))
+            if status >= 0:
+                self._finish_swapchain(needs_commit, snapshot)
+            return status
+        finally:
+            if snapshot:
+                _com_release(snapshot)
+
+    def _finish_swapchain(self, needs_commit: bool, snapshot: ctypes.c_void_p | None = None) -> None:
+        atlas = self._idle_atlas
+        if atlas is not None and atlas.active:
+            # Leave the compositor animation up until the successor is drawn.
+            atlas.detach(self._dcomp_visual, snapshot or self._swapchain)
+            self._showing_snapshot = bool(snapshot)
+            self._commit_pending = True
+            needs_commit = True
+        elif self._showing_snapshot:
+            _check_hr(
+                _com_call(self._dcomp_visual, 15, ctypes.c_long, (ctypes.c_void_p,), self._swapchain),
+                "IDCompositionVisual::SetContent(live)",
+            )
+            self._showing_snapshot = False
+            self._commit_pending = True
+            needs_commit = True
+        if not needs_commit and (atlas is None or not atlas.pending or (atlas.pending < 4 and not atlas.complete)):
+            return
+        try:
+            _check_hr(self._commit(), "IDCompositionDevice::Commit")
+        except OSError as error:
+            if needs_commit or device_lost(error):
+                raise
+            # This was only a flush of the offscreen sheet. The normal swapchain
+            # has already presented successfully and requires no composition work.
+            self._drop_idle()
+            self._idle_retry_after = time.monotonic() + 30
+            _LOGGER.debug("Idle cache flush failed: %s", error)
+            return
+        self._commit_pending = False
+        if atlas is not None:
+            atlas.pending = 0
+            if atlas.retired:
+                self._drop_idle()
 
     def present_video_frame(
         self,
@@ -1099,6 +1700,7 @@ class DCompPresenter:
         geometry_rect: tuple[int, int, int, int] | None = None,
         alpha_floor: float = 1.5 / 255.0,
         opacity: float = 1.0,
+        idle_pose: IdlePose | None = None,
     ) -> bool:
         """Draw a borrowed NV12/P010 texture slice on the current presenter's device.
 
@@ -1137,15 +1739,13 @@ class DCompPresenter:
             def render(chain: ctypes.c_void_p) -> None:
                 backbuf = self._get_backbuffer(chain)
                 try:
-                    _com_call(self._multithread, 3, None, ())  # ID3D10Multithread::Enter
-                    try:
-                        shader.render(
-                            source, src_subresource, backbuf, (content_w, content_h), (dst_w, dst_h),
-                            is_p010=is_p010, full_range=full_range, mirror=mirror,
-                            alpha_floor=alpha_floor, opacity=opacity,
-                        )
-                    finally:
-                        _com_call(self._multithread, 4, None, ())  # ID3D10Multithread::Leave
+                    shader.render(
+                        source, src_subresource, backbuf, (content_w, content_h), (dst_w, dst_h),
+                        is_p010=is_p010, full_range=full_range, mirror=mirror,
+                        alpha_floor=alpha_floor, opacity=opacity, guard=self._multithread,
+                    )
+                    if idle_pose is not None and chain is self._swapchain and idle_pose.size == (dst_w, dst_h):
+                        self._capture_idle(idle_pose, backbuf)
                 finally:
                     _com_release(backbuf)
 
@@ -1175,13 +1775,7 @@ class DCompPresenter:
                 if self._geometry_dirty or rect != self._last_rect or not self._visible:
                     if not self._sync_geometry_rect(rect):
                         raise ctypes.WinError(ctypes.get_last_error())
-                _check_hr(
-                    _com_call(self._swapchain, 8, ctypes.c_long, (wintypes.UINT, wintypes.UINT), 0, 0),
-                    "IDXGISwapChain::Present(video)",
-                )
-                if needs_commit:
-                    _check_hr(_com_call(self._dcomp_dev, 3, ctypes.c_long, ()), "IDCompositionDevice::Commit")
-                    self._commit_pending = False
+                _check_hr(self._present_swapchain(needs_commit), "IDXGISwapChain::Present(video)")
         except Exception as error:
             self._last_matrix = None
             self.video_device_lost = device_lost(error)
@@ -1213,7 +1807,7 @@ class DCompPresenter:
             if not self._sync_geometry_rect(rect):
                 raise ctypes.WinError(ctypes.get_last_error())
             if self._commit_pending:
-                _check_hr(_com_call(self._dcomp_dev, 3, ctypes.c_long, ()), "IDCompositionDevice::Commit")
+                _check_hr(self._commit(), "IDCompositionDevice::Commit")
                 self._commit_pending = False
             self._last_matrix = key
             return True
@@ -1227,6 +1821,7 @@ class DCompPresenter:
         *,
         mirrored: bool = False,
         target_size: tuple[int, int] | None = None,
+        idle_pose: IdlePose | None = None,
     ) -> bool:
         """Upload *image* and present it via DirectComposition. Returns False on unrecoverable error."""
         if self._closed or image.isNull():
@@ -1241,6 +1836,11 @@ class DCompPresenter:
         src_w, src_h = image.width(), image.height()
         if src_w <= 0 or src_h <= 0:
             return False
+        if idle_pose is not None and (
+            idle_pose.video is not None or idle_pose.frame.image is not image
+            or mirrored or target_size is not None or idle_pose.size != (src_w, src_h)
+        ):
+            idle_pose = None
 
         self._drain_retired_visuals()
 
@@ -1298,6 +1898,8 @@ class DCompPresenter:
                     self._video_active = False
                     return True
 
+                if idle_pose is not None and not defer_move_sync and self.play_idle(idle_pose):
+                    return True
                 needs_commit = self._ensure_swapchain(src_w, src_h) or getattr(self, "_commit_pending", False)
                 if needs_commit:
                     self._commit_pending = True
@@ -1322,15 +1924,13 @@ class DCompPresenter:
                     self._commit_pending = True
                     needs_commit = True
 
-                self._upload_to_swapchain(self._swapchain, image)
+                self._upload_to_swapchain(self._swapchain, image, idle_pose)
 
                 if defer_move_sync:
                     self.sync_geometry(visible=True)
                     defer_move_sync = False
 
-                hr_present = int(
-                    _com_call(self._swapchain, 8, ctypes.c_long, (wintypes.UINT, wintypes.UINT), 0, 0)
-                )
+                hr_present = self._present_swapchain(needs_commit)
                 hr_u32 = hr_present & 0xFFFFFFFF
                 if hr_present < 0:
                     if hr_u32 in (_DXGI_ERROR_DEVICE_REMOVED, _DXGI_ERROR_DEVICE_RESET) and attempt == 0:
@@ -1339,9 +1939,6 @@ class DCompPresenter:
                         self._create_device_resources()
                         continue
                     _check_hr(hr_present, "IDXGISwapChain::Present")
-                if needs_commit:
-                    _check_hr(_com_call(self._dcomp_dev, 3, ctypes.c_long, ()), "IDCompositionDevice::Commit")
-                    self._commit_pending = False
                 self._video_active = False
                 return True
             except Exception as error:
@@ -1362,6 +1959,39 @@ class DCompPresenter:
                 self.close()
                 return False
         return False
+
+    def retire(self, images: list[QImage] | None = None) -> Thread | None:
+        """Close the visual here, allowing final device release to run off the UI thread."""
+        if self._closed:
+            return None
+        if not getattr(self, "_multithread", None):
+            self.close()
+            return None
+        # Only the two free-threaded devices may outlive close(). The swapchain,
+        # HWND, target and immediate context still tear down on the owner thread.
+        devices = []
+        try:
+            for pointer in (self._dcomp_dev, self._dev):
+                if pointer:
+                    owned = ctypes.c_void_p(pointer.value)
+                    _com_call(owned, 1, ctypes.c_ulong, ())
+                    devices.append(owned)
+            self.close()
+            if devices:
+                worker = Thread(
+                    target=_release_devices, args=(devices,), kwargs={"worker": True, "images": images},
+                    name="RetireGraphics", daemon=True,
+                )
+                try:
+                    worker.start()
+                except (RuntimeError, OSError):
+                    _LOGGER.debug("Releasing graphics devices inline", exc_info=True)
+                else:
+                    devices = []
+                    return worker
+        finally:
+            _release_devices(devices)
+        return None
 
     def close(self) -> None:
         """Release all D3D11/DXGI/DComp objects, destroy visual_hwnd, and restore pet_hwnd."""

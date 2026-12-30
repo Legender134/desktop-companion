@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 import ctypes as C
 from dataclasses import dataclass
+from functools import lru_cache
 import operator
 from pathlib import Path
 import struct
@@ -25,6 +26,7 @@ from ._video_native import (
     MediaFoundation,
     check_hr,
     com_call,
+    d3d11_function,
     dll_function,
     load_library,
     media_guid,
@@ -52,6 +54,10 @@ _INPUT_SUBTYPES = {
              bytes(GUID.from_str("3f40f4f0-5622-4ff8-b6d8-a17a584bee5e"))},
 }
 
+_SCRUBBING_SERVICE = GUID.from_str("dd0ac3d8-40e3-4128-ac48-c0add067b714")
+_IMF_SEEK_INFO = GUID.from_str("26afea53-d9ed-42b5-ab80-e64f9ee34779")
+_MEDIA_SOURCE = 0xFFFFFFFF
+_VT_I8 = 20
 _ALL_STREAMS = 0xFFFFFFFE
 _FIRST_VIDEO_STREAM = 0xFFFFFFFC
 _READER_ERROR = 0x01
@@ -68,6 +74,11 @@ class _PropVariant(C.Structure):
     _fields_ = [("vt", C.c_uint16), ("reserved", C.c_uint16 * 3), ("value", _PropVariantValue)]
 
 
+@lru_cache(maxsize=1)
+def _variant_clear():
+    return dll_function(load_library("ole32"), "PropVariantClear", C.POINTER(_PropVariant))
+
+
 class _TextureDesc(C.Structure):
     _fields_ = [(name, UINT) for name in (
         "width", "height", "mip_levels", "array_size", "format", "sample_count",
@@ -81,6 +92,52 @@ class HardwareVideoFallbackError(RuntimeError):
 
 class VideoAssetError(HardwareVideoFallbackError):
     """An individual source failed before or during playback."""
+
+
+_native_plane = d3d11_function(
+    "dc_sample_texture_v1", PTR, PPTR, C.POINTER(UINT), C.POINTER(_TextureDesc), C.POINTER(UINT),
+)
+_native_release = d3d11_function("dc_release_frame_v1", PTR, PTR, restype=None)
+_PLANE_STEPS = (
+    "IMFSample::GetBufferByIndex", "QueryInterface(IMFDXGIBuffer)",
+    "IMFDXGIBuffer::GetResource", "IMFDXGIBuffer::GetSubresourceIndex",
+)
+
+
+def native_sample_texture_available() -> bool:
+    return _native_plane is not None
+
+
+def _sample_texture(sample: PTR, texture: PTR, subresource: UINT, desc: _TextureDesc) -> None:
+    """Borrow the sample and give the caller one owned reference to the texture."""
+    if _native_plane is not None:
+        stage = UINT()
+        hr = _native_plane(sample, C.byref(texture), C.byref(subresource), C.byref(desc), C.byref(stage))
+        if hr < 0:
+            try:
+                check_hr(hr, _PLANE_STEPS[stage.value])
+            except OSError as exc:
+                if stage.value == 1:
+                    raise HardwareVideoFallbackError("Video decoder returned a CPU buffer") from exc
+                raise
+        return
+
+    buffer = PTR()
+    dxgi_buffer = PTR()
+    try:
+        check_hr(com_call(sample, 40, HRESULT, (UINT, PPTR), 0, C.byref(buffer)), "IMFSample::GetBufferByIndex")
+        try:
+            dxgi_buffer = query_interface(buffer, _IMF_DXGI_BUFFER, "QueryInterface(IMFDXGIBuffer)")
+        except OSError as exc:
+            raise HardwareVideoFallbackError("Video decoder returned a CPU buffer") from exc
+        check_hr(com_call(dxgi_buffer, 3, HRESULT, (PGUID, PPTR),
+                          C.byref(_ID3D11_TEXTURE2D), C.byref(texture)), "IMFDXGIBuffer::GetResource")
+        check_hr(com_call(dxgi_buffer, 4, HRESULT, (C.POINTER(UINT),), C.byref(subresource)),
+                 "IMFDXGIBuffer::GetSubresourceIndex")
+        com_call(texture, 10, None, (C.POINTER(_TextureDesc),), C.byref(desc))
+    finally:
+        release(dxgi_buffer)
+        release(buffer)
 
 
 class MFSharedDeviceManager:
@@ -147,6 +204,14 @@ class DecodedGpuFrame:
     sample: PTR
 
     def release(self) -> None:
+        if not self.texture and not self.sample:
+            return
+        if _native_release is not None:
+            # Transfer both references before ctypes releases the GIL.
+            texture, sample = self.texture.value, self.sample.value
+            self.texture.value = self.sample.value = None
+            _native_release(texture, sample)
+            return
         try:
             release(self.texture)
         finally:
@@ -173,6 +238,7 @@ class MFVideoAtlasReader:
         self._manager: MFSharedDeviceManager | None = None
         self._owns_manager = manager is None
         self._reader = PTR()
+        self._seek_info_unavailable = False
         self._eof = False
         try:
             self.path = Path(path)
@@ -315,22 +381,11 @@ class MFVideoAtlasReader:
         return None
 
     def _get_gpu_frame(self, sample: PTR, timestamp: int) -> DecodedGpuFrame:
-        buffer = PTR()
-        dxgi_buffer = PTR()
         texture = PTR()
+        subresource = UINT()
+        desc = _TextureDesc()
         try:
-            check_hr(com_call(sample, 40, HRESULT, (UINT, PPTR), 0, C.byref(buffer)), "IMFSample::GetBufferByIndex")
-            try:
-                dxgi_buffer = query_interface(buffer, _IMF_DXGI_BUFFER, "QueryInterface(IMFDXGIBuffer)")
-            except OSError as exc:
-                raise HardwareVideoFallbackError("Video decoder returned a CPU buffer") from exc
-            check_hr(com_call(dxgi_buffer, 3, HRESULT, (PGUID, PPTR),
-                              C.byref(_ID3D11_TEXTURE2D), C.byref(texture)), "IMFDXGIBuffer::GetResource")
-            subresource = UINT()
-            check_hr(com_call(dxgi_buffer, 4, HRESULT, (C.POINTER(UINT),), C.byref(subresource)),
-                     "IMFDXGIBuffer::GetSubresourceIndex")
-            desc = _TextureDesc()
-            com_call(texture, 10, None, (C.POINTER(_TextureDesc),), C.byref(desc))
+            _sample_texture(sample, texture, subresource, desc)
             expected_format = DXGI_FORMAT_P010 if self.is_p010 else DXGI_FORMAT_NV12
             if (desc.format != expected_format or desc.width < self.width or desc.height < self.height
                     or subresource.value >= desc.array_size * desc.mip_levels):
@@ -342,14 +397,45 @@ class MFVideoAtlasReader:
             return frame
         finally:
             release(texture)
-            release(dxgi_buffer)
-            release(buffer)
+
+    def keyframe_times(self, position_100ns: int) -> tuple[int, int] | None:
+        """Return the surrounding sync timestamps if this media source supports IMFSeekInfo."""
+        self._require_open()
+        if self._seek_info_unavailable:
+            return None
+        info = PTR()
+        try:
+            self._call(11, (UINT, PGUID, PGUID, PPTR), _MEDIA_SOURCE, C.byref(_SCRUBBING_SERVICE),
+                       C.byref(_IMF_SEEK_INFO), C.byref(info), label="GetServiceForStream(IMFSeekInfo)")
+            if not info:
+                self._seek_info_unavailable = True
+                return None
+            point = _PropVariant(vt=_VT_I8)
+            point.value.signed_64 = position_100ns
+            prev, following = _PropVariant(), _PropVariant()
+            pointer = C.POINTER(_PropVariant)
+            clear = _variant_clear()
+            try:
+                result = com_call(info, 3, HRESULT, (PGUID, pointer, pointer, pointer),
+                                  C.byref(GUID()), C.byref(point), C.byref(prev), C.byref(following))
+                if result == 0 and prev.vt == _VT_I8 and 0 <= prev.value.signed_64 <= position_100ns:
+                    later = following.value.signed_64 if following.vt == _VT_I8 else -1
+                    return prev.value.signed_64, later
+                return None
+            finally:
+                clear(C.byref(prev))
+                clear(C.byref(following))
+        except (OSError, AttributeError):
+            self._seek_info_unavailable = True
+            return None
+        finally:
+            release(info)
 
     def seek_position(self, position_100ns: int) -> None:
         self._require_open()
         try:
             self._call(10, (UINT,), _FIRST_VIDEO_STREAM, label="Flush")
-            position = _PropVariant(vt=20)  # VT_I8 in 100 ns units.
+            position = _PropVariant(vt=_VT_I8)  # VT_I8 in 100 ns units.
             position.value.signed_64 = max(0, int(position_100ns))
             self._call(8, (PGUID, C.POINTER(_PropVariant)), C.byref(GUID()), C.byref(position),
                        label="SetCurrentPosition")

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
 from dataclasses import replace
-from threading import Event, get_ident
+import sys
+from threading import Event, Thread, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,6 +15,7 @@ from PySide6.QtCore import QPoint, QPointF
 from PySide6.QtGui import QImage
 
 from shiyi_desktop_pet import _dcomp_presenter as dc
+from shiyi_desktop_pet import _mf_video_decoder as mf
 from shiyi_desktop_pet import _video_playback as vp
 from shiyi_desktop_pet import hardware_capabilities as hw
 from shiyi_desktop_pet import pet_window
@@ -25,6 +28,36 @@ from shiyi_desktop_pet.pet_window import PetWindow
 from shiyi_desktop_pet.render_resources import PackRevision, SharedRenderResources
 from shiyi_desktop_pet.resource_monitor import ProcessResourceSampler
 from test_video_atlas_pipeline import _Presenter, _video_pet
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows COM calling convention")
+def test_com_dispatch_rereads_live_slot_and_does_not_bind_interface():
+    from shiyi_desktop_pet import _video_native as native
+
+    ptr, uint = native.PTR, native.UINT
+    addresses = []
+    callback = ctypes.WINFUNCTYPE(uint, ptr, uint)
+
+    @callback
+    def first(this, value):
+        addresses.append(this)
+        return value + 1
+
+    @callback
+    def second(this, value):
+        addresses.append(this)
+        return value + 2
+
+    vtable = (ptr * 2)(None, ctypes.cast(first, ptr).value)
+    a, b = ptr(ctypes.addressof(vtable)), ptr(ctypes.addressof(vtable))
+    left, right = ctypes.addressof(a), ctypes.addressof(b)
+    assert native.com_call(ptr(left), 1, uint, (uint,), 4) == 5
+    assert dc._com_call(right, 1, uint, (uint,), 9) == 10
+    vtable[1] = ctypes.cast(second, ptr).value
+    assert native.com_call(ptr(left), 1, uint, (uint,), 4) == 6
+    assert addresses == [left, right, left]
+    with pytest.raises(ValueError):
+        native.com_call(ptr(), 1, uint, (uint,), 4)
 
 
 def _pixels(size):
@@ -127,8 +160,139 @@ def manual_worker(monkeypatch):
     hw.DEFAULT_VIDEO_BREAKER.reset()
 
 
+@pytest.mark.parametrize("case", [
+    "complete", "close", "switch", "malformed", "wrong-count", "open-error", "unexpected",
+])
+def test_video_mask_preparation_holds_pack_and_first_sample(manual_worker, tmp_path, monkeypatch, case):
+    movie = tmp_path / "wide.mp4"
+    movie.write_bytes(b"mp4")
+    path = tmp_path / "click.bin"
+    path.write_bytes(CompactHitmask.encode_frames([b"\x80"], 1, 1))
+    clip = VideoAtlasDefinition(movie, "av1", hitmask_path=path)
+    other = tmp_path / "other.bin"
+    different = CompactHitmask.encode_frames([b"\0"], 1, 1)
+    other.write_bytes(different)
+    changed = replace(clip, hitmask_path=other)
+    preparing, opened, resume, visible = Event(), Event(), Event(), Event()
+    lease, threads, samples = [], [], []
+    inflate = CompactHitmask.from_bytes
+
+    def blocked(data):
+        if data == different:
+            return inflate(data)
+        threads.append(get_ident())
+        preparing.set()
+        if not resume.wait(10):
+            raise AssertionError("mask helper did not leave test barrier")
+        if case == "unexpected":
+            raise RuntimeError("simulated optional metadata failure")
+        if case in ("malformed", "switch"):
+            raise ValueError("bad optional mask")
+        if case == "wrong-count":
+            return replace(inflate(data), frame_count=2)
+        return inflate(data)
+
+    @contextmanager
+    def processing():
+        lease.append(True)
+        try:
+            yield
+        finally:
+            lease.pop()
+
+    class Reader:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __enter__(self):
+            if case == "open-error":
+                opened.set()
+                raise VideoAssetError("test source failed to open")
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def read_next_frame(self):
+            frame = _gpu_frame(0)
+            samples.append(frame)
+            opened.set()
+            return frame
+
+    def notify(current):
+        if current.has_ready(0):
+            visible.set()
+
+    playback = manual_worker(clip, notify=notify)
+    session = SimpleNamespace(processing=processing)
+    playback._session = session
+    # Only the mask helper starts automatically. The test owns the decoder thread.
+    monkeypatch.setattr(vp, "Thread", Thread)
+    monkeypatch.setattr(vp, "_MASK_OVERLAP_BYTES", 0)
+    monkeypatch.setattr(vp, "MFVideoAtlasReader", Reader)
+    monkeypatch.setattr(CompactHitmask, "from_bytes", staticmethod(blocked))
+    decoder = Thread(target=playback._run, daemon=True)
+    decoder.start()
+    try:
+        assert preparing.wait(3) and opened.wait(3)
+        assert lease and threads[0] not in (get_ident(), decoder.ident)
+        assert not playback.finished and not playback.has_ready(0)
+        if case == "switch":
+            assert playback.switch(changed, 0, "auto", session)
+        if case == "close":
+            playback.close()
+        assert not visible.is_set() and playback.mask is None and lease
+        resume.set()
+        if case not in ("close", "open-error"):
+            assert visible.wait(3) and playback.request(0)
+            assert playback.frame is samples[-1]
+            assert playback.mask_failed == (case in ("malformed", "wrong-count", "unexpected"))
+            if not playback.mask_failed:
+                assert playback.mask.hit_test(0, 0.5, 0.5) == (case != "switch")
+            else:
+                assert playback.mask is None
+            assert not hw.DEFAULT_VIDEO_BREAKER.is_tripped("av1")
+        else:
+            decoder.join(3)
+            assert playback.finished and not visible.is_set()
+            assert playback.failed_asset == (case == "open-error")
+    finally:
+        resume.set()
+        playback.close()
+        decoder.join(5)
+    assert not decoder.is_alive() and not lease and playback.mask is None
+    assert len(samples) == (0 if case == "open-error" else 2 if case == "switch" else 1)
+    for sample in samples:
+        sample.release.assert_called_once_with()
+
+
+@pytest.mark.parametrize("case", ["small", "rejected", "changed", "missing"])
+def test_hitmask_uses_checked_payload_and_inline_fallback(manual_worker, tmp_path, monkeypatch, case):
+    path = tmp_path / "hit.bin"
+    payload = CompactHitmask.encode_frames([b"\x80"], 1, 1)
+    if case != "missing":
+        path.write_bytes(payload)
+    clip = VideoAtlasDefinition(tmp_path / "test.mp4", "av1", hitmask_path=path)
+    playback = manual_worker(clip)
+    thread = Mock()
+    thread.return_value.start.side_effect = RuntimeError("thread start rejected")
+    monkeypatch.setattr(vp, "Thread", thread)
+    monkeypatch.setattr(vp, "_MASK_OVERLAP_BYTES", len(payload) + (case == "small"))
+    if case == "changed":
+        monkeypatch.setattr(vp, "_stat_regular_atlas_file", lambda *_args: len(payload) + 1)
+    assert playback._prepare_mask(clip, 0) is None
+    assert thread.call_count == (case == "rejected")
+    assert playback.mask_failed == (case in ("changed", "missing"))
+    if not playback.mask_failed:
+        assert playback.mask.hit_test(0, 0.5, 0.5)
+    playback.close()
+
+
 @pytest.fixture
-def video_window(qtbot, tmp_path, manual_worker):
+def video_window(qtbot, tmp_path, manual_worker, monkeypatch):
+    # The fixture supplies a fake device. A real asynchronous default-adapter
+    # probe would race the patched COM entry points when running a test alone.
+    monkeypatch.setattr(pet_window, "prewarm_hardware_capabilities", Mock())
     catalog = AnimationCatalog.load_definition(_video_pet(tmp_path))
     window = PetWindow(catalog, use_window_mask=False)
     qtbot.addWidget(window)
@@ -393,10 +557,513 @@ def test_sampler_uses_published_snapshot_during_probe(monkeypatch):
         with hw._probe_lock:
             assert sampler.sample().hw_summary == snapshot.summary_label
             monkeypatch.setattr(hw, "_default_profile", None)
-            assert sampler.sample().hw_summary
+            monkeypatch.setattr(hw, "_prewarm_started", True)
+            assert sampler.sample().hw_summary == "正在检测硬件能力…"
+            monkeypatch.setattr(hw, "_prewarm_started", False)
+            assert sampler.sample().hw_summary == hw._fallback_profile().summary_label
             assert sampler.sample(include_capabilities=False).hw_summary == ""
     finally:
         sampler.close()
+
+
+@pytest.mark.parametrize(("bounds", "target", "expected"), [
+    ((0, 184), 182, (182, 183, 0, 1, 2)),
+    ((296, 480), 479, (479, 296, 297, 298, 299)),
+    ((40, 43), 42, (42, 40, 41)),
+    ((40, 45), 80, (80, 81, 82, 83, 84)),
+    ((509, 514), 511, (511, 0, 1, 2, 3)),
+])
+def test_idle_lookahead_wraps_within_the_clip_and_claims_the_next_pose(
+    manual_worker, tmp_path, bounds, target, expected,
+):
+    video = VideoAtlasDefinition(tmp_path / "shared.mp4", "av1", frame_count=512, fps=10)
+    worker = manual_worker(video, target)
+    assert not worker.request(target, loop=bounds)
+    position = 0
+
+    def seek(timestamp=0):
+        nonlocal position
+        position = timestamp // 1_000_000
+
+    def read():
+        nonlocal position
+        position += 1
+        return _gpu_frame(position - 1)
+
+    def buffered():
+        assert tuple(worker._ready) == expected
+        assert worker.request(target, loop=bounds)
+        assert worker.request(expected[1], loop=bounds)
+        assert worker.frame.texture == expected[1] + 1
+        assert worker.switch(video, 100, "auto", None)
+        assert worker._loop is None
+        worker.close()
+
+    worker._condition.wait = buffered
+    worker._decode(SimpleNamespace(seek_position=seek, seek_start=seek, read_next_frame=read), video, 0)
+
+
+def test_nonzero_idle_prepares_first_pose_early_without_growing_steady_queue(manual_worker, tmp_path):
+    video = VideoAtlasDefinition(tmp_path / "offset.mp4", "av1", frame_count=512, fps=10)
+    loop = 296, 480
+    worker = manual_worker(video, 474)
+    assert not worker.request(474, loop=loop)
+    seeks = []
+    position = 0
+    samples = {}
+
+    def seek(timestamp):
+        nonlocal position
+        index = timestamp // 1_000_000
+        seeks.append(index)
+        position = 240 if index == 296 else index
+
+    def read():
+        nonlocal position
+        frame = samples[position] = _gpu_frame(position)
+        position += 1
+        return frame
+
+    def buffered():
+        if worker.index < 0:
+            assert tuple(worker._ready) == (474, 475, 476, 477, 478)
+            assert worker.request(474, loop=loop)
+        elif worker.index == 474:
+            assert tuple(worker._ready) == (475, 476, 477, 478, 479, 296)
+            for target in (475, 476, 477, 478, 479, 296):
+                assert worker.request(target, loop=loop)
+        else:
+            assert worker.index == 296
+            assert tuple(worker._ready) == (297, 298, 299, 300)
+            worker.close()
+
+    worker._condition.wait = buffered
+    worker._decode(SimpleNamespace(seek_position=seek, read_next_frame=read), video, 0)
+    assert seeks == [474, 296]
+    for index in range(240, 296):
+        samples[index].release.assert_called_once_with()
+
+
+@pytest.mark.parametrize(("gib", "p010", "limit"), [
+    (0, True, 5), (1, True, 5), (4, True, 8), (4, False, 11), (12, True, 11),
+])
+def test_extra_video_samples_account_for_stacked_alpha_and_bit_depth(monkeypatch, gib, p010, limit):
+    profile = SimpleNamespace(dedicated_vram_bytes=gib * 1024**3)
+    monkeypatch.setattr(vp, "cached_hardware_capabilities", lambda: profile)
+    frame = SimpleNamespace(width=2560, height=2880, is_p010=p010)
+    assert vp._video_window_limit(frame) == limit
+
+
+@pytest.mark.parametrize(("fps", "length", "gib", "depth"), [
+    (60, 184, 8, 11), (60, 184, 0, 5), (24, 184, 8, 5), (60, 12, 8, 5),
+])
+def test_only_long_fast_idle_expands_after_claim(manual_worker, tmp_path, monkeypatch, fps, length, gib, depth):
+    video = VideoAtlasDefinition(tmp_path / "idle.mp4", "av1", frame_count=500, fps=fps)
+    worker = manual_worker(video)
+    profile = SimpleNamespace(dedicated_vram_bytes=gib * 1024**3)
+    monkeypatch.setattr(vp, "cached_hardware_capabilities", lambda: profile)
+    loop = 0, length
+    assert not worker.request(0, loop=loop)
+    samples = iter(range(depth))
+
+    def buffered():
+        if worker.index < 0:
+            assert tuple(worker._ready) == tuple(range(5))
+            assert worker.request(0, loop=loop)
+        else:
+            assert tuple(worker._ready) == tuple(range(1, depth))
+            assert worker.take_idle_fallback(0) is None
+            worker.close()
+
+    worker._condition.wait = buffered
+    worker._decode(SimpleNamespace(read_next_frame=lambda: _gpu_frame(next(samples))), video, 0)
+
+
+def test_late_idle_seek_warns_once_for_exact_wrapped_cell(manual_worker, tmp_path, monkeypatch):
+    video = VideoAtlasDefinition(tmp_path / "shared.mp4", "av1", frame_count=512, fps=60)
+    worker = manual_worker(video, 470)
+    loop = 296, 480
+    monkeypatch.setattr(vp, "_video_window_limit", lambda frame: 11)
+    now = 0.0
+    monkeypatch.setattr(vp, "monotonic", lambda: now)
+    assert not worker.request(470, loop=loop)
+    position = 0
+    seeks = []
+
+    def seek(timestamp):
+        nonlocal position
+        requested = round(timestamp * 60 / 10_000_000)
+        seeks.append(requested)
+        position = 290 if requested == 296 else requested
+
+    def read():
+        nonlocal position, now
+        if position == 290:
+            assert worker.request(471, loop=loop)
+            assert worker.take_idle_fallback(175) is None
+        if position == 292:
+            now = 0.04
+            assert worker.take_idle_fallback(176) is None
+            assert worker.take_idle_fallback(175) == 0
+        if position == 296:
+            now = 0.15
+            assert worker.take_idle_fallback(175) is None
+        frame = _gpu_frame(position)
+        frame.timestamp_100ns = round(position * 10_000_000 / 60)
+        position += 1
+        return frame
+
+    def buffered():
+        if worker.index < 0:
+            assert worker.request(470, loop=loop)
+        else:
+            assert tuple(worker._ready) == (*range(472, 480), 296, 297)
+            assert worker.request(296, loop=loop)
+            assert worker.take_idle_fallback(0) is None
+            worker.close()
+
+    worker._condition.wait = buffered
+    worker._decode(SimpleNamespace(seek_position=seek, read_next_frame=read), video, 0)
+    assert seeks == [470, 296]
+
+
+def test_idle_read_hint_cannot_cross_a_handoff(manual_worker, tmp_path):
+    video = VideoAtlasDefinition(tmp_path / "shared.mp4", "av1", frame_count=512, fps=60)
+    worker = manual_worker(video)
+    loop = 0, 184
+    worker._ready[0] = _gpu_frame(0)
+    assert worker.request(0, loop=loop)
+    worker._idle_read = worker._generation, loop, 10, 0.0
+    assert not worker.request(240)
+    assert worker.take_idle_fallback(0) is None
+    assert worker.switch(replace(video, path=tmp_path / "other.mp4"), 0, "auto", None)
+    worker._ready[0] = _gpu_frame(0)
+    assert worker.request(0, loop=loop)
+    assert worker.take_idle_fallback(0) is None
+    worker.close()
+
+
+@pytest.mark.parametrize(("depth", "early"), [(5, True), (7, True), (8, False), (11, False)])
+def test_short_idle_queue_allows_earlier_backup(manual_worker, tmp_path, monkeypatch, depth, early):
+    video = VideoAtlasDefinition(tmp_path / "idle.mp4", "av1", frame_count=184, fps=60)
+    worker = manual_worker(video)
+    monkeypatch.setattr(vp, "_video_window_limit", lambda frame: depth)
+    now = 0.0
+    monkeypatch.setattr(vp, "monotonic", lambda: now)
+    loop = 0, 184
+    assert not worker.request(0, loop=loop)
+    samples = iter(range(6))
+
+    def buffered():
+        assert worker.request(0, loop=loop)
+        assert worker.request(1, loop=loop)
+
+    def read():
+        nonlocal now
+        index = next(samples)
+        if index == 5:
+            now = 0.017
+            assert worker.take_idle_fallback(1) is None
+            now = 0.020
+            assert worker.take_idle_fallback(1) == (5 if early else None)
+            now = 0.035
+            assert worker.take_idle_fallback(1) == (None if early else 5)
+            assert worker.take_idle_fallback(1) is None
+            worker.close()
+        return _gpu_frame(index)
+
+    worker._condition.wait = buffered
+    worker._decode(SimpleNamespace(read_next_frame=read), video, 0)
+    assert now == 0.035
+
+
+def test_wide_expands_only_after_claim_and_shrinks_at_end_or_speed_change(manual_worker, tmp_path, monkeypatch):
+    video = VideoAtlasDefinition(tmp_path / "fast.mp4", "av1", frame_count=40, fps=10)
+    worker = manual_worker(video)
+    profile = SimpleNamespace(dedicated_vram_bytes=8 * 1024**3)
+    monkeypatch.setattr(vp, "cached_hardware_capabilities", lambda: profile)
+    assert not worker.request(0, wide_end=14)
+    samples = []
+
+    def read():
+        samples.append(_gpu_frame(len(samples)))
+        return samples[-1]
+
+    def buffered():
+        if worker.index < 0:
+            assert tuple(worker._ready) == tuple(range(5))
+            assert worker.request(0, wide_end=14)
+        elif worker.index == 0:
+            assert tuple(worker._ready) == tuple(range(1, 11))
+            for i in range(1, 7):
+                assert worker.request(i, wide_end=14)
+        elif worker.index == 6:
+            assert tuple(worker._ready) == tuple(range(7, 14))
+            assert worker.request(7)
+        else:
+            assert worker.index == 7 and worker._wide_end is None
+            assert tuple(worker._ready) == (8, 9, 10, 11)
+            samples[12].release.assert_called_once_with()
+            samples[13].release.assert_called_once_with()
+            worker.close()
+
+    worker._condition.wait = buffered
+    worker._decode(SimpleNamespace(read_next_frame=read), video, 0)
+    assert len(samples) == 14
+
+
+def test_wide_switch_releases_every_unneeded_sample_once(manual_worker, tmp_path):
+    video = VideoAtlasDefinition(tmp_path / "wide.mp4", "av1", frame_count=128)
+    idle = replace(video, path=tmp_path / "idle.mp4")
+    worker = manual_worker(video)
+    frames = [_gpu_frame(i) for i in range(11)]
+    worker._ready.update(enumerate(frames))
+    worker.mask = Mock()
+    assert worker.request(0, wide_end=128)
+    assert not worker.switch(idle, 0, "auto", None, outgoing="wide", required=(1, 2, 3, 4, 5))
+    assert all(not frame.release.called for frame in frames)
+    assert worker.switch(idle, 0, "auto", None, outgoing="wide", required=(1, 2, 3, 4))
+    assert worker._wide_end is None and worker._ready == {}
+    assert worker.buffered.frames == {i: frames[i] for i in range(1, 5)}
+    assert all(not frame.release.called for frame in frames[1:5])
+    for frame in (frames[0], *frames[5:]):
+        frame.release.assert_called_once_with()
+    worker.close()
+    worker.close()
+    for frame in frames:
+        frame.release.assert_called_once_with()
+
+
+def test_video_loop_hint_is_limited_to_contiguous_idle_poses(video_window, monkeypatch):
+    window, worker = video_window
+    catalog = window._catalog
+    assert window.video_pose("rest", 1, "full") is None
+    assert worker._loop == (0, 3)
+    assert window.video_pose("walkRight", 1, "full") is None
+    assert worker._loop is None
+    idle = catalog.definition("rest")
+    layer = replace(idle.layers[0], frame_map=(2, 0, 1))
+    monkeypatch.setitem(catalog._action_map, "rest", replace(idle, layers=(layer,)))
+    assert window.video_pose("rest", 0, "full") is None
+    assert worker._loop is None
+
+
+@pytest.mark.parametrize(("move_at", "boundary", "expected_seeks"), [
+    (16, 35, [35]),   # A known sync point moves 18 frames ahead.
+    (24, 35, []),     # The sequential decoder is already close.
+    (16, -1, []),     # No known next sync point.
+    (16, 1000, []),   # Beyond the declared clip.
+])
+def test_recovery_does_not_seek_back_over_decoded_samples(
+    manual_worker, tmp_path, move_at, boundary, expected_seeks,
+):
+    video = VideoAtlasDefinition(tmp_path / "movie.mp4", "av1", frame_count=100, fps=10)
+    claimed, reads, seeks, queries = [], [], [], []
+    position = 0
+
+    def notify(playback):
+        assert playback.request(playback.target)
+        claimed.append(playback.frame.texture - 1)
+
+    worker = manual_worker(video, notify=notify)
+
+    def times(timestamp):
+        i = timestamp // 1_000_000
+        queries.append(i)
+        return (0, boundary * 1_000_000) if i < 35 else (35_000_000, 70_000_000)
+
+    def seek(timestamp):
+        nonlocal position
+        position = timestamp // 1_000_000
+        seeks.append(position)
+
+    def read():
+        nonlocal position
+        i = position
+        position += 1
+        if i == 1:
+            for target in (28, 29, 30):
+                assert not worker.request(target)
+        elif i == 2:
+            assert not worker.request(34)
+        elif i == move_at:
+            assert not worker.request(35)
+        reads.append(_gpu_frame(i))
+        return reads[-1]
+
+    worker._condition.wait = worker.close
+    worker._decode(SimpleNamespace(read_next_frame=read, keyframe_times=times, seek_position=seek), video, 0)
+    # Without a usable next boundary, recheck only if the target advances.
+    assert queries == ([30, *expected_seeks] if boundary == 35 else [30, 34])
+    assert seeks == expected_seeks
+    assert claimed == [0, 35]
+    assert [f.texture for f in reads] == sorted({f.texture for f in reads})
+    for i, frame in worker._ready.items():
+        assert i == frame.texture - 1
+        frame.release()
+    for frame in reads:
+        frame.release.assert_called_once_with()
+
+
+@pytest.mark.parametrize("state", ["late", "loop", "single", "switched", "closed"])
+def test_keyframe_query_requires_a_live_delayed_playhead(manual_worker, tmp_path, state):
+    video = VideoAtlasDefinition(tmp_path / "movie.mp4", "av1", frame_count=100, fps=10)
+    worker = manual_worker(video, notify=lambda p: p.request(p.target))
+    position = 0
+    calls, seeks, reads = [], [], []
+
+    def seek(timestamp):
+        nonlocal position
+        position = timestamp // 1_000_000
+        seeks.append(position)
+
+    def times(timestamp):
+        calls.append(timestamp)
+        if state == "switched":
+            worker.switch(replace(video, path=tmp_path / "other.mp4"), 5, "auto", None)
+        if state == "closed":
+            worker.close()
+        return None  # Optional source service unavailable.
+
+    def read():
+        nonlocal position
+        i = position
+        position += 1
+        if i == 1:
+            for t in ([30] if state == "single" else [28, 29, 30]):
+                worker.request(t, loop=(0, 100) if state == "loop" else None)
+        reads.append(i)
+        return _gpu_frame(i)
+
+    worker._condition.wait = worker.close
+    worker._decode(SimpleNamespace(read_next_frame=read, keyframe_times=times, seek_position=seek), video, 0)
+    assert calls == ([] if state in ("loop", "single") else [30_000_000])
+    if state in ("switched", "closed"):
+        assert seeks == [] and reads == [0, 1] and not worker._ready
+    else:
+        assert seeks == [30] and reads == [0, 1, 30, 31, 32, 33, 34]
+
+
+def test_keyframe_recovery_before_the_first_gpu_claim(manual_worker, tmp_path):
+    video = VideoAtlasDefinition(tmp_path / "movie.mp4", "av1", frame_count=100, fps=10)
+    worker = manual_worker(video)
+    reads = []
+    times = Mock(return_value=(0, 60_000_000))
+    seek = Mock()
+
+    def read():
+        i = len(reads)
+        if i == 0:
+            # The opening row can already be visible through the WebP fallback.
+            for target in (33, 34, 35):
+                assert not worker.request(target)
+        reads.append(i)
+        return _gpu_frame(i)
+
+    worker._condition.wait = worker.close
+    worker._decode(SimpleNamespace(read_next_frame=read, keyframe_times=times, seek_position=seek), video, 0)
+    times.assert_called_once_with(35_000_000)
+    seek.assert_not_called()
+    assert reads == list(range(40))
+    assert tuple(worker._ready) == (35, 36, 37, 38, 39)
+
+
+@pytest.mark.parametrize(("hr", "vt", "earlier", "later_vt", "expected"), [
+    (0, 20, 20, 20, (20, 60)),
+    (0, 20, 0, 20, (0, 60)),
+    (0, 20, 20, 0, (20, -1)),
+    (-1, 20, 20, 20, None),
+    (0, 3, 20, 20, None),
+    (0, 20, -1, 20, None),
+    (0, 20, 40, 20, None),
+])
+def test_mf_keyframe_service_validates_times_and_releases_outputs(
+    monkeypatch, hr, vt, earlier, later_vt, expected,
+):
+    reader = object.__new__(mf.MFVideoAtlasReader)
+    reader._owner_thread = get_ident()
+    reader._reader = mf.PTR(12)
+    reader._seek_info_unavailable = False
+    events = []
+
+    def get_service(slot, types, stream, service, iid, out, *, label):
+        assert slot == 11 and stream == 0xFFFFFFFF
+        assert bytes(service._obj) == bytes(mf._SCRUBBING_SERVICE)
+        assert bytes(iid._obj) == bytes(mf._IMF_SEEK_INFO)
+        out._obj.value = 42
+
+    def nearest(info, slot, restype, types, units, point, previous, following):
+        assert slot == 3 and info.value == 42 and bytes(units._obj) == bytes(mf.GUID())
+        assert point._obj.vt == 20 and point._obj.value.signed_64 == 30
+        previous._obj.vt = vt
+        previous._obj.value.signed_64 = earlier
+        following._obj.vt = later_vt
+        following._obj.value.signed_64 = 60
+        return hr
+
+    reader._call = get_service
+    monkeypatch.setattr(mf, "com_call", nearest)
+    monkeypatch.setattr(mf, "_variant_clear", lambda: lambda p: events.append(("clear", p._obj.vt)))
+    monkeypatch.setattr(mf, "release", lambda info: events.append(("release", info.value)))
+    assert reader.keyframe_times(30) == expected
+    assert events == [("clear", vt), ("clear", later_vt), ("release", 42)]
+
+
+def test_mf_missing_keyframe_service_only_probed_once_and_still_checks_owner():
+    reader = object.__new__(mf.MFVideoAtlasReader)
+    reader._owner_thread = get_ident()
+    reader._reader = mf.PTR(12)
+    reader._seek_info_unavailable = False
+    reader._call = Mock(side_effect=OSError("unsupported service"))
+    assert reader.keyframe_times(30) is None
+    assert reader.keyframe_times(60) is None
+    reader._call.assert_called_once()
+    reader._owner_thread = -1
+    with pytest.raises(HardwareVideoFallbackError, match="opening thread"):
+        reader.keyframe_times(60)
+
+
+@pytest.mark.parametrize("change", ["replay", "loop", "forward"])
+def test_pending_keyframe_query_rechecks_replay_and_loop(manual_worker, tmp_path, change):
+    video = VideoAtlasDefinition(tmp_path / "movie.mp4", "av1", frame_count=100, fps=10)
+    worker = manual_worker(video, notify=lambda p: p.request(p.target))
+    position = 0
+    queries, reads, seeks = [], [], []
+
+    def query(timestamp):
+        queries.append(timestamp)
+        if change == "loop":
+            worker.request(2, loop=(2, 12))
+        elif change == "replay":
+            assert worker.switch(video, 2, "auto", None)
+        else:
+            worker.request(31)
+        return 30_000_000, 60_000_000
+
+    def seek(timestamp):
+        nonlocal position
+        position = timestamp // 1_000_000
+        seeks.append(position)
+
+    def read():
+        nonlocal position
+        i = position
+        position += 1
+        assert len(reads) < 16
+        if i == 1 and not queries:
+            for target in (28, 29, 30):
+                assert not worker.request(target)
+        reads.append(i)
+        return _gpu_frame(i)
+
+    worker._condition.wait = worker.close
+    worker._decode(SimpleNamespace(read_next_frame=read, keyframe_times=query, seek_position=seek,
+                                   seek_start=lambda: seek(0)), video, 0)
+    assert queries == [30_000_000]
+    if change == "forward":
+        assert seeks == [30] and reads == [0, 1, 30, 31, 32, 33, 34, 35]
+    else:
+        assert seeks == [] and reads == list(range(7))
 
 
 @pytest.mark.parametrize("landing", [10, 61, None])
@@ -449,6 +1116,74 @@ def test_generation_change_while_seeking_discards_old_sample(manual_worker, tmp_
     notify.assert_not_called()
 
 
+@pytest.mark.parametrize("video, codecs, dcomp, expected", [
+    (False, {"av1_8"}, True, 0),
+    (True, set(), True, 0),
+    (True, {"av1_8"}, False, 0),
+    (True, {"av1_8"}, True, 1),
+])
+def test_video_bytecode_warmup_uses_only_existing_capability_worker(monkeypatch, video, codecs, dcomp, expected):
+    from shiyi_desktop_pet import _video_shader as shader
+    from shiyi_desktop_pet import hardware_capabilities as hw
+
+    thread = Mock()
+    compile_code = Mock(side_effect=OSError("compiler unavailable"))
+    probe = Mock(return_value=SimpleNamespace(hw_codecs=codecs, dcomp_available=dcomp))
+    monkeypatch.setattr(hw.sys, "platform", "win32")
+    monkeypatch.setattr(hw, "_prewarm_started", False)
+    monkeypatch.setattr(hw, "_video_prewarm_started", False)
+    monkeypatch.setattr(hw, "_default_profile", None)
+    monkeypatch.setattr(hw, "probe_hardware_capabilities", probe)
+    monkeypatch.setattr(hw, "Thread", thread)
+    monkeypatch.setattr(shader, "video_shader_bytecode", compile_code)
+
+    hw.prewarm_hardware_capabilities(video=video)
+    hw.prewarm_hardware_capabilities(video=video)
+    thread.assert_called_once()
+    thread.return_value.start.assert_called_once_with()
+    compile_code.assert_not_called()
+    thread.call_args.kwargs["target"]()
+    probe.assert_called_once_with()
+    assert compile_code.call_count == expected
+
+
+def test_webp_only_window_skips_video_warmup_until_auto_is_selected(qtbot, tmp_path, monkeypatch):
+    warm = Mock()
+    monkeypatch.setattr(pet_window, "prewarm_hardware_capabilities", warm)
+    catalog = AnimationCatalog.load_definition(_video_pet(tmp_path))
+    window = PetWindow(catalog, enable_dcomp=True, video_decode_mode="webp_only")
+    qtbot.addWidget(window)
+    window.set_catalog(catalog)
+    warm.assert_called_once_with(video=False)
+    assert window._video_decode_mode == "webp_only"
+    warm.reset_mock()
+    window.set_video_decode_mode("auto")
+    window.set_video_decode_mode("auto")
+    warm.assert_called_once_with(video=True)
+
+
+def test_first_video_pet_can_warm_shaders_after_a_cached_raster_probe(monkeypatch):
+    from shiyi_desktop_pet import _video_shader as shader
+
+    profile = SimpleNamespace(hw_codecs={"av1_10"}, dcomp_available=True)
+    thread = Mock()
+    compile_code = Mock()
+    monkeypatch.setattr(hw.sys, "platform", "win32")
+    monkeypatch.setattr(hw, "_prewarm_started", True)
+    monkeypatch.setattr(hw, "_video_prewarm_started", False)
+    monkeypatch.setattr(hw, "_default_profile", profile)
+    monkeypatch.setattr(hw, "Thread", thread)
+    monkeypatch.setattr(shader, "video_shader_bytecode", compile_code)
+    hw.prewarm_hardware_capabilities()
+    thread.assert_not_called()
+    hw.prewarm_hardware_capabilities(video=True)
+    hw.prewarm_hardware_capabilities(video=True)
+    thread.assert_called_once()
+    compile_code.assert_not_called()
+    thread.call_args.kwargs["target"]()
+    compile_code.assert_called_once_with()
+
+
 def test_process_bytecode_cache_builds_distinct_device_shaders(monkeypatch):
     from shiyi_desktop_pet import _video_shader as shader
 
@@ -473,6 +1208,8 @@ def test_process_bytecode_cache_builds_distinct_device_shaders(monkeypatch):
     monkeypatch.setattr(shader, "_com_release", lambda p: None)
     shader._shader_bytecode.cache_clear()
     try:
+        assert shader.video_shader_bytecode() == (b"a\0bc", b"a\0bc")
+        assert not creates
         for device in (7, 8):
             instance = object.__new__(shader._VideoShader)
             instance._device = ctypes.c_void_p(device)
@@ -484,6 +1221,116 @@ def test_process_bytecode_cache_builds_distinct_device_shaders(monkeypatch):
         assert compiles[-1] == (b"vs_5_0", 1)
     finally:
         shader._shader_bytecode.cache_clear()
+
+
+def test_optional_d3d11_entry_points_fall_back_independently(monkeypatch):
+    from shiyi_desktop_pet import _video_native as native
+
+    older = SimpleNamespace(dc_draw_video_v1=Mock())
+    monkeypatch.setattr(native, "_d3d11_helpers", lambda: older)
+    assert native.d3d11_function("dc_texture_desc_v1", native.PTR) is None
+    assert native.d3d11_function("dc_release_frame_v1", native.PTR, native.PTR, restype=None) is None
+    assert native.d3d11_function("dc_draw_video_v1", restype=None) is older.dc_draw_video_v1
+    monkeypatch.setattr(native, "_d3d11_helpers", Mock(side_effect=OSError("unavailable")))
+    assert native.d3d11_function("dc_draw_video_v1") is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows COM calling convention")
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("kind", ["nv12", "p010", "other", "no_device", "format", "slice", "height"])
+def test_video_texture_check_preserves_validation_and_device_ownership(monkeypatch, native, kind):
+    from shiyi_desktop_pet import _video_shader as shader
+    from shiyi_desktop_pet._video_native import PPTR, PTR, UINT
+
+    if not native:
+        monkeypatch.setattr(shader, "_native_desc", None)
+    elif shader._native_desc is None:
+        pytest.skip("Optional D3D11 texture helper not built")
+
+    events = []
+
+    @ctypes.WINFUNCTYPE(UINT, PTR)
+    def release(address):
+        events.append(("release", address))
+        return 1
+
+    devices = (PTR * 3)(None, None, ctypes.cast(release, PTR).value)
+    device, other = PTR(ctypes.addressof(devices)), PTR(ctypes.addressof(devices))
+    owner = {"other": ctypes.addressof(other), "no_device": None}.get(kind, ctypes.addressof(device))
+
+    @ctypes.WINFUNCTYPE(None, PTR, PPTR)
+    def get_device(address, out):
+        events.append(("device", address))
+        out[0] = owner
+
+    @ctypes.WINFUNCTYPE(None, PTR, ctypes.POINTER(shader._TextureDesc))
+    def get_desc(address, out):
+        events.append(("desc", address))
+        desc = out.contents
+        desc.width, desc.height, desc.array_size, desc.mip_levels = 32, 48, 3, 1
+        desc.sample.Count = 1
+        desc.format = shader._DXGI_FORMAT_P010 if kind in ("p010", "format") else shader._DXGI_FORMAT_NV12
+
+    table = (PTR * 11)()
+    table[3] = ctypes.cast(get_device, PTR).value
+    table[10] = ctypes.cast(get_desc, PTR).value
+    texture = PTR(ctypes.addressof(table))
+    address = ctypes.addressof(texture)
+    instance = object.__new__(shader._VideoShader)
+    instance._device = PTR(ctypes.addressof(device))
+    instance._ensure_texture = lambda *args: events.append(("texture", args))
+    instance._render_target = lambda target: target
+    instance._draw = lambda source, index, *args: events.append(("draw", (source.value, index)))
+
+    def render():
+        instance.render(
+            PTR(address), 3 if kind == "slice" else 2, PTR(), (32, 25 if kind == "height" else 24), (32, 24),
+            is_p010=kind == "p010", full_range=True, mirror=False, alpha_floor=0.0, opacity=1.0,
+        )
+
+    expected = [("device", address)]
+    if owner:
+        expected.append(("release", owner))
+    if kind not in ("no_device", "other"):
+        expected.append(("desc", address))
+    if kind in ("p010", "nv12"):
+        render()
+        expected.extend([("texture", (32, 48, kind == "p010")), ("draw", (address, 2))])
+    else:
+        with pytest.raises(ValueError, match={
+            "other": "different D3D11 device", "no_device": "different D3D11 device",
+            "format": "texture format", "slice": "subresource", "height": "exceeds",
+        }[kind]):
+            render()
+    assert events == expected
+
+
+def test_video_draw_batches_only_the_validated_draw_and_passes_borrowed_resources(monkeypatch):
+    from shiyi_desktop_pet import _video_shader as shader
+
+    instance = object.__new__(shader._VideoShader)
+    for i, attr in enumerate(("_context", "_texture", "_params", "_vs", "_ps", "_sampler", "_luma", "_chroma"), 1):
+        setattr(instance, attr, ctypes.c_void_p(i))
+    source, rtv = ctypes.c_void_p(9), ctypes.c_void_p(10)
+    params = shader._ShaderParams(1, 0.5, 0.5, 1, 0, 0.006, 0.8, 1)
+    draw, single = Mock(), Mock()
+    monkeypatch.setattr(shader, "_native_draw", draw)
+    monkeypatch.setattr(shader, "_com_call", single)
+    instance._draw(source, 3, rtv, params, (1080, 640))
+    draw.assert_called_once()
+    args = draw.call_args.args
+    assert args[:6] == (instance._context, source, 3, rtv, instance._texture, instance._params)
+    assert args[6]._obj is params
+    assert args[7:] == (instance._vs, instance._ps, instance._sampler, instance._luma, instance._chroma, 1080, 640)
+    single.assert_not_called()
+
+    monkeypatch.setattr(shader, "_native_draw", None)
+    instance._draw(source, 3, rtv, params, (1080, 640))
+    draw.assert_called_once()
+    assert [call.args[1] for call in single.call_args_list] == [
+        46, 48, 44, 17, 24, 33, 35, 11, 9, 8, 10, 16, 13,  # set up and draw
+        33, 8, 10, 16, 9, 11,  # unbind before resize or another slice copy
+    ]
 
 
 def test_one_rtv_per_backbuffer_released_before_resize_swap_and_close(monkeypatch):

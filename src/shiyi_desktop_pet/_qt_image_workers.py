@@ -48,27 +48,51 @@ class _QtImageOperations:
     def premultiply(self, image):
         self.convert(getCppPointer(image)[0], QImage.Format.Format_ARGB32_Premultiplied.value, 0)
 
+    @staticmethod
+    def empty_strip(
+        width: int, height: int, *, padded: bool, storage: QByteArray | None = None,
+    ) -> QImage | None:
+        """Back a strip with owned storage, adding one full stride for scaled views."""
+        stride = width * 4
+        try:
+            size = (height + int(padded)) * stride
+            block = storage if storage is not None else QByteArray()
+            if block.isEmpty():
+                # resize alone can round growth up to the next power of two.
+                block.reserve(size)
+                block.resize(size)
+            if block.size() != size:
+                return None
+            if storage is None:
+                data = memoryview(block)
+            else:
+                # Slices retain the original exporter, not their parent view.
+                # A fresh exporter per use also accounts for shallow QImage copies.
+                exporter = (ctypes.c_ubyte * size).from_buffer(block)
+                data = memoryview(exporter).cast("B")
+        except (MemoryError, OverflowError):
+            return None
+        if len(data) != size:
+            return None
+        if padded:
+            data[-stride:] = bytes(stride)
+        # PySide retains the buffer for the lifetime of the QImage data, including
+        # shallow copies. Keep the full view available on the original wrapper.
+        result = QImage(data, width, height, stride, QImage.Format.Format_ARGB32_Premultiplied)
+        if result.isNull():
+            return None
+        result._strip_storage = data
+        if storage is not None:
+            result._strip_block = storage
+        return result
+
     def padded_strip(self, source: QImage) -> QImage | None:
         """Premultiply into owned storage with room for the final view's full stride."""
         if source.format() != QImage.Format.Format_ARGB32 or source.devicePixelRatio() != 1:
             return None
         width, height = source.width(), source.height()
-        stride = width * 4
-        try:
-            storage = QByteArray()
-            # resize alone can round growth up to the next power of two.
-            storage.reserve((height + 1) * stride)
-            storage.resize((height + 1) * stride)
-            data = memoryview(storage)
-        except (MemoryError, OverflowError):
-            return None
-        if len(data) != (height + 1) * stride:
-            return None
-        data[-stride:] = bytes(stride)
-        # PySide retains the buffer for the lifetime of the QImage data, including
-        # shallow copies. Keep the larger view available on the original wrapper.
-        result = QImage(data, width, height, stride, QImage.Format.Format_ARGB32_Premultiplied)
-        if result.isNull():
+        result = self.empty_strip(width, height, padded=True)
+        if result is None:
             return None
         painter = QPainter(result)
         if not painter.isActive():
@@ -78,7 +102,6 @@ class _QtImageOperations:
             self._draw(getCppPointer(painter)[0], 0, 0, getCppPointer(source)[0], 0, 0, width, height, 0)
         finally:
             painter.end()
-        result._strip_storage = data
         return result
 
     def strip_bits(self, image: QImage) -> memoryview:

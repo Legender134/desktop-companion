@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "desktop-companion"
-version = "3.9.7"
+version = "3.9.8"
 license = "LicenseRef-Legender134-Noncommercial-1.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.12,<3.13"

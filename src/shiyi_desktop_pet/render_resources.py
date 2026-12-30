@@ -11,11 +11,13 @@ from dataclasses import dataclass, field
 import hashlib
 import logging
 from pathlib import Path
+import stat
 from threading import Condition, Event, RLock, Thread
 from time import monotonic
-from typing import TYPE_CHECKING
-from weakref import finalize
+from typing import TYPE_CHECKING, NamedTuple
+from weakref import ReferenceType, finalize, ref
 
+from PySide6.QtCore import QByteArray
 from PySide6.QtGui import QImage
 
 from .async_preloader import (
@@ -66,13 +68,36 @@ def _file_stamp(path: Path) -> _FileStamp:
         return (path,)
 
 
+def _asset_stamp(path: Path, directories: dict[Path, Path]) -> _FileStamp:
+    """Resolve each pack directory once per scan, including separate add-on roots."""
+    parent = path.parent
+    directory = directories.get(parent)
+    if directory is None:
+        directory = directories[parent] = parent.resolve()
+    # A revision keeps every stamp alive. Reuse already canonical manifest
+    # paths, including their original case, instead of duplicating thousands.
+    candidate = path if str(parent) == str(directory) else directory / path.name
+    try:
+        info = candidate.stat(follow_symlinks=False)
+    except OSError:
+        return _file_stamp(path.resolve())
+    # Ordinary atlas files are bare names. Preserve full resolution for
+    # links, Windows reparse points and any non-regular entry.
+    if (not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return _file_stamp(path.resolve())
+    return candidate, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 @dataclass(frozen=True)
 class PackRevision:
-    source: Path
+    # The fingerprint includes the source and asset paths. Retain paths in
+    # equality, but don't rehash every directory on every surface lookup.
+    source: Path = field(hash=False)
     tier: str
     overlay_fingerprint: str
     reload_epoch: int
-    asset_directories: tuple[Path, ...] = ()
+    asset_directories: tuple[Path, ...] = field(default=(), hash=False)
     pet_id: str = ""
     # Retained on the scan snapshot only. Bound runtime/cache keys use the digest.
     file_stamps: tuple[_FileStamp, ...] = field(default=(), compare=False, repr=False)
@@ -84,17 +109,20 @@ class PackRevision:
     @classmethod
     def from_definition(cls, definition: PetDefinition, reload_epoch: int = 0) -> PackRevision:
         source = definition.manifest_path.resolve()
-        paths = {source}
+        paths = set()
         for atlas in definition.atlases:
-            paths.add(atlas.path.resolve())
-            paths.update(path.resolve() for path in atlas.row_strips)
+            paths.add(atlas.path)
+            paths.update(atlas.row_strips)
             if atlas.video is not None:
-                paths.add(atlas.video.path.resolve())
+                paths.add(atlas.video.path)
                 if atlas.video.hitmask_path is not None:
-                    paths.add(atlas.video.hitmask_path.resolve())
-        stamps = tuple(_file_stamp(path) for path in sorted(paths))
+                    paths.add(atlas.video.hitmask_path)
+        resolved: dict[Path, Path] = {}
+        sources = {_file_stamp(source)}
+        sources.update(_asset_stamp(path, resolved) for path in paths)
+        stamps = tuple(sorted(sources))
         fingerprint = hashlib.sha256(repr((definition, stamps)).encode("utf-8")).hexdigest()
-        directories = tuple(sorted({path.parent for path in paths}))
+        directories = tuple(sorted({stamp[0].parent for stamp in stamps}))
         return cls(source, definition.pack_tier, fingerprint, reload_epoch, directories, definition.pet_id, stamps)
 
     def sources_match(self) -> bool:
@@ -191,6 +219,8 @@ class ScopedSurfaceCache:
         self._owner = object()
         self._retire = finalize(self, self._cache.retire_owner, self._owner)
         self._lock = RLock()
+        self._spent_actions: frozenset[object] = frozenset()
+        self._spent_before: int | None = None
         self._epoch = 0
         self._closed = False
         with resources._condition:
@@ -309,8 +339,35 @@ class ScopedSurfaceCache:
         with defer_image_disposal(), self._lock:
             return self._cache.demote_resident_except(owner=self._owner, **kwargs)
 
+    def trim_spent_streams(self, actions: frozenset[object], *, before: int | None = None) -> None:
+        """Return cold pixels on the ordinary lane, yielding to each new decode."""
+        with self._lock:
+            active = bool(self._spent_actions)
+            self._spent_actions = actions
+            self._spent_before = before
+            if actions and not self._closed and not active:
+                self._schedule_trim()
+
+    def _schedule_trim(self) -> None:
+        try:
+            self._resources.schedule(self._owner, self._trim_one, strip=False, priority=3)
+        except (PreloadCancelled, RuntimeError):
+            # Shutdown or a worker start failure can leave the LRU to reclaim them.
+            self._spent_actions = frozenset()
+
+    def _trim_one(self) -> None:
+        with defer_image_disposal(), self._lock:
+            if (self._closed or not self._spent_actions
+                    or not self._resources.is_valid(self._revision)):
+                return
+            if self._cache.discard_spent_cell(self._owner, self._spent_actions, before=self._spent_before):
+                self._schedule_trim()
+            else:
+                self._spent_actions = frozenset()
+
     def clear(self) -> None:
         with defer_image_disposal(), self._lock:
+            self._spent_actions = frozenset()
             self._epoch += 1
             self._cache.release_owner(self._owner)
 
@@ -372,6 +429,36 @@ class _StripSubmission:
 
 
 _strip_credit: ContextVar[_StripCredit | None] = ContextVar("render_strip_credit", default=None)
+
+
+class _SpareStrip(NamedTuple):
+    storage: QByteArray
+    exporter: ReferenceType
+    revision: PackRevision
+
+
+def take_strip_buffer(size: int) -> QByteArray | None:
+    """Return an empty or reusable block only for a prepaid transient strip.
+
+    The decoder overwrites all pixels. A QImage copy or any outstanding slice
+    keeps the previous exporter alive and prevents reuse, even after eviction.
+    """
+    credit = _strip_credit.get()
+    session = _current_session.get()
+    reads = _current_reads.get()
+    if credit is None or session is None or session.resources is not credit.resources or not reads:
+        return None
+    resources = session.resources
+    with resources._condition:
+        if (size > resources.decode_budget_bytes // 8 or not resources._is_valid_locked(session.revision)
+                or not any(key[0] == session.revision and not r.finished and not r.cache_raw and r.held >= size
+                           for key, r in reads.items())):
+            return None
+        spare, resources._strip_buffer = resources._strip_buffer, None
+        if (spare is not None and spare.storage.size() == size
+                and spare.revision == session.revision and spare.exporter() is None):
+            return spare.storage
+    return QByteArray()
 
 
 @dataclass
@@ -471,6 +558,7 @@ class SharedRenderResources:
         self._inflight: dict[tuple[PackRevision, object], _ImageRead] = {}
         self._raw_owners: dict[PackRevision, object] = {}
         self._decode_bytes = 0
+        self._strip_buffer: _SpareStrip | None = None
         self._raw_insertions = 0
         self._closed = False
 
@@ -627,7 +715,7 @@ class SharedRenderResources:
         queue_failure: Callable[[Exception], None] | None = None,
     ) -> None:
         """Submit a strip. Deferred failures can only enqueue notification under the budget lock."""
-        with self._condition:
+        with defer_image_disposal(), self._condition:
             if self._closed:
                 raise PreloadCancelled("Shared strip lane closed")
             previous = self._strip_pending.get(owner)
@@ -646,6 +734,17 @@ class SharedRenderResources:
         with self._condition:
             self._strip_pending.pop(owner, None)
 
+    def _charge_decode_locked(self, amount: int) -> None:
+        self._decode_bytes += amount
+        if (self._strip_buffer is not None
+                and self._decode_bytes + self._strip_buffer.storage.size() > self.decode_budget_bytes):
+            self._drop_strip_buffer_locked()
+
+    def _drop_strip_buffer_locked(self) -> None:
+        if self._strip_buffer is not None:
+            _discard_pixels(self._strip_buffer)
+            self._strip_buffer = None
+
     def _admit_strips_locked(self, submitting: _StripSubmission | None = None) -> None:
         while not self._closed and self._strip_running < self._strip_limit:
             free = self.decode_budget_bytes - self._decode_bytes
@@ -659,7 +758,7 @@ class SharedRenderResources:
             owner, entry = best
             del self._strip_pending[owner]
             credit = _StripCredit(self, entry.amount)
-            self._decode_bytes += entry.amount
+            self._charge_decode_locked(entry.amount)
             self._strip_running += 1
             try:
                 self._strips.schedule(
@@ -685,16 +784,33 @@ class SharedRenderResources:
             work()
         finally:
             _strip_credit.reset(token)
-            with self._condition:
-                self._decode_bytes -= credit.remaining
-                self._strip_running -= 1
-                self._condition.notify_all()
-                self._admit_strips_locked()
+            retiring = None
+            with defer_image_disposal(), self._condition:
+                if self._strip_running == 1 and not self._strip_pending and self._strip_buffer is not None:
+                    # Releasing a large allocation can take several milliseconds.
+                    # Keep its credit until disposal finishes outside the lock.
+                    retiring = self._strip_buffer.storage.size()
+                    self._decode_bytes += retiring
+                    self._drop_strip_buffer_locked()
+                else:
+                    self._finish_strip_locked(credit.remaining)
+            if retiring is not None:
+                with defer_image_disposal(), self._condition:
+                    self._finish_strip_locked(credit.remaining + retiring)
+
+    def _finish_strip_locked(self, amount: int) -> None:
+        self._decode_bytes -= amount
+        self._strip_running -= 1
+        self._condition.notify_all()
+        self._admit_strips_locked()
+        if not self._strip_running:
+            self._drop_strip_buffer_locked()
 
     def metrics(self) -> dict[str, int]:
         with defer_image_disposal(), self._condition:
             return {
                 "decode_bytes": self._decode_bytes,
+                "spare_strip_bytes": self._strip_buffer.storage.size() if self._strip_buffer is not None else 0,
                 "inflight_reads": len(self._inflight),
                 "composition_leases": sum(read.consumers for read in self._inflight.values()),
                 "active_strip_rows": self._strip_running,
@@ -884,6 +1000,13 @@ class SharedRenderResources:
     def _release_image_read_locked(self, key: tuple[PackRevision, object], reading: _ImageRead) -> None:
         if reading.finished and not reading.consumers:
             self._decode_bytes -= reading.held
+            # Keep at most one block in unused budget while other strips run.
+            # It never displaces a pending read or survives the last worker.
+            if (self._strip_running and self._strip_buffer is None and not reading.cache_raw
+                    and self._is_valid_locked(key[0])):
+                storage = getattr(reading.image, "_strip_block", None)
+                if storage is not None and storage.size() <= min(reading.held, self.decode_budget_bytes // 8):
+                    self._strip_buffer = _SpareStrip(storage, ref(reading.image._strip_storage.obj), key[0])
             _discard_pixels(self._inflight.pop(key))
             self._condition.notify_all()
             self._admit_strips_locked()
@@ -896,12 +1019,12 @@ class SharedRenderResources:
 
     def try_reserve_strip_scratch(self, revision: PackRevision, key: object, amount: int) -> bool:
         """Charge a short conversion overlap to the live read without waiting."""
-        with self._condition:
+        with defer_image_disposal(), self._condition:
             reading = self._inflight.get((revision, key))
             if (reading is None or reading.finished or not reading.held or amount <= 0
                     or self._decode_bytes + amount > self.decode_budget_bytes):
                 return False
-            self._decode_bytes += amount
+            self._charge_decode_locked(amount)
             reading.held += amount
             return True
 
@@ -942,7 +1065,7 @@ class SharedRenderResources:
                 self._begin_read_locked(revision)
                 charged = self._decode_bytes + needed <= self.decode_budget_bytes
                 if charged:
-                    self._decode_bytes += needed
+                    self._charge_decode_locked(needed)
                     reading.held = amount
                     if credit is not None:
                         credit.remaining -= prepaid
@@ -964,14 +1087,14 @@ class SharedRenderResources:
             return reading.future.result()
         try:
             if not charged:
-                with self._condition:
+                with defer_image_disposal(), self._condition:
                     self._condition.wait_for(lambda: (
                         not self._is_valid_locked(revision)
                         or self._decode_bytes + needed <= self.decode_budget_bytes
                     ))
                     if not self._is_valid_locked(revision):
                         raise PreloadCancelled("Pack revision retired")
-                    self._decode_bytes += needed
+                    self._charge_decode_locked(needed)
                     reading.held = amount
             image = read()
             with defer_image_disposal(), self._condition:
@@ -998,19 +1121,27 @@ class SharedRenderResources:
                 self._release_image_read_locked(decoded_key, reading)
                 self._end_read_locked(revision)
 
-    def shutdown(self) -> None:
+    def begin_shutdown(self) -> None:
+        """Stop admission without waiting for running reads or detaching their owners."""
         with defer_image_disposal(), self._condition:
             self._closed = True
-            sessions = tuple(self._sessions)
+            self._drop_strip_buffer_locked()
             self._strip_pending.clear()
+            self._condition.notify_all()
+        self._ordinary.shutdown()
+        # Already admitted rows must release their decode credits.
+        self._strips.shutdown(drain=True)
+
+    def shutdown(self) -> None:
+        self.begin_shutdown()
+        with defer_image_disposal(), self._condition:
+            sessions = tuple(self._sessions)
             self._live_revisions.clear()
             self._superseded_revisions.clear()
             self._current.clear()
             self._raw_owners.clear()
             self._raw_retire_when_idle.clear()
             self._condition.notify_all()
-        self._ordinary.shutdown()
-        self._strips.shutdown(drain=True)
         for session in sessions:
             session.detach()
         self.surface_cache.clear()

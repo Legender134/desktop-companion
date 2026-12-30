@@ -18,6 +18,7 @@ from shiyi_desktop_pet import voice_controller
 from shiyi_desktop_pet._dcomp_presenter import DCompPresenter
 from shiyi_desktop_pet.animation_catalog import AnimationCatalog
 from shiyi_desktop_pet.menu_controller import MenuCommand
+from shiyi_desktop_pet.pet_registry import PetRegistry
 from shiyi_desktop_pet.pet_window import LayeredTransitionBuffer, PetWindow
 from shiyi_desktop_pet.settings import AppSettings
 from shiyi_desktop_pet.speech_bubble import SpeechBubbleWindow
@@ -27,6 +28,31 @@ from shiyi_desktop_pet.voice_player import VoicePlayer
 from test_dcomp_presenter import _asymmetric_frame
 from test_pet_window import _body_frame, _wide_effect_frame
 from test_voice_system import _Bubble, _clip, _write_voice, voice_assets
+
+
+@pytest.mark.parametrize("enabled,thresholds,count,expected", [
+    (True, (700, 10, 10), 10, 1),
+    (True, (700, 10, 12), 10, 0),
+    (False, (700, 10, 10), 11, 0),
+    (True, (0, 10, 10), 11, 0),
+])
+def test_only_due_collection_runs_before_pet_windows_show(qapp, monkeypatch, enabled, thresholds, count, expected):
+    collector = Mock()
+    collector.isenabled.return_value = enabled
+    collector.get_threshold.return_value = thresholds
+    collector.get_count.return_value = (1, 2, count)
+    monkeypatch.setattr(app_module, "gc", collector)
+    controller, *_ = _controller(qapp)
+    try:
+        assert collector.collect.call_count == expected
+        if expected:
+            collector.collect.assert_called_once_with(2)
+        controller.start()
+        assert collector.collect.call_count == expected
+        collector.set_threshold.assert_not_called()
+        collector.disable.assert_not_called()
+    finally:
+        controller.shutdown()
 
 
 @pytest.mark.parametrize("mirrored", [False, True])
@@ -288,6 +314,34 @@ def test_subtitle_prewarm_precedes_first_window_and_reanchors_only_on_body_chang
         app.shutdown()
 
 
+@pytest.mark.parametrize("subtitles", [False, True])
+def test_startup_warms_selected_voice_glyphs_on_gui_at_placement_dpr(
+    qapp, voice_assets, monkeypatch, subtitles,
+):
+    directory, pet = voice_assets
+    _write_voice(directory, [_clip(text="雨后初晴，云开月明。"), _clip("second", text="今夜的月亮很圆！")])
+    gui = get_ident()
+    warmed = []
+    original = app_module.prewarm_voice_subtitles
+
+    def warm(pack, dpr):
+        warmed.append((get_ident(), [clip.text for clip in pack.clips], dpr))
+        original(pack, dpr)
+
+    monkeypatch.setattr(app_module, "prewarm_voice_subtitles", warm)
+    monkeypatch.setattr(app_module.DesktopPetApplication, "_placement_dpr", lambda self, placement: 1.75)
+    controller, *_ = _controller(
+        qapp, pet_registry=PetRegistry(directory.parent, None),
+        settings=AppSettings(pet_id=pet.pet_id, voice_enabled=False, voice_subtitles_enabled=subtitles),
+    )
+    try:
+        assert warmed == ([(gui, ["雨后初晴，云开月明。", "今夜的月亮很圆！"], 1.75)] if subtitles else [])
+        assert controller.voice._bubble is None
+        assert not controller.window.isVisible()
+    finally:
+        controller.shutdown()
+
+
 @pytest.mark.parametrize(("allowed", "has_action"), [(False, True), (True, False), (True, True)])
 def test_speech_envelope_requires_an_active_consumer_on_play_and_resume(
     voice_assets, qapp, monkeypatch, allowed, has_action,
@@ -310,3 +364,55 @@ def test_speech_envelope_requires_an_active_consumer_on_play_and_resume(
         assert request.call_count == 2 * int(allowed and has_action)
     finally:
         controller.close()
+
+
+def test_click_preview_uses_a_copy_of_the_current_random_state(runtime, monkeypatch):
+    from random import Random
+    from shiyi_desktop_pet.hit_zones import BodyHit
+
+    _, pet = runtime
+    hit = BodyHit(pet.instance_id, pet.generation, pet.stable_form_id, 0.5, 0.5, (20, 30), zone_eligible=False)
+    choices = [(name, i + 1) for i, name in enumerate(list(pet.catalog.action_ids)[:3])]
+    assert len(choices) == 3
+    monkeypatch.setattr(pet.playback, "random_candidates", lambda app, *, manual: choices)
+    guessed = []
+    monkeypatch.setattr(pet, "_warm_click_prefix", guessed.append)
+    history = pet.playback.last_random_action, pet.playback.last_random_group
+    for seed in range(48):
+        pet._rng.seed(seed)
+        state = pet._rng.getstate()
+        pet._preview_body_click(hit)
+        assert pet._rng.getstate() == state
+        assert (pet.playback.last_random_action, pet.playback.last_random_group) == history
+        # Match the inclusive interval used for the actual random action.
+        ticket = Random(seed).randint(1, sum(w for _, w in choices))
+        for name, weight in choices:
+            ticket -= weight
+            if ticket <= 0:
+                assert guessed[-1] == name
+                break
+    assert len(guessed) == 48 and set(guessed) == {name for name, _ in choices}
+
+
+def test_running_loop_ignores_duplicate_ready_events_without_hiding_errors(runtime, monkeypatch):
+    from shiyi_desktop_pet._animation_atlas import AtlasFrameError
+
+    _, pet = runtime
+    generation = pet._preloader.generation
+    tick, watch, pause = Mock(), Mock(), Mock()
+    monkeypatch.setattr(pet._preloader, "watch_frame", watch)
+    monkeypatch.setattr(pet, "_animation_tick", tick)
+    monkeypatch.setattr(pet, "_pause_failed_playback", pause)
+    pet._watch_stream_frame("cell", 100, 1.25, False, covered=True)
+    target = pet._stream_request
+    watch.assert_called_once_with("cell", 100, 1.25, cap_to_native=False)
+    for _ in range(3):
+        pet._on_stream_frame_ready(generation, target)
+    tick.assert_not_called()
+    failure = AtlasFrameError("idle", OSError("decode failed"))
+    pet._on_stream_frame_failed(generation, target, failure)
+    pause.assert_called_once_with(failure)
+    # The same key in a new presentation no longer has a covering loop.
+    pet._watch_stream_frame("cell", 100, 1.25, False)
+    pet._on_stream_frame_ready(generation, target)
+    tick.assert_called_once_with(surface_arrived=True)

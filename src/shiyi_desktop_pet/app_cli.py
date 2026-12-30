@@ -16,6 +16,7 @@ from PySide6.QtCore import QObject, qVersion
 from PySide6.QtGui import QIcon, QImageReader
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from . import _webp_decoder
 from ._qt_image_workers import verify_native_image_operations
 from .animation_catalog import AnimationCatalog
 from .keyboard_hook import LowLevelKeyboardHook
@@ -48,7 +49,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def run_self_test(
     catalog_factory: Callable[[], AnimationCatalog] | None = None,
 ) -> dict[str, object]:
-    """Validate packaged resources, the Qt WebP plugin, and the native image bridge."""
+    """Validate packaged resources, Qt image readers, and the native image bridge."""
+    from ._dcomp_idle import native_idle_available
+    from ._mf_video_decoder import native_sample_texture_available
+    from ._video_shader import native_draw_available
+
     native_image_bridge = verify_native_image_operations()
     if catalog_factory is not None:
         catalogs = iter((catalog_factory(),))
@@ -80,12 +85,18 @@ def run_self_test(
     if primary_atlas is None:
         raise ValueError("no valid desktop-pet packs are available")
     formats = {bytes(item).lower() for item in QImageReader.supportedImageFormats()}
+    # Even a PNG selection needs JPEG support to back up the Windows default wallpaper.
     return {
-        "ok": all(count >= 4 for count in frame_counts) and b"webp" in formats,
+        "ok": all(count >= 4 for count in frame_counts) and {b"webp", b"jpeg"} <= formats,
         "qt": qVersion(),
         "atlas": primary_atlas,
         "webp_plugin": b"webp" in formats,
+        "jpeg_plugin": b"jpeg" in formats,
         "native_qimage_bridge": native_image_bridge,
+        "native_webp_decoder": _webp_decoder.verify(),
+        "native_d3d11_sample": native_sample_texture_available(),
+        "native_d3d11_draw": native_draw_available(),
+        "native_d3d11_idle": native_idle_available(),
         "pets": pet_ids,
     }
 

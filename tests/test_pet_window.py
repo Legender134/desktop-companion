@@ -922,3 +922,54 @@ def test_size_changing_commit_presents_atomically_before_set_geometry_and_forces
         ("setGeometry", (800, 300, 384, 496)),
         ("present", True, (800, 300, 384, 496)),
     ]
+
+
+@pytest.mark.parametrize("interruption", [None, "hide", "ungrab", "nested"])
+def test_first_composited_drag_presents_cleanup_at_pointer_target(qtbot, monkeypatch, interruption):
+    window = PetWindow(AnimationCatalog.load_default(), use_window_mask=False)
+    qtbot.addWidget(window)
+    window.set_frame(_wide_effect_frame(), 100, preserve_anchor=False)
+    window.move(100, 150)
+    window.show()
+    local = QPointF(256, 90)
+    start = QPointF(window.pos()) + local
+    delta = QPointF(QGuiApplication.styleHints().startDragDistance() + 17, -7)
+    target = window.pet_position().toPoint() + delta.toPoint()
+    left = Qt.MouseButton.LeftButton
+    window.mousePressEvent(_mouse_event(QEvent.Type.MouseButtonPress, local, start, left, left))
+    moves, draws, cancellations = [], [], []
+
+    def cleanup():
+        window.set_frame(_body_frame(), 100)
+        if interruption == "hide":
+            window.hide()
+        elif interruption == "ungrab":
+            window.event(QEvent(QEvent.Type.UngrabMouse))
+
+    def move(point):
+        moves.append(point)
+        window.move_pet(QPointF(point))
+
+    window.drag_started.connect(cleanup)
+    window.drag_moved.connect(move)
+    window.drag_cancelled.connect(lambda: cancellations.append(True))
+    monkeypatch.setattr(PetWindow, "hardware_accelerated", property(lambda self: True))
+    monkeypatch.setattr(window, "_present_current_frame", lambda: draws.append(window.geometry()))
+    event = _mouse_event(QEvent.Type.MouseMove, local + delta, start + delta, Qt.MouseButton.NoButton, left)
+    if interruption == "nested":
+        with window.presentation_tick():
+            window.mouseMoveEvent(event)
+            assert window.presentation_active and window.frame_pending and not draws
+    else:
+        window.mouseMoveEvent(event)
+    assert event.isAccepted() and not window.presentation_active and not window.frame_pending
+    if interruption in ("hide", "ungrab"):
+        assert not moves and cancellations == [True] and window.active_drag_press is None
+    else:
+        assert not cancellations and moves == [target]
+        assert len(draws) == 1 and draws[0].topLeft() == target
+        assert window.pet_position() == QPointF(target)
+        window.mouseReleaseEvent(_mouse_event(
+            QEvent.Type.MouseButtonRelease, local, start + delta, left, Qt.MouseButton.NoButton,
+        ))
+        assert window.active_drag_press is None

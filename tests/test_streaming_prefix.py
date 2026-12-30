@@ -10,16 +10,28 @@ from PySide6.QtGui import QColor, QImage
 
 from shiyi_desktop_pet import _animation_atlas, async_preloader
 from shiyi_desktop_pet._qt_image_workers import image_operations
+from shiyi_desktop_pet.app import DesktopPetApplication
 from shiyi_desktop_pet.async_preloader import surface_sizes
+from shiyi_desktop_pet.pet_window import PetWindow
 from shiyi_desktop_pet.render_resources import SharedRenderResources
 from test_app import strip_app
 from test_stage3a_playback import wide_playback
 from test_stage3a_streaming import _frame, _revision
 
 
+@pytest.fixture(params=(1.0, 1.75, 2.0))
+def opening_app(request, monkeypatch):
+    # Open the fixture only after choosing the monitor. Cache seeding, the
+    # live window and the pre-show warmup must all use the same scale.
+    dpr = request.param
+    monkeypatch.setattr(DesktopPetApplication, "_placement_dpr", lambda self, placement: dpr)
+    monkeypatch.setattr(PetWindow, "devicePixelRatioF", lambda self: dpr)
+    return request.getfixturevalue("strip_app"), dpr
+
+
 @pytest.mark.parametrize("ready_count", [1, 8])
-def test_uhd_mirrored_opening_adopts_pinned_jobs_and_keeps_idle(strip_app, qtbot, monkeypatch, ready_count):
-    app = strip_app
+def test_uhd_mirrored_opening_adopts_pinned_jobs_and_keeps_idle(opening_app, qtbot, monkeypatch, ready_count):
+    app, dpr = opening_app
     pet = app.primary_instance
     clock = [1000]
     monkeypatch.setattr(app, "_now_ms", lambda: clock[0])
@@ -28,9 +40,9 @@ def test_uhd_mirrored_opening_adopts_pinned_jobs_and_keeps_idle(strip_app, qtbot
     catalog = pet.catalog
     monkeypatch.setattr(catalog, "pack_tier", "uhd")
     monkeypatch.setattr(catalog, "prefers_resident_surfaces", lambda *_a, **_kw: False)
-    first_row = catalog.decode_strip_batch("walkRight", "character", 1, 100, 1.0, use_canonical_mirror=True)
+    first_row = catalog.decode_strip_batch("walkRight", "character", 1, 100, dpr, use_canonical_mirror=True)
     for key, frame, image in first_row[:ready_count]:
-        assert pet._preloader.surface_cache.put(key, 100, 1.0, image, frame=frame)
+        assert pet._preloader.surface_cache.put(key, 100, dpr, image, frame=frame)
     reads = []
     started = {row: Event() for row in (1, 2)}
     release = Event()
@@ -68,15 +80,16 @@ def test_uhd_mirrored_opening_adopts_pinned_jobs_and_keeps_idle(strip_app, qtbot
     assert pet.timeline.started_ms == 1042
     assert sorted(reads) == ([1, 2] if ready_count == 1 else [2])
     keys = tuple(catalog.strip_surface_key("walkRight", i) for i in range(16))
-    assert pet._preloader.are_frames_cached(keys, 100, 1.0)
+    assert pet._preloader.are_frames_cached(keys, 100, dpr)
     qtbot.waitUntil(lambda: not pet._preloader.has_opening_reservation(pending))
     pet.window.hide()
     assert app.render_resources.metrics()["planned_surface_bytes"] == 0
 
 
-def test_uhd_idle_prefix_residency_is_revocable_at_wide_handoff(strip_app, qtbot, monkeypatch):
-    pet = strip_app.primary_instance
-    strip_app.start()
+def test_uhd_idle_prefix_residency_is_revocable_at_wide_handoff(opening_app, qtbot, monkeypatch):
+    app, dpr = opening_app
+    pet = app.primary_instance
+    app.start()
     monkeypatch.setattr(pet.catalog, "pack_tier", "uhd")
     monkeypatch.setattr(pet.catalog, "prefers_resident_surfaces", lambda *_a, **_kw: False)
     pet.trigger_action("walkRight")
@@ -87,7 +100,7 @@ def test_uhd_idle_prefix_residency_is_revocable_at_wide_handoff(strip_app, qtbot
     pet._release_strip_plan()
     baseline = {key for key, entry in cache._resident.items() if entry.frame is not None}
     assert len(baseline) >= 16
-    pet._protect_wide_return("rest", 100, 1.0, "full")
+    pet._protect_wide_return("rest", 100, dpr, "full")
     assert 0 < len(baseline.intersection(cache._resident)) < len(baseline)
     pet._restore_wide_residents()
     assert baseline.issubset(cache._resident) and cache.planned_stream_bytes == 0
@@ -326,10 +339,11 @@ def test_wide_deadline_recovery_only_skips_impossible_new_jobs(wide_playback, mo
     assert queued == list(range(5))
 
 
-def test_dcomp_activation_reuses_equivalent_idle_strip_warmed_before_show(strip_app, monkeypatch, qtbot):
-    pet = strip_app.primary_instance
+def test_dcomp_activation_reuses_equivalent_idle_strip_warmed_before_show(opening_app, monkeypatch, qtbot):
+    app, dpr = opening_app
+    pet = app.primary_instance
     keys = [pet.catalog.strip_surface_key("rest", i) for i in range(8)]
-    assert pet._preloader.are_frames_cached(keys, 100, 1.0, cap_to_native=False)
+    assert pet._preloader.are_frames_cached(keys, 100, dpr, cap_to_native=False)
     assert not pet.window.hardware_accelerated
     presenter = Mock(active=True, creation_hresult=0)
 
@@ -341,11 +355,11 @@ def test_dcomp_activation_reuses_equivalent_idle_strip_warmed_before_show(strip_
     monkeypatch.setattr(pet.window, "_ensure_dcomp", activate)
     read = Mock(wraps=pet.catalog._atlas_cache.decode_strip_transient)
     monkeypatch.setattr(pet.catalog._atlas_cache, "decode_strip_transient", read)
-    strip_app.start()
+    app.start()
     pet.animation_timer.stop()
     qtbot.waitUntil(lambda: not pet._preloader.inflight_strip_bytes())
     assert pet.window.hardware_accelerated
     assert not pet._cap_to_native("rest")
-    assert not pet.window._cap_to_native(pet.window.current_frame, 100, 1.0)
+    assert not pet.window._cap_to_native(pet.window.current_frame, 100, dpr)
     assert pet.window._cap_to_native(pet.window.current_frame, 200, 1.75)
     read.assert_not_called()

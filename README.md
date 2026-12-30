@@ -1,8 +1,8 @@
-# 桌面灵伴（DesktopCompanion）v3.9.7
+# 桌面灵伴（DesktopCompanion）v3.9.8
 
-> 面向 **Windows 10 / 11 x64** 的轻量高帧透明桌面宠物。安装包仅 **`25.79 MiB`**（内置默认灵伴 **十一** 与完整运行库，开箱即用），其余角色均以模块化方式托管于杭州云端，提供 **轻享 / 原画 24 FPS / 母带 60 FPS（4K 超分）** 三档按需画质、官方动漫原声配音与头顶精准锚定字幕。
+> 面向 **Windows 10 / 11 x64** 的轻量高帧透明桌面宠物。安装包大小为 **`26.23 MiB`**，内置默认灵伴 **十一** 与完整运行库。其余角色均以模块化方式托管于杭州云端，提供 **轻享 / 原画 24 FPS / 母带 60 FPS（4K 超分）** 三档按需画质、官方动漫原声配音与头顶精准锚定字幕。
 >
-> 现已完整支持 **多宠同屏召唤**、**本地 AI 角色对话（系统代理直连 + DPAPI 加密密钥 + 角色人设）**、**Zero-Copy GPU 硬件视频图集引擎（旧机自动回退 WebP）**、**60 FPS 宽幅电影级大招无跳动渲染**、**4K 形态联动壁纸**、**实时资源悬浮窗（CPU / 内存 / 显存）**、**42 首官方原声音乐包**。**`v3.9.7` 优化了多宠同屏渲染、主控台交互和资源包更新，拖动灵伴更流畅，调节参数响应更快**；更新链路全程采用 **Ed25519 离线验签 + 不可变 CAS 增量对象直拉** 与零垃圾自动清理。
+> 现已完整支持 **多宠同屏召唤**、**本地 AI 角色对话（系统代理直连 + DPAPI 加密密钥 + 角色人设）**、**Zero-Copy GPU 硬件视频图集引擎（旧机自动回退 WebP）**、**60 FPS 宽幅电影级大招无跳动渲染**、**4K 形态联动壁纸**、**实时资源悬浮窗（CPU / 内存 / 显存）**、**42 首官方原声音乐包**。**`v3.9.8` 优化了待机与点击互动的播放，修复 Windows 11 壁纸切换和 JPG 原图备份问题，支持恢复 Wallpaper Engine 播放**；更新链路全程采用 **Ed25519 离线验签 + 不可变 CAS 增量对象直拉** 与零垃圾自动清理。
 
 <p align="center">
   <img src="docs/images/hub-gallery-store.png" alt="桌面灵伴 v3.9.4 灵伴馆与云端灵伴商店" width="900" />
@@ -12,7 +12,7 @@
 
 ## 核心亮点一览
 
-- **超轻安装包 · 模块化按需扩展**：安装包仅内置 **十一**（`25.79 MiB`）；南宫婉（正片 3D / Q 版）、宋玉、紫灵三档画质包、宽幅大招扩展包、11 张 4K 形态壁纸与 42 首正片 OST 均可在软件内高速按需下载、热切换或随时卸载。
+- **超轻安装包 · 模块化按需扩展**：安装包仅内置 **十一**；南宫婉（正片 3D / Q 版）、宋玉、紫灵三档画质包、宽幅大招扩展包、11 张 4K 形态壁纸与 42 首正片 OST 均可在软件内高速按需下载、热切换或随时卸载。
 - **v3.9.4 全新 UI 与交互体系**：重构「松烟深 / 月白浅」双主题状态视觉与浅色琥珀对比度，升级七页主控台（含 740px 窄屏自动 64px 图标侧栏、`Ctrl+1`–`7` / `Ctrl+W` / `Esc` 快捷键、跨重建二次确认防误触），可拖拽玻璃拟态浮窗支持单行无级缩放（50%–300%），系统托盘支持 Windows 左键单击直接唤醒。
 - **Zero-Copy GPU 硬解引擎 × 满帧无跳动**：自研 `Media Foundation + D3D11 + DirectComposition` 零拷贝视频图集管线与 HLSL 堆叠 Alpha 合成（无硬解设备无缝回退 WebP），搭配高精度 `WaitableTimer` 共享帧调度器，多宠同屏与 `2560×1440` 60fps 宽幅大招丝滑无跳动；实时监控 CPU / 内存 / 独显显存与帧缓存。
 - **多宠同屏 × 本地 AI 角色对话**：桌面同时召唤多只灵伴独立互动，共享渲染预算与语音/动作音零重叠仲裁；内置 OpenAI 兼容 / Gemini / DeepSeek / 本地 Ollama 对话，自动支持 Windows 系统代理，API 密钥经 Windows DPAPI 按站点加密保存。
@@ -22,20 +22,20 @@
 
 ## 快速下载与开始使用
 
-**杭州高速直链、Gitee 与 GitHub 三个平台均仅保留最新正式版（`v3.9.7`）**，普通用户任选一个渠道下载 `DesktopCompanion-3.9.7-setup.exe`（`25.79 MiB`）即可：
+**杭州高速直链、Gitee 与 GitHub 三个平台均仅保留最新正式版（`v3.9.8`）**，普通用户可从以下任一渠道下载 `DesktopCompanion-3.9.8-setup.exe`（`26.23 MiB`）。
 
 | 渠道 | 下载入口 | 说明 |
 |---|---|---|
-| **杭州国内高速直链（推荐）** | [DesktopCompanion-3.9.7-setup.exe](http://47.98.123.93:47635/downloads/DesktopCompanion-3.9.7-setup.exe) | 国内直连满速、支持断点续传 |
-| **Gitee Release（国内镜像）** | [Gitee v3.9.7 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.9.7) | 含安装包与 `SHA256SUMS.txt` |
-| **GitHub Release** | [GitHub v3.9.7 发布页](https://github.com/Legender134/desktop-companion/releases/tag/v3.9.7) | 国际线路下载与 `SHA256SUMS.txt` |
+| **杭州国内高速直链（推荐）** | [DesktopCompanion-3.9.8-setup.exe](http://47.98.123.93:47635/downloads/DesktopCompanion-3.9.8-setup.exe) | 国内直连，支持断点续传 |
+| **Gitee Release（国内镜像）** | [Gitee v3.9.8 发布页](https://gitee.com/legender134/desktop-companion/releases/tag/v3.9.8) | 含安装包与 `SHA256SUMS.txt` |
+| **GitHub Release** | [GitHub v3.9.8 发布页](https://github.com/Legender134/desktop-companion/releases/tag/v3.9.8) | 国际线路下载与 `SHA256SUMS.txt` |
 
 > **提示**：请勿下载代码托管页自动生成的 `Source code`（源代码）压缩包，那不是安装程序。  
 > **老用户升级**：`v3.8.0+` 用户直接在软件内打开「**更新与反馈 → 立即检查更新**」即可通过 Ed25519 验签 + CAS 增量更新一键升级，原有设置及所有已下载角色/母带/曲库完好保留。
 
 ### 三步上手
 
-1. 下载并双击 `DesktopCompanion-3.9.7-setup.exe` 完成安装（无需管理员权限，无需安装 Python 或 Qt）。
+1. 下载并双击 `DesktopCompanion-3.9.8-setup.exe` 完成安装（无需管理员权限，无需安装 Python 或 Qt）。
 2. 双击桌面「**桌面灵伴**」快捷方式启动，默认由 **十一** 陪伴在屏幕右下方。
 3. 右键灵伴打开**玻璃拟态快捷浮窗**，或进入**灵伴主控台 → 灵伴馆**，点击云端角色卡片一键下载 **轻享 / 原画 / 母带** 任意档位（支持直接单独下载原画或母带，无需先下轻享）。
 
@@ -95,6 +95,7 @@
 ### 3. Zero-Copy GPU 硬解引擎 × 实时资源监控 × 桌面壁纸与浅色主题
 
 - **GPU 零拷贝视频图集 + 共享高精度帧调度**：自动探测本机硬件解码能力（支持 AV1 / HEVC / H.264 10-bit 硬件解码），借助 `Media Foundation + D3D11 + DirectComposition` 实现零拷贝合成，旧机无缝回退 WebP 流式管线；Windows 高精度 `WaitableTimer` 共享单调帧调度器配合原子提交序，确保多宠同屏与宽幅神通切换零跳动。
+- **桌面壁纸**。在动作页选择“设为桌面壁纸”，或在显示页开启随形态联动。Wallpaper Engine 正在显示动态壁纸时，软件会让它停止播放。点击“立即恢复原壁纸”可恢复原图与动态播放。
 - **实时资源监控 & 桌面悬浮窗**：全局共享单 `ProcessResourceSampler`，在显示页、右键浮窗及可拖拽置顶悬浮监控窗（HUD）实时查看 CPU、内存、独显显存与帧缓存占用，可在折叠详情中随时切换「自动推荐 / 兼容模式（仅 WebP）」。
 - **浅色「月白浅」视觉精修**：独立语义点缀填充色与清晰的状态层次，让浅色主题下的开关、分段选中块、禁用提示与 10 键数字快捷键面板同样通透易读。
 
@@ -176,15 +177,30 @@ py -3.12 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install -e .
 & .\.venv\Scripts\python.exe tools\make_icon.py
 
+# 可选。为 Windows x64 构建原生 WebP 解码和 D3D11 视频组件
+uv run --no-project --python 3.12 --with ziglang==0.14.1 python tools\build_native_media.py
+
 # 运行全量单元测试（3,170+ 项离线回归测试）
 $env:QT_QPA_PLATFORM = "offscreen"
 & .\.venv\Scripts\python.exe -m pytest -q --ignore=tests/integration/test_frozen_smoke.py
 
-# 构建仅内置「十一」的冻结程序、执行烟雾测试并生成 25.79 MiB 安装包
+# 构建仅内置「十一」的冻结程序、执行烟雾测试并生成安装包
 Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 & .\scripts\build_installer.ps1
 & .\.venv\Scripts\python.exe -m pytest tests\integration\test_frozen_smoke.py -q
 ```
+
+构建脚本会下载并校验 [libwebp 1.6.0 源码](https://developers.google.com/speed/webp/download)。离线构建可用 `--archive` 指定本地 `libwebp-1.6.0.tar.gz`，用 `--zig` 指定 Zig 0.14.1 的可执行文件。源码运行和 Windows 冻结程序都会自动使用已构建的组件。普通 Python wheel 保持跨平台。
+
+缺少 WebP 解码组件时，Qt 负责读取图集。D3D11 组件用 C 批量执行取帧、纹理检查、绘制、图格复制、点击掩码提取和动画轨道构建。Python 和 Qt 负责动作选择、计时、输入与回退。旧版 DLL 缺少某个入口时，对应步骤会使用兼容路径。
+
+`--self-test` 的 `native_webp_decoder` 表示解码器已通过小图像素比对，`native_d3d11_sample` 和 `native_d3d11_draw` 分别表示取帧和批量绘制入口已加载。`native_d3d11_idle` 同时检查待机循环轨道和透明度掩码入口。其他原生入口独立检测。显卡、驱动和当前角色能否使用这些功能，还取决于运行时检查。
+
+连续解码 WebP 图条时，预加载线程最多保留一块备用内存，大小不超过共享解码预算的八分之一。只有尺寸与资源版本相同、旧图像及其切片都已释放时才会复用。队列排空时会归还这块内存。
+
+播放高帧率长待机视频时，实时解码器按显存预算向前预读最多 10 格。超清包的视频读取迟到时，后台会在缓存预算内准备对应的 WebP 图条和下一行。
+
+在支持 DirectComposition 的设备上，后台还会为适用的待机循环准备完整图集。所有图格就绪后，Windows 合成器按每帧的原始时长切换画面，点击检测跟随同一条时间线。移动时需要镜像的画面按各自方向绘制。长互动可以从已连续准备好的开头播放，后续图格按进度接上。显存预算不足或准备失败时，程序继续使用逐帧播放。这个缓存会额外占用显存，以减少主线程繁忙时的停顿。
 
 面向用户的命令行参数（互斥）：
 - `--self-test`：校验内置图集、帧契约与 Qt WebP 插件并输出 JSON（冻结发布版内置 `pets: ["shiyi"]`）。
@@ -197,7 +213,7 @@ Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 
 - **灵伴跑出屏幕或外接显示器断开**：右键右下角托盘图标 → 点击「回到屏幕中央」即可拉回当前光标所在显示器中央。
 - **断网环境使用**：内置「十一」及所有已下载至本地 `%APPDATA%\DesktopCompanion\` 的灵伴、原画/母带包与音乐包均可 100% 离线正常运行；云端商店卡片在断网时优雅降级并提供「重试连接」按钮。
-- **校验安装包完整性**：在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 DesktopCompanion-3.9.7-setup.exe` 并与发布页 `SHA256SUMS.txt` 比对。
+- **校验安装包完整性**：在 PowerShell 运行 `Get-FileHash -Algorithm SHA256 DesktopCompanion-3.9.8-setup.exe` 并与发布页 `SHA256SUMS.txt` 比对。
 - **同人内容声明**：南宫婉、宋玉与紫灵为基于《凡人修仙传》角色制作的非官方同人桌面宠物，仅用于学习与交流，相关角色与原作权利归其各自权利人所有，请勿用于商业用途。
 - **原创代码与文档** 允许按[非商业使用许可](LICENSE)使用、修改和再分发。商用须事先取得相关权利人的书面授权。该许可不涵盖角色、美术、音频等素材。
 - **其他贡献与第三方许可** 见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

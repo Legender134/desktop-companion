@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import wraps
 import hashlib
 import json
@@ -79,27 +79,46 @@ def _nearest_rank(values, percentile):
 def _wait_until(predicate, timeout_ms, *, interval_ms=10):
     """Wait through the Qt event dispatcher so the production timers keep running."""
     deadline = perf_counter_ns() + timeout_ms * 1_000_000
+    if predicate():
+        return True
     loop = QEventLoop()
     timer = QTimer()
     timer.setTimerType(Qt.TimerType.PreciseTimer)
     timer.setInterval(interval_ms)
     errors = []
+    matched = False
 
     def poll():
+        nonlocal matched
         try:
-            if perf_counter_ns() >= deadline or predicate():
-                loop.quit()
+            if perf_counter_ns() < deadline:
+                matched = bool(predicate())
+                if not matched:
+                    return
         except BaseException as error:
             errors.append(error)
-            loop.quit()
+        loop.quit()
 
-    if not predicate():
-        timer.timeout.connect(poll)
+    timer.timeout.connect(poll)
+    try:
         timer.start()
-        loop.exec()
-    if errors:
-        raise errors[0]
-    return bool(predicate())
+        while perf_counter_ns() < deadline:
+            matched = False
+            loop.exec()
+            if errors:
+                raise errors[0]
+            if not matched:
+                break  # Timed out or the outer application requested an exit.
+            # Another queued presentation can replace the observed frame
+            # before exec() unwinds. Keep the original deadline in that case.
+            if predicate():
+                return True
+        return False
+    finally:
+        # Diagnostics can retain the Python frame beyond the end of the wait.
+        # Never leave the old poll running against a retired window or decoder.
+        timer.stop()
+        timer.timeout.disconnect(poll)
 
 
 def _synthetic_base(root, metadata):
@@ -190,7 +209,9 @@ def _load_fixture(base, addon, scratch):
         atlas = next(atlas for atlas in definition.atlases if atlas.key == action.layers[0].atlas_id)
         if (atlas.cell_width, atlas.cell_height) != (2560, 1440) or not atlas.row_strips:
             raise Inconclusive(f"{action.key} UHD strips are unavailable")
-    return definition
+    # The manifest alone has no installation tier. Match the metadata set
+    # by PetRegistry for the UHD base required by the wide-spells add-on.
+    return replace(definition, is_hd_pack=True, pack_tier="uhd")
 
 
 class _Registry:
@@ -260,6 +281,7 @@ class _Trial:
     target: int | None = None
     selector_ns: list[int] = field(default_factory=list)
     submitted: list[_Pose] = field(default_factory=list)
+    video_submissions: int = 0
     ready_ns: dict[int, int] = field(default_factory=dict)
     commit_ns: dict[int, int] = field(default_factory=dict)
     paint_ns: list[int] = field(default_factory=list)
@@ -267,9 +289,10 @@ class _Trial:
     audio_request_ns: int = 0
     audio_playing_ns: int = 0
 
-    def submit(self, index, exact, time_ns):
+    def submit(self, index, exact, time_ns, *, video=False):
         if not self.submitted or self.submitted[-1].index != index:
             self.submitted.append(_Pose(index, exact, time_ns))
+            self.video_submissions += int(video)
             if self.wake is not None:
                 self.wake()
 
@@ -311,6 +334,7 @@ class _Trial:
             "fallback_poses": sum(not pose.exact for pose in poses),
             "presented_poses": len(poses),
             "submitted_poses": len(self.submitted),
+            "video_submissions": self.video_submissions,
             "monotonic": all(left.index < right.index for left, right in zip(poses, poses[1:])),
             "first_frame": first.index if first is not None else None,
             "exact_fraction": exact / self.expected_poses,
@@ -351,13 +375,14 @@ class _ObservedWindow(PetWindow):
             return None
         return _pose_index(self.current_frame.identity, self.trial.action)
 
-    def _present_current_frame(self):
+    def _present_current_frame(self, *, dcomp_checked=False):
         index = self._observed_pose()
         if index is not None:
             self.trial.commit_ns.setdefault(index, perf_counter_ns())
-        super()._present_current_frame()
-        if index is not None and self.hardware_accelerated:
-            self.trial.submit(index, self._exact, perf_counter_ns())
+        super()._present_current_frame(dcomp_checked=dcomp_checked)
+        if (index is not None and self.hardware_accelerated and self.frame_presented
+                and index == self._observed_pose()):
+            self.trial.submit(index, self._exact, perf_counter_ns(), video=self.video_hw_active)
 
     def paintEvent(self, event):
         before = perf_counter_ns()
@@ -492,40 +517,55 @@ class _NativeSampler:
 @contextmanager
 def _dcomp_marker(window_supplier):
     """Put the marker in the same native backbuffer before its Present call."""
-    from shiyi_desktop_pet import _dcomp_presenter as dcomp
+    from shiyi_desktop_pet import _dcomp_presenter as dcomp, _video_shader
     import ctypes
+    from ctypes import wintypes
 
     class Box(ctypes.Structure):
         _fields_ = [(name, ctypes.c_uint) for name in ("left", "top", "front", "right", "bottom", "back")]
 
     original = dcomp._com_call
+    render = _video_shader._VideoShader.render
+    ptr, uint = ctypes.c_void_p, wintypes.UINT
 
-    def com_call(pointer, method_index, result_type, argument_types, *args):
-        result = original(pointer, method_index, result_type, argument_types, *args)
-        if method_index != 48:
-            return result
+    def mark(pointer, backbuffer, size):
         window = window_supplier()
         presenter = window._dcomp if window is not None else None
         if presenter is None or pointer is not presenter._ctx or window._observed_pose() is None:
-            return result
+            return
         color = window.sampler.mark(window, window._observed_pose(), window._exact)
-        image = window._scaled_image
-        rect = _marker_rect(image.width(), image.height())
+        rect = _marker_rect(*size)
         pixels = (ctypes.c_uint32 * (rect.width() * rect.height()))(
             *([color.rgba()] * (rect.width() * rect.height()))
         )
         box = Box(rect.left(), rect.top(), 0, rect.right() + 1, rect.bottom() + 1, 1)
-        original(pointer, method_index, result_type, argument_types,
-                 args[0], 0, ctypes.byref(box), ctypes.cast(pixels, ctypes.c_void_p), rect.width() * 4, 0)
+        original(pointer, 48, None, (ptr, uint, ptr, ptr, uint, uint),
+                 backbuffer, 0, ctypes.byref(box), ctypes.cast(pixels, ptr), rect.width() * 4, 0)
+
+    def com_call(pointer, method_index, result_type, argument_types, *args):
+        result = original(pointer, method_index, result_type, argument_types, *args)
+        # CPU surface upload. A constant buffer update also uses slot 48,
+        # but has no row pitch and must never receive pixels.
+        if method_index == 48 and len(args) == 6 and args[4]:
+            window = window_supplier()
+            if window is not None:
+                mark(pointer, args[0], window._scaled_image.size().toTuple())
         return result
 
-    with patch.object(dcomp, "_com_call", com_call):
+    def render_marked(shader, source, subresource, backbuffer, content_size, output_size, **kwargs):
+        render(shader, source, subresource, backbuffer, content_size, output_size, **kwargs)
+        # A hardware video pose has no CPU image. Mark the completed draw
+        # while the same D3D context and backbuffer are still acquired.
+        mark(shader._context, backbuffer, output_size)
+
+    with patch.object(dcomp, "_com_call", com_call), patch.object(_video_shader._VideoShader, "render", render_marked):
         yield
 
 
 @contextmanager
 def _observe_guards(wide_atlases):
-    """Count actual cold Qt image reads, blocking waits, and wide raw cache puts."""
+    """Count cold WebP reads on either path, blocking waits, and wide raw cache puts."""
+    from shiyi_desktop_pet import _animation_atlas
     from shiyi_desktop_pet.async_preloader import SurfaceCache
 
     owner = get_ident()
@@ -537,6 +577,20 @@ def _observe_guards(wide_atlases):
         if get_ident() == owner and bytes(reader.format()).lower() == b"webp":
             counters["gui_cold_decodes"] += 1
         return read_image(reader, *args)
+
+    # Older revisions use QImageReader exclusively. Keep the same instrument
+    # usable there so before/after measurements enforce identical GUI gates.
+    decoder = getattr(_animation_atlas, "_webp_decoder", None)
+    native_guard = nullcontext()
+    if decoder is not None:
+        read_strip = decoder.read_strip
+
+        def native(*args, **kwargs):
+            if get_ident() == owner:
+                counters["gui_cold_decodes"] += 1
+            return read_strip(*args, **kwargs)
+
+        native_guard = patch.object(decoder, "read_strip", native)
 
     def result(future, *args, **kwargs):
         if get_ident() == owner and not future.done():
@@ -558,7 +612,7 @@ def _observe_guards(wide_atlases):
                     counters["wide_raw_insertions"] += 1
         return stored
 
-    with patch.multiple(QImageReader, read=read), patch.multiple(Future, result=result), \
+    with native_guard, patch.multiple(QImageReader, read=read), patch.multiple(Future, result=result), \
             patch.multiple(Condition, wait=wait), patch.multiple(SurfaceCache, put=cache_put):
         yield counters, conditions
 
@@ -848,7 +902,7 @@ def _private_bytes():
 
 
 def _drained(metrics):
-    return all(metrics[name] == 0 for name in _DRAIN_FIELDS)
+    return all(metrics[name] == 0 for name in _DRAIN_FIELDS) and metrics.get("spare_strip_bytes", 0) == 0
 
 
 def _drain_check(pet, resources):
@@ -909,6 +963,7 @@ def _benchmark(qapp, args, definition, scratch, dpi):
             pet_id=definition.pet_id, wander_enabled=False, gaze_enabled=False,
             autonomous_actions_enabled=False, auto_form_switch_enabled=False,
             hover_digits_enabled=True, sound_enabled=args.mode == "windows", scale_percent=100,
+            video_decode_mode="webp_only" if args.webp_only else "auto",
             voice_enabled=False, auto_update_check_enabled=False, form_switch_mode="instant",
             relative_x=0.5, relative_y=0.6,
         ))
@@ -934,6 +989,8 @@ def _benchmark(qapp, args, definition, scratch, dpi):
                 raise Inconclusive(f"Requested {dpi}% DPR but Qt reported {actual_dpr:g}")
             backend = pet.window.presentation_backend
             _emit("environment", dpi=dpi, actual_dpr=actual_dpr, qt_platform=qapp.platformName(),
+                  pack_tier=pet.catalog.pack_tier,
+                  webp_only=args.webp_only,
                   backend=backend, dcomp_creation_hresult=pet.window.dcomp_creation_hresult,
                   scale_percent=pet.scale_percent, refresh_hz=pet.window.screen().refreshRate(),
                   observation="desktop_markers" if sampler else "offscreen_paint",
@@ -1037,6 +1094,7 @@ def _parse_args(argv):
     fixture.add_argument("--synthetic-base", action="store_true", help="generate a temporary base fixture")
     parser.add_argument("--addon", type=Path, required=True, help="installed UHD wide-spells add-on directory")
     parser.add_argument("--backend", choices=("raster", "dcomp"), default="raster")
+    parser.add_argument("--webp-only", action="store_true", help="disable video in the isolated test profile")
     parser.add_argument("--dpi", type=int, choices=_DPIS, action="append",
                         help="restrict to selected DPI measurements, which cannot establish a full PASS")
     parser.add_argument("--action", choices=_ACTIONS,

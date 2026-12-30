@@ -99,6 +99,30 @@ def test_ziling_shutdown_hides_before_teardown_without_decoding_atlases(qapp, mo
         app.shutdown()
 
 
+@pytest.mark.parametrize("request_quit", (False, True))
+def test_shutdown_signals_decode_workers_before_window_release(qapp, monkeypatch, request_quit):
+    app, *_ = _controller(qapp)
+    monkeypatch.setattr(qapp, "quit", Mock())
+    resources = app.render_resources
+    release = app.window.release_render_buffers
+    signalled = []
+
+    def release_window():
+        signalled.append((resources._ordinary._closed, resources._strips._closed))
+        release()
+
+    monkeypatch.setattr(app.window, "release_render_buffers", release_window)
+    try:
+        app.start()
+        if request_quit:
+            app.request_quit()
+        app.shutdown()
+        assert signalled == [(True, True)]
+        assert app._shutdown_complete
+    finally:
+        app.shutdown()
+
+
 @pytest.mark.parametrize("phase", ["begin_close", "finish_close"])
 def test_v17_pet_failure_isolated_and_only_unfinished_close_retried(qapp, monkeypatch, phase):
     app, store, _, hooks, _ = _controller(qapp)

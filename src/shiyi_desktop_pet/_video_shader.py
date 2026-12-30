@@ -8,6 +8,7 @@ from functools import lru_cache
 from threading import Lock
 
 from ._dcomp_presenter import _DXGI_SAMPLE_DESC, _check_hr, _com_call, _com_release
+from ._video_native import BOOL, d3d11_function
 
 _PTR = ctypes.c_void_p
 _OUT_PTR = ctypes.POINTER(_PTR)
@@ -172,7 +173,22 @@ class _ShaderParams(ctypes.Structure):
     ]
 
 
+_native_draw = d3d11_function(
+    "dc_draw_video_v1", _PTR, _PTR, _UINT, _PTR, _PTR, _PTR, ctypes.POINTER(_ShaderParams),
+    _PTR, _PTR, _PTR, _PTR, _PTR, _UINT, _UINT, restype=None,
+)
+_native_guarded_draw = d3d11_function(
+    "dc_guarded_draw_video_v1", _PTR, _PTR, _PTR, _UINT, _PTR, _PTR, _PTR, ctypes.POINTER(_ShaderParams),
+    _PTR, _PTR, _PTR, _PTR, _PTR, _UINT, _UINT, restype=None,
+)
+_native_desc = d3d11_function(
+    "dc_texture_desc_v1", _PTR, _PTR, ctypes.POINTER(_TextureDesc), restype=BOOL,
+)
 _compile_lock = Lock()
+
+
+def native_draw_available() -> bool:
+    return _native_draw is not None
 
 
 @lru_cache(maxsize=8)
@@ -198,6 +214,15 @@ def _shader_bytecode(source: bytes, target: bytes, flags: int) -> bytes:
     finally:
         _com_release(errors)
         _com_release(blob)
+
+
+def video_shader_bytecode() -> tuple[bytes, bytes]:
+    """Compile only device-independent code. Device objects stay on the presenter thread."""
+    with _compile_lock:
+        return (
+            _shader_bytecode(_VS_SOURCE, b"vs_5_0", 0),
+            _shader_bytecode(_PS_SOURCE, b"ps_5_0", 0),
+        )
 
 
 class _VideoShader:
@@ -239,12 +264,11 @@ class _VideoShader:
             raise
 
     def _create_shaders(self) -> None:
-        for source, target, slot, shader in (
-            (_VS_SOURCE, b"vs_5_0", 12, self._vs),
-            (_PS_SOURCE, b"ps_5_0", 15, self._ps),
+        vertex, pixel = video_shader_bytecode()
+        for code, target, slot, shader in (
+            (vertex, b"vs_5_0", 12, self._vs),
+            (pixel, b"ps_5_0", 15, self._ps),
         ):
-            with _compile_lock:
-                code = _shader_bytecode(source, target, 0)
             _check_hr(
                 _com_call(self._device, slot, ctypes.c_long, (_PTR, ctypes.c_size_t, _PTR, _OUT_PTR),
                           code, len(code), None, ctypes.byref(shader)),
@@ -295,17 +319,22 @@ class _VideoShader:
         mirror: bool,
         alpha_floor: float,
         opacity: float,
+        guard: _PTR | None = None,
     ) -> None:
-        source_device = _PTR()
-        try:
-            _com_call(source, 3, None, (_OUT_PTR,), ctypes.byref(source_device))
-            if source_device.value != self._device.value:
-                raise ValueError("Video texture belongs to a different D3D11 device")
-        finally:
-            _com_release(source_device)
-
         desc = _TextureDesc()
-        _com_call(source, 10, None, (ctypes.POINTER(_TextureDesc),), ctypes.byref(desc))
+        if _native_desc is not None:
+            matches = _native_desc(source, self._device, ctypes.byref(desc))
+        else:
+            source_device = _PTR()
+            try:
+                _com_call(source, 3, None, (_OUT_PTR,), ctypes.byref(source_device))
+                matches = source_device.value == self._device.value
+            finally:
+                _com_release(source_device)
+            if matches:
+                _com_call(source, 10, None, (ctypes.POINTER(_TextureDesc),), ctypes.byref(desc))
+        if not matches:
+            raise ValueError("Video texture belongs to a different D3D11 device")
         expected_format = _DXGI_FORMAT_P010 if is_p010 else _DXGI_FORMAT_NV12
         if desc.format != expected_format or desc.sample.Count != 1 or desc.mip_levels != 1:
             raise ValueError("Video texture format does not match the NV12/P010 frame")
@@ -319,7 +348,22 @@ class _VideoShader:
             content_w / desc.width, content_h / desc.height, content_h / desc.height,
             float(mirror), float(not full_range), alpha_floor, opacity, float(is_p010),
         )
-        self._draw(source, subresource, self._render_target(backbuffer), params, output_size)
+        target = self._render_target(backbuffer)
+        # Device resources above are private to this shader. The two video
+        # renderers share only the immediate context during the draw below.
+        if guard and _native_guarded_draw is not None:
+            _native_guarded_draw(
+                guard, self._context, source, subresource, target, self._texture, self._params, ctypes.byref(params),
+                self._vs, self._ps, self._sampler, self._luma, self._chroma, *output_size,
+            )
+            return
+        if guard:
+            _com_call(guard, 3, None, ())  # ID3D10Multithread::Enter
+        try:
+            self._draw(source, subresource, target, params, output_size)
+        finally:
+            if guard:
+                _com_call(guard, 4, None, ())  # ID3D10Multithread::Leave
 
     def _render_target(self, backbuffer: _PTR) -> _PTR:
         if self._backbuffer_address != backbuffer.value:
@@ -341,6 +385,14 @@ class _VideoShader:
         params: _ShaderParams, output_size: tuple[int, int],
     ) -> None:
         ctx = self._context
+        if _native_draw is not None:
+            # Keep validation, D3D locking, ownership and the shader identical.
+            # Only the sequence of void calls below crosses the ABI in one batch.
+            _native_draw(
+                ctx, source, subresource, rtv, self._texture, self._params, ctypes.byref(params),
+                self._vs, self._ps, self._sampler, self._luma, self._chroma, *output_size,
+            )
+            return
         # Copy just the decoded slice in VRAM into a texture that permits plane SRVs.
         _com_call(ctx, 46, None, (_PTR, _UINT, _UINT, _UINT, _UINT, _PTR, _UINT, _PTR),
                   self._texture, 0, 0, 0, 0, source, subresource, None)

@@ -19,6 +19,7 @@ from time import monotonic, sleep
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QImageReader
 
+from . import _wallpaper_engine
 from ._migration_retirement import file_identity
 from ._pack_archive_io import durable_pack_replace
 from .wallpaper_service import (
@@ -161,6 +162,7 @@ class _Copy:
 class _Original:
     snapshot: WallpaperSnapshot
     backup: _Copy
+    engine: _wallpaper_engine.EngineSession | None = None
 
     @classmethod
     def load(cls, value: dict) -> _Original:
@@ -172,7 +174,11 @@ class _Original:
             raise ValueError("Invalid wallpaper snapshot path")
         if not isinstance(style, str) or not isinstance(tile, str):
             raise ValueError("Invalid wallpaper snapshot layout")
-        return cls(WallpaperSnapshot(path, style, tile, registry_path, spi_path), _Copy.load(value["backup"], "original"))
+        session = value.get("engine")
+        return cls(
+            WallpaperSnapshot(path, style, tile, registry_path, spi_path), _Copy.load(value["backup"], "original"),
+            _wallpaper_engine.EngineSession.load(session) if session is not None else None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +206,7 @@ class _DesktopTransaction:
         self.journal_path = self.root / _JOURNAL_NAME
         self.restore_intent_path = self.root / _RESTORE_PENDING_NAME
         self.backend = backend
+        self.engine = _wallpaper_engine if os.name == "nt" and type(backend) is WindowsDesktopWallpaperBackend else None
 
     def load(self) -> _Journal:
         try:
@@ -299,7 +306,7 @@ class _DesktopTransaction:
                 record = self.save(replace(record, pending_apply=None))
         elif current.same_picture_and_layout(original.snapshot) or self._matches_copy(current, original, original.backup):
             if record.state == "restore_pending":
-                record = self.save(_Journal())
+                record = self._finish_restore(original)
             elif record.last_applied is not None or not self._same_bytes(current.path, original.backup):
                 record = self.save(replace(record, state="released"))
             elif record.pending_apply is not None:
@@ -324,6 +331,11 @@ class _DesktopTransaction:
     def observe(self, *, manual: bool = False) -> _Observation:
         record = self.load()
         if record.state == "released" and not manual:
+            raise _ManualWallpaperChange
+        if (not manual and record.state == "active" and self.engine is not None and record.original is not None
+                and record.original.engine is not None and self.engine.visible_session() is not None):
+            # The user resumed the live background. Do not keep stopping it on each form change.
+            self.save(replace(record, state="released", manual_previous_state=None))
             raise _ManualWallpaperChange
         try:
             current = self.backend.snapshot()
@@ -378,12 +390,17 @@ class _DesktopTransaction:
         elif not current.same_picture_and_layout(observation.snapshot):
             raise _ManualWallpaperChange
         original = record.original if record.state != "released" else None
+        if (manual and original is None and record.original is not None and record.original.engine is not None
+                and self._matches_copy(current, record.original, record.last_applied)):
+            # A second manual selection still belongs to the same desktop hand-off.
+            original = record.original
         last_applied = record.last_applied if original is not None else None
         if original is None:
             original_picture = _read_picture(current.path)
             if original_picture.sha256 != observation.sha256:
                 raise _ManualWallpaperChange
-            if not manual and original_picture.sha256 == picture.sha256:
+            if (not manual and original_picture.sha256 == picture.sha256
+                    and (self.engine is None or self.engine.visible_session() is None)):
                 return False
             original = _Original(current, self._store(original_picture, "original"))
         else:
@@ -413,12 +430,73 @@ class _DesktopTransaction:
         self.save(_Journal("released" if manual else "active", original, last_applied=pending))
         return True
 
-    def restore(self, *, authorized: Callable[[], bool], relinquish: bool = False) -> bool:
+    def reveal_picture(self, authorized: Callable[[], bool]) -> bool:
+        """Only yield a live renderer after Windows confirms our exact managed file."""
+        if self.engine is None or not authorized():
+            return False
+        session = self.engine.visible_session()
+        if session is None:
+            return False
+        record = self.load()
+        original, copy = record.original, record.last_applied
+        if original is None or copy is None or record.pending_apply is not None:
+            return False
+
+        prepared = False
+
+        def prepare_stop() -> bool:
+            nonlocal prepared
+            if not authorized():
+                return False
+            expected = self._copy_snapshot(original, copy)
+            if not self.backend.snapshot().same_picture_and_layout(expected) or not self._check_bytes(expected.path, copy):
+                return False
+            if not prepared:
+                # Only a verified renderer may enter the recovery journal.
+                # Persist before dispatch so an interruption is recoverable.
+                self.save(replace(record, original=replace(original, engine=session)))
+                prepared = True
+            return authorized()
+
+        try:
+            if self.engine.yield_desktop(session, prepare_stop):
+                return True
+        except (OSError, AttributeError):
+            if prepared and self.engine.visible_session() == session:
+                # A failed stop is not a user resuming playback. The next
+                # committed form may still need to reveal its wallpaper.
+                self.save(record)
+            raise
+        if prepared:
+            self.save(record)  # No stop was sent.
+        return False
+
+    def _finish_restore(self, original: _Original) -> _Journal:
+        if original.engine is not None and self.engine is not None:
+            self.engine.resume(original.engine)
+        return self.save(_Journal())
+
+    def restore(
+        self, *, authorized: Callable[[], bool], relinquish: bool = False, explicit: bool = False,
+        fresh_opt_in: bool = False,
+    ) -> bool:
         if not authorized():
             return False
         record = self.load()
         if record.state == "manual_pending":
             record, _ = self.recover(record)
+        if (record.state == "released" and record.original is not None and record.original.engine is not None
+                and record.last_applied is not None and (explicit or relinquish)
+                and self._matches_copy(self.backend.snapshot(), record.original, record.last_applied)):
+            if explicit:
+                record = replace(record, state="active")
+            elif self.engine is not None and self.engine.visible_session() is None:
+                # Keep the Restore button usable after a manual selection,
+                # even when the app restarts with automatic sync disabled.
+                if fresh_opt_in and authorized():
+                    # Carry the original forward without flashing it on screen.
+                    self.save(replace(record, state="active"))
+                return False
         started_restore = record.state == "active"
         if started_restore:
             record = self.save(replace(record, state="restore_pending"))
@@ -456,7 +534,7 @@ class _DesktopTransaction:
             return False
         if not target.same_picture_and_layout(self.backend.snapshot()):
             raise OSError("Windows did not confirm the original desktop wallpaper")
-        self.save(_Journal())
+        self._finish_restore(original)
         return True
 
     @staticmethod
@@ -627,6 +705,8 @@ class _Work:
     request_official: bool = False
     restore: bool = False
     relinquish: bool = False
+    explicit_restore: bool = False
+    fresh_opt_in: bool = False
 
     def authorized(self) -> bool:
         return not self.cancelled.is_set()
@@ -773,7 +853,10 @@ class _WallpaperWorker:
                 record = transaction.load()
                 restore_intent = transaction.restore_intent_path.is_file()
                 if work.restore or record.state == "restore_pending" or restore_intent:
-                    restored = transaction.restore(authorized=work.authorized, relinquish=work.relinquish)
+                    restored = transaction.restore(
+                        authorized=work.authorized, relinquish=work.relinquish, explicit=work.explicit_restore,
+                        fresh_opt_in=work.fresh_opt_in,
+                    )
                     if restore_intent and work.authorized():
                         transaction.restore_intent_path.unlink(missing_ok=True)
                 else:
@@ -824,13 +907,18 @@ class _WallpaperWorker:
                 picture, observation, work.authorized, lambda: self._confirm_context(work),
                 manual=work.kind == "manual",
             )
+            manual = work.kind == "manual"
+            message = "已设置桌面壁纸。" if manual else "已更新桌面壁纸。"
+            if applied:
+                try:
+                    if transaction.reveal_picture(work.authorized):
+                        message = "已显示桌面壁纸。Wallpaper Engine 已停止播放，恢复原壁纸时会继续播放。"
+                except (OSError, AttributeError) as error:
+                    self._warn("Wallpaper Engine hand-off failed (%s)", error)
+                    message = "Windows 已换图。Wallpaper Engine 仍可能遮住壁纸，请在其托盘菜单中停止播放。"
             if work.authorized():
                 transaction.reclaim(self._has_pending, work.paths)
-            if not applied:
-                return _Result()
-            if work.kind == "manual":
-                return _Result("已设置桌面壁纸。", manual_applied=True)
-            return _Result("已更新桌面壁纸。")
+            return _Result(message, manual_applied=manual) if applied else _Result()
         return _Result(failure, observation if work.request_official else None,
                        failed=bool(failure) and not work.request_official)
 
@@ -929,6 +1017,7 @@ class WallpaperSyncController(QObject):
         self._worker.submit("reconcile", _Work(
             "reconcile", self._epoch, self._options_cancelled,
             restore=needs_restore or fresh_opt_in, relinquish=not enabled or fresh_opt_in,
+            fresh_opt_in=fresh_opt_in,
         ))
 
     @Slot(str, str, str, int)
@@ -1224,6 +1313,7 @@ class WallpaperSyncController(QObject):
             self._restore_cancelled = Event()
             self._worker.submit("restore", _Work(
                 "restore", self._epoch, self._restore_cancelled, restore=True, relinquish=not self._enabled,
+                explicit_restore=True,
             ))
 
     def shutdown(self) -> None:

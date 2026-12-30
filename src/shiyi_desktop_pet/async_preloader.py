@@ -76,6 +76,9 @@ _DECODE_BUDGET_BYTES = _default_decode_budget_bytes()
 _MAX_LOOKAHEAD = 32
 _MAX_URGENT = 2
 _MAX_STRIP_QUEUE = 16
+# Briefly leave capacity for a click immediately after returning to idle.
+# An older queued row may use all available workers on a slow machine.
+_IDLE_PREFETCH_GRACE_SECONDS = 0.100
 
 
 def _usable_logical_cpus() -> int:
@@ -273,6 +276,24 @@ class _CacheEntry:
     claims: dict[object, tuple[int, object, bool]] = field(default_factory=dict)
 
 
+def collect_retired_images(clear: Callable[[], None]) -> list[QImage]:
+    """Clear the closing owner's claims now and retain only its discarded image references."""
+    images = []
+    with defer_image_disposal():
+        queue = _disposal.queue
+        start = len(queue)
+        clear()
+        # Keep arbitrary tags and ownership records on the calling thread.
+        for entry in queue[start:]:
+            if isinstance(entry, _CacheEntry):
+                images.append(entry.surface)
+                if entry.frame is not None:
+                    images.extend((entry.frame.image, entry.frame.body_image))
+                if entry.mask is not None:
+                    images.append(entry.mask)
+    return images
+
+
 def _surface_entry_bytes(surface: QImage, frame: RenderedFrame | None, mask: QImage | None) -> int:
     images = (surface,) if frame is None else (surface, frame.image, frame.body_image)
     if mask is not None:
@@ -377,10 +398,11 @@ class SurfaceCache:
             combined = self._combined_plans_locked(exclude=slot)
             for key, size in plan.items():
                 combined[key] = max(size, combined.get(key, 0))
-            if self._protected_bytes_locked(combined) > self._max_bytes:
+            usage = self._plan_usage_locked(combined)
+            if self._resident_bytes + sum(usage) > self._max_bytes:
                 return False
             self._plans[slot] = plan
-            self._set_planned_keys_locked(combined)
+            self._set_planned_keys_locked(combined, usage)
             # Keep eligible eviction victims until the publisher actually needs the
             # space. Planning can run on the GUI after a presentation commit.
             return True
@@ -451,13 +473,16 @@ class SurfaceCache:
         return combined
 
     def _protected_bytes_locked(self, planned: dict[_SurfaceKey, int]) -> int:
-        size = self._resident_bytes
+        return self._resident_bytes + sum(self._plan_usage_locked(planned))
+
+    def _plan_usage_locked(self, planned: dict[_SurfaceKey, int]) -> tuple[int, int]:
+        stream = missing = 0
         for key, estimate in planned.items():
             entry = self._entry_locked(key)
             if entry is not None and key not in self._resident:
-                size += entry.size
-            size += self._missing_bytes(entry, estimate)
-        return size
+                stream += entry.size
+            missing += self._missing_bytes(entry, estimate)
+        return stream, missing
 
     @staticmethod
     def _missing_bytes(entry: _CacheEntry | None, estimate: int) -> int:
@@ -467,15 +492,14 @@ class SurfaceCache:
             return estimate
         return max(0, estimate - entry.size) if entry.frame is None else 0
 
-    def _set_planned_keys_locked(self, planned: dict[_SurfaceKey, int]) -> None:
+    def _set_planned_keys_locked(
+        self, planned: dict[_SurfaceKey, int], usage: tuple[int, int] | None = None,
+    ) -> None:
+        # Admission just computed both counts under this same cache lock.
+        if usage is None:
+            usage = self._plan_usage_locked(planned)
         self._planned_keys = planned
-        self._planned_missing_bytes = 0
-        self._planned_stream_bytes = 0
-        for key, size in planned.items():
-            entry = self._entry_locked(key)
-            if entry is not None and key not in self._resident:
-                self._planned_stream_bytes += entry.size
-            self._planned_missing_bytes += self._missing_bytes(entry, size)
+        self._planned_stream_bytes, self._planned_missing_bytes = usage
         for key in self._orphaned_planned_keys.difference(planned):
             _discard_pixels(self._remove_locked(key, resident=key in self._resident))
 
@@ -868,6 +892,32 @@ class SurfaceCache:
         _discard_pixels(victim)
         return victim.size
 
+    def discard_spent_cell(
+        self, owner: object, actions: frozenset[object], *, before: int | None = None,
+    ) -> bool:
+        """Drop one private tail cell that a linear replay would evict before reaching it."""
+        with self._guard():
+            for key, entry in self._stream.items():
+                if (key in self._planned_keys or entry.frame is None
+                        or len(entry.claims) != 1 or owner not in entry.claims):
+                    continue
+                identity = entry.frame.identity
+                if len(identity) != 5 or identity[1] not in actions:
+                    continue
+                # Only the displayed surface is counted. A full cache of earlier
+                # distinct cells must precede this pose, even with no other pets.
+                index = identity[3]
+                if not isinstance(index, int) or (before is not None and index >= before):
+                    continue
+                if index * entry.surface.sizeInBytes() >= self._max_bytes:
+                    _discard_pixels(self._remove_locked(key, resident=False))
+                    return True
+                if before is not None:
+                    # Keep normal LRU ordering during playback. Reclaiming a later
+                    # tail first would strand this prefix long after returning idle.
+                    return False
+        return False
+
     def release_owner(self, owner: object) -> None:
         with self._guard():
             self._release_owner_locked(owner)
@@ -985,6 +1035,7 @@ class _StripJob:
     stream_publish: bool = False
     decoded_callback: bool = False
     stagger_decode: bool = False
+    idle_prefetch: bool = False
     pinned: bool = False
     speculative: object | None = None
     latency_class: object | None = None
@@ -1761,6 +1812,7 @@ class AsyncAtlasPreloader(QObject):
         decoded_callback: bool | None = None,
         latency_class: object | None = None,
         speculative: object | None = None,
+        idle_prefetch: bool = False,
     ) -> bool:
         """Decode a row strip and stream-prescale its frames directly into SurfaceCache."""
         with defer_image_disposal(), self._condition:
@@ -1782,15 +1834,20 @@ class AsyncAtlasPreloader(QObject):
                 urgent=urgent, stagger_decode=stagger_decode, decoded_callback=decoded_callback,
                 latency_class=latency_class, speculative=speculative,
             )
+            job.idle_prefetch = idle_prefetch
             existing = self._matching_strip_job(dedupe_key, job.frame)
             if existing is not None:
                 if speculative is not None:
                     return True
                 existing.speculative = None
+                promoted = existing.idle_prefetch and (not idle_prefetch or pinned and not existing.pinned)
+                existing.idle_prefetch &= idle_prefetch
                 existing.pinned |= pinned
                 if urgent and not existing.urgent and existing.opening is None:
                     existing.urgent = True
                     self._wake_worker()
+                elif promoted:
+                    self._wake_strip_workers()
                 return True
             self._enqueue_strip_job(job)
             return self._strip_queue.get(job.key) is job
@@ -1965,12 +2022,19 @@ class AsyncAtlasPreloader(QObject):
         priority: int = 0,
         tag: object = None,
         cap_to_native: bool = False,
+        idle_lookahead: bool = False,
     ) -> None:
         key = _surface_key(identity, scale_percent, screen_dpr, cap_to_native)
         with defer_image_disposal(), self._condition:
             if self._closed:
                 return
-            self._retarget(scale_percent, screen_dpr, cap_to_native=cap_to_native)
+            if idle_lookahead:
+                # Warming the idle sheet must never cancel an opening or
+                # displace a request for the next foreground animation.
+                if self._target != key[1:] or len(self._lookahead) >= _MAX_LOOKAHEAD:
+                    return
+            else:
+                self._retarget(scale_percent, screen_dpr, cap_to_native=cap_to_native)
             epoch = self.surface_cache.epoch
             if self.surface_cache.contains_ready_key(key):
                 self._notify_watched_frame(key, epoch)
@@ -2283,7 +2347,19 @@ class AsyncAtlasPreloader(QObject):
         # Leave the second worker idle during the first successor's WebP read.
         if self._decoding_successor is not None or (opening is not None and not opening.decoded):
             return None
-        return next((job for job in self._strip_queue.values() if not job.urgent and self._local_strip_can_admit(job)), None)
+        # On a shared lane, a burst of large idle WebPs can occupy every
+        # decoder just as the user starts a different action. Keep the full
+        # queue and resume on decode completion, before scaling finishes.
+        filling_idle = (self._decode_session is not None and len(self._active_strips) >= 2
+                        and sum(not active.decoded for active, _ in self._active_strips.values()) >= 2)
+        for job in self._strip_queue.values():
+            if job.urgent or not self._local_strip_can_admit(job):
+                continue
+            if (filling_idle and job.idle_prefetch and not job.pinned
+                    and monotonic() - job.queued_at < _IDLE_PREFETCH_GRACE_SECONDS):
+                continue
+            return job
+        return None
 
     def _local_strip_can_admit(self, job: _StripJob) -> bool:
         if self._decode_session is not None:
