@@ -10,7 +10,8 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import sys
-from threading import local
+from threading import local, Thread
+from time import monotonic
 from typing import Protocol
 from uuid import UUID
 
@@ -55,6 +56,7 @@ _SPI_GETDESKWALLPAPER = 0x0073
 _SPI_SETDESKWALLPAPER = 0x0014
 _SPIF_UPDATEINIFILE = 0x01
 _SPIF_SENDCHANGE = 0x02
+_PM_QS_SENDMESSAGE = 0x00400000
 _DESKTOP_WALLPAPER_CLASS = UUID("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD")
 _DESKTOP_WALLPAPER_INTERFACE = UUID("B92B56A9-8B55-4E14-9A89-0199BBB6F93B")
 _RPC_E_CHANGED_MODE = -2147417850
@@ -87,6 +89,26 @@ def desktop_wallpaper_apartment() -> Iterator[None]:
         del _APARTMENT.ole32
         if status >= 0:
             uninitialize()
+
+
+def wait_for_wallpaper_worker(worker: Thread, timeout: float) -> bool:
+    """Allow synchronous Windows notifications to finish during UI teardown."""
+    if sys.platform != "win32" or timeout <= 0 or not worker.is_alive():
+        worker.join(timeout=max(0.0, timeout))
+        return not worker.is_alive()
+
+    # SPI_SETDESKWALLPAPER with SPIF_SENDCHANGE can wait for our own windows
+    # even after Qt's event loop has exited. Service sent messages only. Do
+    # not remove posted work or re-enter the Qt event loop during shutdown.
+    deadline = monotonic() + timeout
+    peek = ctypes.WinDLL("user32").PeekMessageW
+    peek.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+    peek.restype = wintypes.BOOL
+    message = wintypes.MSG()
+    while worker.is_alive() and monotonic() < deadline:
+        peek(ctypes.byref(message), None, 0, 0, _PM_QS_SENDMESSAGE)
+        worker.join(timeout=max(0.0, min(0.015, deadline - monotonic())))
+    return not worker.is_alive()
 
 
 def _spi(action: int, size: int, value, flags: int = 0) -> None:

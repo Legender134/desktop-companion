@@ -28,7 +28,7 @@ from .wallpaper_service import (
 )
 from .windows_wallpaper import (
     DesktopWallpaperBackend, WallpaperChangedError, WallpaperSnapshot, WallpaperUnsupportedError,
-    WindowsDesktopWallpaperBackend, desktop_wallpaper_apartment,
+    WindowsDesktopWallpaperBackend, desktop_wallpaper_apartment, wait_for_wallpaper_worker,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -792,8 +792,7 @@ class _WallpaperWorker:
         worker = self._thread
         if worker is None:
             return True
-        worker.join(timeout=max(0.0, timeout))
-        return not worker.is_alive()
+        return wait_for_wallpaper_worker(worker, timeout)
 
     def _has_pending(self) -> bool:
         with self._lock:

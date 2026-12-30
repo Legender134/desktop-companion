@@ -189,6 +189,48 @@ def sync(tmp_path, qapp, monkeypatch):
         shutdown(syncer)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows synchronous shell notifications")
+def test_shutdown_services_sent_messages_without_running_queued_ui_work(sync, qtbot, monkeypatch):
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    # A private message-only window models the UI endpoint of SPIF_SENDCHANGE.
+    # The worker must get a synchronous reply while the UI is waiting for it.
+    user = c.WinDLL("user32", use_last_error=True)
+    create = user.CreateWindowExW
+    create.argtypes = [w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, c.c_int, c.c_int, c.c_int, c.c_int,
+                       w.HWND, w.HMENU, w.HINSTANCE, c.c_void_p]
+    create.restype = w.HWND
+    send = user.SendMessageTimeoutW
+    send.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM, w.UINT, w.UINT, c.POINTER(c.c_size_t)]
+    send.restype = c.c_ssize_t
+    destroy = user.DestroyWindow
+    destroy.argtypes = [w.HWND]
+    destroy.restype = w.BOOL
+    hwnd = create(0, "STATIC", "restore", 0, 0, 0, 0, 0, -3, None, None, None)  # HWND_MESSAGE
+    assert hwnd
+    replies, callbacks = [], []
+
+    def restore(**kwargs):
+        size = c.c_size_t()
+        if send(hwnd, 0x000E, 0, 0, 0, 1000, c.byref(size)):  # WM_GETTEXTLENGTH
+            replies.append(size.value)
+        return True
+
+    try:
+        syncer = sync[-1]()
+        with qtbot.waitSignal(syncer._worker_completed):
+            syncer.set_options(True, "owner", True)
+        monkeypatch.setattr(syncer._worker._transaction, "restore", restore)
+        QTimer.singleShot(0, lambda: callbacks.append("posted"))
+        shutdown(syncer)
+        assert replies == [len("restore")]
+        assert not callbacks
+        qtbot.waitUntil(lambda: callbacks == ["posted"])
+    finally:
+        assert destroy(hwnd)
+
+
 def test_default_off_owner_only_and_400_ms_debounce(sync, tmp_path, qtbot, monkeypatch):
     desktop, _, _, controller = sync
     monkeypatch.setattr(wallpaper_sync, "_DEBOUNCE_MS", 400)
