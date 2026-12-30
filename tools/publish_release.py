@@ -86,9 +86,13 @@ class ReleasePublisher:
         if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None
                 or parsed.password is not None or parsed.query or parsed.fragment):
             raise ValueError("Provide an http:// or https:// server URL")
+        if parsed.scheme == "http" and parsed.hostname not in {"127.0.0.1", "::1"}:
+            raise ValueError("Admin uploads require HTTPS or an SSH tunnel on 127.0.0.1 or [::1]")
         self.base_url = server_url.rstrip("/")
+        # A local SSH tunnel must never send credentials through an HTTP proxy.
+        proxy = urllib.request.ProxyHandler({}) if parsed.scheme == "http" else urllib.request.ProxyHandler()
         self.opener = urllib.request.build_opener(
-            _NoRedirect(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+            proxy, _NoRedirect(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
         )
 
     def request_bytes(
@@ -194,7 +198,9 @@ def main(argv: list[str] | None = None) -> int:
     notes = parser.add_mutually_exclusive_group()
     notes.add_argument("--notes", default="")
     notes.add_argument("--notes-file", type=Path, help="UTF-8 release notes file")
-    parser.add_argument("--server-url", required=True)
+    admin_url = os.environ.get("COMPANION_ADMIN_URL")
+    parser.add_argument("--server-url", default=admin_url, required=not admin_url,
+                        help="HTTPS or SSH tunnel URL. Defaults to COMPANION_ADMIN_URL")
     parser.add_argument("--password", help="Defaults to COMPANION_ADMIN_PASSWORD")
     parser.add_argument("--signing-key", type=Path, default=os.environ.get("COMPANION_RELEASE_SIGNING_KEY") or None,
                         help="Ed25519 seed hex file. Defaults to the COMPANION_RELEASE_SIGNING_KEY path")

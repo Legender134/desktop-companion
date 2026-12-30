@@ -23,3 +23,15 @@ tools/assets/ziling-research/
 workspacedesktop-companion*/
 zpqfa7p6v/
 src/shiyi_desktop_pet/resources/music/*.m4a
+
+# Local release credentials and maintenance settings
+.env
+.env.*
+!.env.example
+!.env.sample
+.ssh/
+*.key
+*.pfx
+*.p12
+*.pem
+*.private.local

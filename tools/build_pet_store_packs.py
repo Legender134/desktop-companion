@@ -336,7 +336,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-hd", action="store_true", help="Include artifacts/hd-packs when --hd-dir is omitted")
     parser.add_argument("--include-uhd", action="store_true", help="Include artifacts/uhd-packs when --uhd-dir is omitted")
     parser.add_argument("--upload", action="store_true", help="Publish through the server admin API")
-    parser.add_argument("--server", help="Defaults to the configured DesktopCompanion server URL")
+    parser.add_argument("--server", default=os.environ.get("COMPANION_ADMIN_URL"),
+                        help="Use COMPANION_ADMIN_URL or the configured HTTPS server")
     parser.add_argument("--password", help="Defaults to COMPANION_ADMIN_PASSWORD")
     args = parser.parse_args(argv)
     output = args.output.resolve()

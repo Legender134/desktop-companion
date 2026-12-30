@@ -117,9 +117,9 @@ Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 - Move `artifacts\桌面灵伴安装程序.exe` → `artifacts\DesktopCompanion-X.Y.Z-setup.exe`, delete the previous installer `.exe`, write lowercase `<sha256>  DesktopCompanion-X.Y.Z-setup.exe` (UTF-8 without BOM) to `artifacts\SHA256SUMS.txt`, and sync the exact MiB value into `README.md` & `docs/新手使用指南.md`.
 
 ### Step 3 · Publish Offline Ed25519-Signed Release + Immutable CAS Objects to Hangzhou
-Use HTTPS or an SSH tunnel bound to loopback for `COMPANION_ADMIN_URL`. Never send admin credentials over a public HTTP connection. For the tunnel, keep `ssh -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -L 127.0.0.1:14765:127.0.0.1:<service-port> $env:COMPANION_SSH_HOST` open in a separate terminal, and set `$env:COMPANION_ADMIN_URL = "http://127.0.0.1:14765"` only after the listener starts. Read the remote port and key path from the private deployment inventory.
+Use HTTPS or an SSH tunnel bound to loopback for `COMPANION_ADMIN_URL`. Never send admin credentials over a public HTTP connection. For the tunnel, keep `ssh -N -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes -L 127.0.0.1:14765:127.0.0.1:<service-port> $env:COMPANION_SSH_HOST` open in a separate terminal, and set `$env:COMPANION_ADMIN_URL = "http://127.0.0.1:14765"` only after the listener starts. Read the remote port and key path from the private deployment inventory. The installer and pet pack tools use `COMPANION_ADMIN_URL` unless an explicit admin origin is passed. Never put the password in command history.
 
-Load `COMPANION_ADMIN_PASSWORD` in-memory (never echo), and pass the offline Ed25519 signing key (`"$env:COMPANION_SIGNING_KEY"`, never commit or echo!):
+Load `COMPANION_ADMIN_PASSWORD` in-memory (never echo), and pass the offline Ed25519 signing key (`"$env:COMPANION_RELEASE_SIGNING_KEY"`, never commit or echo!):
 ```powershell
 .\.venv\Scripts\python.exe tools\publish_release.py `
   --dist-dir dist\DesktopCompanion `
@@ -127,7 +127,7 @@ Load `COMPANION_ADMIN_PASSWORD` in-memory (never echo), and pass the offline Ed2
   --version X.Y.Z `
   --notes-file <release_notes.md> `
   --server-url "$env:COMPANION_ADMIN_URL" `
-  --signing-key "$env:COMPANION_SIGNING_KEY" `
+  --signing-key "$env:COMPANION_RELEASE_SIGNING_KEY" `
   --key-id release-2026-01
 ```
 - Uploads only missing CAS objects (`/admin/api/release/object/<sha256>`), publishes immutable `file-manifests/<digest>.json` + Ed25519-signed `latest.json`, and verifies `delta_available == false`, `cas_objects_available == true`, and `cas_objects_url_template == "/api/v1/update/objects/{sha256}"`.
