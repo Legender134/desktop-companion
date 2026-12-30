@@ -23,7 +23,8 @@ from . import _wallpaper_engine
 from ._migration_retirement import file_identity
 from ._pack_archive_io import durable_pack_replace
 from .wallpaper_service import (
-    VerifiedWallpaper, WallpaperDownloadController, image_was_decoded, remember_decoded_image,
+    VerifiedWallpaper, WallpaperDownloadController, configure_wallpaper_reader,
+    image_was_decoded, remember_decoded_image,
 )
 from .windows_wallpaper import (
     DesktopWallpaperBackend, WallpaperChangedError, WallpaperSnapshot, WallpaperUnsupportedError,
@@ -83,10 +84,12 @@ def _read_picture(path: Path, *, for_application: bool = False, expected_sha256:
     source.setData(QByteArray(content))
     source.open(QIODevice.OpenModeFlag.ReadOnly)
     reader = QImageReader(source)
-    reader.setDecideFormatFromContent(True)
-    extension = _EXTENSIONS.get(bytes(reader.format()))
+    kind = configure_wallpaper_reader(reader, content[:12])
+    if kind is None:
+        raise ValueError("Wallpaper is not a supported image")
+    extension = _EXTENSIONS[kind]
     size = reader.size()
-    if not extension or not size.isValid() or min(size.width(), size.height()) < 1:
+    if not size.isValid() or min(size.width(), size.height()) < 1:
         raise ValueError("Wallpaper is not a supported image")
     if max(size.width(), size.height()) > 16384 or size.width() * size.height() > _MAX_IMAGE_PIXELS:
         raise ValueError("Wallpaper dimensions are out of bounds")

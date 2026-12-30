@@ -394,6 +394,25 @@ def remember_decoded_image(digest: str) -> None:
             del _decoded_images[next(iter(_decoded_images))]
 
 
+def configure_wallpaper_reader(reader: QImageReader, header: bytes) -> bytes | None:
+    """Select a supported decoder from the bytes, even for an extensionless Windows cache file."""
+    # A full Qt installation can probe SVG even for a PNG. Its signal hookup
+    # can deadlock with GUI signal teardown while the worker holds the GIL.
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        kind = b"png"
+    elif header.startswith(b"\xff\xd8"):
+        kind = b"jpeg"
+    elif header.startswith(b"BM"):
+        kind = b"bmp"
+    elif header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+        kind = b"webp"
+    else:
+        return None
+    reader.setFormat(kind)
+    reader.setAutoDetectImageFormat(False)
+    return kind
+
+
 def _verify_image(path: Path, asset: WallpaperAsset, cancel_event: threading.Event | None = None) -> None:
     device = QFile(os.fspath(path))
     if not device.open(QIODevice.OpenModeFlag.ReadOnly):
@@ -417,10 +436,11 @@ def _verify_image(path: Path, asset: WallpaperAsset, cancel_event: threading.Eve
         source = QBuffer(content)
         source.open(QIODevice.OpenModeFlag.ReadOnly)
         reader = QImageReader(source)
-        reader.setDecideFormatFromContent(True)
+        kind = configure_wallpaper_reader(reader, bytes(content.left(12)))
+        if kind is None or _IMAGE_FORMATS.get(kind) != asset.mime_type:
+            raise RuntimeError("壁纸格式或图像尺寸与目录不一致。")
         size = reader.size()
-        if (_IMAGE_FORMATS.get(bytes(reader.format()).lower()) != asset.mime_type
-                or (size.width(), size.height()) != (asset.width, asset.height)):
+        if (size.width(), size.height()) != (asset.width, asset.height):
             raise RuntimeError("壁纸格式或图像尺寸与目录不一致。")
         if image_was_decoded(asset.sha256.lower()):
             return

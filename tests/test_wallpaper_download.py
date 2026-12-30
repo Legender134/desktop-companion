@@ -14,11 +14,12 @@ import urllib.request
 
 import pytest
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QImage, QImageReader
 from PySide6.QtWidgets import QAbstractButton
 
 from app_support import FakeHook, FakeStartup, FakeTray, MemorySettingsStore, _StaticPetRegistry
 from server.desktop_companion_server.app import ServerConfig, create_server
+from shiyi_desktop_pet import wallpaper_service, wallpaper_sync
 from shiyi_desktop_pet.app import DesktopPetApplication
 from shiyi_desktop_pet.menu_controller import MenuCommand
 from shiyi_desktop_pet.pet_registry import PetRegistry
@@ -209,6 +210,38 @@ def _entry(payload, *, asset_id="spring", pet_id="shiyi", form_id=None, filename
         "mime_type": mime, "width": 12, "height": 8, "size_bytes": len(payload),
         "sha256": hashlib.sha256(payload).hexdigest(), "is_default": True,
     }
+
+
+@pytest.mark.parametrize(("kind", "extension"), [("png", "png"), ("jpeg", "jpg"), ("webp", "webp"), ("bmp", "bmp")])
+def test_wallpaper_decoders_use_the_header_without_probing_other_plugins(tmp_path, monkeypatch, kind, extension):
+    opened = []
+
+    class Reader(QImageReader):
+        def size(self):
+            assert not self.autoDetectImageFormat() and not self.decideFormatFromContent()
+            opened.append(bytes(self.format()))
+            return super().size()
+
+    monkeypatch.setattr(wallpaper_sync, "QImageReader", Reader)
+    monkeypatch.setattr(wallpaper_service, "QImageReader", Reader)
+    path = tmp_path / "TranscodedWallpaper"
+    data = _image_bytes(kind.upper())
+    path.write_bytes(data)
+    assert wallpaper_sync._read_picture(path).extension == extension
+    if kind != "bmp":
+        asset = wallpaper_service._catalog_asset(_entry(data, filename=f"wall.{extension}", mime=f"image/{kind}"))
+        wallpaper_service._verify_image(path, asset)
+    assert opened == [kind.encode()] * (1 if kind == "bmp" else 2)
+
+
+@pytest.mark.parametrize("data", [b"<svg/>", b"RIFF1234WAVE", b"\x89PNG\r\n\x1a\nbroken", b"\xff\xd8broken"])
+def test_invalid_wallpaper_bytes_cannot_use_a_misleading_extension(tmp_path, data):
+    path = tmp_path / "wall.png"
+    path.write_bytes(data)
+    with pytest.raises(ValueError):
+        wallpaper_sync._read_picture(path)
+    with pytest.raises(RuntimeError):
+        wallpaper_service._verify_image(path, wallpaper_service._catalog_asset(_entry(data)))
 
 
 def test_explicit_catalog_selection_applies_stable_copy_with_follow_off(tmp_path, qapp, qtbot, monkeypatch):
